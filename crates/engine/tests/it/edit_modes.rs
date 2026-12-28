@@ -1257,7 +1257,11 @@ fn separate_reports_the_locked_clips_it_leaves_whole() {
     for lock in ["clip.time_lock", "clip.edit_lock"] {
         let (mut e, t, ids) = long("slip", &spans);
         run(&mut e, lock, json!({"clips": [ids[1].0]}));
+        // A cut taken back, so there is a Redo step for the no-op cut to keep.
+        assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": s})).0, 1);
+        assert!(e.undo());
         let (before, undo_len, dirty, redo) = (e.session().clone(), e.undo_history().len(), e.is_dirty(), e.redo_label().map(str::to_owned));
+        assert!(redo.is_some(), "{lock}: a Redo step before the no-op cut");
         assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": 3 * s})), (0, Some(1)), "{lock}: a point inside");
         assert_eq!((e.session(), e.undo_history().len()), (&before, undo_len), "{lock}: cutting nothing is no edit");
         assert_eq!((e.is_dirty(), e.redo_label().map(str::to_owned)), (dirty, redo), "{lock}: nor marks the session or drops Redo");
@@ -1281,6 +1285,37 @@ fn separate_reports_the_locked_clips_it_leaves_whole() {
     // Without a lock the clip is cut and none is left.
     let (mut e, t, _) = long("slip", &spans);
     assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": 3 * s})), (1, Some(0)));
+}
+
+/// Separate On Grid checks for locked clips in one pass over each track, not once per grid line:
+/// 100 tracks of 3,550 clips with a grid line on every clip edge, so nothing is cut, and one locked
+/// clip moved half a clip later so that a line falls inside it. Checking every clip at every line
+/// takes billions of steps here; one pass visits each of the 355,000 clips once.
+#[test]
+fn separate_on_grid_checks_a_dense_session_in_one_pass() {
+    let (tracks, per, len) = (100, 3_550, 480);
+    let mut e = Engine::default();
+    let ids: Vec<TrackId> = (0..tracks).map(|_| new_track(&mut e)).collect();
+    let s = e.session_mut();
+    s.sources.push(source(9, (per * len) as u64));
+    for &t in &ids {
+        let clips: Vec<Clip> = (0..per).map(|i| Clip::audio(s.new_clip_id(), "c", SourceId(9), i * len, i * len, len)).collect();
+        s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips = clips;
+    }
+    let pl = e.session_mut().track_mut(ids[tracks / 2]).and_then(|t| t.playlist_mut()).unwrap();
+    pl.clips[per as usize / 2].start += len / 2;
+    pl.sort();
+    let moved = pl.clips.iter().find(|c| c.start % len != 0).unwrap().id;
+    run(&mut e, "clip.edit_lock", json!({"clips": [moved.0]}));
+    run(&mut e, "view.grid", json!({"value": {"samples": len}, "follow_main": false}));
+    let undo_len = e.undo_history().len();
+    let p = json!({"tracks": ids.iter().map(|t| t.0).collect::<Vec<_>>(), "start": 0, "end": per * len});
+    let began = std::time::Instant::now();
+    let out = e.execute("edit.separate_on_grid", &p).unwrap();
+    let took = began.elapsed();
+    assert_eq!((out["separated"].as_u64(), out["skipped_locked"].as_u64()), (Some(0), Some(1)), "the line inside the locked clip is seen");
+    assert_eq!(e.undo_history().len(), undo_len, "nothing cut, no undo step");
+    assert!(took < std::time::Duration::from_secs(3), "the no-op check took {took:?}");
 }
 
 /// Event time edits move the entire timeline, including clips protected from ordinary edits.

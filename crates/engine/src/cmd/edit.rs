@@ -1092,23 +1092,29 @@ fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
         if r.is_empty() { vec![r.start] } else { vec![r.start, r.end] }
     };
     let cut = |s: &mut Session, t: TrackId, ats: &[Samples]| ats.iter().map(|&at| ops::separate_at(s, t, at)).sum();
-    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, points.clone())).collect(), cut))
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, points.as_slice())).collect(), cut))
 }
 
 /// Separates each track at its points. A time- or edit-locked clip stays whole and counts once in
 /// `skipped_locked`, however many points fall inside it. When nothing would be cut, the session is
-/// left as it was, so no undo step is made. `cut` separates one track at its points.
-fn separate_tracks(e: &mut Engine, cuts: Vec<(TrackId, Vec<Samples>)>, cut: impl Fn(&mut Session, TrackId, &[Samples]) -> usize) -> Value {
+/// left as it was, so no undo step is made. `cut` separates one track at its points. The check visits
+/// each clip once per track, not once per point.
+fn separate_tracks<P: AsRef<[Samples]>>(e: &mut Engine, cuts: Vec<(TrackId, P)>, cut: impl Fn(&mut Session, TrackId, &[Samples]) -> usize) -> Value {
     let s = e.session();
-    let left: std::collections::HashSet<ClipId> =
-        cuts.iter().flat_map(|(t, ats)| ats.iter().flat_map(move |&at| ops::locked_clips_at(s, *t, at))).collect();
-    if !cuts.iter().any(|(t, ats)| ats.iter().any(|&at| ops::cuts_at(s, *t, at))) {
+    let mut left = std::collections::HashSet::new();
+    let mut any = false;
+    for (t, ats) in &cuts {
+        let (locked, would_cut) = ops::separate_preview(s, *t, ats.as_ref());
+        left.extend(locked);
+        any |= would_cut;
+    }
+    if !any {
         return json!({"separated": 0, "skipped_locked": left.len()});
     }
     let s = e.session_mut();
     let mut n = 0;
     for (t, ats) in &cuts {
-        n += cut(s, *t, ats);
+        n += cut(s, *t, ats.as_ref());
     }
     json!({"separated": n, "skipped_locked": left.len()})
 }
@@ -1123,7 +1129,7 @@ fn separate_on_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     if lines.len() > 10_000 {
         return Err(bad("edit.separate_on_grid", "the range contains more than 10,000 grid boundaries"));
     }
-    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, lines.clone())).collect(), ops::separate_at_each))
+    Ok(separate_tracks(e, tracks.into_iter().map(|t| (t, lines.as_slice())).collect(), ops::separate_at_each))
 }
 
 fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
