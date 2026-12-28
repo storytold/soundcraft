@@ -152,6 +152,19 @@ pub(super) struct Order {
     rows: Arc<Vec<usize>>,
     /// The chosen file, and the row it was found in.
     chosen: Option<(PathBuf, Option<usize>)>,
+    /// What was known of the files is gone (see [`Order::hold`]): all of it is asked for again.
+    refill: bool,
+}
+
+impl Order {
+    /// What was read of the files is dropped, as when someone else takes over. The rows stay as they
+    /// are for the time the order stands, so that a press lands on the row it was aimed at, and are
+    /// sorted again once the files were read again. No detail of the old reading is shown meanwhile.
+    pub(super) fn hold(&mut self) {
+        if self.of.is_some() {
+            (self.at, self.stands, self.refill) = (Some(Instant::now()), self.stands.max(SETTLE), true);
+        }
+    }
 }
 
 /// The row of the chosen file. A long list is only searched when another was chosen or it changed.
@@ -174,6 +187,10 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
     let version = w.details.version();
     let news = sort != Column::Name && version != w.order.version;
     let settled = w.order.at.is_none_or(|at| at.elapsed() >= w.order.stands);
+    if same && sort != Column::Name && std::mem::take(&mut w.order.refill) {
+        // The rows stay while it is read again, the files on screen first.
+        w.details.want_all(entries.iter().filter(|e| !e.2).map(|e| e.0.as_path()), sort == Column::Date);
+    }
     if !same || (news && settled) {
         let began = Instant::now();
         let rows = w.details.with(|known, stamps| {
@@ -194,6 +211,7 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
             stands: SETTLE.max(began.elapsed() * 20),
             rows: Arc::new(rows),
             chosen: None,
+            refill: false,
         };
     } else if news {
         ctx.request_repaint_after(w.order.stands);
@@ -517,6 +535,24 @@ mod tests {
         app.run("ui.set", serde_json::json!({"workspace_sort": "length"})).unwrap();
         let _ = app.run("ui.set", serde_json::json!({"workspace_sort": "waveform"}));
         assert_eq!(app.ui.workspace_sort, Column::Length);
+    }
+
+    /// A press right after someone else took over must land on the file the person aimed at.
+    #[test]
+    fn the_rows_keep_their_places_while_the_files_are_read_again_after_a_takeover() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.workspace_sort = Column::Length;
+        let entries: Arc<Vec<Entry>> = Arc::new(["a.wav", "b.wav", "c.wav"].map(|n| (n.into(), n.to_owned(), false)).to_vec());
+        let ctx = egui::Context::default();
+        order(&mut app, &entries, &ctx);
+        app.workspace.order.rows = Arc::new(vec![2, 0, 1]);
+        // (what was known is gone, which is news)
+        app.workspace.details.hand_over(&None);
+        app.workspace.order.hold();
+        assert_eq!(*order(&mut app, &entries, &ctx), [2, 0, 1], "the rows stay while the order stands");
+        assert!(!app.workspace.order.refill, "the files were asked for again");
+        app.workspace.order.at = Instant::now().checked_sub(Duration::from_secs(60));
+        assert_eq!(*order(&mut app, &entries, &ctx), [0, 1, 2], "then they are sorted by what was read again");
     }
 
     #[test]

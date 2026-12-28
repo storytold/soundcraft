@@ -90,9 +90,10 @@ pub(super) fn window_id() -> egui::Id {
     egui::Id::unique("Workspace")
 }
 
-/// Notes what whoever acts now may read. What was read for another is dropped, which puts the list
-/// out of its order for a moment, also when the newcomer may read all that the other could: the
-/// files, and the chosen file's waveform, are read again for them, those on screen first.
+/// Notes what whoever acts now may read. What was read for another is dropped, also when the
+/// newcomer may read all that the other could: the files, and the chosen file's waveform, are read
+/// again for them, those on screen first. None of it shows until then, but the rows keep their
+/// places, so a press lands on the file aimed at; they are sorted again once the files are read.
 fn adopt(w: &mut WorkspacePanel) {
     let roots = file_access::current();
     let local = |r: &Roots| r.as_ref().is_some_and(|r| r.is_local());
@@ -107,8 +108,9 @@ fn adopt(w: &mut WorkspacePanel) {
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
         w.thumbs.hand_over(&w.roots);
-        // What was read is dropped, and read again under the new scope.
-        w.order = list::Order::default();
+        // What was read is dropped, and read again under the new scope. The rows stay where they
+        // are meanwhile, which is the order the person aimed at.
+        w.order.hold();
     }
     // The chosen file's waveform too: the newcomer's scope may refuse its path (a link may lead out
     // of the folder), and a link may have been pointed at another file with the same size and date.
