@@ -850,6 +850,8 @@ pub struct SoundApp {
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
     stall: Option<app::Stall>,
+    /// The audio output was lost, and none has run since (see `panels::lost_output`).
+    lost_output: bool,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
