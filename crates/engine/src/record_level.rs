@@ -22,6 +22,19 @@ pub fn record_level_key(track: TrackId) -> String {
     format!("{RECORD_LEVEL_KEY}{}", track.0)
 }
 
+/// `track`'s saved record level, as stored (before it is clamped on read).
+pub(crate) fn stored_record_level(s: &Session, track: TrackId) -> Option<f64> {
+    s.edit.values.get(&record_level_key(track)).copied()
+}
+
+/// Saves `level` as `track`'s record level; `None` leaves it without one (it records at its play level).
+/// Used for a copy of a track, which gets a new id and so would lose the level kept under the old one.
+pub(crate) fn store_record_level(s: &mut Session, track: TrackId, level: Option<f64>) {
+    if let Some(level) = level {
+        s.edit.values.insert(record_level_key(track), level);
+    }
+}
+
 /// `tr`'s record level in dB: the saved one, or its play level when it has none.
 pub fn record_volume_db(s: &Session, tr: &Track) -> f32 {
     s.edit.values.get(&record_level_key(tr.id)).copied().filter(|v| v.is_finite()).map_or(tr.mixer.volume_db, |v| v.clamp(-144.0, 12.0) as f32)
@@ -189,6 +202,26 @@ mod tests {
         let old = Session::from_json(&old.to_string()).unwrap();
         let tr = old.track(t).unwrap();
         assert_eq!(record_volume_db(&old, tr), -6.0, "a session saved before record levels records at its play level");
+    }
+
+    #[test]
+    fn a_copy_of_a_track_keeps_its_record_level() {
+        let (mut e, t) = armed_engine();
+        e.execute("mix.record_arm", &json!({"track": t.0, "value": true})).unwrap();
+        e.execute("mix.volume", &json!({"track": t.0, "db": -18.5})).unwrap();
+        e.execute("track.duplicate", &json!({"track": t.0})).unwrap();
+        let copy = e.session().tracks.iter().find(|tr| tr.id != t).unwrap();
+        assert_eq!(record_volume_db(e.session(), copy), -18.5, "Duplicate");
+
+        let dir = std::env::temp_dir().join(format!("sc-record-level-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut e, &path).unwrap();
+        let mut other = Engine::default();
+        other.execute("file.import_session_data", &json!({"path": path, "tracks": ["Vox"]})).unwrap();
+        let imported = other.session().track_by_name("Vox").unwrap();
+        assert_eq!(record_volume_db(other.session(), imported), -18.5, "Import Session Data");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -429,6 +429,9 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
         nt.id = soundcraft_model::TrackId(s.alloc());
+        // The record level is kept by track id, not in the track: the copy takes the source's.
+        let record_level = crate::record_level::stored_record_level(s, t);
+        crate::record_level::store_record_level(s, nt.id, record_level);
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
             for p in &mut nt.playlists {

@@ -535,7 +535,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
     for mut tr in picked {
+        // The record level is kept by track id, not in the track: it comes from the donor's session under the new id.
+        let record_level = crate::record_level::stored_record_level(&other, tr.id);
         tr.id = TrackId(s.alloc());
+        crate::record_level::store_record_level(s, tr.id, record_level);
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
