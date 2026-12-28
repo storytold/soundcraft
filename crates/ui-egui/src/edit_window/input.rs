@@ -771,6 +771,12 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
+    if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Transcribe...")).clicked() {
+        app.open_transcribe(Some(c));
+        ui.close();
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Spectral Editor...")).clicked() {
         if let Err(why) = app.open_spectral(Some(c)) {
             app.ui.say(why);

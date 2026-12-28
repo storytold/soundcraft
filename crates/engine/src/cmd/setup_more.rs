@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         option!("options.destructive_punch", "DestructivePunch", "options.destructive_punch"),
         option!("options.transport_online", "Transport Online", "options.transport_online"),
-        option!(unused "options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
+        option!("options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
             "options.marker_target_follows_selection",
             "Marker Target Follows First Selected Track",
@@ -34,7 +34,15 @@ pub fn specs() -> Vec<CommandSpec> {
         option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
         option!("options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
-        option!(unused "options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
+        option!("options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
+        cmd!(noundo "mix.calibration_reference", "Calibration Reference", [], None, "{db?: -40 to 0} — the peak level Calibration Mode compares tracks with; -18 dBFS unless set", always, |e, p| {
+            store_value(&mut e.session_mut().edit, p, "db", "calibration.reference", -40.0, 0.0);
+            Ok(json!({"db": e.session().edit.value("calibration.reference", -18.0)}))
+        }),
+        cmd!(noundo "transport.play_marker", "Play Start Marker", [], None, "{at?: samples} — where Play begins while Options > Dynamic Transport is on, whatever is selected", always, |e, p| {
+            store_value(&mut e.session_mut().edit, p, "at", "dynamic_transport.start", 0.0, 1e15);
+            Ok(json!({"at": e.session().edit.value("dynamic_transport.start", 0.0)}))
+        }),
         option!(unused "options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
         option!("options.low_latency_monitoring", "Low Latency Monitoring", "options.low_latency_monitoring"),
         // Off by default: arming a track does not feed its input to the outputs (#42). The flag is
@@ -124,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{mode?: all|only|all_except, kinds?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], filter?: [...], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
         cmd!(noundo "setup.midi_input_devices", "MIDI Input Devices...", ["Setup", "MIDI"], None, "{enable?: [names], disable?: [names]}", always, midi_inputs),
-        cmd!(noundo "setup.transcription_settings", "Transcription Settings...", ["Setup"], None, "{enabled?: bool, language?: 'en'}", always, |e, p| {
+        cmd!(noundo "setup.transcription_settings", "Transcription Settings...", ["Setup"], None, "{enabled?: bool, language?: a code such as 'fr', or 'auto'} — the language the Transcribe window begins with", always, |e, p| {
             let s = e.session_mut();
             if let Some(v) = p.get("enabled").and_then(Value::as_bool) {
                 s.edit.set_flag("transcription.enabled", v);
@@ -132,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(l) = str_param(p, "language") {
                 set_text(&mut s.edit, "transcription.language", Some(l));
             }
-            Ok(json!({"enabled": s.edit.flag("transcription.enabled"), "language": text(&s.edit, "transcription.language").unwrap_or_else(|| "en".into())}))
+            Ok(json!({"enabled": s.edit.flag("transcription.enabled"), "language": text(&s.edit, "transcription.language").unwrap_or_else(|| "auto".into())}))
         }),
         cmd!(
             "file.import_session_data",

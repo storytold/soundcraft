@@ -921,7 +921,7 @@ impl DockPanels<Panel> for Panels<'_> {
             Panel::Midi => {
                 ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
                 let least = crate::midi_editor::least_size(app.engine.session());
-                minimum_body(ui, least, |ui| crate::midi_editor::show(app, ui));
+                minimum_body(ui, least, |ui| crate::midi_editor::docked(app, ui));
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),
             Panel::History => crate::panels::undo_history(app, ui),

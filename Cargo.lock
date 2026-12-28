@@ -6954,6 +6954,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundcraft-transcribe"
+version = "0.21.0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "rten",
+ "rten-tensor",
+ "rustfft",
+ "soundcraft-dsp",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
@@ -6986,6 +6999,7 @@ dependencies = [
  "soundcraft-model",
  "soundcraft-playback",
  "soundcraft-time",
+ "soundcraft-transcribe",
  "soundcraft-unmix",
  "soundcraft-video",
  "soundcraft-vst3-host",

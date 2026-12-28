@@ -31,6 +31,7 @@ pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod record_safe;
 pub mod recovery;
+pub mod scene_take;
 pub mod score;
 mod selection_repeat;
 mod undo_options;

@@ -470,8 +470,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let y = row.min.y + main_h;
         marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
     }
+    let words_h = super::transcription_lane::height(&s, track);
+    if words_h > 0.0 {
+        let y = row.min.y + main_h + marker_h;
+        super::transcription_lane::show(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + words_h)), tl);
+    }
     if track.view == "playlists" {
-        playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
+        playlist_lanes(app, ui, track, row, main_h + marker_h + words_h, tl);
     }
 }
 

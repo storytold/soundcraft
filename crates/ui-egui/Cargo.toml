@@ -52,6 +52,7 @@ zbus = "5"
 # The language the computer is set to, for the first start.
 sys-locale = "0.3"
 soundcraft-unmix.workspace = true
+soundcraft-transcribe.workspace = true
 craft-update = { workspace = true }
 
 [[test]]

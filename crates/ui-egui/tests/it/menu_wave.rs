@@ -149,3 +149,93 @@ fn in_spot_mode_a_click_can_put_a_clip_at_the_playhead() {
     assert_eq!(h.state().dialogs.open_name(), None);
     assert_eq!(h.state().engine.session().find_clip(id).unwrap().1.start, 12_345);
 }
+
+/// A Wave file whose recorder wrote its scene and take.
+fn field_recording(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut chunks = b"WAVE".to_vec();
+    let sound: Vec<u8> = (0..96_000i32).flat_map(|i| (((i % 200) * 100) as i16).to_le_bytes()).collect();
+    let mut chunk = |id: &[u8], body: &[u8]| {
+        chunks.extend(id);
+        chunks.extend((body.len() as u32).to_le_bytes());
+        chunks.extend(body);
+    };
+    chunk(b"fmt ", &[1, 0, 1, 0, 0x80, 0xBB, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0]);
+    chunk(b"iXML", b"<BWFXML><SCENE>12A</SCENE><TAKE>3</TAKE></BWFXML> ");
+    chunk(b"data", &sound);
+    let mut file = b"RIFF".to_vec();
+    file.extend((chunks.len() as u32).to_le_bytes());
+    file.extend(chunks);
+    let path = dir.join("scene.wav");
+    std::fs::write(&path, file).unwrap();
+    path
+}
+
+#[test]
+fn a_clips_scene_and_take_are_shown_and_outlive_a_save() {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let file = field_recording(dir.path());
+    h.state_mut().run("session.new", json!({"name": "Film", "replace": true})).unwrap();
+    h.state_mut().run("file.import_audio", json!({"path": file, "at": 0})).unwrap();
+    let saved = dir.path().join("Film");
+    h.state_mut().run("session.save_as", json!({"path": saved})).unwrap();
+    h.run_steps(4);
+    assert!(!texts(&h).iter().any(|t| t == "12A / 3"));
+    on(&mut h, "view.clip_scene_take");
+    assert!(texts(&h).iter().any(|t| t == "12A / 3"));
+}
+
+#[test]
+fn calibration_says_how_far_a_track_is_from_the_reference() {
+    let mut h = harness();
+    h.state_mut().run("window.mix", json!({})).unwrap();
+    on(&mut h, "options.calibration_mode");
+    let bass = h.state().engine.session().tracks.iter().find(|t| t.name == "Bass").unwrap().id;
+    h.state_mut().run("mix.calibration_reference", json!({"db": -6.0206})).unwrap();
+    h.state_mut().meters.entry(bass).or_default().level[0] = 0.25;
+    h.run_steps(1);
+    assert!(texts(&h).iter().any(|t| t.starts_with("▼ 6.")), "{:?}", texts(&h));
+}
+
+#[test]
+fn the_play_marker_is_dragged_along_the_rulers() {
+    let mut h = harness();
+    assert!(h.query_by_label("Play start marker").is_none());
+    on(&mut h, "options.dynamic_transport");
+    let at = h.get_by_label("Play start marker").rect().center();
+    press(&mut h, at, true, Modifiers::NONE);
+    for k in 1..=5 {
+        h.hover_at(at + vec2(30.0 * k as f32, 0.0));
+        h.run_steps(1);
+    }
+    press(&mut h, at + vec2(150.0, 0.0), false, Modifiers::NONE);
+    let there = h.state_mut().run("transport.play_marker", json!({})).unwrap()["at"].as_f64().unwrap();
+    assert!(there > 0.0);
+    assert!(h.get_by_label("Play start marker").rect().center().x > at.x + 100.0);
+}
+
+#[test]
+fn the_midi_editor_has_the_tracks_real_time_properties() {
+    let mut h = harness();
+    let clip = h
+        .state()
+        .engine
+        .session()
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips())
+        .find(|c| matches!(c.content, soundcraft_model::ClipContent::Midi { .. }))
+        .unwrap()
+        .id;
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.state_mut().run("window.midi_editor", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("Transpose, Keys").is_none());
+    on(&mut h, "view.midi_editor_clip_effects");
+    let bar = h.get_by_label("Transpose, Keys").rect();
+    let title = h.output().shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == "MIDI EDITOR" => Some(t.visual_bounding_rect()),
+        _ => None,
+    });
+    assert!(title.unwrap().min.y >= bar.max.y, "the editor begins under the bar");
+}

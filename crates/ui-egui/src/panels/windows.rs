@@ -28,6 +28,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     crate::suite::show(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
     crate::unmix::show(app, ctx);
+    crate::transcribe::show(app, ctx);
 }
 
 fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {

@@ -27,6 +27,7 @@ soundcraft-clap-host = { path = "crates/clap-host" }
 soundcraft-vst3-host = { path = "crates/vst3-host" }
 soundcraft-au-host = { path = "crates/au-host" }
 soundcraft-unmix = { path = "crates/unmix" }
+soundcraft-transcribe = { path = "crates/transcribe" }
 soundcraft-model = { path = "crates/model" }
 soundcraft-mix = { path = "crates/mix" }
 soundcraft-engine = { path = "crates/engine" }
@@ -53,6 +54,7 @@ proptest = "1"
 
 # audio
 rustfft = "6"
+base64 = "0.22"
 # AAF interchange: Compound File Binary (structured storage) container reader.
 cfb = "0.15"
 # Session bundles (one file holding a session and its audio, for the browser): stored entries only.

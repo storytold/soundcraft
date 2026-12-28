@@ -111,8 +111,10 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.midi_zoom", "MIDI Editor Zoom", "", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("window.unmix", "Unmix to Tracks...", "Clip > Unmix to Tracks...", None),
+    ("window.transcribe", "Transcribe...", "Clip > Transcribe...", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("ui.unmix", "Unmix to Tracks", "", None),
+    ("ui.transcribe", "Transcribe", "", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("window.audio_editor", "Audio Editor...", "Clip > Audio Editor...", None),
     #[cfg(not(target_arch = "wasm32"))]
@@ -340,7 +342,7 @@ pub fn tree() -> Vec<MenuNode> {
     insert_path(&mut roots, "Track > Track Color...");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     #[cfg(not(target_arch = "wasm32"))]
-    for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Unmix to Tracks..."] {
+    for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Unmix to Tracks...", "Clip > Transcribe..."] {
         insert_path(&mut roots, line);
     }
     // On top, where the menu shows them without being scrolled.
@@ -637,17 +639,10 @@ pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
     ("setup.disk_allocation", "there is no window to choose the record folders"),
     ("view.edit_object", UNUSED),
     ("view.edit_pinned_tracks", UNUSED),
-    ("view.midi_input_display", UNUSED),
-    ("view.midi_editor_clip_effects", UNUSED),
-    ("view.clip_scene_take", UNUSED),
     ("view.clip_ara_note_overlay", UNUSED),
     ("view.automation_trim_playlist", UNUSED),
     ("view.automation_composite_playlist", UNUSED),
-    ("view.track_transcription_lane", UNUSED),
-    ("view.dropped_video_frame_indicator", UNUSED),
     ("view.transport_synchronization", UNUSED),
-    ("options.dynamic_transport", UNUSED),
-    ("options.calibration_mode", UNUSED),
     ("options.midi_live_mode", UNUSED),
 ];
 
@@ -860,6 +855,8 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > I/O...", "window.io_setup"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("Setup > Transcription Settings...", "window.transcribe"),
     ("Setup > Session", "setup.session"),
     ("Event > Beat Detective", "window.beat_detective"),
     ("Event > Tempo Operations > Tempo Operations Window", "window.tempo_ops"),
@@ -1153,6 +1150,13 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.midi_zoom" => crate::panels::midi_editor::zoom::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.unmix" => crate::unmix::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "ui.transcribe" => crate::transcribe::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "window.transcribe" => |app, _| {
+            app.open_transcribe(None);
+            Ok(json!({"open": true}))
+        },
         #[cfg(not(target_arch = "wasm32"))]
         "ui.spectral" => crate::spectral::command,
         #[cfg(not(target_arch = "wasm32"))]
@@ -2110,12 +2114,7 @@ mod tests {
             assert!(says_not_available_yet(path, Some(id)), "{path} doesn't say why it is disabled");
         }
         // Named here, not only read from the list (#1895, #1896, #1917, #1918).
-        for path in [
-            "View > Other Displays > MIDI Input Display",
-            "Options > MIDI Live Mode",
-            "Options > Dynamic Transport",
-            "View > Transport > Synchronization",
-        ] {
+        for path in ["Options > MIDI Live Mode", "View > Transport > Synchronization"] {
             assert!(paths.iter().any(|p| p == path), "{path}");
             assert!(!item_state(&app, path, command(path).as_deref()).0, "{path} can be chosen");
         }

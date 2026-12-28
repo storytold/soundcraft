@@ -163,6 +163,7 @@ mod track_preset_state;
 mod trackpad;
 mod tracks_list_folders;
 mod tracks_scroll_bar;
+mod transcription;
 mod undo_history;
 mod unloop_dialog;
 mod unnamed_controls;

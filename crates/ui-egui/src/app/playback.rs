@@ -1687,7 +1687,15 @@ impl SoundApp {
 
     /// Play from the selection, honouring loop playback and selection end.
     pub fn play_from_selection(&mut self) {
-        self.play_range(self.engine.session().edit.selection);
+        let s = self.engine.session();
+        let sel = s.edit.selection;
+        let Some(from) = crate::monitors::play_start(s) else {
+            self.play_range(sel);
+            return;
+        };
+        // Dynamic Transport: from its marker, whatever is selected; round the selection when looping and not past it.
+        let around = (s.edit.loop_playback && !sel.is_empty() && from < sel.end).then_some(sel);
+        self.start_play(from, None, around);
     }
 
     /// Play `sel` in a loop or to its end, or on from an insertion point.

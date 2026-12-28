@@ -185,6 +185,10 @@ pub(super) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAud
         unsaved: true,
     });
     s.pool.insert(id, audio);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = path {
+        crate::scene_take::note(s, id, path);
+    }
     id
 }
 

@@ -839,8 +839,10 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if !clip.is_video() && !matches!(clip.content, ClipContent::Midi { .. }) {
         draw_channel_labels(cl, clip, r);
     }
-    if let Some(state) = processing_state(s, clip) {
-        draw_processing(cl, r, &state);
+    let scene = clip.source().filter(|_| s.edit.flag("view.clip.scene_take")).and_then(|c| soundcraft_engine::scene_take::of(s, c));
+    let said: Vec<String> = scene.map(str::to_owned).into_iter().chain(processing_state(s, clip)).collect();
+    if !said.is_empty() {
+        draw_processing(cl, r, &said.join(" · "));
     }
     if cut.left {
         // The cut's one line, on top of the waveform so it runs the full height.

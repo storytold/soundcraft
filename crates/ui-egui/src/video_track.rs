@@ -774,6 +774,12 @@ impl VideoPool {
         self.current.get(&scope).filter(|c| c.movie == key).map(|c| &c.texture)
     }
 
+    /// Tells the picture [`Self::current`] gives from the ones before it.
+    pub(crate) fn shown(&self, key: MovieKey) -> Option<usize> {
+        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        self.current.get(&scope).filter(|c| c.movie == key).map(|c| c.frame.as_ptr() as usize)
+    }
+
     pub fn current_error(&self, key: MovieKey) -> Option<&str> {
         let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
         self.access_denial_error_for(key, &scope).or_else(|| self.frame_errors.get(&scope).filter(|c| c.0 == key).map(|c| c.1.as_str()))

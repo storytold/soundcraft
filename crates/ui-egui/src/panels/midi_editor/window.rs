@@ -164,11 +164,25 @@ fn contents(app: &mut SoundApp, ui: &mut Ui) {
         egui::Panel::top("midi_window_info").exact_size(28.0).frame(bar.inner_margin(egui::Margin::symmetric(8, 3))).show(ui, |ui| {
             egui::ScrollArea::horizontal().show(ui, |ui| ui.horizontal_centered(|ui| info_line::show(app, ui, cid)));
         });
+        effects_bar(app, ui, cid);
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.panel_bg)).show(ui, |ui| {
         app.midi.body = Some(ui.max_rect());
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
         super::show(app, ui);
+    });
+}
+
+/// The Real-Time Properties of the clip's track along the top (View › Other Displays › Lower Dock › MIDI Editor › Clip Effects).
+pub(super) fn effects_bar(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
+    let s = app.engine.session();
+    if !s.edit.flag("view.lower_dock.midi_editor.clip_effects") {
+        return;
+    }
+    let Some(track) = s.find_clip(cid).and_then(|(t, _)| s.track(t)).cloned() else { return };
+    let bar = egui::Frame::NONE.fill(Tokens::current().panel_bg2).inner_margin(egui::Margin::symmetric(8, 3));
+    egui::Panel::top("midi_clip_effects").exact_size(26.0).frame(bar).show(ui, |ui| {
+        egui::ScrollArea::horizontal().show(ui, |ui| ui.horizontal_centered(|ui| crate::edit_window::realtime_line(app, ui, &track)));
     });
 }
 

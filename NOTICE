@@ -442,3 +442,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Transcription: crates/transcribe/assets/tokens.txt is the multilingual vocabulary of Whisper
+(https://github.com/openai/whisper), MIT License, Copyright (c) 2022 OpenAI, as exported by sherpa-onnx
+(https://github.com/k2-fsa/sherpa-onnx, Apache License 2.0). The networks themselves are downloaded by the user.

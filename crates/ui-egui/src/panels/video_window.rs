@@ -123,6 +123,9 @@ fn picture(app: &mut SoundApp, ctx: &egui::Context) -> Picture {
     let on = online(&s);
     if on && let Some((key, Ok(path), secs, fps)) = &pic {
         app.video.request_frame(ctx, *key, path, *secs, *fps);
+        if let Some(shown) = app.video.shown(*key) {
+            crate::monitors::follow_video(app, key.1, (secs * fps).floor() as i64, shown);
+        }
     }
     let aspect = pic
         .as_ref()
@@ -165,6 +168,7 @@ fn surface(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, sense: Sense) -> egui
     let size = fit(r.size(), p.aspect);
     let img = Rect::from_center_size(r.center(), size);
     draw_video_surface(app, &painter, img, p.pic.as_ref(), p.online);
+    crate::monitors::draw_drops(app, &painter, img);
     if app.ui.video_burn_in {
         let tc = p.session.format_position(p.pos, TimeFormat::Timecode);
         let size = (size.y / 12.0).clamp(10.0, 36.0);

@@ -159,6 +159,12 @@ fn open_regular(path: &Path) -> Result<RegularFile> {
     Ok(file)
 }
 
+/// The regular file at `path`, to read a part of it, with [`read_file`]'s checks.
+pub(crate) fn open_checked(path: &Path) -> Result<impl std::io::Read + std::io::Seek + use<>> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    open_regular(path)
+}
+
 /// The audio file at `path` as its headers describe it ([`craft_audio::Decoder::probe`]), read
 /// through a checked handle ([`read_file`]'s checks): a WAV or AIFF is not read past its headers;
 /// a file whose headers give no length is decoded to count it. (In the browser, which has no

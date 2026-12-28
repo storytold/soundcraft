@@ -43,6 +43,7 @@ pub mod look;
 pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
+mod monitors;
 mod name_fit;
 pub mod opening;
 pub mod os_window;
@@ -63,6 +64,8 @@ mod suite;
 pub mod theme;
 pub mod toolbar;
 mod track_color;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod transcribe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod unmix;
 pub mod updates_ui;
@@ -1151,6 +1154,13 @@ pub struct SoundApp {
     /// The clip being unmixed to tracks.
     #[cfg(not(target_arch = "wasm32"))]
     pub unmix: unmix::Unmix,
+    /// The clip whose words are being written down.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub transcriber: transcribe::Transcriber,
+    /// The transcribed phrase being corrected.
+    pub(crate) correction: Option<edit_window::Correction>,
+    /// The movie frames playback went past without showing.
+    pub(crate) video_drops: monitors::Drops,
     /// The Audio Editor and the clip in it.
     #[cfg(not(target_arch = "wasm32"))]
     pub audio_editor: audio_editor::AudioEditor,

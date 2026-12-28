@@ -236,6 +236,10 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             unmix: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            transcriber: Default::default(),
+            correction: None,
+            video_drops: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             spectral: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             audio_editor: Default::default(),
@@ -423,6 +427,7 @@ impl SoundApp {
             self.follow_audio_advice(ctx);
             #[cfg(not(target_arch = "wasm32"))]
             self.follow_unmix(ctx);
+            self.follow_transcribe(ctx);
             #[cfg(not(target_arch = "wasm32"))]
             self.follow_spectral(ctx);
             opening::step(self);

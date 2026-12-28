@@ -1704,7 +1704,12 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Folder => "folder",
         TrackKind::Video => "video",
     };
-    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
+    let under = Rect::from_center_size(pos2(vr.center().x, vr.max.y + 9.0), vec2(vr.width(), 13.0));
+    if track.kind.is_audio_path() && app.engine.session().edit.flag("options.calibration_mode") {
+        crate::monitors::calibration(app, ui, id, &track.name, under);
+    } else {
+        ui.painter().text(under.center(), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
+    }
     let nr = Rect::from_min_size(pos2(x0, bottom - 26.0), vec2(inner_w, 18.0));
     // A folder's name plate keeps its colour when selected: a ring inside it in the text's colour, which reaches
     // 4.5:1 on the fill, marks the selection instead, so it shows by shape as well as by the strip's shade.

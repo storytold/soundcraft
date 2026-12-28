@@ -27,7 +27,10 @@ mod rulers;
 mod scroll;
 mod start_hint;
 mod track_columns;
+pub(crate) use track_columns::realtime_line;
 mod track_markers;
+mod transcription_lane;
+pub use transcription_lane::Correction;
 mod tracks;
 mod universe;
 
@@ -144,6 +147,10 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     let right = status_right(undo, app.ui.show_frame_time, app.frame_ms);
+    let right = match crate::monitors::midi_in(app, ui.ctx()) {
+        Some(midi) => format!("{midi}   {right}"),
+        None => right,
+    };
     let right = ui.painter().layout_no_wrap(right, regular(11.0), t.text_dim);
     let left = ui.painter().layout(left, regular(11.0), t.text_dim, (ui.available_width() - right.size().x - 40.0).max(80.0));
     let height = (left.size().y + 8.0).max(22.0);
@@ -339,6 +346,9 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         }
     }
     overlay(app, ui, tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    let s = app.engine.session_arc();
+    let rulers_right = Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), pos2(tl.max.x, tl.min.y));
+    crate::monitors::play_marker(app, ui, rulers_right, |at| layout::x_of(&s, tl, at), |x| input::snap(&s, layout::sample_at(&s, tl, x)));
     // An empty session offers the ways to start over the timeline.
     start_hint::show(app, ui, empty);
     let _ = header;

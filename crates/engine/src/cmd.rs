@@ -64,6 +64,7 @@ pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
 mod track_rename;
+pub mod transcript;
 mod transport;
 pub mod unmix;
 mod video;
@@ -253,6 +254,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(strip_silence::specs());
         v.extend(room_tone::specs());
         v.extend(unmix::specs());
+        v.extend(transcript::specs());
         v.extend(beats::specs());
         v.extend(warp::specs());
         v.extend(console_color::specs());

@@ -47,31 +47,51 @@ pub(super) fn realtime(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, 
         return;
     }
     let t = Tokens::current();
-    let fields = [
-        ("velocity", "Velocity", 0.0, -127.0..=127.0, 0.5),
-        ("transpose", "Transpose", 0.0, -127.0..=127.0, 0.1),
-        ("duration", "Duration", 100.0, 1.0..=1000.0, 1.0),
-        ("delay", "Delay (ticks)", 0.0, -3840.0..=3840.0, 2.0),
-    ];
-    for (k, (key, label, plain, range, speed)) in fields.into_iter().enumerate() {
+    for (k, (key, label, plain, range, speed)) in REALTIME.into_iter().enumerate() {
         let row = Rect::from_min_size(r.min + vec2(4.0, 3.0 + 17.0 * k as f32), vec2(r.width() - 7.0, 15.0));
         if row.max.y > r.max.y - 1.0 {
             break;
         }
         ui.painter().with_clip_rect(row).text(row.left_center(), egui::Align2::LEFT_CENTER, text(label), regular(9.0), t.text_dim);
-        let was = app.engine.session().edit.values.get(&format!("rtp.{}.{key}", track.id.0)).copied().unwrap_or(plain);
-        let mut v = was;
-        let drag = egui::DragValue::new(&mut v).range(range).speed(speed).max_decimals(0).suffix(if key == "duration" { " %" } else { "" });
-        let resp = number(&mut ui, row.with_min_x(row.max.x - 42.0), format!("{}, {}", text(label), track.name), drag);
-        let step = format!("rtp-{key}:{}", track.id.0);
-        // A double-click types; an Alt-click takes the change off.
-        if resp.clicked() && ui.input(|i| i.modifiers.alt) {
-            v = plain;
-        }
-        if v != was {
-            let _ = app.engine.execute_merged("event.midi_rtp", &json!({"tracks": [track.id.0], key: v}), &step);
-        }
-        crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
+        let field = (key, label, plain, range, speed);
+        realtime_field(app, track, field, |name, drag| number(&mut ui, row.with_min_x(row.max.x - 42.0), name, drag));
+    }
+}
+
+/// Key, name, the value that changes nothing, range and drag speed.
+type RealtimeField = (&'static str, &'static str, f64, std::ops::RangeInclusive<f64>, f64);
+
+const REALTIME: [RealtimeField; 4] = [
+    ("velocity", "Velocity", 0.0, -127.0..=127.0, 0.5),
+    ("transpose", "Transpose", 0.0, -127.0..=127.0, 0.1),
+    ("duration", "Duration", 100.0, 1.0..=1000.0, 1.0),
+    ("delay", "Delay (ticks)", 0.0, -3840.0..=3840.0, 2.0),
+];
+
+fn realtime_field(app: &mut SoundApp, track: &Track, field: RealtimeField, show: impl FnOnce(String, egui::DragValue<'_>) -> egui::Response) {
+    let (key, label, plain, range, speed) = field;
+    let was = app.engine.session().edit.values.get(&format!("rtp.{}.{key}", track.id.0)).copied().unwrap_or(plain);
+    let mut v = was;
+    let drag = egui::DragValue::new(&mut v).range(range).speed(speed).max_decimals(0).suffix(if key == "duration" { " %" } else { "" });
+    let resp = show(format!("{}, {}", text(label), track.name), drag);
+    let step = format!("rtp-{key}:{}", track.id.0);
+    // A double-click types; an Alt-click takes the change off.
+    if resp.clicked() && resp.ctx.input(|i| i.modifiers.alt) {
+        v = plain;
+    }
+    if v != was {
+        let _ = app.engine.execute_merged("event.midi_rtp", &json!({"tracks": [track.id.0], key: v}), &step);
+    }
+    crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
+}
+
+/// The same, in a line, for the MIDI editor.
+pub(crate) fn realtime_line(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    ui.label(egui::RichText::new(text("As it plays:")).strong());
+    for field in REALTIME {
+        ui.label(text(field.1));
+        realtime_field(app, track, field, |name, drag| ui.add(drag).accessible_name(name));
+        ui.add_space(8.0);
     }
 }
 

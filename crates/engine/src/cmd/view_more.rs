@@ -147,9 +147,9 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!("view.marker_ruler_lane_color", "Ruler Lane Color", ["View", "Marker Displays"], "view.marker.ruler_lane_color"),
         flag!("view.marker_track_lane_color", "Track Lane Color", ["View", "Marker Displays"], "view.marker.track_lane_color"),
         // Other displays.
-        flag!(unused "view.midi_input_display", "MIDI Input Display", ["View", "Other Displays"], "view.midi_input_display"),
+        flag!("view.midi_input_display", "MIDI Input Display", ["View", "Other Displays"], "view.midi_input_display"),
         flag!(
-            unused "view.midi_editor_clip_effects",
+            "view.midi_editor_clip_effects",
             "Clip Effects",
             ["View", "Other Displays", "Lower Dock", "MIDI Editor"],
             "view.lower_dock.midi_editor.clip_effects"
@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!("view.clip_processing_state", "Processing State", ["View", "Clip"], "view.clip.processing_state"),
         flag!("view.clip_name", "Name", ["View", "Clip"], "view.clip.name"),
         flag!("view.clip_channel_name", "Channel Name", ["View", "Clip"], "view.clip.channel_name"),
-        flag!(unused "view.clip_scene_take", "Scene And Take", ["View", "Clip"], "view.clip.scene_take"),
+        flag!("view.clip_scene_take", "Scene And Take", ["View", "Clip"], "view.clip.scene_take"),
         flag!("view.clip_rating", "Rating", ["View", "Clip"], "view.clip.rating"),
         flag!("view.clip_overlap_shadows", "Overlap Shadows", ["View", "Clip"], "view.clip.overlap_shadows"),
         flag!("view.clip_transparency", "Transparency", ["View", "Clip"], "view.clip.transparency"),
@@ -198,8 +198,8 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!("view.expanded_send_j", "Send J", ["View", "Expanded Sends"], "expanded_send.j"),
         // Misc.
         flag!("view.track_number", "Track Number", ["View"], "edit_view.track_number"),
-        flag!(unused "view.track_transcription_lane", "Track Transcription Lane", ["View"], "view.track_transcription_lane"),
-        flag!(unused "view.dropped_video_frame_indicator", "Dropped Video Frame Indicator", ["View"], "view.dropped_video_frame_indicator"),
+        flag!("view.track_transcription_lane", "Track Transcription Lane", ["View"], "view.track_transcription_lane"),
+        flag!("view.dropped_video_frame_indicator", "Dropped Video Frame Indicator", ["View"], "view.dropped_video_frame_indicator"),
         // Transport window views.
         flag!("view.transport_counters", "Counters", ["View", "Transport"], "view.transport.counters"),
         flag!("view.transport_midi_controls", "MIDI Controls", ["View", "Transport"], "view.transport.midi_controls"),
@@ -272,13 +272,13 @@ mod tests {
     fn a_switch_that_nothing_uses_says_so_in_its_help_and_its_reply() {
         let mut e = Engine::default();
         let unused: Vec<&CommandSpec> = crate::command_specs().iter().filter(|c| c.params.contains("nothing uses this setting yet")).collect();
-        assert!(unused.iter().any(|c| c.id == "view.midi_input_display") && unused.iter().any(|c| c.id == "options.midi_live_mode"));
+        assert!(unused.iter().any(|c| c.id == "view.edit_pinned_tracks") && unused.iter().any(|c| c.id == "options.midi_live_mode"));
         for c in unused {
             let r = e.execute(c.id, &json!({})).unwrap();
             assert_eq!(r["implemented"], false, "{}: {r}", c.id);
             assert!(r["note"].as_str().is_some_and(|n| n.starts_with("nothing uses this setting yet")), "{}: {r}", c.id);
         }
-        assert!(e.session().edit.flag("view.midi_input_display"));
+        assert!(e.session().edit.flag("edit_view.pinned_tracks"));
         assert!(e.execute("view.clip_rating", &json!({})).unwrap().get("implemented").is_none(), "a switch that works says nothing of the kind");
     }
 

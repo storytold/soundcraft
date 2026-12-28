@@ -808,6 +808,15 @@ pub fn least_size(s: &Session) -> egui::Vec2 {
     vec2(420.0, height)
 }
 
+/// The editor in the lower dock.
+pub fn docked(app: &mut SoundApp, ui: &mut Ui) {
+    if let Some(cid) = target_clip(app) {
+        window::effects_bar(app, ui, cid);
+    }
+    // In what the bar left.
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| show(app, ui));
+}
+
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Painter-only contents do not advance the layout. Claim the resized
     // space, including the empty state, so the dock keeps its chosen height.

@@ -14,5 +14,15 @@ What entries that were only stored before now do (`crates/ui-egui/src/edit_windo
 - *Options > Auto-Spot Clips*: in Spot mode, a click with the Grabber puts the clip at the playhead, without the dialog.
 - *Options > Marker Target Follows First Selected Track*: Enter and `markers.add` put a new marker on that track; a double-click on a
   ruler still puts it there.
+- *View > Track Transcription Lane*: the words of the clips ([transcription.md](transcription.md)).
+- *View > Clip > Scene And Take*: what a field recorder wrote in the file (iXML, or the Broadcast description), read at the import and
+  kept with the session.
+- *View > Other Displays > MIDI Input Display*: the last message that came in, in the status bar. *Lower Dock > MIDI Editor > Clip
+  Effects*: the track's Real-Time Properties over the notes.
+- *View > Dropped Video Frame Indicator*: over the movie, how many of its frames playback went past without showing.
+- *Options > Dynamic Transport*: Play begins at the blue marker of the rulers, whatever is selected; drag it
+  (`transport.play_marker`). With Loop Playback it goes round the selection.
+- *Options > Calibration Mode*: under each fader of the Mix window, how far the track's peak is from the reference level (-18 dBFS; a
+  click chooses another): play a test tone and turn the trim until it says 0.
 
 Those that remain in `NOT_IMPLEMENTED` (`crates/ui-egui/src/menus.rs`) are greyed out.
