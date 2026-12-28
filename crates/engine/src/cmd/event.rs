@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             humanize
         ),
         cmd!("event.remove_duplicate_notes", "Remove Duplicate Notes", ["Event"], None, "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "event.remove_duplicate_notes", p)?;
             let s = e.session_mut();
             let mut n = 0;
             for id in ids {
@@ -532,8 +532,8 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"removed": r.len()}))
 }
 
-fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    midi_op_in_clip(e, p, false, |seq, _| f(&mut seq.notes))
+fn midi_op(e: &mut Engine, cmd: &str, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
+    midi_op_in_clip(e, cmd, p, false, |seq, _| f(&mut seq.notes))
 }
 
 /// Where a clip is on the timeline, and the real-time delay its track plays it with, in ticks.
@@ -552,8 +552,14 @@ impl ClipPlace {
 /// [`midi_op`] for an operation that also needs to know where the clip plays. With `louder_last` (Quantize), notes that
 /// only come together through the operation go in the order of the velocity heard at their old places, the louder
 /// last; without it every note keeps its place in the clip's list, as after any other edit.
-fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut soundcraft_midi::Sequence, ClipPlace)) -> Result<Value> {
-    let mut ids = clip_ids_param(e, p);
+fn midi_op_in_clip(
+    e: &mut Engine,
+    cmd: &str,
+    p: &Value,
+    louder_last: bool,
+    mut f: impl FnMut(&mut soundcraft_midi::Sequence, ClipPlace),
+) -> Result<Value> {
+    let mut ids = clip_ids_param(e, cmd, p)?;
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
@@ -577,7 +583,7 @@ fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnM
 
 fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
     let st = i64_or(p, "semitones", 0).clamp(-127, 127);
-    let clips: std::collections::HashSet<_> = clip_ids_param(e, p).into_iter().collect();
+    let clips: std::collections::HashSet<_> = clip_ids_param(e, "event.transpose", p)?.into_iter().collect();
     // The notes as they are, in the order the transposition goes over them.
     let before: Vec<_> = clips
         .into_iter()
@@ -586,7 +592,7 @@ fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => None,
         })
         .collect();
-    let reply = midi_op(e, p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
+    let reply = midi_op(e, "event.transpose", p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
     // Polyphonic aftertouch goes with the key it belongs to.
     for (id, before) in before {
         let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
@@ -625,7 +631,7 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
     let mut stayed = 0;
-    let mut reply = midi_op_in_clip(e, p, true, |seq, clip| {
+    let mut reply = midi_op_in_clip(e, "event.quantize", p, true, |seq, clip| {
         let before = seq.notes.clone();
         stayed += quantize_in_clip(&mut seq.notes, clip, &tempo, sr, &opts);
         super::midi::pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
@@ -678,7 +684,7 @@ fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         VelocityOp::Limit { min: i64_or(p, "min", 1).clamp(1, 127) as u8, max: i64_or(p, "max", 127).clamp(1, 127) as u8 }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_velocity(n, op))
+    midi_op(e, "event.change_velocity", p, move |n| soundcraft_midi::ops::change_velocity(n, op))
 }
 
 fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -691,7 +697,7 @@ fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         DurationOp::Legato { gap: i64_or(p, "legato", 0).max(0) }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_duration(n, op))
+    midi_op(e, "event.change_duration", p, move |n| soundcraft_midi::ops::change_duration(n, op))
 }
 
 /// `event.humanize`'s amounts, seed and note indices, read from its parameters.
@@ -895,7 +901,7 @@ fn humanize_seed<'a>(seed: u64, clip: ClipId, notes: impl Iterator<Item = &'a so
 }
 
 fn add_note(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "event.midi_note", p)?;
     let id = *ids.first().ok_or_else(|| bad("event.midi_note", "`clip` required"))?;
     let note = soundcraft_midi::Note {
         pitch: i64_or(p, "pitch", 60).clamp(0, 127) as u8,
