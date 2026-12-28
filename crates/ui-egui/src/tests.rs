@@ -1456,7 +1456,7 @@ fn a_hidden_tick_does_not_write_automation_from_the_last_pass_pointer() {
     out.textures_delta.clear();
     assert!(ctx.input(|i| i.pointer.any_down()), "the visible pass left the pointer down");
     let start_db = app.engine.session().track(kick).unwrap().mixer.volume_db;
-    app.gesture = Some(super::Gesture::Fader { track: kick, start_db });
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db, record: false });
     app.last_write_at = i64::MIN;
     let points = |app: &super::SoundApp| {
         app.engine.session().track(kick).and_then(|t| t.lane(&soundcraft_model::AutoParam::Volume)).map_or(0, |l| l.points.len())

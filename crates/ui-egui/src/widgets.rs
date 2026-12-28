@@ -491,10 +491,19 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
 
 /// A track's volume [`fader`]; `record` draws its cap red, as a record-enabled audio track's
 /// fader is while it shows and sets the record level (Pro Tools p.776, p.784), marks it with an
-/// "R", and gives it the accessible description "Record level".
+/// "R", and gives it the accessible description "Record level". A press holds to the level it
+/// began on: while `record` differs from what it was then, the drag or click returns nothing.
 pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> Option<f32> {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
+    // Read before it is forgotten: a click is reported on the pass the button is already up.
+    let press_key = id.with("pressed_level");
+    let pressed_on = ui.data(|d| d.get_temp::<bool>(press_key));
+    if !resp.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.remove::<bool>(press_key));
+    } else if pressed_on.is_none() {
+        ui.data_mut(|d| d.insert_temp(press_key, record));
+    }
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
     if record {
         // The red cap is not the only sign: assistive technology reads which level the fader sets,
@@ -538,6 +547,10 @@ pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, reco
     p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
         p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
+    }
+    // Arming, disarming or Link changed the level under a held button: it moves neither.
+    if pressed_on.is_some_and(|level| level != record) {
+        return None;
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);

@@ -329,8 +329,10 @@ impl SoundApp {
         let from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
         let dragging = self.pointer_down;
+        // Only a drag of the play level touches the automation: one begun on the record level
+        // stays a monitor-level drag if the track is disarmed before the button is released.
         let fader_track = match &self.gesture {
-            Some(Gesture::Fader { track, .. }) => Some(*track),
+            Some(Gesture::Fader { track, record: false, .. }) => Some(*track),
             _ => None,
         };
         let send_fader = match &self.gesture {

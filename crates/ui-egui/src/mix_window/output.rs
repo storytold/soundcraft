@@ -107,7 +107,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // is open still picks one node.
                 let (level, record) = (app.engine.fader_db(&track), app.engine.on_record_level(&track));
                 if let Some(db) = track_fader(ui, fr, level, ui.scope_id().with("output_fader"), &format!("{name} output level"), record) {
-                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: level });
+                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: level, record });
                     // The strip's merge key: one undo step for a drag, whichever fader it uses.
                     let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
                 }
@@ -478,5 +478,66 @@ mod tests {
         h.state_mut().engine.transport.position += 48_000;
         h.run_steps(4);
         assert!(points(&h) > 0, "disarmed, Write mode writes the play level");
+    }
+
+    /// A fader drag stays with the level it began on: disarming, arming or linking the levels
+    /// before the button is released moves neither level and, during playback, is not a touch
+    /// of the play level.
+    #[test]
+    fn a_held_fader_drag_does_not_carry_over_to_the_other_level() {
+        use egui::{Event, Modifiers, PointerButton};
+        let _palette = crate::theme::lock_test_palette();
+        for (armed, command, params) in [
+            (true, "mix.record_arm", json!({"value": false})),
+            (true, "ui.link_record_play_faders", json!({"value": true})),
+            (false, "mix.record_arm", json!({"value": true})),
+        ] {
+            let (mut h, kick) = edit_window_with_io();
+            h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": "touch"})).unwrap();
+            h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -20.0})).unwrap();
+            h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": armed})).unwrap();
+            h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+            h.get_by_label("Output window for Kick").click();
+            h.run_steps(2);
+            let from = h.get_by_label("Kick output level").rect().center();
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let move_by = |h: &mut Harness<'_, SoundApp>, dy: f32| {
+                h.input_mut().events.push(Event::PointerMoved(from + egui::vec2(0.0, dy)));
+                h.state_mut().engine.transport.position += 4_800;
+                h.run_steps(2);
+            };
+            let levels = |h: &Harness<'_, SoundApp>| {
+                let s = h.state().engine.session();
+                let tr = s.track(kick).unwrap();
+                (tr.mixer.volume_db, soundcraft_engine::record_level::record_volume_db(s, tr))
+            };
+            let points = |h: &Harness<'_, SoundApp>| {
+                let tr = h.state().engine.session().track(kick).unwrap();
+                tr.lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
+            };
+
+            h.input_mut().events.push(Event::PointerMoved(from));
+            h.step();
+            h.input_mut().events.push(button(from, true));
+            h.step();
+            h.state_mut().engine.transport.playing = true;
+            move_by(&mut h, -20.0);
+            move_by(&mut h, -30.0);
+            let before = levels(&h);
+            assert!(before.0 != -20.0 || before.1 != -20.0, "{command}: the drag moved a level: {before:?}");
+            let written = points(&h);
+
+            let mut params = params;
+            if command == "mix.record_arm" {
+                params["track"] = json!(kick.0);
+            }
+            h.state_mut().run(command, params).unwrap();
+            h.run_steps(2);
+            move_by(&mut h, -50.0);
+            move_by(&mut h, -60.0);
+            assert_eq!(levels(&h), before, "{command}, armed {armed}: the held drag moved a level");
+            // A play-level drag armed away stops writing too; a record-level one never wrote.
+            assert_eq!(points(&h), written, "{command}, armed {armed}: the held drag wrote automation");
+        }
     }
 }

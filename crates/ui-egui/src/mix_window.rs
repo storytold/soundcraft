@@ -614,7 +614,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32, s
     // A record-enabled audio track's fader is on its record level, drawn red (Pro Tools p.783–784).
     let (level, record) = (app.engine.fader_db(track), app.engine.on_record_level(track));
     if let Some(db) = track_fader(ui, fr, level, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name), record) {
-        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: level });
+        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: level, record });
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
