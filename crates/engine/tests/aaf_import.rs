@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use soundcraft_engine::{Engine, file_access};
 use soundcraft_interchange::aaf::{AafOptions, MediaError, MediaInfo, MediaResolver, read_aaf, read_turnover_from};
 use soundcraft_model::{ChannelFormat, MAX_NAME_CHARS, Session, TrackKind};
-use soundcraft_time::SampleRate;
+use soundcraft_time::{SampleRate, TimeFormat};
 use std::{
     io::{Cursor, Read},
     path::PathBuf,
@@ -344,8 +344,7 @@ impl Drop for LogicFolder {
 }
 
 /// Issue #2504: a Logic Pro export was refused at its timecode slot, and then at its sound
-/// definition, its gain effects and its master clips. Its tracks and edits now import, and the
-/// levels it carries are said to be left out.
+/// definition, its gain effects and its master clips. Its tracks and edits now import.
 #[test]
 fn a_logic_pro_export_imports_its_tracks_and_edits() {
     let f = LogicFolder::new();
@@ -360,27 +359,127 @@ fn a_logic_pro_export_imports_its_tracks_and_edits() {
     let sources: Vec<_> = plan["sources"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert_eq!(sources, ["Synthetic door.L.wav", "Synthetic door.R.wav"]);
     let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    // One edit a side has a level envelope with points; the envelope without points is no level.
-    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 2 edit(s)")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with("Timecode is clocked in samples: its rate is read as 24 fps")), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("Skipped non-audio slot")), "{warnings:?}");
 
     let mut e = Engine::default();
     e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0, 1]})).unwrap();
     let tracks: Vec<Vec<_>> = e.session().tracks.iter().map(|t| t.clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect()).collect();
-    let edits = vec![(24000, 36000, 12000), (66000, 24000, 48000)];
+    let edits = vec![(24000, 36000, 12000), (66000, 24000, 48000), (96000, 19200, 0), (120000, 19200, 24000)];
     assert_eq!(tracks, [edits.clone(), edits]);
 }
 
-/// An edit whose recording is missing doesn't play, so its level isn't counted among those that are left out.
+/// Issue #2508: Logic Pro writes its volume automation as a level envelope on each edit. The
+/// edits came in at their source level; each envelope is now the clip's gain line.
 #[test]
-fn the_levels_left_out_of_a_logic_pro_export_are_those_of_the_edits_that_play() {
+fn the_level_envelopes_of_a_logic_pro_export_become_clip_gain_lines() {
+    let f = LogicFolder::new();
+    let preview = f.preview().unwrap();
+    let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    // Three edits a side have an envelope with points: 2, 101, and 3 at one level.
+    let note = "Level envelopes became clip gain lines on 4 edit(s) (Logic Pro writes volume automation this way): 206 control points read, ";
+    assert!(warnings.iter().any(|w| w.starts_with(note)), "{warnings:?}");
+    assert!(warnings.contains(&"Level envelopes at one level throughout became the clip's gain on 2 edit(s)."), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("not transferred: ") && w.contains("edit(s)")), "{warnings:?}");
+
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+    let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+    for track in &e.session().tracks {
+        let [plain, sloped, level, ramp] = track.clips() else { panic!("four edits") };
+        // An envelope without points is no level.
+        assert!(plain.gain_db == 0.0 && plain.gain_env.is_empty());
+        // Three quarters of the source's level at the start of the edit, a quarter at its end, and half of it halfway:
+        // the envelope is straight in amplitude, which is no straight line in decibels.
+        for (at, gain) in [(0, 0.75_f32), (12000, 0.5), (24000, 0.25)] {
+            let (got, want) = (sloped.env_db_at(at), 20.0 * gain.log10());
+            assert!(sloped.gain_db == 0.0 && (got - want).abs() < 0.25, "at {at}: {got}, not {want}");
+        }
+        // One level throughout is the clip's gain, with no line to draw.
+        assert!(close(level.gain_db, -6.021) && level.gain_env.is_empty(), "{} {:?}", level.gain_db, level.gain_env);
+        // Of a ramp written as fifty steps and as many at one level only the ends are left. It ends at twice the source's level.
+        let [(0, a), (9600, b), (19008, c), .., (19200, d)] = ramp.gain_env.as_slice() else { panic!("{:?}", ramp.gain_env) };
+        assert!(close(*a, 0.0) && close(*b, -24.0) && close(*c, -24.0) && close(*d, 6.021), "{:?}", ramp.gain_env);
+        // Between the kept points the line is where the steps were.
+        assert!((ramp.env_db_at(4800) + 12.0).abs() < 0.1, "{}", ramp.env_db_at(4800));
+    }
+}
+
+/// An envelope is read as straight lines between its points. One that says it is anything else
+/// (steps, a curve) is not drawn wrong: its edit comes in at its source level, and the notes say so.
+#[test]
+fn a_level_envelope_that_is_not_linear_is_left_out_and_said() {
+    // Linear interpolation's identifier as the file stores it.
+    let linear = [0xa4, 0x85, 0x6c, 0x5b, 0xde, 0x0e, 0xd3, 0x11, 0x80, 0xa9, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f];
+    let mut bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logic-pro-shape.aaf")).unwrap();
+    let mut found = 0;
+    let mut at = 0;
+    while let Some(i) = bytes[at..].windows(linear.len()).position(|w| w == linear) {
+        bytes[at + i] ^= 0xff;
+        at += i + linear.len();
+        found += 1;
+    }
+    assert!(found > 4, "the interpolation is named by its definition and by each envelope: {found}");
+    let f = LogicFolder::with(bytes);
+    let preview = f.preview().unwrap();
+    let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 6 edit(s)")), "{warnings:?}");
+
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+    let clips: Vec<_> = e.session().tracks.iter().flat_map(|t| t.clips()).collect();
+    assert!(clips.len() == 8 && clips.iter().all(|c| c.gain_db == 0.0 && c.gain_env.is_empty()));
+}
+
+/// A level envelope with a control point that makes no sense doesn't refuse the file: its edit comes in at its source
+/// level, the notes say so, and the other edits keep their lines.
+#[test]
+fn a_level_envelope_that_cant_be_read_is_left_out_and_said() {
+    // What stands before a control point's level in the file. The level is two 32-bit integers, and so is the time before.
+    let mark = [0x4c, 0x00, 0x01, 0x01, 0x03, 0, 0, 0, 0, 0x06, 0x0e, 0x2b, 0x34, 0x01, 0x04, 0x01, 0x01];
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logic-pro-shape.aaf")).unwrap();
+    // The first two control points in the file are those of one edit.
+    let mut marks = bytes.windows(mark.len()).enumerate().filter(|(_, w)| *w == mark).map(|(at, _)| at);
+    let [first, second] = [marks.next().unwrap(), marks.next().unwrap()];
+    let (time, value) = (first - 8, first + mark.len());
+    let damages: [(&str, &[(usize, i32)]); 7] = [
+        ("a time after the edit", &[(time, i32::MAX)]),
+        ("a time before the edit", &[(time, -1)]),
+        ("a time over zero", &[(time + 4, 0)]),
+        ("points out of order", &[(time, 1), (time + 4, 1), (second - 8, 1)]),
+        ("a level over zero", &[(value + 4, 0)]),
+        ("a level below silence", &[(value, -1)]),
+        ("a level of another type", &[(value - 4, 0)]),
+    ];
+    for (what, words) in damages {
+        let mut bytes = bytes.clone();
+        for (at, word) in words {
+            bytes[*at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let f = LogicFolder::with(bytes);
+        let preview = f.preview().unwrap_or_else(|e| panic!("{what}: {e}"));
+        let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 1 edit(s)")), "{what}: {warnings:?}");
+
+        let mut e = Engine::default();
+        e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        let sloped: Vec<_> = e.session().tracks.iter().map(|t| &t.clips()[1]).collect();
+        assert!(sloped.iter().any(|c| c.gain_db == 0.0 && c.gain_env.is_empty()), "{what}");
+        assert!(sloped.iter().any(|c| !c.gain_env.is_empty()), "{what}: the same edit on the other track keeps its line");
+    }
+}
+
+/// An edit whose recording is missing doesn't play, so its level isn't counted among the lines.
+#[test]
+fn the_gain_lines_of_a_logic_pro_export_are_counted_for_the_edits_that_play() {
     let f = LogicFolder::new();
     std::fs::remove_file(f.dir.join("Synthetic door.R.wav")).unwrap();
     let preview = f.preview().unwrap();
     let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 1 edit(s)")), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.starts_with("Missing media: ") && w.ends_with("; 2 edit(s) skipped")), "{warnings:?}");
+    let note = "Level envelopes became clip gain lines on 2 edit(s) (Logic Pro writes volume automation this way): 103 control points read, ";
+    assert!(warnings.iter().any(|w| w.starts_with(note)), "{warnings:?}");
+    assert!(warnings.contains(&"Level envelopes at one level throughout became the clip's gain on 1 edit(s)."), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("Missing media: ") && w.ends_with("; 4 edit(s) skipped")), "{warnings:?}");
 }
 
 /// Only the gain effect Logic Pro puts on each edit is looked through: an edit inside any other
@@ -1471,6 +1570,67 @@ fn an_audio_only_composition_clocked_at_its_sample_rate_keeps_the_default_frame_
     let mut e = Engine::default();
     e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
     assert_eq!(e.session().frame_rate, Session::new("default", SampleRate::new(48000).unwrap()).frame_rate);
+}
+
+/// An AAF at 29.97 drop that starts at 01:00:00;00, a frame that begins between two samples, with
+/// one edit at its very start, and its preview. Embedded media goes through one reader, a linked WAV
+/// through the other.
+fn drop_frame_reel(sample_rate: u32, embedded: bool) -> (DocAaf, Value) {
+    use craft_aaf::{model::Document, time::FrameRate};
+    let f = DocAaf::new();
+    let mut c = sound_composition("Reel 1", FrameRate::FPS_29_97, vec![cut(0, 0, 25)]);
+    (c.start_tc, c.drop, c.sample_rate) = (107_892, true, sample_rate);
+    let mut source = f.source("Reel.wav", 96000, embedded);
+    source.sample_rate = sample_rate;
+    source.length = craft_aaf::time::Tick::from_units(96000, i64::from(sample_rate));
+    if !embedded {
+        let audio = AudioBuffer { sample_rate, channels: vec![vec![0.25; 96000]] };
+        let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+        std::fs::write(f.dir.join("Reel.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    }
+    f.write(&Document { compositions: vec![c], sources: vec![source], ..Default::default() });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "the reader this is for");
+    (f, p)
+}
+
+/// An empty session at 29.97 drop whose start is set to `timecode` as the user sets it.
+fn drop_frame_session(sample_rate: u32, timecode: &str) -> Engine {
+    let mut e = Engine::new(Session::new("Reel", SampleRate::new(sample_rate).unwrap()));
+    e.execute("setup.session", &json!({"frame_rate": "29.97 Drop"})).unwrap();
+    e.execute("setup.current_timecode", &json!({"timecode": timecode})).unwrap();
+    e
+}
+
+/// Issue #3300: the preview showed 00:59:59;29, and the session started there.
+#[test]
+fn a_drop_frame_start_keeps_its_timecode() {
+    for (rate, embedded) in [(44100, false), (48000, false), (44100, true), (48000, true)] {
+        let (f, p) = drop_frame_reel(rate, embedded);
+        assert_eq!(p["start_timecode"], "01:00:00;00", "{rate} Hz, embedded: {embedded}");
+        let mut e = Engine::default();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        let want = drop_frame_session(rate, "01:00:00;00").session().timecode_start;
+        assert_eq!(e.session().timecode_start, want, "{rate} Hz, embedded: {embedded}");
+    }
+}
+
+/// Issue #3300: absolute mapping into a session at the AAF's own start was refused, as the edit there
+/// came out a sample before the session. In a session that starts earlier it came in a frame early.
+#[test]
+fn a_drop_frame_aaf_lands_at_its_timecode_in_a_session_with_tracks() {
+    for (rate, embedded) in [(44100, false), (48000, false), (44100, true), (48000, true)] {
+        let (f, p) = drop_frame_reel(rate, embedded);
+        for start in ["01:00:00;00", "00:59:52;00"] {
+            let mut e = drop_frame_session(rate, start);
+            e.execute("track.new", &json!({"name": "Keep"})).unwrap();
+            let params = json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0], "mapping": "absolute"});
+            e.execute("file.import_aaf", &params).unwrap();
+            let s = e.session();
+            let at = s.format_position(s.tracks[1].clips()[0].start, TimeFormat::Timecode);
+            assert_eq!(at, "01:00:00;00", "{rate} Hz, embedded: {embedded}, session at {start}");
+        }
+    }
 }
 
 /// The session has only pairwise crossfades, so where a clip has no room for both its fades the later
