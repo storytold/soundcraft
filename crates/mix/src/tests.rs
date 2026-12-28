@@ -6813,6 +6813,33 @@ fn zz_adv_cue_linked_to_the_main_mix_only_by_an_unplayed_path_does_not_wait() {
     }
 }
 
+/// A monitored track whose output is the main mix's path by its name (as a session saved by an
+/// older build can hold it), with a send to a cue on the first channel, a look-ahead on the master
+/// fader and one on an aux: it is heard as with `Route::Main`, the main mix and the cue together.
+#[test]
+fn zz_adv_output_to_the_main_path_by_name_is_heard_as_the_main_mix() {
+    for (punch, impulses) in adv_cases() {
+        let mut heard = Vec::new();
+        for by_name in [false, true] {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let bus = s.add_bus("Fx Bus", ChannelFormat::Mono);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Fx"));
+            let a = &mut s.track_mut(aux).unwrap().mixer;
+            (a.input, a.output) = (Route::Bus(bus), Route::Main);
+            a.inserts[0] = Some(lookahead());
+            let output = if by_name { Route::Hardware(s.outputs[0].name.clone()) } else { Route::Main };
+            let (t, mut eng) = adv_listening_track(&mut s, output, punch);
+            let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+            s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+            heard.push(adv_render(&s, &mut eng, impulses));
+        }
+        assert_eq!(heard[0], heard[1], "punch {punch:?}: the path by name plays as the main mix");
+    }
+}
+
 /// An aux that plays a hardware input, to a cue on the main mix's first channel and sent to the
 /// main mix, with a look-ahead on the master fader: both copies wait for it, as on the main mix.
 #[test]

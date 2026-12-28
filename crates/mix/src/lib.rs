@@ -1415,7 +1415,9 @@ impl MixEngine {
     /// clips, so its lines do not jump at a punch edge.
     fn kept_wait(&self, s: &Session, t: &Track, on_main: Option<usize>, route: &Route) -> usize {
         let shares_main = match route {
-            Route::Hardware(name) => output_index(s, name).is_some_and(|i| self.links_to_main_by(s, t, i)),
+            // The main mix's own path, by name, is the main mix as `Route::Main` is: its copy
+            // there is the one that waits for nothing here.
+            Route::Hardware(name) => output_index(s, name).is_some_and(|i| i != 0 && self.links_to_main_by(s, t, i)),
             _ => false,
         };
         match on_main {
