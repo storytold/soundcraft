@@ -112,6 +112,9 @@ pub struct StreamedAudio {
     misses: AtomicU64,
     failed: AtomicU64,
     background_failed: AtomicU64,
+    /// Blocks whose background read failed and has not read successfully since, so the worker's
+    /// retry of one bad block is counted once. Only the worker locks it.
+    background_failing: Mutex<std::collections::BTreeSet<u64>>,
     whole_reads: AtomicU64,
     playback_error: AtomicBool,
     overview: Vec<Vec<(f32, f32)>>,
@@ -193,8 +196,9 @@ impl StreamedAudio {
         self.failed.load(Ordering::Relaxed)
     }
 
-    /// Background (read-ahead) block reads that failed since this stream opened, each retry
-    /// counted. Not part of [`read_failures`](Self::read_failures), which exports charge.
+    /// Background (read-ahead) block reads that failed since this stream opened. A block that
+    /// stays unreadable is counted once, not on each retry, until it reads successfully again.
+    /// Not part of [`read_failures`](Self::read_failures), which exports charge.
     pub fn background_failures(&self) -> u64 {
         self.background_failed.load(Ordering::Relaxed)
     }
@@ -756,11 +760,17 @@ fn worker_step() {
             let Some(idx) = st.next_missing(tried) else { continue };
             tried.push(idx);
             read_any = true;
+            let mut failing = st.background_failing.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(b) = st.read_block(idx) {
+                failing.remove(&idx);
+                drop(failing);
                 st.store(idx, b);
             } else {
                 st.playback_error.store(true, Ordering::Relaxed);
-                st.background_failed.fetch_add(1, Ordering::Relaxed);
+                // A block that stays unreadable is tried again on every pass: count it once.
+                if failing.insert(idx) {
+                    st.background_failed.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         if !read_any {
@@ -929,6 +939,7 @@ fn register(
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         background_failed: AtomicU64::new(0),
+        background_failing: Mutex::new(std::collections::BTreeSet::new()),
         whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
         overview,
@@ -1282,8 +1293,11 @@ mod tests {
         stream.hint(0, true);
         worker_step();
         assert!(stream.playback_error());
-        assert!(stream.background_failures() >= 1, "counted for System Usage");
+        let counted = stream.background_failures();
+        assert!(counted >= 1, "counted for System Usage");
         assert_eq!(stream.read_failures(), 0);
+        worker_step();
+        assert_eq!(stream.background_failures(), counted, "the same bad block, tried again, is not counted again");
     }
 
     #[test]

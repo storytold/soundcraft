@@ -1,6 +1,7 @@
 //! Memory and disk figures for Window › System Usage and `ui.system_usage`.
 
 use soundcraft_model::Session;
+use std::sync::Arc;
 
 /// What the session's audio holds in memory and how playback from disk keeps up.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -14,17 +15,26 @@ pub struct Usage {
     pub disk_cache_bytes: u64,
     /// Sources played from disk.
     pub streamed_files: usize,
-    /// Samples the audio thread wanted from disk before they were read (each played as silence).
+    /// Samples the audio thread wanted from disk before they were read (each played as silence),
+    /// since the session opened.
     pub late_samples: u64,
     /// Failed reads of files played from disk: read-ahead for playback and reads for exports.
     pub failed_reads: u64,
 }
 
 /// The figures for `session` now. Takes the streams' cache locks, so call it from the UI thread.
-pub fn usage(session: &Session) -> Usage {
-    let mut u = Usage { process_bytes: process_memory(), late_samples: soundcraft_mix::registry_misses(), ..Usage::default() };
+/// `misses_at_open` is [`soundcraft_mix::registry_misses`] when the session opened
+/// (`Engine::registry_misses_at_open`): that count is for the whole run, and only the misses since
+/// then are shown. Audio that several sources share (one file used by many sources) counts once.
+pub fn usage(session: &Session, misses_at_open: u64) -> Usage {
+    let mut u =
+        Usage { process_bytes: process_memory(), late_samples: soundcraft_mix::registry_misses().saturating_sub(misses_at_open), ..Usage::default() };
+    let mut seen = std::collections::HashSet::new();
     for id in session.pool.ids() {
         let Some(audio) = session.pool.get(id) else { continue };
+        if !seen.insert(Arc::as_ptr(audio)) {
+            continue;
+        }
         match soundcraft_mix::streamed(audio) {
             Some(st) => {
                 u.streamed_files += 1;
@@ -47,26 +57,69 @@ pub fn mib(bytes: u64) -> f64 {
 }
 
 /// The process's resident memory (working set) in bytes, as last sampled; `None` where the system
-/// does not say, before the first sample and after a failed one. The first call starts a
-/// background thread that asks the system at once and then every two seconds, so no call waits
-/// for the system (this crate keeps to safe code, so it reads what the system's own tools print
-/// rather than calling the system directly).
+/// does not say, before the first sample, after a failed one, and when the last sample is older
+/// than [`STALE_AFTER_MS`] (the system's tool did not answer). The first call starts a background
+/// thread that asks the system at once and then every two seconds while this function is being
+/// called; it pauses after [`PAUSE_AFTER_MS`] without a call and the next call wakes it. No call
+/// waits for the system (this crate keeps to safe code, so it reads what the system's own tools
+/// print rather than calling the system directly).
 pub fn process_memory() -> Option<u64> {
     use std::sync::atomic::Ordering;
     static STARTED: std::sync::Once = std::sync::Once::new();
+    static SAMPLER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+    // Before waking the sampler, so it never sees this call as idle time.
+    LAST_ASKED_MS.store(now_ms(), Ordering::Relaxed);
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("memory usage".into()).spawn(|| {
+        let sampler = std::thread::Builder::new().name("memory usage".into()).spawn(|| {
             loop {
                 store_sample(&PROCESS_BYTES, sample_process_memory());
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                PROCESS_SAMPLED_MS.store(now_ms(), Ordering::Relaxed);
+                std::thread::sleep(SAMPLE_EVERY);
+                while is_idle(now_ms(), LAST_ASKED_MS.load(Ordering::Relaxed)) {
+                    std::thread::park();
+                }
             }
         });
+        if let Ok(sampler) = sampler {
+            let _ = SAMPLER.set(sampler.thread().clone());
+        }
     });
-    Some(PROCESS_BYTES.load(Ordering::Relaxed)).filter(|b| *b > 0)
+    if let Some(sampler) = SAMPLER.get() {
+        sampler.unpark();
+    }
+    let fresh = is_fresh(now_ms(), PROCESS_SAMPLED_MS.load(Ordering::Relaxed));
+    Some(PROCESS_BYTES.load(Ordering::Relaxed)).filter(|b| *b > 0 && fresh)
+}
+
+/// How often the sampler asks the system.
+const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// The sampler pauses when nobody has asked for the figure for longer than this.
+const PAUSE_AFTER_MS: u64 = 10_000;
+/// A sample older than this is not shown.
+const STALE_AFTER_MS: u64 = 10_000;
+
+/// Milliseconds since the first call, plus one, so that 0 is "never".
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX - 1).saturating_add(1)
+}
+
+/// Nobody has asked for longer than [`PAUSE_AFTER_MS`] (exactly that long is not yet idle).
+fn is_idle(now_ms: u64, last_asked_ms: u64) -> bool {
+    now_ms.saturating_sub(last_asked_ms) > PAUSE_AFTER_MS
+}
+
+/// A sample was taken (`sampled_ms` is not 0) and is no older than [`STALE_AFTER_MS`].
+fn is_fresh(now_ms: u64, sampled_ms: u64) -> bool {
+    sampled_ms != 0 && now_ms.saturating_sub(sampled_ms) <= STALE_AFTER_MS
 }
 
 /// The last sampled resident memory in bytes; 0 means not reported.
 static PROCESS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When [`PROCESS_BYTES`] was stored ([`now_ms`]); 0 before the first sample.
+static PROCESS_SAMPLED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When [`process_memory`] was last called ([`now_ms`]).
+static LAST_ASKED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Keeps `sample` as the figure; a failed sample (`None`) clears it to "not reported".
 fn store_sample(bytes: &std::sync::atomic::AtomicU64, sample: Option<u64>) {
@@ -105,14 +158,14 @@ fn sample_process_memory() -> Option<u64> {
 }
 
 /// `VmRSS:   123456 kB` from a `/proc/<pid>/status` text, in bytes.
-#[cfg_attr(not(any(target_os = "linux", target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_vm_rss(status: &str) -> Option<u64> {
     let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
     line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
 }
 
 /// The last field of a `tasklist /FO CSV /NH` line, `"123,456 K"`, in KiB (any digit grouping).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn parse_tasklist_kib(csv: &str) -> Option<u64> {
     let last = csv.lines().find(|l| !l.trim().is_empty())?.rsplit("\",\"").next()?;
     let digits: String = last.chars().filter(char::is_ascii_digit).collect();
@@ -123,17 +176,48 @@ fn parse_tasklist_kib(csv: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use soundcraft_model::{SourceAudio, SourceId};
-    use std::sync::Arc;
 
     #[test]
     fn decoded_audio_counts_as_audio_in_memory() {
         let mut s = Session::default();
-        assert_eq!(usage(&s).audio_bytes, 0);
+        assert_eq!(usage(&s, 0).audio_bytes, 0);
         let buffer = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000], vec![0.0; 48_000]] };
         s.pool.insert(SourceId(1), Arc::new(SourceAudio::new(buffer)));
-        let u = usage(&s);
+        let u = usage(&s, 0);
         assert!(u.audio_bytes >= 2 * 48_000 * 4, "{u:?}");
         assert_eq!((u.streamed_files, u.disk_cache_bytes, u.failed_reads), (0, 0, 0));
+    }
+
+    /// One file used by two sources is one piece of audio in memory, not two.
+    #[test]
+    fn audio_shared_by_two_sources_counts_once() {
+        let buffer = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000]] };
+        let audio = Arc::new(SourceAudio::new(buffer));
+        let mut one = Session::default();
+        one.pool.insert(SourceId(1), Arc::clone(&audio));
+        let mut two = Session::default();
+        two.pool.insert(SourceId(1), Arc::clone(&audio));
+        two.pool.insert(SourceId(2), audio);
+        let (one, two) = (usage(&one, 0), usage(&two, 0));
+        assert!(one.audio_bytes > 0);
+        assert_eq!((two.audio_bytes, two.streamed_files, two.disk_cache_bytes), (one.audio_bytes, 0, 0));
+    }
+
+    /// Late samples are counted from when the session opened.
+    #[test]
+    fn late_samples_count_from_the_session_opening() {
+        let s = Session::default();
+        assert_eq!(usage(&s, u64::MAX).late_samples, 0, "misses from before the session opened are not shown");
+    }
+
+    #[test]
+    fn the_sampler_pauses_when_nobody_asks_and_a_stale_sample_is_not_shown() {
+        assert!(!is_idle(PAUSE_AFTER_MS + 1, 1), "exactly at the limit is not idle");
+        assert!(is_idle(PAUSE_AFTER_MS + 2, 1));
+        assert!(!is_idle(1, 5), "a clock that went back is not idle");
+        assert!(!is_fresh(100, 0), "no sample yet");
+        assert!(is_fresh(STALE_AFTER_MS + 1, 1));
+        assert!(!is_fresh(STALE_AFTER_MS + 2, 1));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -179,11 +263,14 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let mut s = Session::default();
         let audio = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("streamed");
-        s.pool.insert(SourceId(1), audio);
-        let u = usage(&s);
+        s.pool.insert(SourceId(1), Arc::clone(&audio));
+        let u = usage(&s, 0);
         assert_eq!(u.streamed_files, 1);
         assert_eq!(u.audio_bytes, 0, "nothing decoded in memory: {u:?}");
         assert!(u.disk_cache_bytes > 0, "its overview at least: {u:?}");
+        s.pool.insert(SourceId(2), audio);
+        assert_eq!(usage(&s, 0).streamed_files, 1, "a stream shared by two sources counts once");
+        assert_eq!(usage(&s, 0).disk_cache_bytes, u.disk_cache_bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

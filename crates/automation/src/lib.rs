@@ -468,7 +468,17 @@ fn handshake_step(conn: &mut Connection, method: &str, params: Value) -> Result<
 
 /// Methods that only read state, so repeating them after a lost reply is harmless.
 fn is_read_only(method: &str) -> bool {
-    matches!(method, "session.inspect" | "document.inspect" | "engine.commands" | "engine.parity" | "ui.inspect" | "ui.menu.list" | "agent.folders")
+    matches!(
+        method,
+        "session.inspect"
+            | "document.inspect"
+            | "engine.commands"
+            | "engine.parity"
+            | "ui.inspect"
+            | "ui.menu.list"
+            | "ui.system_usage"
+            | "agent.folders"
+    )
 }
 
 impl Backend for Remote {

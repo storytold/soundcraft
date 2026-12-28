@@ -296,6 +296,8 @@ pub struct Engine {
     imports: Vec<io::DecodedImport>,
     /// Which session this is ([`Engine::session_serial`]).
     serial: u64,
+    /// [`soundcraft_mix::registry_misses`] when this session opened ([`Engine::registry_misses_at_open`]).
+    registry_misses_at_open: u64,
     /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
     /// settings rather than in the session.
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
@@ -437,6 +439,7 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             serial: next_session_serial(),
+            registry_misses_at_open: soundcraft_mix::registry_misses(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
             #[cfg(any(unix, windows))]
@@ -587,6 +590,14 @@ impl Engine {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.serial = next_session_serial();
+        self.registry_misses_at_open = soundcraft_mix::registry_misses();
+    }
+
+    /// The process-wide count of samples the audio thread wanted from a streamed file while the
+    /// stream registry changed ([`soundcraft_mix::registry_misses`]) when this session was opened
+    /// or started, so a figure can count from then rather than from the start of the run.
+    pub fn registry_misses_at_open(&self) -> u64 {
+        self.registry_misses_at_open
     }
 
     /// A number that changes whenever another session is opened or a new one started (and only
