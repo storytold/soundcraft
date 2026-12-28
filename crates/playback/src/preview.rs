@@ -425,8 +425,10 @@ impl PreviewOut {
                 sample = sample.map(|x| audible(x * self.gain));
                 self.last = sample;
             }
-            // What dies away where the preview plays goes with it; the rest each on its own.
-            for tail in &mut self.tails {
+            // What dies away where the preview plays goes with it; the rest each on its own. All
+            // are summed before a channel is held in range, as paths can share channels.
+            let mut elsewhere = [false; TAILS];
+            for (tail, put_there) in self.tails.iter_mut().zip(&mut elsewhere) {
                 if tail.silent() {
                     continue;
                 }
@@ -435,9 +437,14 @@ impl PreviewOut {
                     sample = [sample[0] + tail.level[0], sample[1] + tail.level[1]];
                 } else {
                     put(frame, &tail.target, tail.level);
+                    *put_there = true;
                 }
             }
             put(frame, &self.target, sample);
+            for (tail, _) in self.tails.iter().zip(elsewhere).filter(|(_, put_there)| *put_there) {
+                in_range(frame, &tail.target);
+            }
+            in_range(frame, &self.target);
         }
         ring.read.store(read, Ordering::Release);
     }
@@ -467,11 +474,21 @@ impl PreviewOut {
 }
 
 /// Adds `sides` to device frame `frame` on `target`'s channels, each with its gains from the left
-/// and the right. A channel the frame lacks gets nothing.
+/// and the right. A channel the frame lacks gets nothing. [`in_range`] holds the sum in range once
+/// all that goes there is added.
 fn put(frame: &mut [f32], target: &PreviewTarget, [l, r]: [f32; 2]) {
     for (channel, [gl, gr]) in target.channels() {
         if let Some(o) = frame.get_mut(channel) {
-            *o = (*o + gl * l + gr * r).clamp(-1.0, 1.0);
+            *o += gl * l + gr * r;
+        }
+    }
+}
+
+/// Holds device frame `frame` within full scale on `target`'s channels.
+fn in_range(frame: &mut [f32], target: &PreviewTarget) {
+    for (channel, _) in target.channels() {
+        if let Some(o) = frame.get_mut(channel) {
+            *o = o.clamp(-1.0, 1.0);
         }
     }
 }
@@ -717,6 +734,28 @@ mod tests {
         assert_eq!(frame[0], 0.0, "{frame:?}: the oldest is cut short");
         assert!(frame[2] > 0.0 && frame[4] > 0.0 && frame[6] > 0.0, "{frame:?}: the others still die away");
         assert!((frame[8] - 0.8 * FADE).abs() < 1e-6, "{frame:?}: the fifth's tail is its own, with nothing of the oldest");
+    }
+
+    /// Paths can share device channels: two previews dying away on one channel and the next one
+    /// there in opposite polarity are summed before the channel is held in range, so the tails
+    /// are not clipped first.
+    #[test]
+    fn previews_on_shared_channels_are_summed_before_they_are_held_in_range() {
+        let main = Aim { target: PreviewTarget::pair(0, 0, 1, false), main_gain: 1.0 };
+        let over = Aim { target: PreviewTarget::pair(1, 0, 1, false), main_gain: 1.0 };
+        let mono = Aim { target: PreviewTarget::pair(1, 0, 0, false), main_gain: 1.0 };
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        for (aim, v) in [(main, 0.8), (over, 0.8)] {
+            let turn = ring.begin(48_000, 0.0);
+            ring.push(turn, &level(64, v), 0);
+            out.mix(&ring, &mut [0.0f32; 4], 4, aim);
+        }
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(64, -0.8), 0);
+        let mut frame = [0.0f32; 4];
+        out.mix(&ring, &mut frame, 4, mono);
+        // Both tails on channel 2 (each just under 0.8), less the new preview's 0.8 there.
+        assert!(frame[1] > 0.7 && frame[1] <= 1.0, "{frame:?}: the tails were clipped before the sum");
     }
 
     /// A thousand previews started and stopped as fast as they can be asked for, each with the
