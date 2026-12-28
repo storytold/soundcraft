@@ -56,7 +56,7 @@
 use soundcraft_mix::{LiveMidi, MidiPorts, midi_port_bit};
 use soundcraft_time::Samples;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -176,6 +176,9 @@ impl RecordedMidi {
 fn lost_bit(port: u8) -> usize {
     usize::from(port).min(63)
 }
+
+/// The words of a port's keys held down ([`MidiFeed::holds`]): 16 channels × 128 keys.
+const KEY_WORDS: usize = 32;
 
 /// The recorded entry for events dropped on `port`.
 fn lost_entry(port: u8) -> u32 {
@@ -299,6 +302,11 @@ pub struct MidiFeed {
     activity: AtomicU64,
     /// Ports ([`midi_port_bit`]) whose events did not all reach the audio thread, until it asks.
     lost: AtomicU64,
+    /// The keys each port holds down, as its messages came in: 16 channels × 128 keys, two words
+    /// a channel, by the place of the port's bit in `lost` ([`Self::holds`]).
+    keys_down: Vec<AtomicU64>,
+    /// The channels of each port holding a sustain pedal down, by the place of its bit.
+    pedal_down: Vec<AtomicU16>,
     /// When each port last lost input ([`Self::now`]), by the place of its bit in `lost`;
     /// `i64::MIN` before the first time.
     lost_at: Vec<AtomicI64>,
@@ -362,6 +370,8 @@ impl Default for MidiFeed {
             activity: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
+            keys_down: (0..64 * KEY_WORDS).map(|_| AtomicU64::new(0)).collect(),
+            pedal_down: (0..64).map(|_| AtomicU16::new(0)).collect(),
             dropped: AtomicU64::new(0),
             recorded_lost: AtomicU32::new(0),
             record_gap: AtomicBool::new(false),
@@ -473,7 +483,53 @@ impl MidiFeed {
         let e = pack(&LiveMidi { offset: 0, port, status, data1: data(1), data2: data(2) });
         if self.enqueue(open, port, e) {
             self.count_activity(e);
+            self.follow_held(port, status, data(1), data(2));
         }
+    }
+
+    /// Follow what `port` holds down ([`Self::holds`]) as a message it sent went on.
+    fn follow_held(&self, port: u8, status: u8, data1: u8, data2: u8) {
+        let channel = usize::from(status & 0x0F);
+        let words = lost_bit(port) * KEY_WORDS + channel * 2;
+        let key = |k: u8| (self.keys_down.get(words + usize::from(k >> 6)), 1u64 << (k & 63));
+        match status & 0xF0 {
+            0x90 if data2 > 0 => {
+                if let (Some(w), bit) = key(data1) {
+                    w.fetch_or(bit, Ordering::Relaxed);
+                }
+            }
+            0x80 | 0x90 => {
+                if let (Some(w), bit) = key(data1) {
+                    w.fetch_and(!bit, Ordering::Relaxed);
+                }
+            }
+            0xB0 if data1 == 64 => {
+                if let Some(p) = self.pedal_down.get(lost_bit(port)) {
+                    let bit = 1u16 << channel;
+                    if data2 >= 64 {
+                        p.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        p.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                }
+            }
+            // All Sound Off, All Notes Off: the keys of that channel.
+            0xB0 if data1 == 120 || data1 == 123 => {
+                for w in self.keys_down.iter().skip(words).take(2) {
+                    w.store(0, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `port` holds a key or the sustain pedal down, as far as its messages tell (a key
+    /// pressed before its connection opened is not known; a release that was lost is not either,
+    /// so this errs on holding).
+    pub(crate) fn holds(&self, port: u8) -> bool {
+        let at = lost_bit(port) * KEY_WORDS;
+        self.keys_down.iter().skip(at).take(KEY_WORDS).any(|w| w.load(Ordering::Relaxed) != 0)
+            || self.pedal_down.get(lost_bit(port)).is_some_and(|p| p.load(Ordering::Relaxed) != 0)
     }
 
     /// One more message arrived, `e` the last, for the readout ([`Self::activity`]).
@@ -722,6 +778,13 @@ impl MidiFeed {
 
     /// [`Self::port_lost`] at the time `now`.
     fn port_lost_at(&self, port: u8, now: i64) {
+        // What the port held is released with the loss.
+        for w in self.keys_down.iter().skip(lost_bit(port) * KEY_WORDS).take(KEY_WORDS) {
+            w.store(0, Ordering::Relaxed);
+        }
+        if let Some(p) = self.pedal_down.get(lost_bit(port)) {
+            p.store(0, Ordering::Relaxed);
+        }
         // The time first: whoever sees the port's bit also sees a time that covers this loss.
         if let Some(at) = self.lost_at.get(lost_bit(port)) {
             at.fetch_max(now, Ordering::AcqRel);
@@ -1405,6 +1468,58 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
     }
 }
 
+/// The port list from `list`, read again up to `tries` more times (after `pause`) while it lacks
+/// the port of a connection in `open` that nothing reported gone (`lost` says `None`). A driver
+/// that rebuilds its port list when one of its ports is removed can leave the others out for a
+/// moment; taken for unplugged, they would be closed and opened again only at the next scan,
+/// losing what is played meanwhile. A port reported gone, or still missing after the tries, goes
+/// as before. Returns the list and the identities of the open ports that were missing and are
+/// back: their driver may have created them again, so they are to be opened again now.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn list_steady<C, P>(
+    open: &[(String, String, Gate, C)],
+    lost: impl Fn(&C) -> Option<Gone>,
+    tries: u32,
+    mut list: impl FnMut() -> Vec<P>,
+    identity: impl Fn(&P) -> &str,
+    mut pause: impl FnMut(),
+) -> (Vec<P>, Vec<String>) {
+    let missing = |found: &[P]| -> Vec<String> {
+        open.iter()
+            .filter(|(id, _, _, c)| lost(c).is_none() && !found.iter().any(|p| identity(p) == id.as_str()))
+            .map(|(id, ..)| id.clone())
+            .collect()
+    };
+    let mut found = list();
+    let first = missing(&found);
+    let mut still = first.clone();
+    for _ in 0..tries {
+        if still.is_empty() {
+            break;
+        }
+        pause();
+        found = list();
+        still = missing(&found);
+    }
+    let back = first.into_iter().filter(|id| !still.contains(id)).collect();
+    (found, back)
+}
+
+/// Close the connections in `open` whose identity is in `ids`, telling `feed` that each of those
+/// ports lost its input, as [`retire`] does.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn retire_ids<C>(open: &mut Vec<(String, String, Gate, C)>, ids: &[String], feed: &MidiFeed) {
+    if ids.is_empty() {
+        return;
+    }
+    let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(open).into_iter().partition(|(id, ..)| ids.contains(id));
+    *open = keep;
+    for (_, name, gate, connection) in gone {
+        feed.close_port(&gate, feed.ports().assign(&name));
+        drop(connection);
+    }
+}
+
 /// How a connection was found to hear nothing more ([`retire_lost`]).
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1574,7 +1689,10 @@ impl Reopening {
     /// another name.
     fn start(closed: Vec<(String, String)>, feed: &MidiFeed) -> Reopening {
         for (_, name) in closed.iter().filter(|(identity, _)| identity.starts_with('#')) {
-            feed.port_lost(feed.ports().assign(name));
+            let port = feed.ports().assign(name);
+            if feed.holds(port) {
+                feed.port_lost(port);
+            }
         }
         Reopening { closed }
     }
@@ -1585,10 +1703,12 @@ impl Reopening {
     /// it did.
     fn before_open(&self, name: &str, elapsed: std::time::Duration, feed: &MidiFeed) -> bool {
         let kept = self.closed.iter().any(|(identity, n)| n == name && !identity.starts_with('#'));
-        if !kept || elapsed <= REOPEN_KEEPS_NOTES {
+        let port = feed.ports().assign(name);
+        // Nothing held: nothing to release, and the take loses nothing.
+        if !kept || elapsed <= REOPEN_KEEPS_NOTES || !feed.holds(port) {
             return false;
         }
-        feed.port_lost(feed.ports().assign(name));
+        feed.port_lost(port);
         true
     }
 }
@@ -1692,6 +1812,11 @@ mod backend {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    /// How many times a scan reads the port list again while it lacks an open port that nothing
+    /// reported gone, and how long it waits before each (`list_steady`).
+    const RELIST_TRIES: u32 = 3;
+    const RELIST_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
     #[derive(Default)]
     pub(super) struct Backend {
         /// Lists the ports; kept, so a rescan does not make a new client each time.
@@ -1734,11 +1859,36 @@ mod backend {
                 Some(s) => s,
                 None => sys::Scanner::new()?,
             };
-            // SoundCraft's own ALSA ports are left out ([`super::offered_port`]).
-            let found: Vec<sys::Port> = scanner.ports().into_iter().filter(|p| super::offered_port(&p.raw)).collect();
+            // SoundCraft's own ALSA ports are left out ([`super::offered_port`]). On Windows the list
+            // is read again when it lacks an open port that nothing reported gone: a driver can
+            // leave its other ports out for a moment while one of them is removed.
+            let list = || scanner.ports().into_iter().filter(|p| super::offered_port(&p.raw)).collect::<Vec<sys::Port>>();
+            let tries = if sys::REOPEN_ALL_FOR_NEW { RELIST_TRIES } else { 0 };
+            let mut reads = 0;
+            let (found, back) = super::list_steady(
+                &self.open,
+                sys::lost,
+                tries,
+                list,
+                |p: &sys::Port| p.identity.as_str(),
+                || {
+                    reads += 1;
+                    std::thread::sleep(RELIST_PAUSE);
+                },
+            );
             let listed: Vec<(String, String)> = found.iter().map(|p| (p.identity.clone(), p.raw.clone())).collect();
             let names = assign_names(&mut self.names, &listed);
             self.scanner = Some(scanner);
+            if reads > 0 {
+                log::info!("MIDI input: the port list lacked an open input that was not reported gone; read it again {reads} time(s)");
+            }
+            // A port left out of the list for a moment may have been created again: its old
+            // connection is closed and the port opened again as a new one, now.
+            for (_, name, ..) in self.open.iter().filter(|(id, ..)| back.contains(id)) {
+                log::info!("MIDI input {name}: left out of the port list for a moment; it is opened again");
+            }
+            super::retire_ids(&mut self.open, &back, feed);
+            self.seen.retain(|id| !back.contains(id));
             // A connection whose device went away is closed, even when its port is listed again
             // (removed and created again since the last scan, faster than scans come): it hears
             // nothing more. Its port, when it is to be opened, is opened again below as a new one.
@@ -2764,6 +2914,79 @@ mod tests {
     }
 
     #[test]
+    fn a_port_left_out_of_the_list_for_a_moment_while_another_is_removed_stays_open() {
+        let gate = || Arc::new(AtomicBool::new(true));
+        let alive = |c: &Option<Gone>| *c;
+        // KB was reported removed; SYN, open, was not.
+        let open = vec![("kb".to_string(), "KB".to_string(), gate(), Some(Gone::Removed)), ("syn".to_string(), "SYN".to_string(), gate(), None)];
+        // The driver leaves SYN out of the first listing while it removes KB.
+        let mut listings = vec![vec!["syn"], vec![]].into_iter();
+        let mut pauses = 0;
+        let (found, back) = list_steady(&open, alive, 3, || listings.next_back().unwrap_or_default(), |p: &&str| p, || pauses += 1);
+        assert_eq!(found, ["syn"], "listed again, SYN is there");
+        assert_eq!(back, ["syn"], "and it is opened again in this scan, not closed until the next");
+        assert_eq!(pauses, 1);
+        // Missing for good: listed again a few times, then it goes as before.
+        let mut pauses = 0;
+        let (found, back): (Vec<&str>, _) = list_steady(&open, alive, 3, Vec::new, |p: &&str| p, || pauses += 1);
+        assert!(found.is_empty() && back.is_empty());
+        assert_eq!(pauses, 3);
+        // Only KB missing, and it was reported gone: no second look.
+        let mut pauses = 0;
+        let (_, back) = list_steady(&open, alive, 3, || vec!["syn"], |p: &&str| p, || pauses += 1);
+        assert_eq!(pauses, 0);
+        assert!(back.is_empty());
+    }
+
+    #[test]
+    fn a_listed_port_whose_connection_was_reported_gone_is_opened_again_at_once() {
+        // A removal reported for SYN (or its driver closing it) while SYN stays listed: its
+        // connection is replaced in the same scan, not at the next one.
+        let feed = MidiFeed::default();
+        let mut ports = Ports::with(&["kb", "syn"]);
+        let mut s = Scans::default();
+        ports.scan(&mut s, &feed);
+        for (_, mark) in ports.marks.iter().filter(|(m, _)| m == "syn") {
+            mark.store(true, Ordering::Release);
+        }
+        assert_eq!(ports.scan(&mut s, &feed), ["syn"]);
+        assert!(s.open.iter().any(|(o, .., c)| o == "syn" && !c.lost.load(Ordering::Acquire)), "SYN has a new connection");
+        assert!(ports.heard(&s, "kb"));
+    }
+
+    #[test]
+    fn an_input_opened_again_late_that_holds_nothing_is_not_released() {
+        // Closed and opened again late, with every key and the pedal up: nothing to release, so
+        // no loss is marked and the take does not say the input was dropped.
+        let feed = MidiFeed::default();
+        let (kb, cable) = (feed.ports().assign("KB"), feed.ports().assign("Cable"));
+        feed.receive(kb, &[0x90, 60, 100]);
+        feed.receive(kb, &[0x80, 60, 0]);
+        feed.receive(kb, &[0xB0, 64, 127]);
+        feed.receive(kb, &[0xB0, 64, 0]);
+        feed.receive(cable, &[0x90, 62, 90]);
+        feed.receive(cable, &[0x90, 62, 0]);
+        let closed = vec![("kb-path\u{1f}KB".to_string(), "KB".to_string()), ("#1@0\u{1f}Cable".to_string(), "Cable".to_string())];
+        let reopening = Reopening::start(closed, &feed);
+        assert!(!reopening.before_open("KB", REOPEN_KEEPS_NOTES * 10, &feed));
+        assert_eq!(feed.take_lost(), 0, "neither KB nor the cable ({cable}) is marked lost");
+        // A pedal held down is held: KB is released then.
+        feed.receive(kb, &[0xB0, 64, 127]);
+        assert!(reopening.before_open("KB", REOPEN_KEEPS_NOTES * 10, &feed));
+        assert_eq!(feed.take_lost(), midi_port_bit(kb));
+        // Released once: it holds nothing any more.
+        assert!(!feed.holds(kb));
+        // A key down on one channel is not let go of by All Notes Off on another, nor by a
+        // release before it was counted (a key pressed before the connection opened).
+        feed.receive(kb, &[0x80, 61, 0]);
+        feed.receive(kb, &[0x91, 60, 100]);
+        feed.receive(kb, &[0xB0, 123, 0]);
+        assert!(feed.holds(kb), "channel 2's key is still down");
+        feed.receive(kb, &[0xB1, 123, 0]);
+        assert!(!feed.holds(kb));
+    }
+
+    #[test]
     fn an_input_opened_again_late_or_known_only_by_its_place_has_its_notes_released() {
         let feed = MidiFeed::default();
         let (syn, kb, cable) = (feed.ports().assign("SYN"), feed.ports().assign("KB"), feed.ports().assign("Cable"));
@@ -2772,6 +2995,10 @@ mod tests {
             ("kb-path\u{1f}KB".to_string(), "KB".to_string()),
             ("#1@0\u{1f}Cable".to_string(), "Cable".to_string()),
         ];
+        // Each holds a key down.
+        for port in [syn, kb, cable] {
+            feed.receive(port, &[0x90, 60, 100]);
+        }
         // A port known only by its place may now be another device: released before anything opens.
         let reopening = Reopening::start(closed, &feed);
         assert_eq!(feed.take_lost(), midi_port_bit(cable));
