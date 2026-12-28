@@ -48,8 +48,14 @@ impl SoundApp {
         if !target.available(self.engine.session()) {
             return Err(text("The mixer control is unavailable").to_owned());
         }
+        if self.midi_inputs.is_none() {
+            return Err(text("MIDI input is not available").to_owned());
+        }
         if self.midi_learn_target.is_some() {
-            // Input queued for the previous learn is stale.
+            // Learn input queued for the previous target is stale, but moves of assigned
+            // controls queued meanwhile still reach the mixer.
+            self.midi_learn_target = None;
+            self.service_midi_learn();
             self.reset_midi_learn();
         } else {
             // Moves of assigned controls queued before Learn still reach the mixer.
@@ -90,7 +96,7 @@ impl SoundApp {
         if cfg!(target_arch = "wasm32") {
             return;
         }
-        response.context_menu(|ui| self.midi_learn_options(ui, target));
+        context_menu(response, |ui| self.midi_learn_options(ui, target));
     }
 
     pub(crate) fn midi_learn_options(&mut self, ui: &mut egui::Ui, target: Target) {
@@ -211,6 +217,15 @@ impl SoundApp {
         }
         true
     }
+}
+
+/// A context menu that opens with a secondary click, and with Shift+F10 on the focused control.
+pub(crate) fn context_menu(response: &egui::Response, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let by_key = response.has_focus()
+        && response.ctx.input(|i| i.key_pressed(egui::Key::F10) && i.modifiers.shift && !i.modifiers.alt && !i.modifiers.command);
+    let popup = egui::Popup::context_menu(response);
+    let popup = if by_key { popup.open_memory(egui::SetOpenCommand::Bool(true)).anchor(response.rect) } else { popup };
+    popup.show(add_contents);
 }
 
 fn mixer_move(
@@ -746,5 +761,57 @@ mod tests {
         frame(&mut app, 10);
         assert_eq!(last(&app), Some(pan(110)), "Stop writes the pan's final value");
         assert!(app.touched_pans.is_empty());
+    }
+
+    /// Two faders dragged one after the other while an untouched track is in Touch.
+    #[test]
+    fn separate_mouse_drags_during_playback_stay_separate_undo_steps() {
+        let (mut app, _feed, kick, _port) = controller();
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+        app.run("mix.automation_mode", json!({"tracks":[kick],"mode":"touch"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut SoundApp| {
+            app.advance_test_clock(std::time::Duration::from_millis(50));
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        };
+        let volume = |app: &SoundApp, id| app.engine.session().track(id).unwrap().mixer.volume_db;
+        let (keys_before, lead_before) = (volume(&app, keys), volume(&app, lead));
+        frame(&mut app);
+        for (id, db) in [(keys, -12.0), (lead, -18.0)] {
+            app.pointer_down = true;
+            app.gesture = Some(crate::Gesture::Fader { track: id, start_db: 0.0 });
+            app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0)).unwrap();
+            frame(&mut app);
+            app.pointer_down = false;
+            frame(&mut app);
+        }
+        assert!(app.engine.undo());
+        assert_eq!(volume(&app, lead), lead_before, "the second drag is undone");
+        assert_ne!(volume(&app, keys), keys_before, "the first drag is its own step");
+    }
+
+    #[test]
+    fn midi_learn_needs_a_midi_input_and_the_palette_entry_only_explains_where_to_start() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let id = app.engine.session().track_by_name("Kick").unwrap().id;
+        assert!(app.run("ui.midi_learn", json!({"target": {"track": id, "parameter": "volume"}})).is_err());
+        assert!(app.midi_learn_target.is_none());
+        crate::menus::invoke_menu(&mut app, "ui.midi_learn", "");
+        assert!(app.midi_learn_target.is_none());
+        assert!(app.ui.status.contains("right-click"));
+        assert!(app.run("ui.midi_learn", json!({})).is_ok());
+    }
+
+    #[test]
+    fn restarting_midi_learn_keeps_an_assigned_move_queued_before_it() {
+        let (mut app, feed, id, port) = controller();
+        let original = app.engine.session().track(id).unwrap().mixer.volume_db;
+        app.start_midi_learn(Target { track: id, parameter: Parameter::Pan(0) }).unwrap();
+        feed.receive(port, &[0xb0, 71, 20]);
+        app.start_midi_learn(Target { track: id, parameter: Parameter::Mute }).unwrap();
+        assert_ne!(app.engine.session().track(id).unwrap().mixer.volume_db, original);
+        assert_eq!(app.midi_learn_target, Some(Target { track: id, parameter: Parameter::Mute }));
     }
 }

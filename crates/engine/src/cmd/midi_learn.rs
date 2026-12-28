@@ -10,11 +10,19 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Assign MIDI Controller",
             [],
             None,
-            "{source: {device, channel, cc}, target: {track, parameter}, mode?}",
+            "{source: {device, channel 1-16, cc}, target: {track, parameter}, mode?}. parameter: \"volume\", {\"pan\": side 0 or 1}, \"mute\", \"solo\", {\"send_level\": {slot, bus}} or {\"send_pan\": {slot, bus}}. mode: \"absolute\" (default; any control), \"relative_64\" (center-64 encoder; volume, pan and sends only) or \"toggle\" (press and release; mute and solo only)",
             always,
             bind
         ),
-        cmd!("midi.learn.remove", "Forget MIDI Assignment", [], None, "{track, parameter}", always, remove),
+        cmd!(
+            "midi.learn.remove",
+            "Forget MIDI Assignment",
+            [],
+            None,
+            "{track, parameter}, the target of midi.learn.bind: parameter is \"volume\", {\"pan\": side 0 or 1}, \"mute\", \"solo\", {\"send_level\": {slot, bus}} or {\"send_pan\": {slot, bus}}",
+            always,
+            remove
+        ),
     ]
 }
 

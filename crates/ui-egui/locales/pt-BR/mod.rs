@@ -1044,6 +1044,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "MIDI Learn: assigned {} · Ch {} · CC {}" => "MIDI atribuído: {} · Canal {} · CC {}",
         "{} · Ch {} · CC {}" => "{} · Canal {} · CC {}",
+        "MIDI Learn: right-click a Volume, Pan, Mute, Solo or send control in Mix (Shift+F10 on the focused control)." => {
+            "Aprender MIDI: clique com o botão direito em um controle de Volume, Pan, Mute, Solo ou envio no Mix (Shift+F10 no controle com foco)."
+        }
         "Assign Send" => "Atribuir envio",
         "Assign to VCA" => "Atribuir ao VCA",
         "Audio Device" => "Dispositivo de áudio",

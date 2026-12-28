@@ -17,6 +17,7 @@ mod midi_learn;
 mod playback;
 mod plugins;
 
+pub(crate) use midi_learn::context_menu;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -209,8 +210,7 @@ impl SoundApp {
                 && self.touched.is_empty()
                 && self.touched_sends.is_empty()
                 && self.touched_pans.is_empty()
-                && (self.midi_moves.is_empty() || self.engine.merge_key() != Some(midi_learn::GESTURE_KEY))
-                && self.engine.merge_key() != Some("automation_pass")
+                && self.midi_moves.is_empty()
             {
                 self.engine.end_merge();
             }

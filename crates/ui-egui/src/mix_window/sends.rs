@@ -64,7 +64,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 name = name,
                 db = db_text(s.level_db)
             ));
-            level_resp.context_menu(|ui| {
+            crate::app::context_menu(&level_resp, |ui| {
                 send_options_menu(app, ui, id, slot, s);
                 if !cfg!(target_arch = "wasm32")
                     && let Route::Bus(bus) = s.target

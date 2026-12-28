@@ -571,6 +571,13 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    // Learning needs a target: the menu and palette have none, so say where to start it.
+    if id == "ui.midi_learn" {
+        app.ui.status =
+            crate::localization::text("MIDI Learn: right-click a Volume, Pan, Mute, Solo or send control in Mix (Shift+F10 on the focused control).")
+                .to_owned();
+        return;
+    }
     if let Some((_, w)) = MENU_WINDOWS.iter().find(|(p, _)| *p == path)
         && w.starts_with("window.")
     {
