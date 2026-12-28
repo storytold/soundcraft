@@ -67,8 +67,8 @@ pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 use rulers::{arrow_half, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
 #[cfg(test)]
-use scroll::{FollowFrame, follow_update};
-use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
+use scroll::{FollowFrame, ScrollFollowMode, centered_scroll, follow_mode_update, follow_update};
+use scroll::{follow_playhead, follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub(crate) use scroll::{leave_room_for_gutters, show_stopped};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
 #[cfg(test)]
@@ -268,6 +268,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     scroll_and_zoom(app, ui, full, tl);
     // What waited for a release is dropped by a wheel that turns right after it.
     show_stopped(app, ui);
+    follow_playhead(app, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);
     column_titles(ui, app.engine.session(), rulers_rect, &cols, app.ui.insert_slots == crate::mix_window::InsertLayout::List);

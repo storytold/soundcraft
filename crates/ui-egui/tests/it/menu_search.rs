@@ -365,6 +365,42 @@ fn output_menu_searches_main_and_no_output() {
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
 }
 
+/// The output menu's "new bus..." choice is the explicit creation opt-in: it makes the bus and
+/// routes the track through it. Without `create_bus: true` the engine refuses that unknown name.
+#[test]
+fn the_output_menus_new_bus_choice_creates_and_routes_the_bus() {
+    let mut h = harness(vox());
+    open(&mut h, "Output for Vox");
+    h.get_by_label("new bus...").click();
+    h.run_steps(3);
+
+    let session = &h.state().engine.session();
+    assert_eq!(session.busses.len(), 1, "the explicit choice made one bus");
+    assert_eq!(session.tracks[0].mixer.output, Route::Bus(session.busses[0].id), "the track routes through it");
+    assert!(h.query_by_label("new bus...").is_none(), "picking closes the menu");
+}
+
+/// "new bus..." never picks a name an I/O-setup output path already has: it would route the track
+/// to that hardware path instead of making a bus.
+#[test]
+fn the_new_bus_choice_skips_names_of_output_paths() {
+    let mut engine = vox();
+    engine.session_mut().outputs.push(soundcraft_model::OutputPath {
+        name: "bus 1".into(),
+        first_channel: 2,
+        format: soundcraft_model::ChannelFormat::Stereo,
+    });
+    let mut h = harness(engine);
+    open(&mut h, "Output for Vox");
+    h.get_by_label("new bus...").click();
+    h.run_steps(3);
+
+    let session = &h.state().engine.session();
+    assert_eq!(session.busses.len(), 1, "a bus was made");
+    assert_eq!(session.busses[0].name, "Bus 2");
+    assert_eq!(session.tracks[0].mixer.output, Route::Bus(session.busses[0].id));
+}
+
 #[test]
 fn offline_input_menu_can_assign_a_numbered_input() {
     let mut h = harness(vox());
@@ -506,12 +542,12 @@ fn a_path_another_track_uses_is_bold_in_the_io_menus() {
     for (name, format, input, output) in [("Vox", "mono", "In 3", "Verb"), ("Drums", "stereo", "In 5-6", "main"), ("Keys", "mono", "In 1", "Delay")] {
         let track = engine.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].clone();
         engine.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
-        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output, "create_bus": true})).unwrap();
     }
     // A MIDI track plays into its output only when it has an instrument of its own.
     for (name, output, plugin) in [("Pads", "Synth", Some("drum_synth")), ("Cues", "Click", None)] {
         let track = engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap()["tracks"][0].clone();
-        engine.execute("track.output", &json!({"tracks": [track], "output": output})).unwrap();
+        engine.execute("track.output", &json!({"tracks": [track], "output": output, "create_bus": true})).unwrap();
         if let Some(plugin) = plugin {
             engine.execute("mix.instrument", &json!({"track": track, "plugin": plugin})).unwrap();
         }

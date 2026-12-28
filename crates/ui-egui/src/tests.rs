@@ -2677,6 +2677,35 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// A command's error leaves the status line when that command next succeeds, also after a settings
+/// change. Another command's success, or a message that has replaced the error, leaves the line as
+/// it is.
+#[test]
+fn a_commands_error_leaves_the_status_line_when_that_command_succeeds() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Keys", "kind": "midi"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 10, "length_ticks": 120})).unwrap();
+    let refuse = |app: &mut SoundApp| {
+        app.run("edit.select", json!({"clips": [], "tracks": []})).unwrap();
+        assert!(app.run("event.quantize", json!({})).is_err());
+        app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    };
+    refuse(&mut app);
+    let error = app.ui.status.clone();
+    assert!(!error.is_empty(), "the refusal isn't shown");
+    app.run("ui.set", json!({"show_automation": true})).unwrap();
+    app.run("event.transpose", json!({"semitones": 1})).unwrap();
+    assert_eq!(app.ui.status, error, "another command's success took the error away");
+    app.run("event.quantize", json!({})).unwrap();
+    assert!(app.ui.status.is_empty(), "the error stayed after the command succeeded: {}", app.ui.status);
+
+    refuse(&mut app);
+    app.ui.status = "Imported loop.wav".into();
+    app.run("event.quantize", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Imported loop.wav", "a later message went with the error");
+}
+
 /// The whole window in a headless harness. `hold` moves the app's clock and egui's input time on
 /// together, so a press can be held as long as a person would.
 fn transport_harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {

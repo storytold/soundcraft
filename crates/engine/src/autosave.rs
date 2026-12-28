@@ -4497,6 +4497,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path: file, channels: 1 }],
+                new_playlists: false,
             };
             let root = dir.join("Plan");
             let mut a = Autosave::create(&root, "Vox").unwrap();
@@ -4840,6 +4841,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
+            new_playlists: false,
         };
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
@@ -4858,6 +4860,44 @@ mod tests {
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 352, 128)], 1), "placed once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plan with Create New Playlists when Loop Recording on is recovered as Stop places it: the
+    /// earlier takes get their playlists, as an undo step after the recording's.
+    #[test]
+    fn a_loop_take_still_recording_at_a_crash_gets_its_new_playlists_on_recovery() {
+        use crate::io::Take;
+        let dir = Gone(folder("autosave-loop-take"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        // Two whole passes of 400 and a third past its middle.
+        std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 1_050).unwrap(), vec![0; 1_050 * 4]].concat()).unwrap();
+        let plan = Recording {
+            start: 1_000,
+            pass: Some(400),
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+            new_playlists: true,
+        };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        let playlists = |r: &Engine| {
+            let t = r.session().track(track).unwrap();
+            t.playlists.iter().map(|p| p.clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(playlists(&r), [["Vox_01-03"], ["Vox_01-01"], ["Vox_01-02"]]);
+        r.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(playlists(&r), [["Vox_01-03"]], "the first undo removes just the new playlists");
     }
 
     /// A crash in a version that recorded a session named AUX into a folder called AUX. Windows can't
@@ -4879,7 +4919,7 @@ mod tests {
         w.write(
             e.session_arc(),
             None,
-            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes }),
+            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes, new_playlists: false }),
         );
         drop(w);
         let mut r = Engine::default();
@@ -4913,6 +4953,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path: take, channels: 1 }],
+                new_playlists: false,
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), origin, Some(plan.clone()));
@@ -4953,6 +4994,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path, channels: 1 }],
+                new_playlists: false,
             }
         };
         let writer = Autosaver::new(root.clone());
@@ -5002,6 +5044,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path, channels: 1 }],
+                new_playlists: false,
             }
         };
         let first = plan("First");
@@ -5039,6 +5082,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: dir.0.join(folder).join("Audio Files/Vox_01.wav"), channels: 1 }],
+            new_playlists: false,
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), Some(file("First")), Some(plan("First")));
@@ -5079,6 +5123,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path, channels: 1 }],
+                new_playlists: false,
             }
         };
         let w = Autosaver::new(root.clone());
@@ -5107,7 +5152,16 @@ mod tests {
         let root = dir.0.join("Autosave");
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox"})).unwrap();
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+            new_playlists: false,
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         w.flush().unwrap();
@@ -5133,7 +5187,16 @@ mod tests {
         w.write(
             e.session_arc(),
             None,
-            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() }),
+            Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: Vec::new(),
+                new_playlists: false,
+            }),
         );
         w.flush().unwrap();
         drop(w);
@@ -5167,6 +5230,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
+            new_playlists: false,
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -5205,6 +5269,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            new_playlists: false,
         };
         // The autosave as the pass was under way, with its plan.
         let w = Autosaver::new(root.clone());
@@ -5250,6 +5315,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
+            new_playlists: false,
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -5316,6 +5382,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
+            new_playlists: false,
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -5396,6 +5463,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: vox_take.clone(), channels: 1 }, Take { track: gtr, path: gtr_take.clone(), channels: 1 }],
+            new_playlists: false,
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
@@ -5459,6 +5527,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+                new_playlists: false,
             };
             let clips = |e: &Engine| e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
@@ -5507,7 +5576,16 @@ mod tests {
                 takes.push((gtr, present.clone()));
                 plan_takes.push(Take { track: gtr, path: present, channels: 1 });
             }
-            let plan = Recording { start: 120, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: plan_takes };
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: plan_takes,
+                new_playlists: false,
+            };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
             assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
             assert_eq!(placed.load_errors.len(), 1, "the missing file is reported: {:?}", placed.load_errors);
@@ -5540,6 +5618,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+                new_playlists: false,
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
             assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
@@ -5574,6 +5653,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            new_playlists: false,
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -5622,6 +5702,7 @@ mod tests {
                 record_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path: take, channels: 1 }],
+                new_playlists: false,
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -5676,6 +5757,7 @@ mod tests {
             record_offset: 0,
             rate: 48_000,
             takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
+            new_playlists: false,
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6434,7 +6516,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Autosave");
         let mut writer = Autosave::create(&root, "Song").unwrap();
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![] };
+        let plan =
+            Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, new_playlists: false, takes: vec![] };
         let plan = SavedRecording { plan, take_folders: None };
         writer.write(&Session::default(), None, Some(&plan)).unwrap();
         drop(writer);
@@ -6984,7 +7067,16 @@ mod tests {
     fn crashed(root: &Path) -> PathBuf {
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+            new_playlists: false,
+        };
         let mut a = Autosave::create(root, "Song").unwrap();
         let plan = SavedRecording { plan, take_folders: None };
         a.write(e.session(), None, Some(&plan)).unwrap();

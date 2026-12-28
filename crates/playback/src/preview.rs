@@ -248,8 +248,11 @@ impl Default for PreviewOut {
 }
 
 impl PreviewOut {
-    /// Audio thread: adds the preview to a rendered device buffer. Leaves it alone when there is none.
-    pub(crate) fn mix(&mut self, ring: &PreviewRing, out: &mut [f32], channels: usize) {
+    /// Audio thread: adds the preview to a rendered device buffer of `channels` per frame. Leaves
+    /// it alone when there is none. It sounds on the first `main` channels of each frame, those of
+    /// the main device: a one-channel main device gets the average of left and right, as the
+    /// session's main mix is folded, and outputs that other devices add stay silent.
+    pub(crate) fn mix(&mut self, ring: &PreviewRing, out: &mut [f32], channels: usize, main: usize) {
         let mut read = ring.read.load(Ordering::Relaxed);
         // The cut before the end: the end read after it is never behind it.
         let cut = ring.cut.load(Ordering::Acquire);
@@ -283,7 +286,8 @@ impl PreviewOut {
                 *tail = if tail.abs() < 1e-5 { 0.0 } else { *tail * FADE };
                 *s += *tail;
             }
-            match frame {
+            let main = main.min(frame.len());
+            match &mut frame[..main] {
                 [mono] => *mono = (*mono + 0.5 * (sample[0] + sample[1])).clamp(-1.0, 1.0),
                 [l, r, ..] => {
                     *l = (*l + sample[0]).clamp(-1.0, 1.0);
@@ -303,13 +307,16 @@ impl PreviewOut {
     }
 }
 
-/// A decoded block as left and right, each speaker of `format` at the level a fold-down gives it.
+/// A decoded block as left and right, each speaker of `format` at the level a fold-down gives it. Ambisonics has no
+/// speakers: its first channel, which hears all around, plays on both sides.
 /// Samples that aren't numbers are silent.
 fn fold(block: &[Vec<f32>], format: ChannelFormat) -> [Vec<f32>; 2] {
     let frames = block.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = [vec![0.0; frames], vec![0.0; frames]];
-    for (channel, speaker) in block.iter().zip(format.speakers()) {
-        let (l, r) = itu_stereo_fold(*speaker);
+    let speakers = format.speakers();
+    let around = std::f32::consts::FRAC_1_SQRT_2;
+    let gains = speakers.iter().map(|speaker| itu_stereo_fold(*speaker)).chain(speakers.is_empty().then_some((around, around)));
+    for (channel, (l, r)) in block.iter().zip(gains) {
         for (side, gain) in out.iter_mut().zip([l, r]) {
             if gain != 0.0 {
                 for (o, x) in side.iter_mut().zip(channel) {
@@ -444,14 +451,14 @@ mod tests {
         let first = ring.begin(48_000, 0.0);
         assert_eq!(ring.push(first, &level(800, 0.5), 0), Some(800));
         let mut buf = vec![0.0; 200];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         assert!(buf.iter().all(|x| *x == 0.5));
         let second = ring.begin(48_000, 0.0);
         assert_eq!(ring.push(first, &level(8, 0.5), 0), None, "the first preview's worker ends");
         ring.push(second, &level(300, -0.25), 0);
         assert_eq!(ring.status().map(|s| s.position), Some(0.0), "nothing of the second was heard yet");
         let mut buf = vec![0.0; 600];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         // The first dies away without a jump, and nothing else of it is heard.
         assert!((buf[0] - 0.25).abs() < 0.05, "{}", buf[0]);
         assert!((buf[599] + 0.25).abs() < 0.01, "{}", buf[599]);
@@ -461,19 +468,44 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_sounds_only_on_the_main_device_of_a_wider_frame() {
+        let ring = PreviewRing::with_frames(64);
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &[vec![0.8; 8], vec![0.2; 8]], 0);
+        // A mono main device with outputs added: the preview is the average of its sides there
+        // and stays off the other outputs.
+        let mut buf = vec![0.0f32; 16];
+        PreviewOut::default().mix(&ring, &mut buf, 4, 1);
+        for frame in buf.chunks(4) {
+            assert!((frame[0] - 0.5).abs() < 1e-6, "{frame:?}");
+            assert_eq!(frame[1..], [0.0; 3], "{frame:?}");
+        }
+        // A stereo main device in a four-channel frame: left and right, nothing beyond.
+        let ring = PreviewRing::with_frames(64);
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &[vec![0.8; 8], vec![0.2; 8]], 0);
+        let mut buf = vec![0.0f32; 16];
+        PreviewOut::default().mix(&ring, &mut buf, 4, 2);
+        for frame in buf.chunks(4) {
+            assert_eq!(frame[2..], [0.0; 2], "{frame:?}");
+            assert!(frame[0] > frame[1] && frame[1] > 0.0, "{frame:?}");
+        }
+    }
+
+    #[test]
     fn a_stopped_preview_fades_and_then_leaves_the_output_alone() {
         let (ring, mut out) = (PreviewRing::with_frames(4096), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(4096, 0.8), 0);
-        out.mix(&ring, &mut vec![0.0; 256], 2);
+        out.mix(&ring, &mut vec![0.0; 256], 2, 2);
         ring.stop();
         assert_eq!(ring.status(), None);
         let mut buf = vec![0.0f32; 4096];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         assert!(buf[0] > 0.5 && buf.windows(3).all(|w| (w[2] - w[0]).abs() < 0.05), "no click");
         assert_eq!(buf[4095], 0.0);
         let mut session = vec![1.5f32; 64];
-        out.mix(&ring, &mut session, 2);
+        out.mix(&ring, &mut session, 2, 2);
         assert!(session.iter().all(|x| *x == 1.5), "untouched without a preview");
     }
 
@@ -482,11 +514,11 @@ mod tests {
         let (ring, mut out) = (PreviewRing::with_frames(1024), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(100, 0.8), 0);
-        out.mix(&ring, &mut [0.0; 200], 2);
+        out.mix(&ring, &mut [0.0; 200], 2, 2);
         let next = ring.begin(48_000, 0.0);
         ring.push(next, &level(500, 0.0), 0);
         let mut buf = [0.0f32; 1000];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         assert!(buf[0] > 0.5 && buf.windows(3).all(|w| (w[2] - w[0]).abs() < 0.05), "a click: {}", buf[0]);
     }
 
@@ -498,7 +530,7 @@ mod tests {
         flac[21] &= 0xf0;
         flac[22..26].fill(0);
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, 2);
         start(&ring, 8_000, 30.0, move |_| {
             let dec = craft_audio::Decoder::open(flac, None, &Default::default()).map_err(|e| e.to_string())?;
             assert!(!dec.length_known());
@@ -515,7 +547,7 @@ mod tests {
         let turn = ring.begin(48_000, 0.0);
         assert_eq!(ring.push(turn, &level(100, 0.1), 0), Some(64));
         assert_eq!(ring.push(turn, &level(100, 0.1), 64), Some(0));
-        out.mix(&ring, &mut [0.0; 32], 1);
+        out.mix(&ring, &mut [0.0; 32], 1, 1);
         assert_eq!(ring.push(turn, &level(100, 0.1), 64), Some(32));
     }
 
@@ -543,10 +575,10 @@ mod tests {
         }
         assert_eq!(ring.status().and_then(|s| s.length), Some(0.5));
         let (mut out, mut buf) = (PreviewOut::default(), vec![0.0f32; 24_000]);
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         assert!((buf[20_000] - 0.354).abs() < 0.01 && buf[20_000] == buf[20_001], "{}", buf[20_000]);
         assert!(buf.iter().all(|x| x.is_finite()));
-        out.mix(&ring, &mut vec![0.0; 24_000], 2);
+        out.mix(&ring, &mut vec![0.0; 24_000], 2, 2);
         while ring.status().is_some() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
@@ -574,7 +606,7 @@ mod tests {
         while heard.len() < frames {
             let ready = ring.write.load(Ordering::Acquire).wrapping_sub(ring.read.load(Ordering::Relaxed)).min(256).min(frames - heard.len());
             let mut buf = vec![0.0; ready * 2];
-            out.mix(ring, &mut buf, 2);
+            out.mix(ring, &mut buf, 2, 2);
             heard.extend(buf.chunks(2).map(|f| f[0]));
             assert!(std::time::Instant::now() < deadline, "only {} frames came", heard.len());
         }
@@ -584,7 +616,7 @@ mod tests {
     #[test]
     fn a_preview_plays_from_where_it_is_asked_to() {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, 2);
         start(&ring, 8_000, 0.5, ramp).unwrap();
         assert_eq!(ring.status().map(|s| s.position), Some(0.5));
         let heard = hear(&ring, &mut out, 2_000);
@@ -597,7 +629,7 @@ mod tests {
     #[test]
     fn a_looped_file_starts_over_without_a_gap_until_it_is_switched_off() {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, 2);
         start(&ring, 8_000, 0.75, ramp).unwrap();
         // Switched on while it plays.
         hear(&ring, &mut out, 100);
@@ -620,15 +652,24 @@ mod tests {
     #[test]
     fn a_new_level_is_reached_without_a_jump() {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, 2);
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(8192, 0.5), 0);
-        out.mix(&ring, &mut [0.0; 128], 2);
+        out.mix(&ring, &mut [0.0; 128], 2, 2);
         ring.set(0.0, false);
         let mut buf = vec![0.0f32; 8192];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         assert!(buf[0] > 0.45 && buf.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).all(|w| w[0] - w[1] < 0.01), "no jump");
         assert!(buf[8191] < 1e-3, "{}", buf[8191]);
+    }
+
+    #[test]
+    fn an_ambisonics_file_plays_its_first_channel_on_both_sides() {
+        let block: Vec<Vec<f32>> = (0..25).map(|c| vec![if c == 0 { 0.5 } else { -1.0 }; 4]).collect();
+        let format = ChannelFormat::Ambisonics(4);
+        let sides = fold(&block, format);
+        assert!(sides.iter().flatten().all(|x| *x > 0.0), "{sides:?}");
+        assert_eq!(sides.to_vec(), soundcraft_mix::fold_down_stereo(format, &block), "as loud as a bounce folded down to stereo");
     }
 
     #[test]
@@ -644,12 +685,12 @@ mod tests {
         ring.push(turn, &[vec![f32::INFINITY], vec![f32::NEG_INFINITY]], 0);
         ring.stop();
         let mut buf = vec![0.0f32; 4096];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         assert!(buf.iter().all(|x| x.is_finite()) && buf[4095] == 0.0);
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &sides, 0);
         let mut buf = vec![0.0f32; 4096];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         assert!(buf[0] == 1.0 && buf[4095] == 0.0, "{} {}", buf[0], buf[4095]);
     }
 
@@ -705,12 +746,12 @@ mod tests {
     fn a_float_file_over_full_scale_is_whole_when_it_is_turned_down() {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         ring.set(0.25, false);
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, 2);
         let turn = ring.begin(48_000, 0.0);
         let sine: Vec<f32> = (0..8192).map(|i| 2.0 * (i as f32 * 0.05).sin()).collect();
         ring.push(turn, &[sine.clone(), sine.clone()], 0);
         let mut buf = vec![0.0f32; 16_384];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, 2);
         let worst = buf.chunks(2).zip(&sine).map(|(f, x)| (f[0] - 0.25 * x).abs()).fold(0.0, f32::max);
         assert!(worst < 0.001, "off by up to {worst}");
     }

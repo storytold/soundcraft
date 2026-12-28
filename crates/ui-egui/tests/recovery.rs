@@ -877,7 +877,16 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1 };
         std::fs::write(&path, [io::take_header(&path, 48_000, 1, 480).unwrap(), vec![0; 1_920]].concat()).unwrap();
-        let plan = io::Recording { start: 1_000, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] };
+        let plan = io::Recording {
+            start: 1_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+            new_playlists: false,
+        };
         let writer = autosave::Autosaver::new(root.clone());
         // Save As moved the session while this take was recording.
         let moved = dir.join(case).join("Moved/Song.scraft").display().to_string();
@@ -993,6 +1002,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         record_offset: 0,
         rate: 48_000,
         takes: vec![Take { track, path: take, channels: 1 }],
+        new_playlists: false,
     };
     let writer = Autosaver::new(root.clone());
     writer.write(first.engine.session_arc(), None, Some(pending));

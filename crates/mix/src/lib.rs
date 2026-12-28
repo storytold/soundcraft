@@ -92,6 +92,7 @@ pub use path_pdc::PreparedPathPdc;
 mod priority;
 mod routing;
 mod send_automation;
+pub use send_automation::PreparedSendSession;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
 #[cfg(target_arch = "wasm32")]
@@ -106,7 +107,8 @@ use automation::{
 };
 pub use clips::{clip_gain_bypassed, without_bypassed_gain};
 pub use freeze::{
-    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_late, set_frozen_source,
+    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
+    set_frozen_source,
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
@@ -169,14 +171,18 @@ pub const FADER_MAX_DB: f32 = 12.0;
 /// Default (stereo) main mix width. The actual width is [`main_channels`].
 pub const MAIN_CHANNELS: usize = 2;
 
-/// Widest strip, bus or main mix (9.1.6 / 3rd-order Ambisonics). Wider formats are truncated.
-pub const MAX_CHANNELS: usize = 16;
+/// Widest strip, bus or output path: 7th-order Ambisonics, the widest [`ChannelFormat`].
+pub const MAX_CHANNELS: usize = 64;
+/// Widest main mix: [`Session::main_format`] reads a wider one as stereo.
+pub const MAX_MAIN_CHANNELS: usize = 16;
+/// Channels of the widest speaker layout (9.1.6), and so the most that are panned. See `pan::Matrix`.
+pub(crate) const PANNED_CHANNELS: usize = 16;
 /// Bound realtime routing buffers and the session's physical channel addresses.
 pub const MAX_HARDWARE_CHANNELS: usize = 1024;
 
 /// Number of channels of a session's main mix.
 pub fn main_channels(s: &Session) -> usize {
-    s.main_format().channels().clamp(MAIN_CHANNELS, MAX_CHANNELS)
+    s.main_format().channels().clamp(MAIN_CHANNELS, MAX_MAIN_CHANNELS)
 }
 
 /// The device channel the main mix starts on in a stream of `channels`: its path's first channel,
@@ -226,6 +232,9 @@ pub struct MixEngine {
     physical: Vec<Vec<f32>>,
     /// The device's output channels ([`MixEngine::set_hardware_channels`]); 0 for offline rendering.
     device_channels: usize,
+    /// How many of them, from the first on, are of the device the main mix plays on
+    /// ([`MixEngine::set_main_device_outputs`]); 0 for all.
+    main_device_channels: usize,
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
     pub main_meter: StripMeter,
@@ -414,6 +423,11 @@ fn idle_restarts(strip: &mut Strip) -> bool {
     })
 }
 
+struct SendPlan<'a> {
+    plan: Option<&'a mut PreparedPathPdc>,
+    validity: Option<&'a send_automation::TrackValidity>,
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -426,6 +440,7 @@ impl MixEngine {
             main: vec![vec![0.0; max_block]; MAIN_CHANNELS],
             physical: Vec::new(),
             device_channels: 0,
+            main_device_channels: 0,
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
             main_meter: StripMeter::with_channels(0),
@@ -589,6 +604,7 @@ impl MixEngine {
     /// own. Allocates and frees nothing.
     pub fn take_hardware_channels(&mut self, old: &mut MixEngine) {
         std::mem::swap(&mut self.device_channels, &mut old.device_channels);
+        std::mem::swap(&mut self.main_device_channels, &mut old.main_device_channels);
         std::mem::swap(&mut self.physical, &mut old.physical);
         self.clear_hardware_output(self.max_block);
     }
@@ -596,6 +612,17 @@ impl MixEngine {
     /// The device's output channels, as given to [`MixEngine::set_hardware_channels`].
     pub fn hardware_channels(&self) -> usize {
         self.device_channels
+    }
+
+    /// Keep the main mix on the first `channels` hardware outputs, those of the main device: outputs
+    /// that other devices add neither move nor widen it.
+    pub fn set_main_device_outputs(&mut self, channels: usize) {
+        self.main_device_channels = channels;
+    }
+
+    /// The hardware outputs the main mix may play on, of `channels` there are.
+    pub fn main_device_outputs(&self, channels: usize) -> usize {
+        if self.main_device_channels == 0 { channels } else { self.main_device_channels.min(channels) }
     }
 
     pub fn hardware_output(&self) -> &[Vec<f32>] {
@@ -649,6 +676,7 @@ impl MixEngine {
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten() {
                 p.plugin.reset();
+                p.starting = true;
                 if p.failed && !p.retried {
                     p.failed = false;
                     p.retried = true;
@@ -657,18 +685,20 @@ impl MixEngine {
             if let Some(i) = &mut s.instrument {
                 i.plugin.all_notes_off();
                 i.plugin.reset();
+                i.starting = true;
                 if i.failed && !i.retried {
                     i.failed = false;
                     i.retried = true;
                 }
             }
-            s.held.clear();
+            s.held.fill(0);
             s.chase = true;
             s.forget_faders();
             s.live.clear();
             (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
             s.forget_delay();
             s.lfe.reset();
+            s.started = false;
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -706,7 +736,7 @@ impl MixEngine {
     /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
     /// The meter has room for every main format, so a later format change allocates nothing.
     pub fn measure_loudness(&mut self, on: bool) {
-        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_CHANNELS));
+        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_MAIN_CHANNELS));
         self.weigh_loudness();
         self.main_loudness = Loudness::default();
     }
@@ -724,7 +754,7 @@ impl MixEngine {
     fn weigh_loudness(&mut self) {
         let Some(m) = &mut self.loudness else { return };
         let speakers = self.main_fmt.speakers();
-        for c in 0..MAX_CHANNELS {
+        for c in 0..MAX_MAIN_CHANNELS {
             m.set_channel_weight(c, speakers.get(c).map_or(1.0, |sp| loudness_weight(*sp)));
         }
     }
@@ -892,7 +922,7 @@ impl MixEngine {
             retired: &mut self.retired,
             offered: &mut self.offered,
         };
-        for (id, mut st) in self.strips.extract_if(|id, _| s.track(*id).is_none()) {
+        for (id, mut st) in self.strips.extract_if(|id, _| !s.track(*id).is_some_and(has_strip)) {
             if let Some(m) = self.meters.remove(&id) {
                 cx.offered.hand_back_meter(m);
             }
@@ -903,7 +933,7 @@ impl MixEngine {
             cx.offered.hand_back_strip(st);
         }
         let lfe_hz = lfe_lowpass_hz(s);
-        for t in &s.tracks {
+        for t in s.tracks.iter().filter(|t| has_strip(t)) {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(|| {
                 if let Some((strip, meter)) = cx.offered.strip(t.id) {
@@ -913,6 +943,7 @@ impl MixEngine {
                 cx.offered.made_here();
                 Strip::new()
             });
+            strip.started &= strip.buf.len() == ch;
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 if let Some(mut room) = cx.offered.width(t.id, ch) {
                     strip.move_to(&mut room);
@@ -951,6 +982,10 @@ impl MixEngine {
                         let old = slot.take();
                         cx.retire(old);
                         *slot = cx.make(t.id, idx, i, ch);
+                        // Put in while the track plays, it glides in from its defaults.
+                        if let Some(p) = slot.as_mut() {
+                            p.starting = !strip.started;
+                        }
                     }
                     None => {
                         let old = slot.take();
@@ -969,12 +1004,14 @@ impl MixEngine {
             {
                 let old = strip.instrument.take();
                 cx.retire(old);
+                // Unlike an insert it starts with its settings also while the track plays: nothing of it
+                // sounded yet, so there is no level to step from.
                 strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
                 cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
-                strip.held.clear();
+                strip.held.fill(0);
                 strip.chase = true;
             }
             sync_sample(t.id, strip, want, s, cx.offered);
@@ -1123,6 +1160,16 @@ impl MixEngine {
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_inner(s, pos, frames, out, None);
+    }
+
+    /// The same render with send-lane validity prepared outside the callback. A refused
+    /// preparation uses the original reader on the same document, not a stale index.
+    pub fn render_prepared(&mut self, prepared: &PreparedSendSession, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_inner(prepared.source(), pos, frames, out, prepared.tracks.as_deref());
+    }
+
+    fn render_inner(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>], prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
@@ -1199,14 +1246,14 @@ impl MixEngine {
             let mut path = plan.as_mut();
             for (i, mut strip) in work.drain(..) {
                 if let Some(t) = s.tracks.get(i) {
-                    self.route_strip(s, t, &mut strip, blk, path.as_deref_mut());
+                    self.route_strip(s, t, &mut strip, blk, path.as_deref_mut(), prepared.and_then(|p| p.get(i)));
                     self.strips.insert(t.id, strip);
                 }
             }
-            self.render_auxes(s, &order, blk, path);
+            self.render_auxes(s, &order, blk, path, prepared);
         } else {
-            self.compensate_delay(s, &mut work, blk);
-            self.render_auxes(s, &order, blk, None);
+            self.compensate_delay(s, &mut work, blk, prepared);
+            self.render_auxes(s, &order, blk, None, prepared);
         }
         self.path_pdc = plan;
 
@@ -1214,6 +1261,11 @@ impl MixEngine {
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+        // From here on, settings glide. Also those of a bypassed plugin, which had no part in this block.
+        for st in self.strips.values_mut() {
+            st.started = true;
+            st.plugins.iter_mut().flatten().chain(&mut st.instrument).for_each(|p| p.starting = false);
+        }
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
             let peak = strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames));
@@ -1303,7 +1355,7 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
-                    st.held.clear();
+                    st.held.fill(0);
                     st.chase = true;
                     st.live.clear();
                     st.forget_faders();
@@ -1377,7 +1429,8 @@ impl MixEngine {
             }
         }
         let master = latency - plan.main;
-        if latency > strip::MAX_LATENCY || !plan.solve(s, self.device_channels, master) {
+        let main_device = self.main_device_outputs(self.device_channels);
+        if latency > strip::MAX_LATENCY || !plan.solve(s, self.device_channels, main_device, master) {
             return false;
         }
         self.track_latency = plan.main;
@@ -1388,7 +1441,7 @@ impl MixEngine {
     }
 
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
-    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block) {
+    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block, prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = blk.frames;
         let pdc = s.edit.delay_compensation;
         if pdc {
@@ -1426,11 +1479,13 @@ impl MixEngine {
         self.aux_fed_outputs.clear();
         self.main_outputs.clear();
         if pdc {
-            // The first path is the main mix's, where playback puts it.
-            let main_first = main_first_channel(s, self.device_channels);
+            // The first path is the main mix's, where playback puts it: on the main device only.
+            let main_device = self.main_device_outputs(self.device_channels);
+            let main_first = main_first_channel(s, main_device);
+            let main = main_first..(main_first + main_channels(s)).min(main_device);
             if !s.outputs.is_empty() {
                 self.main_outputs.push(0);
-                close_overlaps(s, main_first, self.device_channels, &mut self.main_outputs, &mut self.overlaps);
+                close_overlaps(s, main.clone(), self.device_channels, &mut self.main_outputs, &mut self.overlaps);
                 self.main_outputs.retain(|&i| i != 0);
                 self.aux_fed_outputs.push(0);
             }
@@ -1449,7 +1504,7 @@ impl MixEngine {
             }
             // Paths that share a physical channel sum there, so a path overlapping a waiting one
             // waits as well.
-            close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
+            close_overlaps(s, main, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
         }
         // A monitored input is heard as soon as its own inserts let it, not lined up with the
         // slowest track: delay compensation is suspended on record-enabled, TrackInput and
@@ -1491,7 +1546,7 @@ impl MixEngine {
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
-                self.route_strip(s, t, st, blk, None);
+                self.route_strip(s, t, st, blk, None, prepared.and_then(|p| p.get(*i)));
             }
         }
         for (i, st) in work.drain(..) {
@@ -1502,7 +1557,14 @@ impl MixEngine {
     }
 
     /// Phase 2: auxes in dependency order (they read busses).
-    fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block, mut plan: Option<&mut PreparedPathPdc>) {
+    fn render_auxes(
+        &mut self,
+        s: &Session,
+        order: &[usize],
+        blk: Block,
+        mut plan: Option<&mut PreparedPathPdc>,
+        prepared: Option<&[send_automation::TrackValidity]>,
+    ) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
@@ -1529,7 +1591,7 @@ impl MixEngine {
                 st.send_post_age = st.send_post_age.delayed(st.align.len);
                 st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
             }
-            self.route_strip(s, t, &mut st, blk, plan.as_deref_mut());
+            self.route_strip(s, t, &mut st, blk, plan.as_deref_mut(), prepared.and_then(|p| p.get(i)));
             self.strips.insert(t.id, st);
         }
     }
@@ -1699,7 +1761,15 @@ impl MixEngine {
     }
 
     /// Send, meter and pan a processed strip into the busses / main mix.
-    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, mut plan: Option<&mut PreparedPathPdc>) {
+    fn route_strip(
+        &mut self,
+        s: &Session,
+        t: &Track,
+        strip: &mut Strip,
+        blk: Block,
+        mut plan: Option<&mut PreparedPathPdc>,
+        validity: Option<&send_automation::TrackValidity>,
+    ) {
         if let Some(p) = plan.as_deref_mut() {
             if strip.direct_monitor {
                 // The interface owns this input. Keep metering it, but discard queued
@@ -1735,7 +1805,7 @@ impl MixEngine {
             }
         }
         strip.lfe.mutes.mark(strip.muted);
-        self.route_strip_feeds(s, t, strip, blk, plan);
+        self.route_strip_feeds(s, t, strip, blk, plan, validity);
         strip.lfe.settle(blk.frames);
     }
 
@@ -1830,7 +1900,15 @@ impl MixEngine {
         }
     }
 
-    fn route_strip_feeds(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, mut plan: Option<&mut PreparedPathPdc>) {
+    fn route_strip_feeds(
+        &mut self,
+        s: &Session,
+        t: &Track,
+        strip: &mut Strip,
+        blk: Block,
+        mut plan: Option<&mut PreparedPathPdc>,
+        validity: Option<&send_automation::TrackValidity>,
+    ) {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
@@ -1861,7 +1939,7 @@ impl MixEngine {
         // rest of the block at the lined-up time.
         let heard = if strip.heard_whole_block() { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
         let spans = [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)];
-        self.route_sends(s, t, strip, blk, &spans, plan.as_deref_mut());
+        self.route_sends(s, t, strip, blk, &spans, SendPlan { plan: plan.as_deref_mut(), validity });
         let out_delay = match &t.mixer.output {
             Route::Main | Route::Bus(_) | Route::Hardware(_) => strip.out_extra.len,
             _ => 0,
@@ -1974,7 +2052,7 @@ impl MixEngine {
         strip: &mut Strip,
         blk: Block,
         spans: &[(std::ops::Range<usize>, bool); 3],
-        mut plan: Option<&mut PreparedPathPdc>,
+        SendPlan { mut plan, validity }: SendPlan<'_>,
     ) {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
@@ -2029,7 +2107,8 @@ impl MixEngine {
                     continue;
                 }
                 let clock = blk.clock(if live { age.sooner(aligned_by) } else { waited });
-                let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))).flatten();
+                let mute =
+                    ordinary.then(|| send_automation::Reader::for_send_prepared(t, AutoParam::SendMute, i, clock.at(span.start), validity)).flatten();
                 if mute.is_none() && snd.mute {
                     continue;
                 }
@@ -2044,7 +2123,7 @@ impl MixEngine {
                 opened |= mute.as_ref().is_none_or(|mute| mute.opens(clock, span.clone())) && (snd.pre_fader || !shut_by_lane(&span, track_delay));
                 let src = with_level(moving, clock, span.clone(), tap, &mut self.send_buf);
                 let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
-                    .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(span.start)))
+                    .then(|| send_automation::Reader::for_send_prepared(t, AutoParam::SendPan, i, clock.at(span.start), validity))
                     .flatten();
                 if let Some(pan) = pan {
                     send_automation::apply_mono_stereo(src, span, &mut *dst, gain, law, clock, pan, mute);
@@ -2079,7 +2158,7 @@ impl MixEngine {
                 if let Some(mute) = mute {
                     // The filtered send is gated by the same mute, read with a cursor of its own.
                     if let Some((feed, onto)) = filtered
-                        && let Some(mute) = send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))
+                        && let Some(mute) = send_automation::Reader::for_send_prepared(t, AutoParam::SendMute, i, clock.at(span.start), validity)
                     {
                         send_automation::apply_gated(feed, span.clone(), &mut *dst, &onto, gain, clock, mute);
                     }
@@ -2135,10 +2214,17 @@ std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is, and a VCA
-/// passes no audio at all.
+/// Tracks the engine keeps a strip for (buffers, meters, plugin instances). A basic folder only
+/// groups tracks and has no audio path: it gets none, and its members play through their own
+/// outputs.
+pub(crate) fn has_strip(t: &Track) -> bool {
+    t.kind != TrackKind::BasicFolder
+}
+
+/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is; a VCA and a
+/// basic folder pass no audio at all.
 pub fn has_pan_and_sends(kind: TrackKind) -> bool {
-    !matches!(kind, TrackKind::Master | TrackKind::Vca)
+    !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder)
 }
 
 /// Whether a send waits as a track output to the main mix or an output path does.
@@ -2146,6 +2232,7 @@ fn waits_as_output(send: &soundcraft_model::SendSlot) -> bool {
     matches!(send.target, Route::Main | Route::Hardware(_))
 }
 
+/// Tracks whose strip renders this block.
 fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
 }
@@ -2243,18 +2330,18 @@ fn fitted_channels(path: &soundcraft_model::OutputPath, channels: usize) -> Opti
 }
 
 /// Physical channels of output path `i` on a device of `channels` outputs; the main mix's (the
-/// first) starts at `main_first` ([`main_first_channel`]), as playback puts it. `None` for a path
+/// first) are `main`. `None` for a path
 /// that does not fit the device ([`fitted_channels`]), as nothing is played on it.
-fn path_channels(s: &Session, i: usize, main_first: usize, channels: usize) -> Option<std::ops::Range<usize>> {
+fn path_channels(s: &Session, i: usize, main: &std::ops::Range<usize>, channels: usize) -> Option<std::ops::Range<usize>> {
     let path = s.outputs.get(i)?;
-    if i == 0 { Some(main_first..main_first + main_channels(s)) } else { fitted_channels(path, channels) }
+    if i == 0 { Some(main.clone()) } else { fitted_channels(path, channels) }
 }
 
 /// Add to `paths` (indices into `Session::outputs`) every path that shares a physical channel
 /// with one of them on a device of `channels` outputs, directly or through a chain of such paths:
 /// they sum there. A path that does not fit the device plays nothing, so it links no others.
-fn close_overlaps(s: &Session, main_first: usize, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
-    scratch.close(s.outputs.len(), |i| path_channels(s, i, main_first, channels), paths);
+fn close_overlaps(s: &Session, main: std::ops::Range<usize>, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
+    scratch.close(s.outputs.len(), |i| path_channels(s, i, &main, channels), paths);
 }
 
 /// Scratch space for [`close_overlaps`], kept between blocks so it does not allocate once grown.

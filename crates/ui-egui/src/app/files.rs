@@ -59,9 +59,14 @@ impl SoundApp {
             self.media.search_after_load();
             self.imports.cancel_links();
         }
-        // A newer status, including a device warning, may have replaced the old command error.
-        if self.document_command_status.take().is_some_and(|status| status == self.ui.status) {
-            self.ui.status.clear();
+        // A newer status, including a device warning, may have replaced what was said about the old session, or stand in
+        // front of it, and Low Latency Monitoring's own note behind it.
+        if let Some(old) = self.document_command_status.take()
+            && let (said, note) = self.before_note()
+            && let Some(newer) = said.strip_suffix(old.as_str())
+        {
+            self.ui.status = format!("{} {note}", newer.trim_end()).trim().to_owned();
+            self.status_seen.0.clone_from(&self.ui.status);
         }
         // So is what the last save said about the old session's plugins.
         if self.save_note.take().is_some_and(|note| note == self.ui.status) {
@@ -542,7 +547,16 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
     assert!(!app.has_unsaved_changes());
     let track = app.engine.session().tracks[0].id;
     let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1 };
-    app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+    app.take_plan = Some(Recording {
+        start: 0,
+        pass: None,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        new_playlists: false,
+        takes: vec![take],
+    });
     let blocked = dir.path().join("Blocked");
     std::fs::write(&blocked, b"file, not a folder").unwrap();
     app.autosave_dir = Some(blocked);
@@ -595,8 +609,16 @@ mod tests {
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = edited(&blocked);
         let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
-        app.take_plan =
-            Some(io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+            new_playlists: false,
+        });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);
         assert_eq!(app.leftovers, left);
