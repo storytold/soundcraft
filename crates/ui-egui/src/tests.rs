@@ -5217,6 +5217,45 @@ fn undo_of_something_newer_over_a_loop_end_keeps_the_member_in_the_ride() {
     }
 }
 
+/// A locate ends the undo step of a ride but not the Latch of its members. Undo of only the segment after the locate
+/// leaves the first segment in the song, so the member goes on being written with the held fader.
+#[test]
+fn undo_of_only_the_segment_after_a_locate_keeps_the_latched_member_in_the_ride() {
+    let volume = soundcraft_model::AutoParam::Volume;
+    let (mut app, kick, sec) = kick_ride("latch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("automation.clear", json!({"track": "Snare", "param": "volume"})).unwrap();
+    app.run("mix.volume", json!({"tracks": ["Snare"], "db": 3.0})).unwrap();
+    app.run("automation.set_point", json!({"track": "Snare", "at": 0, "value": -20.0})).unwrap();
+    app.run("mix.automation_mode", json!({"tracks": ["Snare"], "mode": "latch"})).unwrap();
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["volume"]})).unwrap();
+    let curve = |app: &SoundApp| app.engine.session().track(snare).unwrap().lane(&volume).unwrap().clone();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, kick, -10.0, -15.0);
+    play_frames(&mut app, 10);
+    app.run("transport.locate", json!({"at": 4 * sec})).unwrap();
+    play_frames(&mut app, 2);
+    crate::mix_window::move_track_fader(&mut app, kick, -15.0, -18.0);
+    play_frames(&mut app, 5);
+    let_go(&mut app);
+    play_frames(&mut app, 2);
+    let first_segment = curve(&app);
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: -18.0 });
+    // Undo of the second segment only.
+    app.run("edit.undo", json!({})).unwrap();
+    let key = (snare, "volume".to_string());
+    let kept = curve(&app);
+    assert_ne!(kept, first_segment, "the second segment is taken back");
+    assert!(kept.points.len() > 1, "and the first one stays");
+    assert!(app.write_pass.first.contains_key(&key) && app.touched.contains(&snare), "the member stays latched");
+    play_frames(&mut app, 10);
+    assert_ne!(curve(&app), kept, "and goes on being written");
+}
+
 /// A linked send without a curve, ridden and let go of, then removed and brought back by Undo: its lane keeps what the
 /// ride wrote until Stop, which steps it back to the level it had.
 #[test]
