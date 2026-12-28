@@ -614,6 +614,7 @@ impl SoundApp {
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
+        self.autosave_midi_take(pass);
     }
 
     /// While a pass records, its plan follows the record offset, which places the take at the
@@ -629,7 +630,6 @@ impl SoundApp {
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
-        self.autosave_midi_take(pass);
     }
 
     /// Arm the input for the record-enabled tracks. The takes go into the Media Folder set to
