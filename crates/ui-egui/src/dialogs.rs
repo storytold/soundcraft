@@ -43,6 +43,13 @@ use value_forms::HiddenWhen as _;
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    RelinkAudio {
+        source: soundcraft_model::SourceId,
+        name: String,
+        path: String,
+        confirmed: bool,
+        error: String,
+    },
     NewTracks(new_tracks::NewTracks),
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
     NewSession {
@@ -129,6 +136,15 @@ pub enum Dialog {
         at: Samples,
         bpm: f64,
     }, // from double-clicking the tempo ruler
+    /// A key change at `at`: a new one that replaces what is there (Event > Add Key Change), or with `edits` the one that
+    /// is there (the Key ruler).
+    KeyChange {
+        at: Samples,
+        key: soundcraft_engine::keys::Key,
+        /// The key as its note was last chosen: switching the scale there and back keeps that spelling.
+        picked: soundcraft_engine::keys::Key,
+        edits: bool,
+    },
     Spot(crate::spot::Spot),
     Fades {
         shape: String,
@@ -373,6 +389,7 @@ impl Dialogs {
     /// Returns the stable UI identifier of the currently open dialog.
     pub fn open_name(&self) -> Option<&'static str> {
         self.open.as_ref().map(|d| match d {
+            Dialog::RelinkAudio { .. } => "relink_audio",
             Dialog::NewTracks(_) => "new_tracks",
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
@@ -391,6 +408,7 @@ impl Dialogs {
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
+            Dialog::KeyChange { .. } => "key_change",
             Dialog::Spot(_) => "spot",
             Dialog::Fades { .. } => "fades",
             Dialog::Elastic { .. } => "elastic_properties",
@@ -421,14 +439,15 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects, or a reading of the old session.
+    /// session can reuse those ids for other objects, or one that holds a key change or a reading of the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
             Some(
-                Dialog::ClipGain { .. }
+                Dialog::RelinkAudio { .. }
+                    | Dialog::ClipGain { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
@@ -443,6 +462,7 @@ impl Dialogs {
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::KeyChange { .. }
                     | Dialog::Position(_)
                     | Dialog::ScrollToTrack(_)
             )
@@ -498,6 +518,24 @@ impl Dialogs {
         let Some(d) = memory_location::Location::edit(e.session(), id) else { return false };
         self.set(Dialog::MemoryLocation(Box::new(d)));
         true
+    }
+
+    /// The Key Change dialog the Key ruler opens for `at`, filled in with the key in force there. OK edits the change at
+    /// `at`, or adds one when none is there.
+    pub(crate) fn open_key_change(&mut self, e: &Engine, at: Samples) {
+        let edits = e.session().key_signatures.iter().any(|(t, _)| *t == at);
+        self.open_key_change_as(e, at, edits);
+    }
+
+    /// The Key Change dialog Event > Add Key Change opens for `at`. OK always adds: the key it picks replaces what the
+    /// position holds, also when a change there is gone by then.
+    pub(crate) fn open_add_key_change(&mut self, e: &Engine, at: Samples) {
+        self.open_key_change_as(e, at, false);
+    }
+
+    fn open_key_change_as(&mut self, e: &Engine, at: Samples, edits: bool) {
+        let key = crate::edit_window::key_at(e.session(), at);
+        self.set(Dialog::KeyChange { at, key, picked: key, edits });
     }
 
     /// Groups list › Modify Group…: the creation dialog, pre-filled from an existing group. False
@@ -561,7 +599,8 @@ impl Dialogs {
         if matches!(
             self.open,
             Some(
-                Dialog::DeleteTracks { .. }
+                Dialog::RelinkAudio { .. }
+                    | Dialog::DeleteTracks { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::Group { .. }
@@ -785,6 +824,10 @@ impl Dialogs {
             "event.quantize" => {
                 Dialog::Number { cmd: id.into(), title: "Quantize strength".into(), key: "strength".into(), value: 100.0, suffix: "%".into() }
             }
+            "event.add_key_change" => {
+                self.open_add_key_change(e, e.session().edit.selection.start.max(0));
+                return true;
+            }
             "edit.fades_create" => Dialog::Fades { shape: "equal power".into() },
             "edit.strip_silence" => {
                 let StripValues([threshold, min_ms, pre_ms, post_ms]) = self.strip_values;
@@ -899,20 +942,20 @@ fn clear_message(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> Option<
     let listed: std::collections::BTreeSet<ClipId> = clips.iter().copied().collect();
     let names: Vec<&str> = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| listed.contains(&c.id)).map(|c| c.name.as_str()).collect();
     let files: Vec<_> = sources.iter().filter_map(|id| s.source(*id)).collect();
-    let count = |n: usize, what: &str| {
-        if n == 1 { crate::localized_format!("1 {what}", what = what) } else { crate::localized_format!("{n} {what}s", n = n, what = what) }
+    // Whole phrases per noun and number: a language cannot make its plurals by appending a suffix.
+    let clip_count = |n: usize| {
+        if n == 1 { crate::localization::text("1 clip").to_owned() } else { crate::localized_format!("{n} clips", n = n) }
+    };
+    let file_count = |n: usize| {
+        if n == 1 { crate::localization::text("1 file").to_owned() } else { crate::localized_format!("{n} files", n = n) }
     };
     let what = match (names.as_slice(), files.as_slice()) {
         ([], []) => return None,
         ([name], []) => crate::localized_format!("the clip \"{name}\"", name = name),
         ([], [f]) => crate::localized_format!("the file \"{name}\"", name = f.name),
-        (c, []) => count(c.len(), crate::localization::text("clip")),
-        ([], f) => count(f.len(), crate::localization::text("file")),
-        (c, f) => crate::localized_format!(
-            "{clips} and {files}",
-            clips = count(c.len(), crate::localization::text("clip")),
-            files = count(f.len(), crate::localization::text("file"))
-        ),
+        (c, []) => clip_count(c.len()),
+        ([], f) => file_count(f.len()),
+        (c, f) => crate::localized_format!("{clips} and {files}", clips = clip_count(c.len()), files = file_count(f.len())),
     };
     let mut text = crate::localized_format!("Remove {what} from the session?", what = what);
     let used: Vec<(&str, usize)> =
@@ -1179,6 +1222,9 @@ fn strip_silence_form(
 
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
+    if cmd == "media.relink" {
+        app.ui.say(crate::localization::text("Audio relinked").to_owned());
+    }
     if cmd == "file.export_clips" {
         let dir = v["dir"].as_str().unwrap_or_default();
         app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
@@ -1336,6 +1382,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::RenamePath { bus: true, .. } => "Rename Bus",
         Dialog::RenamePath { bus: false, .. } => "Rename Output",
+        Dialog::RelinkAudio { .. } => "Relink Missing Audio",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
@@ -1343,6 +1390,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
+        Dialog::KeyChange { .. } => "Key Change",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
@@ -1382,6 +1430,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
+    crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
@@ -1470,6 +1519,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             match &mut d {
+                form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
                 Dialog::NewTracks(tracks) => {
                     if let Some(params) = tracks.show(ui, enter) {
                         action = Some(("track.new".into(), params));
@@ -1636,6 +1686,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
+                | Dialog::KeyChange { .. }
                 | Dialog::Fades { .. }
                 | Dialog::Elastic { .. }
                 | Dialog::Session { .. }
@@ -1648,6 +1699,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::RenameClip { .. }
                 | Dialog::AutoRename { .. } => {}
                 Dialog::Spot(d) => {
+                    d.refresh(app.engine.session(), app.engine.revision);
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
                         keep = false;
@@ -1882,6 +1934,43 @@ fn run_after_save(app: &mut SoundApp) {
     }
 }
 
+fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services, enter: bool) -> Option<(String, Value)> {
+    let Dialog::RelinkAudio { source, name, path, confirmed, error } = form else { return None };
+    ui.label(name.as_str());
+    ui.label(crate::localization::text("Keep the selected file available. Matching missing references will share this link."));
+    ui.horizontal(|ui| {
+        let field = egui::TextEdit::singleline(path).desired_width(320.0).hint_text(crate::localization::text("Audio file"));
+        if ui.add(field).changed() {
+            *confirmed = false;
+            error.clear();
+        }
+        if let Some(pick) = &services.pick_open
+            && ui.button(crate::localization::text("Browse…")).clicked()
+            && let Some(selected) = pick("media.relink", &[])
+        {
+            *confirmed = false;
+            match selected.into_os_string().into_string() {
+                Ok(file) => {
+                    *path = file;
+                    error.clear();
+                }
+                Err(_) => {
+                    path.clear();
+                    *error = crate::localization::text("The selected path is not valid Unicode.").to_string();
+                }
+            }
+        }
+    });
+    ui.checkbox(confirmed, crate::localization::text("I have checked that this is the original audio"));
+    if !error.is_empty() {
+        ui.colored_label(Tokens::current().rec, error.as_str());
+    }
+    let ready = *confirmed && !path.trim().is_empty();
+
+    dialog_buttons(ui, "Relink Audio", enter, ready, false, true)
+        .then(|| ("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})))
+}
+
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
 fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Value) -> bool {
     if cmd == "file.import_audio" {
@@ -1898,6 +1987,10 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Valu
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
+            if let Dialog::RelinkAudio { error, .. } = d {
+                *error = app.ui.status.clone();
+                return true;
+            }
             // Elastic Properties stays open too, with the reason under its field: the clips can't be stretched that far.
             if let Dialog::Elastic { ratio: Some(ratio), refused, .. } = d {
                 let why = crate::mix_window::drop_notice::reason(&e);
@@ -2868,6 +2961,15 @@ mod tests {
     #[test]
     fn replacing_the_session_closes_dialogs_that_hold_its_ids() {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.dialogs.set(Dialog::RelinkAudio {
+            source: soundcraft_model::SourceId(1),
+            name: "Voice".into(),
+            path: "picked.wav".into(),
+            confirmed: true,
+            error: String::new(),
+        });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none());
         app.dialogs.set(Dialog::Unloop { clips: vec![ClipId(1)] });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Unloop must not act on clips of the new session");

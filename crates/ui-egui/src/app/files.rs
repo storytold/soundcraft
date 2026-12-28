@@ -5,6 +5,7 @@ impl SoundApp {
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
+        self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
@@ -28,6 +29,7 @@ impl SoundApp {
         // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
+        self.extra.insert_reveals.forget();
         self.pending_open = None;
         // Another session was opened while files waited for a crash notice: that later choice stands.
         self.open_after_crash_notice.clear();
@@ -77,7 +79,10 @@ impl SoundApp {
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
         let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || self.engine.transport.recording {
+        // A freeze under way renders the settings read when it began, and is refused when they change: they
+        // are read once it is over. What else changes is still saved within a second ([`Self::autosave_changes`]).
+        let busy = self.engine.transport.recording || self.freeze.is_some();
+        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || busy {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());

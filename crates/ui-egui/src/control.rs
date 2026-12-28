@@ -771,6 +771,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.scroll" => {
             let line = p.get("unit").and_then(Value::as_str) == Some("line");
             let unit = if line { egui::MouseWheelUnit::Line } else { egui::MouseWheelUnit::Point };
+            // Each line event is a notch of the wheel, so lines go one by one unless the script says otherwise.
+            let steps = if line && p.get("steps").is_none() { f("dx").abs().max(f("dy").abs()).ceil().clamp(1.0, 200.0) as u64 } else { steps };
             let d = |k: &str| f(k).clamp(-100_000.0, 100_000.0) / steps as f32;
             let (delta, modifiers) = (egui::vec2(d("dx"), d("dy")), mods(p));
             let source = if line { egui::MouseWheelSource::Wheel } else { egui::MouseWheelSource::Trackpad };
