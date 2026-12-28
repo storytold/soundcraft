@@ -125,6 +125,20 @@ fn an_alt_letter_shortcut_still_runs() {
     assert!(focused_title(&h).is_none(), "and left the bar alone");
 }
 
+/// An Alt+letter shortcut whose command cannot run now (Alt+T Transpose, with nothing selected) is still its shortcut's
+/// key: it goes to SoundCraft, not to the bar as the access key of the Track menu.
+#[test]
+fn an_alt_letter_shortcut_that_cannot_run_does_not_open_a_menu() {
+    let mut h = harness();
+    h.state_mut().run("edit.select", serde_json::json!({"tracks": [], "clips": []})).expect("the selection is cleared");
+    run(&mut h, 2);
+    let transpose = soundcraft_engine::find_command("event.transpose").expect("the command exists");
+    assert!((transpose.enabled)(&h.state().engine).is_err(), "nothing is selected to transpose");
+    key(&mut h, Key::T, Modifiers::ALT);
+    assert!(!shown(&h, "Instrument"), "Alt+T did not open Track");
+    assert!(focused_title(&h).is_none(), "and left the bar alone");
+}
+
 #[test]
 fn escape_gives_the_focus_back() {
     let mut h = harness();

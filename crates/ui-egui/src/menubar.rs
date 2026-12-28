@@ -393,7 +393,7 @@ pub(crate) type KeptEditStates =
 
 /// SoundCraft's own command state for the runtime: the enabled state and live label ("Undo Clear") of the edit
 /// commands the runtime links into its edit set, without which it shows Undo disabled while the engine can undo; and
-/// the enabled state of the Alt+letter shortcuts. Kept in `app.edit_states` with what it was built from, and replaced
+/// whether the bar leaves the Alt+letter shortcuts' keys to SoundCraft. Kept in `app.edit_states` with what it was built from, and replaced
 /// only when that changed, so the runtime sees the same revision on idle frames.
 pub(crate) fn edit_states(app: &mut SoundApp) -> &Tracked<craft_ui::runtime::commands::CommandStates> {
     use craft_ui::runtime::commands::{CommandState, CommandStates};
@@ -413,7 +413,7 @@ pub(crate) fn edit_states(app: &mut SoundApp) -> &Tracked<craft_ui::runtime::com
         }
         // On Windows and Linux the bar takes Alt with a letter as a menu's access key unless an enabled command is
         // bound to it: SoundCraft's own Alt+letter shortcuts (Alt+L Loop Record, …) say they are enabled, so their key
-        // goes on to `shortcuts::handle` as before.
+        // goes on to `shortcuts::handle` as before, also where the command cannot run now and the key explains why.
         for (id, enabled) in &key.1 {
             states.set(CommandRef::new(*id), CommandState::new().enabled(*enabled));
         }
@@ -430,11 +430,15 @@ pub(crate) fn is_alt_letter(shortcut: &str) -> bool {
     shortcut.strip_prefix("Alt+").is_some_and(|k| k.len() == 1 && k.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-/// The commands bound to a plain Alt+letter chord, with whether each runs now.
+/// The commands bound to a plain Alt+letter chord, with whether the bar leaves their key to SoundCraft: always, but while
+/// Preferences is open (the bar's menus are shut then, and `shortcuts::handle` takes no shortcut). A command that cannot
+/// run now (nothing selected for Transpose, a take being recorded) is still its shortcut's: the key opens its dialog or
+/// says why it is refused (`menus::run_shortcut`), and must not fall to the bar as a menu's access key.
 fn alt_letter_commands(app: &SoundApp) -> Vec<(&'static str, bool)> {
     let engine = soundcraft_engine::command_specs().iter().filter(|c| c.shortcut.is_some_and(is_alt_letter)).map(|c| c.id);
     let ui = menus::UI_COMMANDS.iter().filter(|c| c.3.is_some_and(is_alt_letter)).map(|c| c.0);
-    engine.chain(ui).map(|id| (id, menus::item_state(app, "", Some(id)).0)).collect()
+    let on = !app.ui.show_preferences;
+    engine.chain(ui).map(|id| (id, on)).collect()
 }
 
 /// Runs the rows the bar fired last frame, from the runtime's frame output (`FrameOutput::fired`).
