@@ -117,8 +117,8 @@ pub fn remove_token() {
 /// whose token could not be made thus leaves nothing for a later quit to remove, and a run that
 /// takes that port keeps its own token file.
 fn discard_token() {
-    let taken = TOKEN_FILE.lock().map(|mut file| file.take()).unwrap_or_else(|poisoned| poisoned.into_inner().take());
-    if let Some(path) = taken {
+    let mut file = TOKEN_FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(path) = file.take() {
         soundcraft_automation::control_token::remove(&path);
     }
 }
