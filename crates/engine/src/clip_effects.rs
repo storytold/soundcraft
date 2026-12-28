@@ -1,9 +1,11 @@
 //! Clip Effects: a clip's own equalizer, compressor and gain. The session keeps them beside the clip, by its id: the
 //! settings as `clip_fx.<clip>.<setting>` in `EditState::values`, and the flag `clip_fx.bypass.<clip>` while they are
-//! bypassed. The flag `clip_gain.bypass.<clip>`, set while the clip's gain line is bypassed, goes with them. A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
+//! bypassed. The flag `clip_gain.bypass.<clip>`, set while the clip's gain line is bypassed, goes with them.
+//! A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
 
-use soundcraft_model::{ClipId, Session};
-use std::collections::BTreeSet;
+use soundcraft_model::{ClipId, Session, Track};
+use soundcraft_time::Samples;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The Clip Effects of one clip, and whether its clip gain is bypassed.
@@ -54,29 +56,23 @@ pub(crate) fn bypassed_gains(s: &Session) -> BTreeSet<ClipId> {
     s.edit.flags.iter().filter_map(|key| key.strip_prefix(GAIN_BYPASS)?.parse().ok().map(ClipId)).collect()
 }
 
-/// Refuses to move clip gain onto a track's volume when a clip that would move overlaps a clip with a bypassed gain.
-/// The volume is one line for the whole track, so it would change what the bypassed clip sounds like, and switching its
-/// gain on again would not undo that. `moving` says which clips of `tr` would move. Nothing has changed when it refuses.
-pub(crate) fn refuse_over_bypassed(
-    command: &str,
-    tr: &soundcraft_model::Track,
-    bypassed: &BTreeSet<ClipId>,
-    moving: impl Fn(&soundcraft_model::Clip) -> bool,
-) -> crate::Result<()> {
-    if bypassed.is_empty() {
-        return Ok(());
-    }
-    let clips = tr.clips();
-    let over = clips.iter().filter(|c| moving(c)).find_map(|c| clips.iter().find(|b| bypassed.contains(&b.id) && b.range().overlaps(&c.range())));
-    match over {
-        Some(b) => Err(crate::cmd::bad(
-            command,
-            format!(
-                "`{}` has a bypassed clip gain and overlaps a clip whose gain would move to the volume; end the bypass or move the clips apart first",
-                b.name
-            ),
-        )),
-        None => Ok(()),
+/// The gains that [`lift_bypassed_gains`] took off: the clip, its gain and its gain line.
+pub(crate) type LiftedGains = Vec<(ClipId, f32, Vec<(Samples, f32)>)>;
+
+/// Takes the gain off the `bypassed` clips of `tr` while the others' gain moves to the volume line, so that they count
+/// as what they sound like: clips without a gain. [`put_back_gains`] ends it.
+pub(crate) fn lift_bypassed_gains(tr: &mut Track, bypassed: &BTreeSet<ClipId>) -> LiftedGains {
+    let clips = tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten();
+    clips.filter(|c| bypassed.contains(&c.id)).map(|c| (c.id, std::mem::take(&mut c.gain_db), std::mem::take(&mut c.gain_env))).collect()
+}
+
+/// Gives the clips of `tr` their gains back.
+pub(crate) fn put_back_gains(tr: &mut Track, lifted: LiftedGains) {
+    let mut lifted: BTreeMap<_, _> = lifted.into_iter().map(|(clip, db, line)| (clip, (db, line))).collect();
+    for c in tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten() {
+        if let Some(gain) = lifted.remove(&c.id) {
+            (c.gain_db, c.gain_env) = gain;
+        }
     }
 }
 

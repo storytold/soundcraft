@@ -1048,9 +1048,9 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         let fader = tr.mixer.volume_db;
         let Some(pl) = tr.playlist_mut() else { continue };
         for c in pl.clips.iter_mut().filter(|c| c.is_audio()) {
-            // The volume has to be heard, so a gain that wasn't makes way for it.
+            // The volume has to be heard, so a gain that wasn't makes way for it. With none to move, it stays.
             if bypassed.contains(&c.id) {
-                if fader == 0.0 && lane.as_ref().is_none_or(|l| l.points.is_empty()) {
+                if !super::mix::moves_volume(Some(c.range()), lane.as_ref(), fader, 0.0) {
                     continue;
                 }
                 c.gain_db = 0.0;
@@ -1092,23 +1092,18 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     // A bypassed gain isn't heard, so it stays with its clip.
     let bypassed = crate::clip_effects::bypassed_gains(s);
     let mut n = 0;
-    // The volume reaches every clip on the track, so a clip that overlaps a bypassed one can't move to it.
-    for t in &tracks {
-        if let Some(tr) = s.track(*t) {
-            let moving = |c: &Clip| c.is_audio() && (c.gain_db != 0.0 || !c.gain_env.is_empty()) && !bypassed.contains(&c.id);
-            crate::clip_effects::refuse_over_bypassed("edit.automation_coalesce_clip_gain_to_volume", tr, &bypassed, moving)?;
-        }
-    }
     for t in &tracks {
         let Some(stage) = s.track(*t).map(|tr| super::mix::FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
+        let lifted = crate::clip_effects::lift_bypassed_gains(tr, &bypassed);
         let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
-        let kept = super::mix::share_gain_in_overlaps(&mut all, all_time, &stage);
+        let kept = super::mix::share_gain_in_overlaps(&mut all, |c| !bypassed.contains(&c.id), &stage);
         // Every audio clip anchors the lane at its own level, so unity clips outside the
         // boosted ones don't inherit the value the lane holds before/after its end points.
         let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
         let clips: Vec<Clip> = audio.iter().filter(|c| c.gain_db != 0.0 || !c.gain_env.is_empty()).cloned().collect();
         if clips.is_empty() {
+            crate::clip_effects::put_back_gains(tr, lifted);
             continue;
         }
         let lane = tr.lane(&AutoParam::Volume).cloned();
@@ -1154,6 +1149,7 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
         super::mix::keep_gain_in_overlaps(tr, kept);
+        crate::clip_effects::put_back_gains(tr, lifted);
     }
     Ok(json!({"clips": n}))
 }

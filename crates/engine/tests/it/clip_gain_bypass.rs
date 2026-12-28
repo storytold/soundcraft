@@ -227,38 +227,98 @@ fn converting_between_clip_gain_and_volume_goes_by_what_is_heard() {
     }
 }
 
-#[test]
-fn clip_gain_stays_off_the_volume_where_it_would_change_an_overlapping_bypassed_clip() {
-    for (command, params) in
-        [("automation.clip_gain_to_volume", json!({"start": 0, "end": 96_000})), ("edit.automation_coalesce_clip_gain_to_volume", json!({}))]
-    {
-        let (mut e, track, bypassed) = quiet();
-        let ClipContent::Audio { source, .. } = e.session().find_clip(bypassed).unwrap().1.content else { unreachable!() };
-        bypass(&mut e, bypassed);
-        // A second clip with a gain of its own, which plays over the second half of the bypassed one.
-        let active = e.session_mut().new_clip_id();
-        let mut clip = Clip::audio(active, "Over", source, 0, 0, 48_000);
-        (clip.start, clip.gain_db) = (24_000, -6.0);
+/// The track with a bypassed clip from 0 to 48,000, and one more clip at each of `others`: start, length and gain.
+fn beside_bypassed(others: &[(i64, i64, f32)]) -> (Engine, TrackId, ClipId) {
+    let (mut e, track, bypassed) = quiet();
+    let ClipContent::Audio { source, .. } = e.session().find_clip(bypassed).unwrap().1.content else { unreachable!() };
+    bypass(&mut e, bypassed);
+    e.session_mut().find_clip_mut(bypassed).unwrap().start = 48_000;
+    for &(start, length, db) in others {
+        let id = e.session_mut().new_clip_id();
+        let mut clip = Clip::audio(id, "Other", source, 0, start, length);
+        clip.gain_db = db;
         e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
-        let mut params = params;
-        params["tracks"] = json!([track]);
-        let before = e.session().clone();
-        assert!(e.execute(command, &params).is_err(), "{command}: the bypassed clip would change");
-        assert_eq!(gain(&e, active), (-6.0, vec![]), "{command}: the gain stays");
-        assert_eq!(gain(&e, bypassed), gain_of(&before, bypassed), "{command}: the bypassed gain stays");
-        assert!(e.session().track(track).unwrap().lane(&AutoParam::Volume).is_none(), "{command}: nothing goes to the volume");
+    }
+    (e, track, bypassed)
+}
 
-        // Moved apart, the gain converts.
-        e.session_mut().find_clip_mut(active).unwrap().start = 48_000;
-        e.execute(command, &params).unwrap();
-        assert_eq!(gain(&e, active).0, 0.0, "{command}: the gain went to the volume");
-        assert_eq!(gain(&e, bypassed), gain_of(&before, bypassed), "{command}: the bypassed gain stays");
+/// What the whole song sounds like, the volume included.
+fn song(s: &Session) -> Vec<Vec<f32>> {
+    soundcraft_mix::render_range(s, Range::new(0, 144_000), 1024)
+}
+
+#[test]
+fn moving_clip_gain_to_the_volume_leaves_the_sound_of_a_bypassed_clip_alone() {
+    let layouts: [(&str, &[(i64, i64, f32)]); 7] = [
+        ("before it", &[(0, 48_000, -6.0)]),
+        ("after it", &[(96_000, 48_000, -6.0)]),
+        ("on both sides, apart", &[(0, 40_000, -6.0), (104_000, 40_000, 6.0)]),
+        ("over its start", &[(24_000, 48_000, -6.0)]),
+        ("over its end", &[(72_000, 48_000, -6.0)]),
+        ("over all of it", &[(24_000, 48_000, -6.0), (30_000, 90_000, 4.0)]),
+        ("with a clip without a gain over it", &[(0, 48_000, -6.0), (72_000, 48_000, 0.0)]),
+    ];
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        for (name, others) in layouts {
+            for volume in [&[][..], &[(0, -3.0), (70_000, 2.0), (144_000, -8.0)]] {
+                let (mut e, track, bypassed) = beside_bypassed(others);
+                for &(at, db) in volume {
+                    e.session_mut().track_mut(track).unwrap().lane_mut(&AutoParam::Volume).set_point(at, db);
+                }
+                let (before, line) = (song(e.session()), gain(&e, bypassed));
+                e.execute(command, &json!({"tracks": [track], "start": 0, "end": 144_000})).unwrap();
+                let s = e.session();
+                assert!(apart(&song(s), &before) < 2e-3, "{command}, {name}, {volume:?}: off by {}", apart(&song(s), &before));
+                assert!(s.track(track).unwrap().lane(&AutoParam::Volume).is_some_and(|l| !l.points.is_empty()), "{command}, {name}: nothing moved");
+                assert_eq!(gain(&e, bypassed), line, "{command}, {name}: the bypassed gain stays");
+                assert!(clip_gain_bypassed(e.session(), bypassed), "{command}, {name}");
+            }
+        }
     }
 }
 
-fn gain_of(s: &Session, clip: ClipId) -> (f32, Vec<(i64, f32)>) {
-    let c = s.find_clip(clip).unwrap().1;
-    (c.gain_db, c.gain_env.clone())
+#[test]
+fn a_muted_clips_gain_on_the_volume_leaves_a_bypassed_clip_under_it_alone() {
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        let (mut e, track, _) = beside_bypassed(&[(0, 144_000, -6.0)]);
+        e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.iter_mut().filter(|c| c.name == "Other").for_each(|c| c.muted = true);
+        let before = song(e.session());
+        e.execute(command, &json!({"tracks": [track], "start": 0, "end": 144_000})).unwrap();
+        assert!(apart(&song(e.session()), &before) < 2e-3, "{command}");
+    }
+}
+
+#[test]
+fn a_volume_with_nothing_to_move_leaves_the_bypassed_gain() {
+    for command in ["automation.volume_to_clip_gain", "edit.automation_coalesce_volume_to_clip_gain"] {
+        for end in [10_000, 48_000] {
+            let (mut e, track, clip) = quiet();
+            bypass(&mut e, clip);
+            let line = gain(&e, clip);
+            let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&AutoParam::Volume);
+            lane.set_point(0, 0.0);
+            lane.set_point(48_000, 0.0);
+            let before = song(e.session());
+            e.execute(command, &json!({"tracks": [track], "start": 0, "end": end})).unwrap();
+            assert_eq!(gain(&e, clip), line, "{command} to {end}: the gain is gone");
+            assert!(clip_gain_bypassed(e.session(), clip), "{command} to {end}");
+            assert_eq!(song(e.session()), before, "{command} to {end}");
+        }
+    }
+}
+
+#[test]
+fn cutting_a_crossfade_puts_no_fade_on_a_bypassed_gain_line() {
+    let (mut e, track, bypassed) = beside_bypassed(&[(90_000, 48_000, 0.0)]);
+    e.session_mut().find_clip_mut(bypassed).unwrap().fade_out.len = 6_000;
+    let line = gain(&e, bypassed);
+    let level = |env: &[(i64, f32)], at: i64| Clip { gain_env: env.to_vec(), ..e.session().find_clip(bypassed).unwrap().1.clone() }.env_db_at(at);
+    // Up to the middle of the crossfade.
+    let copied = edit::copy_range(e.session(), track, Range::new(48_000, 93_000));
+    let piece = copied.iter().find(|c| c.start == 0).unwrap();
+    for at in [0, 20_000, 43_000, 44_900] {
+        assert!((level(&piece.gain_env, at) - level(&line.1, at)).abs() < 0.01, "at {at}: {:?}", piece.gain_env);
+    }
 }
 
 #[test]

@@ -805,6 +805,10 @@ impl SpeedRampMap {
 
     /// [`source`](Self::source), and the speed there (0 to 1).
     fn at(&self, n: usize) -> (f64, f64) {
+        // An empty input is all at its start.
+        if self.total == 0.0 {
+            return (self.first, 0.0);
+        }
         let u = n as f64 / self.total;
         let (pos, speed) = match self.change {
             SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
