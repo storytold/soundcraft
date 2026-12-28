@@ -9,7 +9,6 @@ use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
 use soundcraft_model::{ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 mod audiosuite;
@@ -75,65 +74,6 @@ pub struct QuantizeDialog {
     target: Option<QuantizeTarget>,
 }
 
-fn run_quantize_dialog(app: &mut SoundApp, params: Value) -> Result<Value, String> {
-    let clip = params.get("clip").and_then(Value::as_u64).map(ClipId).or_else(|| {
-        params
-            .get("clips")
-            .and_then(Value::as_array)
-            .and_then(|clips| clips.iter().filter_map(Value::as_u64).map(ClipId).find(|id| Some(*id) == app.midi.clip))
-    });
-    let selection = if let Some(clip) = clip
-        && app.midi.clip == Some(clip)
-        && crate::midi_editor::target_clip(app) == Some(clip)
-        && !app.midi.selected.is_empty()
-    {
-        let Some((_, c)) = app.engine.session().find_clip(clip) else {
-            return Err(crate::localization::text("The selected MIDI clip changed while Quantize was open.").to_owned());
-        };
-        let soundcraft_model::ClipContent::Midi { sequence } = &c.content else {
-            return Err(crate::localization::text("The selected MIDI clip changed while Quantize was open.").to_owned());
-        };
-        let indices = params
-            .get("clip")
-            .and_then(Value::as_u64)
-            .filter(|id| *id == clip.0)
-            .and_then(|_| params.get("indices"))
-            .and_then(Value::as_array)
-            .map(|indices| indices.iter().filter_map(Value::as_u64).filter_map(|i| usize::try_from(i).ok()).collect::<Vec<_>>());
-        let projected =
-            soundcraft_engine::cmd::project_quantize_notes(&sequence.notes, &params, indices.as_deref()).map_err(|error| error.to_string())?;
-        let selected: std::collections::HashSet<_> = app.midi.selected.iter().copied().collect();
-        Some(projected.iter().enumerate().map(|(i, note)| (quantize_note_key(note), selected.contains(&i))).collect::<Vec<_>>())
-    } else {
-        None
-    };
-    let result = run_then(app, "event.quantize", params)?;
-    if let Some(selected) = selection
-        && let Some(clip) = clip
-        && let Some((_, c)) = app.engine.session().find_clip(clip)
-        && let soundcraft_model::ClipContent::Midi { sequence } = &c.content
-    {
-        let mut flags_by_note: HashMap<_, VecDeque<_>> = HashMap::new();
-        // FIFO flags preserve distinct occurrences when notes share all six MIDI fields.
-        for (note, is_selected) in selected {
-            flags_by_note.entry(note).or_default().push_back(is_selected);
-        }
-        app.midi.selected = sequence
-            .notes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, note)| {
-                flags_by_note.get_mut(&quantize_note_key(note)).and_then(|flags| flags.pop_front()).filter(|selected| *selected).map(|_| i)
-            })
-            .collect();
-    }
-    Ok(result)
-}
-
-fn quantize_note_key(note: &soundcraft_midi::Note) -> (u8, u8, u8, u8, i64, i64) {
-    (note.pitch, note.velocity, note.release_velocity, note.channel, note.start, note.length)
-}
-
 #[derive(Debug, Clone)]
 enum QuantizeTarget {
     Clips(Vec<ClipId>),
@@ -142,29 +82,41 @@ enum QuantizeTarget {
 }
 
 impl QuantizeDialog {
-    fn capture(&mut self, e: &Engine, midi_clip: Option<ClipId>, editor_target: Option<ClipId>, selected: &[usize], editor_visible: bool) {
+    /// Fixes what Apply will act on. `note_clip` is the clip whose selected notes are live in the piano roll and
+    /// the only clip the selection resolves to (see `midi_editor::quantize_note_clip`); with none, the selected clips.
+    fn capture(&mut self, e: &Engine, note_clip: Option<ClipId>, selected: &[usize]) {
         let clips = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
-        let note_target = if editor_visible {
-            midi_clip.filter(|clip| editor_target == Some(*clip)).and_then(|clip| {
-                let (_, c) = e.session().find_clip(clip)?;
-                let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return None };
-                let notes = if selected.is_empty() {
-                    None
-                } else {
-                    Some((selected.iter().all(|&i| i < sequence.notes.len()).then(|| selected.to_vec()), sequence.notes.clone()))
-                }?;
-                Some((clip, notes))
+        let note_target = note_clip.filter(|_| !selected.is_empty()).and_then(|clip| {
+            let (_, c) = e.session().find_clip(clip)?;
+            let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return None };
+            Some(if selected.iter().all(|&i| i < sequence.notes.len()) {
+                QuantizeTarget::Notes { clip, indices: selected.to_vec(), baseline: sequence.notes.clone() }
+            } else {
+                QuantizeTarget::InvalidNotes
             })
-        } else {
-            None
-        };
-        let stale_note_selection = editor_visible && !selected.is_empty() && midi_clip.is_some() && editor_target != midi_clip;
-        self.target = Some(match note_target {
-            _ if stale_note_selection => QuantizeTarget::InvalidNotes,
-            Some((clip, (Some(indices), baseline))) => QuantizeTarget::Notes { clip, indices, baseline },
-            Some((_, (None, _))) => QuantizeTarget::InvalidNotes,
-            None => QuantizeTarget::Clips(clips),
         });
+        self.target = Some(note_target.unwrap_or(QuantizeTarget::Clips(clips)));
+    }
+
+    /// What Apply will act on, in words.
+    fn describe(&self, session: &Session) -> String {
+        match &self.target {
+            Some(QuantizeTarget::Notes { clip, indices, .. }) => {
+                let name = session.find_clip(*clip).map_or("", |(_, c)| c.name.as_str());
+                if indices.len() == 1 {
+                    crate::localized_format!("1 note in {clip}", clip = name)
+                } else {
+                    crate::localized_format!("{count} notes in {clip}", count = indices.len(), clip = name)
+                }
+            }
+            Some(QuantizeTarget::Clips(clips)) => match clips.len() {
+                0 => crate::localized_format!("No clips selected"),
+                1 => crate::localized_format!("1 clip"),
+                count => crate::localized_format!("{count} clips", count = count),
+            },
+            Some(QuantizeTarget::InvalidNotes) => crate::localized_format!("The selected notes changed"),
+            None => String::new(),
+        }
     }
 
     fn params(&self, session: &Session) -> Result<Value, String> {
@@ -174,6 +126,11 @@ impl QuantizeDialog {
         let mut params = ops_windows::quantize_params(&self.options);
         match target {
             QuantizeTarget::Clips(clips) => {
+                // An empty list would still reach the engine as "clips named", skipping its check for a selection,
+                // and leave an Undo step that changed nothing.
+                if clips.is_empty() {
+                    return Err("Nothing is selected. Nothing was quantized.".into());
+                }
                 if clips.iter().any(|id| session.find_clip(*id).is_none()) {
                     return Err("A selected MIDI clip changed while Quantize was open.".into());
                 }
@@ -289,16 +246,10 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
-    pub(crate) fn capture_quantize_target(
-        &mut self,
-        e: &Engine,
-        midi_clip: Option<ClipId>,
-        editor_target: Option<ClipId>,
-        selected: &[usize],
-        editor_visible: bool,
-    ) {
+    /// Records what an open Quantize dialog acts on; see `QuantizeDialog::capture`.
+    pub(crate) fn capture_quantize_target(&mut self, e: &Engine, note_clip: Option<ClipId>, selected: &[usize]) {
         if let Some(Dialog::Quantize(dialog)) = &mut self.open {
-            dialog.capture(e, midi_clip, editor_target, selected, editor_visible);
+            dialog.capture(e, note_clip, selected);
         }
     }
     /// Returns the stable UI identifier of the currently open dialog.
@@ -541,7 +492,7 @@ impl Dialogs {
             },
         };
         self.set(d);
-        self.capture_quantize_target(e, None, None, &[], false);
+        self.capture_quantize_target(e, None, &[]);
         true
     }
 }
@@ -900,6 +851,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             match &mut d {
                 Dialog::Quantize(options) => {
+                    ui.label(options.describe(app.engine.session()));
                     let strength = ops_windows::quantize_fields(ui, &mut options.options);
                     if first_frame {
                         strength.request_focus();
@@ -1184,7 +1136,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             // Decoded in the background so a long file doesn't freeze the app (#597).
             crate::import::start(app, params);
         } else {
-            match run_dialog_action(app, &cmd, params) {
+            match run_then(app, &cmd, params) {
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
@@ -1213,10 +1165,6 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
         return Ok(Value::Null);
     }
     app.run(cmd, params)
-}
-
-fn run_dialog_action(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
-    if cmd == "event.quantize" { run_quantize_dialog(app, params) } else { run_then(app, cmd, params) }
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).

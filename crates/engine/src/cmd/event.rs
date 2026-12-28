@@ -330,13 +330,14 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
             return Err(bad("event.quantize", "clip is not MIDI"));
         };
         let mut selected = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for index in indices {
             let i = index
                 .as_u64()
                 .and_then(|i| usize::try_from(i).ok())
                 .filter(|&i| i < sequence.notes.len())
                 .ok_or_else(|| bad("event.quantize", "invalid note index"))?;
-            if !selected.contains(&i) {
+            if seen.insert(i) {
                 selected.push(i);
             }
         }

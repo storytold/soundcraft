@@ -1,30 +1,14 @@
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{send_level_target, send_slot_target};
-use soundcraft_model::Session;
+use soundcraft_model::{ClipContent, ClipId, Session};
+use std::collections::{HashSet, VecDeque};
 
 impl SoundApp {
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
-        // Menu/shortcut and MIDI Operations use the piano-roll selection when present.
-        let quant_selection = if id == "event.quantize"
-            && params.get("clip").is_none()
-            && params.get("clips").is_none()
-            && self.ui.show_midi_editor
-            && midi_editor::target_clip(self) == self.midi.clip
-            && !self.midi.selected.is_empty()
-        {
-            self.midi.clip.and_then(|clip| {
-                let (_, c) = self.engine.session().find_clip(clip)?;
-                let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return None };
-                let untouched: Vec<_> = sequence.notes.iter().enumerate().filter(|(i, _)| !self.midi.selected.contains(i)).map(|(_, n)| *n).collect();
-                params["clip"] = serde_json::json!(clip.0);
-                params["indices"] = serde_json::json!(self.midi.selected);
-                Some((clip, untouched))
-            })
-        } else {
-            None
-        };
+        // Quantize can re-sort notes, so the piano roll's selection must follow them.
+        let quant_selection = (id == "event.quantize").then(|| QuantizeSelection::before(self, &params)).flatten();
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -48,23 +32,8 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
-                if let Some((clip, mut untouched)) = quant_selection
-                    && let Some((_, c)) = self.engine.session().find_clip(clip)
-                    && let soundcraft_model::ClipContent::Midi { sequence } = &c.content
-                {
-                    self.midi.selected = sequence
-                        .notes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, note)| {
-                            if let Some(at) = untouched.iter().position(|n| n == note) {
-                                untouched.swap_remove(at);
-                                None
-                            } else {
-                                Some(i)
-                            }
-                        })
-                        .collect();
+                if let Some(selection) = quant_selection {
+                    selection.after(self);
                 }
                 self.dialogs.session_changed(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
@@ -168,5 +137,70 @@ impl SoundApp {
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
+    }
+}
+
+/// The values that tell a note from its neighbours: pitch, velocity, release velocity, channel, start and length.
+type NoteKey = (u8, u8, u8, u8, i64, i64);
+
+fn note_key(note: &soundcraft_midi::Note) -> NoteKey {
+    (note.pitch, note.velocity, note.release_velocity, note.channel, note.start, note.length)
+}
+
+/// Whether each note of the piano roll's clip was selected, in the order the notes will have after a Quantize
+/// moved them but before the clip is sorted again. Quantize re-sorts the clip, so the selected indices would
+/// otherwise name other notes afterwards.
+struct QuantizeSelection {
+    clip: ClipId,
+    notes: Vec<(NoteKey, bool)>,
+}
+
+impl QuantizeSelection {
+    /// The piano roll's selection and where Quantize with `params` will put those notes, or `None` when the
+    /// command does not touch the editor's clip, nothing is selected or the parameters are not usable (the
+    /// command then reports its own error).
+    fn before(app: &SoundApp, params: &Value) -> Option<Self> {
+        let clip = app.midi.clip?;
+        if app.midi.selected.is_empty() {
+            return None;
+        }
+        let indices = if let Some(list) = params.get("indices") {
+            if params.get("clip").and_then(Value::as_u64) != Some(clip.0) {
+                return None;
+            }
+            let list = list.as_array()?.iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok())).collect::<Option<Vec<_>>>()?;
+            Some(list)
+        } else if soundcraft_engine::cmd::clip_ids_param(&app.engine, params).contains(&clip) {
+            None
+        } else {
+            return None;
+        };
+        let (_, c) = app.engine.session().find_clip(clip)?;
+        let ClipContent::Midi { sequence } = &c.content else { return None };
+        let projected = soundcraft_engine::cmd::project_quantize_notes(&sequence.notes, params, indices.as_deref()).ok()?;
+        let selected: HashSet<usize> = app.midi.selected.iter().copied().collect();
+        Some(Self { clip, notes: projected.iter().enumerate().map(|(i, note)| (note_key(note), selected.contains(&i))).collect() })
+    }
+
+    /// Points the piano roll's selection at the selected notes' places in the sorted clip. A gesture begun on the
+    /// old order (a trim, a rubber band, an erase) names notes by their old positions, so it ends here.
+    fn after(self, app: &mut SoundApp) {
+        let Some((_, c)) = app.engine.session().find_clip(self.clip) else { return };
+        let ClipContent::Midi { sequence } = &c.content else { return };
+        // A queue per key keeps notes that share all six values apart: the n-th such note stays the n-th.
+        let mut flags: HashMap<NoteKey, VecDeque<bool>> = HashMap::new();
+        for (key, selected) in self.notes {
+            flags.entry(key).or_default().push_back(selected);
+        }
+        let selected = sequence
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, note)| flags.get_mut(&note_key(note)).and_then(VecDeque::pop_front).filter(|selected| *selected).map(|_| i))
+            .collect();
+        app.midi.selected = selected;
+        app.midi.drag = None;
+        app.midi.band = None;
+        app.midi.erasing = None;
     }
 }

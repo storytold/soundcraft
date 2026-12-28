@@ -35,6 +35,14 @@ fn focused_name(h: &AppHarness) -> Option<String> {
     h.query_by(|n| n.is_focused()).and_then(|n| n.accesskit_node().label())
 }
 
+/// Selects `selected` notes in the MIDI editor, which the harness has drawn in front of its clip, and opens Quantize.
+fn select_notes_and_open_quantize(h: &mut AppHarness, selected: Vec<usize>) {
+    assert!(h.state().ui.show_midi_editor, "the editor is shown");
+    h.state_mut().midi.selected = selected;
+    menus::invoke_menu(h.state_mut(), "event.quantize", "Event > Quantize");
+    h.run_steps(2);
+}
+
 /// Every named node under the dialog named `title`, with its role, in the order the tree lists them.
 fn names_under(h: &AppHarness, title: &str) -> Vec<(Role, String)> {
     let dialog = h.get_by_role_and_label(Role::Dialog, title);
@@ -214,6 +222,7 @@ fn quantize_dialog_keeps_its_opening_note_target_after_hide_and_selection_change
     let grid = soundcraft_time::TICKS_PER_QUARTER / 4;
     let mut clip = None;
     let mut target = None;
+    let mut target_index_out = None;
     let mut live_index = None;
     let mut h = harness(|app| {
         let id = app
@@ -236,16 +245,15 @@ fn quantize_dialog_keeps_its_opening_note_target_after_hide_and_selection_change
         let other_index = current.iter().position(|note| *note != (original.0, start)).expect("a distinct note remains available");
         app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
         app.ui.show_midi_editor = true;
-        app.midi.clip = Some(id);
-        app.midi.selected = vec![target_index];
-        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
         clip = Some(id);
         target = Some((original.0, start));
+        target_index_out = Some(target_index);
         live_index = Some(other_index);
     });
     let id = clip.unwrap();
     let target = target.unwrap();
     let live_index = live_index.unwrap();
+    select_notes_and_open_quantize(&mut h, vec![target_index_out.unwrap()]);
     let before = notes(h.state(), id);
     assert_eq!(target.1 % grid, 40, "the captured target starts off-grid");
     assert_ne!(before[live_index], target, "the post-open live selection is distinct from the captured target");
@@ -293,9 +301,6 @@ fn quantize_dialog_remaps_mixed_live_selection_after_sort() {
         let unrelated_index = current.iter().position(|note| *note != (original.0, start)).expect("a distinct note remains available");
         app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
         app.ui.show_midi_editor = true;
-        app.midi.clip = Some(id);
-        app.midi.selected = vec![captured_index];
-        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
         clip = Some(id);
         target = Some((original.0, start));
         target_index = Some(captured_index);
@@ -305,6 +310,7 @@ fn quantize_dialog_remaps_mixed_live_selection_after_sort() {
     let target = target.unwrap();
     let target_index = target_index.unwrap();
     let other_index = other_index.unwrap();
+    select_notes_and_open_quantize(&mut h, vec![target_index]);
     let before = notes(h.state(), id);
     assert_eq!(target.1 % 240, 40, "the captured target starts off-grid");
     assert!(before.len() > 2, "the fixture leaves unselected notes outside the mixed selection");
@@ -423,12 +429,10 @@ fn quantize_dialog_rejects_changed_notes_without_an_extra_undo_step() {
             .expect("the demo has a MIDI clip with multiple notes");
         app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
         app.ui.show_midi_editor = true;
-        app.midi.clip = Some(id);
-        app.midi.selected = vec![0];
-        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
         clip = Some(id);
     });
     let id = clip.unwrap();
+    select_notes_and_open_quantize(&mut h, vec![0]);
     let before = notes(h.state(), id);
     h.state_mut().run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 1, "start_ticks": before[1].1 + 17})).unwrap();
     let after_edit = notes(h.state(), id);
@@ -438,6 +442,136 @@ fn quantize_dialog_rejects_changed_notes_without_an_extra_undo_step() {
     assert_eq!(notes(h.state(), id), after_edit, "stale quantize target applies no note changes");
     assert_eq!(h.state().engine.undo_label().map(str::to_owned), undo, "rejection adds no undo step");
     assert!(h.state().ui.status.contains("MIDI notes changed"), "the user is told why nothing ran");
+}
+
+/// A MIDI clip on a track of its own with one note at each of `starts` (pitches rise with the note's place).
+fn off_grid_clip(app: &mut SoundApp, starts: &[i64]) -> soundcraft_model::ClipId {
+    let track = app.engine.session_mut().add_track(soundcraft_engine::model::TrackKind::Midi, soundcraft_engine::model::ChannelFormat::Mono, None);
+    let id = app.run("midi.new_clip", serde_json::json!({"track": track.0})).unwrap()["clip"].as_u64().unwrap();
+    for (i, start) in starts.iter().enumerate() {
+        app.run("midi.note_add", serde_json::json!({"clip": id, "pitch": 60 + i, "start_ticks": start})).unwrap();
+    }
+    soundcraft_model::ClipId(id)
+}
+
+fn all_on_grid(app: &SoundApp, id: soundcraft_model::ClipId) -> bool {
+    notes(app, id).iter().all(|(_, start)| start % 240 == 0)
+}
+
+#[test]
+fn quantize_dialog_with_several_clips_selected_does_not_narrow_them_to_the_selected_notes() {
+    let mut clips = Vec::new();
+    let mut h = harness(|app| {
+        let a = off_grid_clip(app, &[260, 340]);
+        let b = off_grid_clip(app, &[260, 340]);
+        let c = off_grid_clip(app, &[265]);
+        app.run("edit.select", serde_json::json!({"clips": [a.0, b.0, c.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        clips = vec![a, b, c];
+    });
+    assert_eq!(h.state().midi.clip, Some(clips[0]), "the editor shows the first selected clip");
+    select_notes_and_open_quantize(&mut h, vec![0]);
+    press(&mut h, Key::Enter);
+    for id in &clips {
+        assert!(all_on_grid(h.state(), *id), "clip {id:?} was quantized: {:?}", notes(h.state(), *id));
+    }
+}
+
+#[test]
+fn quantize_dialog_uses_the_selected_notes_of_the_only_selected_clip() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let a = off_grid_clip(app, &[260, 340]);
+        app.run("edit.select", serde_json::json!({"clips": [a.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        clip = Some(a);
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    select_notes_and_open_quantize(&mut h, vec![0]);
+    press(&mut h, Key::Enter);
+    let after = notes(h.state(), id);
+    assert!(after.contains(&(before[0].0, 240)), "the selected note moved onto the grid: {after:?}");
+    assert!(after.contains(&before[1]), "the other note stayed: {after:?}");
+}
+
+#[test]
+fn quantize_dialog_ignores_a_note_selection_the_editor_does_not_show() {
+    let mut clips = Vec::new();
+    let mut h = harness(|app| {
+        let a = off_grid_clip(app, &[260, 340]);
+        let b = off_grid_clip(app, &[260, 340]);
+        app.run("edit.select", serde_json::json!({"clips": [a.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        clips = vec![a, b];
+    });
+    // Notes selected in clip A, then the editor leaves the screen and the user selects clip B.
+    h.state_mut().midi.selected = vec![0];
+    h.state_mut().ui.show_midi_editor = false;
+    h.run_steps(2);
+    h.state_mut().run("edit.select", serde_json::json!({"clips": [clips[1].0]})).unwrap();
+    menus::invoke_menu(h.state_mut(), "event.quantize", "Event > Quantize");
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert!(all_on_grid(h.state(), clips[1]), "the selected clip was quantized: {:?}", notes(h.state(), clips[1]));
+    assert!(!h.state().ui.status.contains("MIDI notes changed"), "no refusal: {}", h.state().ui.status);
+}
+
+#[test]
+fn quantize_dialog_with_nothing_selected_runs_nothing_and_says_so() {
+    let mut h = harness(|app| {
+        app.run("edit.select_none", serde_json::json!({})).unwrap();
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
+    });
+    assert_eq!(h.state().dialogs.open_name(), Some("quantize"));
+    let undo = h.state().engine.undo_label().map(str::to_owned);
+    let dirty = h.state().engine.is_dirty();
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(h.state().engine.undo_label().map(str::to_owned), undo, "no Undo step was added");
+    assert_eq!(h.state().engine.is_dirty(), dirty, "the session was not marked modified");
+    assert!(h.state().ui.status.contains("Nothing is selected"), "the user is told why: {}", h.state().ui.status);
+}
+
+#[test]
+fn quantize_from_the_control_channel_keeps_the_clip_selection_scope_while_the_editor_has_notes_selected() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let a = off_grid_clip(app, &[260, 340]);
+        app.run("edit.select", serde_json::json!({"clips": [a.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        clip = Some(a);
+    });
+    let id = clip.unwrap();
+    h.state_mut().midi.selected = vec![0];
+    h.state_mut().run("event.quantize", serde_json::json!({})).unwrap();
+    assert!(all_on_grid(h.state(), id), "every note of the selected clip: {:?}", notes(h.state(), id));
+    // A request that is not an object is the engine's to refuse; it must not take the window down.
+    for params in [serde_json::json!(5), serde_json::json!("x"), serde_json::json!([1])] {
+        let _ = h.state_mut().run("event.quantize", params);
+    }
+}
+
+#[test]
+fn quantize_keeps_the_piano_roll_selection_on_its_notes_for_an_explicit_whole_clip_request() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let id = off_grid_clip(app, &[]);
+        // Two notes that swap places when both land on one tick: pitch breaks the tie.
+        app.run("midi.note_add", serde_json::json!({"clip": id.0, "pitch": 127, "start_ticks": 260})).unwrap();
+        app.run("midi.note_add", serde_json::json!({"clip": id.0, "pitch": 0, "start_ticks": 340})).unwrap();
+        app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        clip = Some(id);
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    h.state_mut().midi.selected = vec![0];
+    h.state_mut().run("event.quantize", serde_json::json!({"clips": [id.0]})).unwrap();
+    let after = notes(h.state(), id);
+    let selected = h.state().midi.selected.clone();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(after[selected[0]].0, before[0].0, "the selection still names the note it named");
 }
 
 #[test]

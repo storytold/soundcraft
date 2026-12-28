@@ -267,7 +267,10 @@ pub(super) fn quantize_fields(ui: &mut egui::Ui, options: &mut OpsState) -> egui
     ui.add(egui::Slider::new(&mut options.quant_include, 0.0..=100.0).text(crate::localization::text("Include within %")));
     ui.add(egui::Slider::new(&mut options.quant_exclude, 0.0..=100.0).text(crate::localization::text("Exclude within %")));
     ui.add(egui::Slider::new(&mut options.quant_random, 0.0..=100.0).text(crate::localization::text("Randomize %")));
-    ui.add(egui::DragValue::new(&mut options.quant_offset)).accessible_name(crate::localization::text("Grid offset (ticks)"));
+    ui.horizontal(|ui| {
+        let label = ui.label(crate::localization::text("Grid offset (ticks)"));
+        ui.add(egui::DragValue::new(&mut options.quant_offset)).labelled_by(label.id);
+    });
     egui::ComboBox::from_label(crate::localization::text("Quantize target")).selected_text(crate::localization::text(&options.quant_target)).show_ui(
         ui,
         |ui| {
@@ -331,10 +334,28 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 _ => {}
             }
-            ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
+            let note_clip = (app.ops.midi_op == "quantize").then(|| crate::midi_editor::quantize_note_clip(app)).flatten();
+            let target = match note_clip {
+                Some(clip) => {
+                    let name = app.engine.session().find_clip(clip).map_or("", |(_, c)| c.name.as_str());
+                    match app.midi.selected.len() {
+                        1 => crate::localized_format!("Applies to 1 selected note in {clip}.", clip = name),
+                        count => crate::localized_format!("Applies to {count} selected notes in {clip}.", count = count, clip = name),
+                    }
+                }
+                None => crate::localized_format!("Applies to the selected MIDI clips (or those under the selection)."),
+            };
+            ui.label(egui::RichText::new(target).small());
             if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
                 let r = match app.ops.midi_op.as_str() {
-                    "quantize" => app.run("event.quantize", quantize_params(&app.ops)),
+                    "quantize" => {
+                        let mut params = quantize_params(&app.ops);
+                        if let Some(clip) = note_clip {
+                            params["clip"] = json!(clip.0);
+                            params["indices"] = json!(app.midi.selected);
+                        }
+                        app.run("event.quantize", params)
+                    }
                     "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
                     "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
                     "flatten performance" => app.run("event.flatten_performance", json!({})),

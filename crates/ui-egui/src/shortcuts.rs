@@ -816,7 +816,7 @@ fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
 /// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
-fn midi_editor_drawn(app: &SoundApp) -> bool {
+pub(crate) fn midi_editor_drawn(app: &SoundApp) -> bool {
     app.ui.show_midi_editor
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())

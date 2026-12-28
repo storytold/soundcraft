@@ -37,7 +37,8 @@ pub struct QuantizeOptions {
     /// Notes closer than this fraction of half a grid step to their target are left alone
     /// (0 = none excluded).
     pub exclude_within: f32,
-    /// Also quantize note ends to the grid.
+    /// Also quantize note ends to the grid. A note whose end would land on or before its start ends on the
+    /// first grid line after the start instead.
     pub quantize_ends: bool,
     /// Keep each note's length when its start moves (otherwise the end stays put). Ignored when
     /// `quantize_ends` is set.
@@ -63,6 +64,11 @@ impl Default for QuantizeOptions {
     }
 }
 
+/// Grid line `k`: every second line is delayed by `swing_off`.
+fn grid_line(k: i64, grid: i64, swing_off: i64) -> i64 {
+    k.saturating_mul(grid).saturating_add(if k.rem_euclid(2) == 1 { swing_off } else { 0 })
+}
+
 /// The swung grid line nearest to `t`.
 fn nearest_line(t: i64, grid: i64, swing: f64) -> i64 {
     let swing_off = round_i64(swing * grid as f64 / 3.0);
@@ -70,7 +76,7 @@ fn nearest_line(t: i64, grid: i64, swing: f64) -> i64 {
     let mut best = i64::MAX;
     let mut best_d = u64::MAX;
     for kk in [k.saturating_sub(1), k, k.saturating_add(1)] {
-        let line = kk.saturating_mul(grid).saturating_add(if kk.rem_euclid(2) == 1 { swing_off } else { 0 });
+        let line = grid_line(kk, grid, swing_off);
         let d = line.abs_diff(t);
         if d < best_d {
             best_d = d;
@@ -78,6 +84,13 @@ fn nearest_line(t: i64, grid: i64, swing: f64) -> i64 {
         }
     }
     best
+}
+
+/// The first swung grid line strictly after `t`.
+fn next_line(t: i64, grid: i64, swing: f64) -> i64 {
+    let swing_off = round_i64(swing * grid as f64 / 3.0);
+    let k = t.div_euclid(grid);
+    (k.saturating_sub(1)..=k.saturating_add(2)).map(|kk| grid_line(kk, grid, swing_off)).filter(|line| *line > t).min().unwrap_or(i64::MAX)
 }
 
 /// Quantizes note starts (and optionally ends) to a grid. See [`QuantizeOptions`].
@@ -122,7 +135,12 @@ pub fn quantize_with_seed(notes: &mut [Note], opts: &QuantizeOptions, seed: u64)
         }
         n.start = new_start;
         n.length = if opts.quantize_ends {
-            let new_end = old_end.saturating_add(round_i64(end_target.saturating_sub(old_end) as f64 * strength)).saturating_add(jitter);
+            let mut new_end = old_end.saturating_add(round_i64(end_target.saturating_sub(old_end) as f64 * strength)).saturating_add(jitter);
+            if new_end <= new_start {
+                // A short note's end snapped back onto its start: give it the next grid step
+                // rather than a sliver.
+                new_end = next_line(new_start.saturating_sub(opts.offset_ticks), grid, swing).saturating_add(opts.offset_ticks);
+            }
             new_end.saturating_sub(new_start)
         } else if opts.preserve_duration || !opts.quantize_starts {
             n.length

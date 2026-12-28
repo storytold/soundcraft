@@ -100,6 +100,23 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
         .map(|c| c.id)
 }
 
+/// The clip whose selected notes a Quantize that names no target acts on, if any. The notes count only when
+/// they are live: the piano roll is on screen in front of its clip (an editor behind another tab, or showing another
+/// view, does not run `switch_clip`, so its selection can name notes nobody sees) and that clip is the only clip
+/// the selection resolves to, so a note selection never narrows a selection of several clips.
+pub(crate) fn quantize_note_clip(app: &SoundApp) -> Option<ClipId> {
+    let clip = app.midi.clip?;
+    if app.midi.selected.is_empty()
+        || MidiEditorView::current(app.engine.session()) != MidiEditorView::PianoRoll
+        || !crate::shortcuts::midi_editor_drawn(app)
+        || target_clip(app) != Some(clip)
+    {
+        return None;
+    }
+    let clips = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}));
+    (clips.is_empty() || clips == [clip]).then_some(clip)
+}
+
 /// The history snapshots own note values but do not carry the editor's selection.
 pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
     let Some(id) = app.midi.clip else { return };
@@ -642,20 +659,10 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
     if let Some((label, id, mut p)) = run {
         p["clips"] = json!([cid.0]);
-        let untouched: Vec<_> = if id == "event.quantize" && app.midi.clip == Some(cid) && !app.midi.selected.is_empty() {
+        if id == "event.quantize" && app.midi.clip == Some(cid) && !app.midi.selected.is_empty() {
             p["clip"] = json!(cid.0);
             p["indices"] = json!(app.midi.selected);
-            clip_notes(app.engine.session(), cid)
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .filter(|(i, _)| !app.midi.selected.contains(i))
-                .map(|(_, n)| *n)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let selected_quantize = p.get("indices").is_some();
+        }
         let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
         match app.run(id, p) {
             Ok(_) => {
@@ -665,23 +672,8 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                 let only_velocity = before
                     .zip(clip_notes(app.engine.session(), cid))
                     .is_some_and(|(old, new)| old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b));
-                if selected_quantize {
-                    if let Some(notes) = clip_notes(app.engine.session(), cid) {
-                        let mut remaining = untouched;
-                        app.midi.selected = notes
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, note)| {
-                                if let Some(at) = remaining.iter().position(|n| n == note) {
-                                    remaining.swap_remove(at);
-                                    None
-                                } else {
-                                    Some(i)
-                                }
-                            })
-                            .collect();
-                    }
-                } else if !only_velocity {
+                // Quantize follows the selection to the notes' new places itself (`SoundApp::run`).
+                if id != "event.quantize" && !only_velocity {
                     app.midi.selected.clear();
                 }
                 announce(app, crate::localized_format!("Done: {action}", action = label));

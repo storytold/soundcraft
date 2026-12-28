@@ -121,10 +121,19 @@ fn quantize_ends_and_duration() {
     quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, preserve_duration: false, ..Default::default() });
     assert_eq!((notes[0].start, notes[0].length), (0, 230));
 
-    // Ends quantized onto the start line still keep a length of at least 1.
+    // An end that snaps back onto the start moves to the next grid line, so a short hit keeps a grid step.
     let mut notes = vec![n(60, 10, 5)];
     quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, quantize_ends: true, ..Default::default() });
-    assert_eq!(notes[0].length, 1);
+    assert_eq!((notes[0].start, notes[0].length), (0, 240));
+
+    let mut notes = vec![n(60, 0, 30)];
+    quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, quantize_starts: false, quantize_ends: true, ..Default::default() });
+    assert_eq!((notes[0].start, notes[0].length), (0, 240));
+
+    // The next line honours the grid offset.
+    let mut notes = vec![n(60, 30, 20)];
+    quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, offset_ticks: 30, quantize_ends: true, ..Default::default() });
+    assert_eq!((notes[0].start, notes[0].length), (30, 240));
 }
 
 #[test]
