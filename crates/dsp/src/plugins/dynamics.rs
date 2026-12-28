@@ -5,7 +5,7 @@
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, Smoother, Switch, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
@@ -156,6 +156,11 @@ impl Plugin for Compressor {
         self.mix.snap();
     }
 
+    fn resume(&mut self) {
+        self.sc.iter_mut().for_each(Biquad::reset);
+        self.delay.iter_mut().for_each(DelayLine::clear);
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.sc.len().min(io.len());
         let frames = frames_in(io, frames, ch);
@@ -191,6 +196,10 @@ impl Plugin for Compressor {
 
     fn latency(&self) -> usize {
         self.lookahead
+    }
+
+    fn latency_params(&self) -> &'static [&'static str] {
+        &["lookahead"]
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -307,6 +316,9 @@ impl Plugin for ExpanderGate {
         self.gr_meter = 0.0;
     }
 
+    /// It holds no sound, only its gain.
+    fn resume(&mut self) {}
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
@@ -349,6 +361,9 @@ pub static DEESS_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
+/// Samples between two looks at the de-esser's level.
+const DEESS_CHUNK: usize = 16;
+
 /// Dynamic-EQ de-esser: a high-pass sidechain detects sibilance and a high shelf at `freq`
 /// dips by up to `range` dB while it exceeds the threshold. At rest the shelf is flat, so the
 /// signal passes untouched.
@@ -362,6 +377,10 @@ pub struct DeEsser {
     rel: f32,
     shelf_gr: f32,
     gr_meter: f32,
+    /// Whether Listen is on, faded.
+    listen: Switch,
+    /// What Listen plays, one chunk per channel.
+    heard: Vec<[f32; DEESS_CHUNK]>,
 }
 
 impl Default for DeEsser {
@@ -382,6 +401,8 @@ impl DeEsser {
             rel: 0.0,
             shelf_gr: 0.0,
             gr_meter: 0.0,
+            listen: Switch::new(),
+            heard: Vec::new(),
         };
         d.update();
         d
@@ -415,6 +436,8 @@ impl Plugin for DeEsser {
         let ch = sane_channels(channels);
         self.hp = vec![Biquad::default(); ch];
         self.shelf = vec![Biquad::default(); ch];
+        self.heard = vec![[0.0; DEESS_CHUNK]; ch];
+        self.listen.prepare(self.sr);
         self.update();
         self.reset();
     }
@@ -424,28 +447,26 @@ impl Plugin for DeEsser {
         self.shelf.iter_mut().for_each(Biquad::reset);
         self.env = 0.0;
         self.gr_meter = 0.0;
+        self.listen.reset();
         self.set_shelf(0.0);
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        const CHUNK: usize = 16;
         let ch = self.hp.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let (thr, range, listen) = (self.p.v(2), self.p.v(1), self.p.on(3));
+        let (thr, range, listen) = (self.p.v(2), self.p.v(1), usize::from(self.p.on(3)));
         let mut max_gr = 0.0f32;
         let mut n = 0;
         while n < frames {
-            let len = CHUNK.min(frames - n);
-            for i in n..n + len {
+            let len = DEESS_CHUNK.min(frames - n);
+            for i in 0..len {
                 let mut level = 0.0f32;
                 for c in 0..ch {
-                    let (Some(b), Some(f)) = (io.get_mut(c), self.hp.get_mut(c)) else { continue };
-                    let Some(x) = b.get_mut(i) else { continue };
+                    let (Some(b), Some(f), Some(heard)) = (io.get(c), self.hp.get_mut(c), self.heard.get_mut(c)) else { continue };
+                    let (Some(x), Some(heard)) = (b.get(n + i), heard.get_mut(i)) else { continue };
                     let h = f.process_sample(*x);
                     level = level.max(h.abs());
-                    if listen {
-                        *x = h;
-                    }
+                    *heard = h;
                 }
                 self.env = ballistic(self.env, level, self.att, self.rel);
                 if !self.env.is_finite() {
@@ -457,11 +478,19 @@ impl Plugin for DeEsser {
             if (gr - self.shelf_gr).abs() > 0.05 || (gr == 0.0 && self.shelf_gr != 0.0) {
                 self.set_shelf(gr);
             }
-            if !listen {
-                for (b, f) in io.iter_mut().zip(self.shelf.iter_mut()).take(ch) {
-                    if let Some(seg) = b.get_mut(n..n + len) {
-                        f.process_block(seg);
-                    }
+            // While Listen is on, the shelf runs unheard, so it is ready when Listen goes off.
+            for (b, f) in io.iter_mut().zip(self.shelf.iter_mut()).take(ch) {
+                if let Some(seg) = b.get_mut(n..n + len) {
+                    f.process_block(seg);
+                }
+            }
+            for i in 0..len {
+                self.listen.follow(listen);
+                let switch = self.listen;
+                for (b, heard) in io.iter_mut().zip(&self.heard).take(ch) {
+                    let (Some(x), Some(h)) = (b.get_mut(n + i), heard.get(i)) else { continue };
+                    let pick = |on: usize| if on == 1 { *h } else { *x };
+                    *x = if switch.fading() { switch.mix(pick(switch.from), pick(switch.to)) } else { pick(switch.to) };
                 }
             }
             n += len;
@@ -476,10 +505,11 @@ impl Plugin for DeEsser {
 
 // ---------------------------------------------------------------------------------------------
 
-static MAX_PARAMS: [ParamInfo; 3] = [
+static MAX_PARAMS: [ParamInfo; 4] = [
     lin("threshold", "Threshold", -30.0, 0.0, 0.0, Unit::Db),
     lin("ceiling", "Ceiling", -30.0, 0.0, -0.3, Unit::Db),
     log("release", "Release", 1.0, 1000.0, 50.0, Unit::Ms),
+    toggle("true_peak", "True Peak", false),
 ];
 
 pub static MAX_INFO: PluginInfo = PluginInfo {
@@ -493,22 +523,87 @@ pub static MAX_INFO: PluginInfo = PluginInfo {
 };
 
 const MAX_LOOKAHEAD_MS: f32 = 1.5;
+/// Samples each point between two samples is worked out from, half of them on each side of it.
+/// Fewer at a low sample rate, where at most half the lookahead is used for them.
+const PEAK_TAPS: usize = 32;
+/// Points worked out between two samples. With the samples themselves that is 8× oversampling,
+/// which reads a 20 kHz tone at 48 kHz at most 0.12 dB low.
+const PEAK_POINTS: usize = 7;
+
+/// Finds how high a signal goes between its samples, for the limiter's `true_peak`.
+struct PeakFinder {
+    points: [[f32; PEAK_TAPS]; PEAK_POINTS],
+    /// How many samples of each row of `points` are used.
+    taps: usize,
+}
+
+impl PeakFinder {
+    /// For a lookahead of `la` samples, of which it takes at most half, so that at least half is left
+    /// for the gain to come down in.
+    fn new(la: usize) -> Self {
+        let half = (PEAK_TAPS / 2).min(la / 4);
+        let (count, half) = (2 * half, half as f64);
+        let mut points = [[0.0f32; PEAK_TAPS]; PEAK_POINTS];
+        for (k, taps) in points.iter_mut().enumerate() {
+            let between = (k + 1) as f64 / (PEAK_POINTS + 1) as f64;
+            // A sinc around the point under a Kaiser window, scaled to pass a constant unchanged. The
+            // window is a steep one: a gentler one reads the highest frequencies low.
+            let weight = |i: usize| {
+                let from = half - i as f64 - between;
+                let d = std::f64::consts::PI * from;
+                d.sin() / d * crate::offline::bessel_i0(3.0 * (1.0 - (from / half).powi(2)).max(0.0).sqrt())
+            };
+            let sum: f64 = (0..count).map(weight).sum();
+            for (i, t) in taps.iter_mut().enumerate().take(count) {
+                *t = (weight(i) / sum) as f32;
+            }
+        }
+        Self { points, taps: count }
+    }
+
+    /// The highest point between the two samples in the middle of the last `taps` in `d`.
+    fn peak(&self, d: &DelayLine) -> f32 {
+        let last: [f32; PEAK_TAPS] = std::array::from_fn(|i| if i < self.taps { d.tap(i + 1) } else { 0.0 });
+        self.points.iter().map(|taps| taps.iter().zip(&last).map(|(t, x)| t * x).sum::<f32>().abs()).fold(0.0, f32::max)
+    }
+}
 
 /// Lookahead brickwall limiter: the input is driven by `-threshold` dB and never exceeds the
 /// ceiling. Gain is a min-hold over the lookahead window followed by an equal-length moving
 /// average, which ramps the gain down before each peak reaches the output.
+///
+/// With `true_peak` on, it also turns down for the peaks between the samples, as a converter or a
+/// lossy encoder makes them. Those are estimates, so there the ceiling is no absolute guarantee:
+/// sound close to half the sample rate can still go over it. Such a peak is known only half of the
+/// samples it is worked out from (up to [`PEAK_TAPS`] / 2) later, so the average is shorter: the gain
+/// is down in time without more latency, and stays down over every sample the peak was worked out from. Switched during playback,
+/// the gain goes over from one average to the other. Switched on, this is for the sound that comes in
+/// from then on: what is already waiting may only have its samples held. Switched off, the change waits
+/// until the sound that came in before is out ([`Self::due`]).
 pub struct Maximizer {
     p: Params,
     sr: f32,
     la: usize,
+    /// Length of the moving average for `true_peak`: the newest `avg` gains in `smooth`, which holds `la`.
+    avg: usize,
+    /// How far the gain has gone over from the average of all of `smooth` (0) to the shorter one (1).
+    short: f32,
+    finder: PeakFinder,
+    true_peak: bool,
+    /// Samples until the last sound that came in with `true_peak` on is out.
+    due: usize,
     delay: Vec<DelayLine>,
     win: Vec<(u64, f32)>,
     win_head: usize,
     win_len: usize,
     clock: u64,
     smooth: Vec<f32>,
+    /// The gain each of the last `la` samples asked for, in step with `smooth`.
+    asked: Vec<f32>,
     idx: usize,
+    /// The sums of all of `smooth`, and of its newest `avg`.
     sum: f64,
+    short_sum: f64,
     held: f32,
     rel: f32,
     drive: Smoother,
@@ -528,14 +623,21 @@ impl Maximizer {
             p: Params::new(&MAX_PARAMS),
             sr: 48_000.0,
             la: 1,
+            avg: 1,
+            short: 0.0,
+            finder: PeakFinder::new(1),
+            true_peak: false,
+            due: 0,
             delay: Vec::new(),
             win: vec![(0, 1.0)],
             win_head: 0,
             win_len: 0,
             clock: 0,
             smooth: vec![1.0],
+            asked: vec![f32::INFINITY],
             idx: 0,
             sum: 1.0,
+            short_sum: 1.0,
             held: 1.0,
             rel: 0.0,
             drive: Smoother::new(1.0),
@@ -549,9 +651,48 @@ impl Maximizer {
     fn update(&mut self) {
         self.drive.set(db_to_gain(-self.p.v(0)));
         // The ceiling is a hard guarantee, so it changes immediately.
-        self.ceiling.set(db_to_gain(self.p.v(1)));
+        let (old, ceiling) = (self.ceiling.value(), db_to_gain(self.p.v(1)));
+        self.ceiling.set(ceiling);
         self.ceiling.snap();
         self.rel = time_coef(self.p.v(2), self.sr);
+        self.true_peak = self.p.on(3);
+        if (self.true_peak || self.due > 0) && ceiling != old && old > 0.0 {
+            self.move_ceiling(ceiling / old);
+        }
+    }
+
+    /// The ceiling is now `by` times what it was. The final clamp keeps the samples already in the
+    /// delay below a lower one, but not the signal between them, so their gain follows at once: each gain
+    /// in the average comes down to what the samples up to it that are still on their way ask for, so the
+    /// gain stays up before a peak and ramps down to it.
+    fn move_ceiling(&mut self, by: f32) {
+        self.win.iter_mut().for_each(|(_, v)| *v *= by);
+        self.asked.iter_mut().for_each(|v| *v *= by);
+        if by >= 1.0 {
+            // The gains already hold for the lower ceiling there was.
+            return;
+        }
+        let mut need = 1.0f32;
+        // The oldest sample has gone out.
+        for i in self.idx + 1..self.idx + self.la {
+            let i = wrap(i, self.la);
+            if let (Some(gain), Some(asked)) = (self.smooth.get_mut(i), self.asked.get(i)) {
+                need = need.min(*asked);
+                *gain = gain.min(need);
+            }
+        }
+        self.held = self.held.min(need);
+        self.sum_up();
+    }
+
+    /// Works the two sums out from `smooth`.
+    fn sum_up(&mut self) {
+        let la = self.smooth.len().max(1);
+        let newest = |n: usize| {
+            let first = wrap(self.idx + la.saturating_sub(n), la);
+            self.smooth.iter().cycle().skip(first).take(n).map(|&v| f64::from(v)).sum()
+        };
+        (self.sum, self.short_sum) = (newest(la), newest(self.avg));
     }
 
     fn window_min(&mut self, req: f32, la: usize) -> f32 {
@@ -595,15 +736,18 @@ impl Plugin for Maximizer {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         self.la = (ms_to_samples(MAX_LOOKAHEAD_MS, self.sr).round() as usize).max(1);
+        self.finder = PeakFinder::new(self.la);
+        self.avg = self.la.saturating_sub(self.finder.taps).max(1);
         self.delay = (0..sane_channels(channels))
             .map(|_| {
                 let mut d = DelayLine::default();
-                d.allocate(self.la + 2);
+                d.allocate(self.la.max(PEAK_TAPS) + 2);
                 d
             })
             .collect();
         self.win = vec![(0, 1.0); self.la];
         self.smooth = vec![1.0; self.la];
+        self.asked = vec![f32::INFINITY; self.la];
         self.drive.set_time(20.0, self.sr);
         self.ceiling.set_time(20.0, self.sr);
         self.update();
@@ -616,7 +760,10 @@ impl Plugin for Maximizer {
         self.win_len = 0;
         self.clock = 0;
         self.smooth.iter_mut().for_each(|v| *v = 1.0);
-        self.sum = self.la as f64;
+        self.asked.fill(f32::INFINITY);
+        (self.sum, self.short_sum) = (self.la as f64, self.avg as f64);
+        self.short = f32::from(u8::from(self.true_peak));
+        self.due = 0;
         self.held = 1.0;
         self.idx = 0;
         self.drive.snap();
@@ -627,31 +774,51 @@ impl Plugin for Maximizer {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.delay.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let la = self.la.max(1);
+        let (la, avg) = (self.la.max(1), self.avg.max(1));
+        // Switched on, gone over before the first sound that came in after that goes out.
+        let over = 1.0 / avg as f32;
         let mut min_gain = 1.0f32;
         for n in 0..frames {
             let drive = self.drive.next();
             let ceil = self.ceiling.next();
+            self.due = if self.true_peak { la } else { self.due.saturating_sub(1) };
+            let between = self.due > 0;
+            let to_short = f32::from(u8::from(between));
             let mut peak = 0.0f32;
             for c in 0..ch {
                 let (Some(buf), Some(d)) = (io.get(c), self.delay.get_mut(c)) else { continue };
                 let x = buf.get(n).copied().filter(|v| v.is_finite()).unwrap_or(0.0) * drive;
                 d.push(x);
                 peak = peak.max(x.abs());
+                if between {
+                    peak = peak.max(self.finder.peak(d));
+                }
             }
-            let req = if peak > ceil { ceil / peak } else { 1.0 };
+            // Above 1 for a peak below the ceiling, without end for silence: how far below counts when the
+            // ceiling comes down while the peak is on its way (see `move_ceiling`).
+            let req = ceil / peak;
             let hold = self.window_min(req, la);
             self.held = if hold < self.held { hold } else { hold + (self.held - hold) * self.rel };
+            let leaving_short = self.smooth.get(wrap(self.idx + la - avg, la)).copied().unwrap_or(1.0);
             if let Some(s) = self.smooth.get_mut(self.idx) {
+                self.short_sum += f64::from(self.held) - f64::from(leaving_short);
                 self.sum += f64::from(self.held) - f64::from(*s);
                 *s = self.held;
+            }
+            if let Some(a) = self.asked.get_mut(self.idx) {
+                *a = req;
             }
             self.idx = wrap(self.idx + 1, la);
             if self.idx == 0 {
                 // Re-sum once per window to cancel floating-point drift.
-                self.sum = self.smooth.iter().map(|&v| f64::from(v)).sum();
+                self.sum_up();
             }
-            let g = ((self.sum / la as f64) as f32).clamp(0.0, 1.0);
+            if self.short != to_short {
+                self.short = if self.short < to_short { (self.short + over).min(1.0) } else { (self.short - over).max(0.0) };
+            }
+            let (long, short) = ((self.sum / la as f64) as f32, (self.short_sum / avg as f64) as f32);
+            let gone_over = if self.short == 0.0 { long } else { long + (short - long) * self.short };
+            let g = gone_over.clamp(0.0, 1.0);
             min_gain = min_gain.min(g);
             for c in 0..ch {
                 let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get(c)) else { continue };
