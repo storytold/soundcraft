@@ -1,6 +1,6 @@
 # Plugin matrix: real plugins, run by hand before a release
 
-> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-23 · **Change:** new
+> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-28 · **Change:** flag silent instruments for a listening check
 
 The tests load the small CLAP and VST3 plugins in this repository. Real plugins break in ways those
 can't: a licence window, a thread of their own, many plugins in one file, settings that don't come
@@ -26,9 +26,15 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   The plugins are real code, and the first scan loads every installed plugin file, `--only` too, with
   your account's permissions: the time limit stops the wait, not what a plugin already did. Run it on
   a computer whose plugins you trust.
-- **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
-  in `CLAP_PATH` or `VST3_PATH`. A relative folder there is made absolute first, so on Linux and macOS
-  one can't be used from a folder whose path has a `:` in it: name it from the root.
+- **The plugin folders you added in SoundCraft are searched**: a run takes the `folders` list of your
+  `plugins.json` (in `SOUNDCRAFT_CONFIG_DIR` if set, else the app's settings folder; a portable app's
+  `SoundCraftData` isn't looked in) and copies it into its own settings before the scan starts.
+  A Nightly build keeps its settings in a profile of its own, which isn't looked in either: for the
+  folders added there, set `SOUNDCRAFT_CONFIG_DIR` to that profile's folder. The
+  plugins you hid and the formats you switched off aren't copied, so every plugin is still checked.
+  `CLAP_PATH` and `VST3_PATH` add folders on top. A relative folder there is made absolute first, so
+  on Linux and macOS one can't be used from a folder whose path has a `:` in it: name it from the
+  root.
 - **Folders and the plugins' own messages are left out of the table**, but it does list what is
   installed. Think before you publish one.
 - **Every run writes the table anew**, one with `--only` too: use another `--out` to keep the last one.
@@ -41,13 +47,24 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
 | Column | What is done | What to look at |
 |---|---|---|
 | Loads | Inserted on a stereo track (an instrument on an instrument track, with a chord), then bounced | `no: …`, `crashed`, or `stopped at the time limit`, which is often a licence window |
-| Sound | The bounce is checked | `very loud`. `silent` is fine for an instrument without its samples, a gate or a tuner. `unchanged` is fine for an effect that does nothing until it is set, but also what a plugin that fails while it runs looks like |
+| Sound | The bounce is checked | `very loud`. A gate or tuner can be `silent` by design. Check silent instruments as described below. `unchanged` is fine for an effect that does nothing until it is set, but also what a plugin that fails while it runs looks like |
 | Repeats | A second bounce in the same process is the same | `no` is common: free-running modulation, noise |
 | Setting | The first plain setting is moved well off its default, and what comes out before and after is compared | `not heard` is common: a setting of a part that is switched off |
 | Reopens | The session with that change is saved, opened in a new process and bounced | `different by …`: the settings didn't come back as they were saved. `can't tell` when it never sounds the same twice |
 | Delay left | Where the test noise comes out, against the same bounce without the plugin. The bounce makes up for the delay a plugin reports | `… samples late` or `early`: the reported delay is wrong, unless the effect is a delay with no direct sound. Up to 3 samples count as none: a filter moves a sound that much. `keeps changing`: it reported another delay every time it was asked |
 
 A row worth a look is repeated at the end, under "To look at".
+
+### When an instrument loads but stays silent
+
+Two silent bounces can match even when the instrument never played. A `silent` instrument
+therefore appears under “To look at”. It may need samples or a patch.
+
+In a new session in the signed app, play the same notes before and after opening the
+instrument’s own window. Then load a known working patch, wait for the samples to load,
+and repeat with the window closed. Save, reopen and compare playback with a bounce.
+For Audio Units on macOS, report the component ID, app and macOS versions, whether
+the window opened, and which step first produced sound. Keep the full scan table private.
 
 ## Not covered yet
 

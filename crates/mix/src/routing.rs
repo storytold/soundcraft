@@ -239,7 +239,7 @@ pub(crate) fn tracks_heard_in(
     let reaches = |routes: &[Route], route: &Route| routes.contains(if main_path(route) { &Route::Main } else { route });
     loop {
         let before = heard.len();
-        for t in s.tracks.iter().filter(|t| !t.inactive && !matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
+        for t in s.tracks.iter().filter(|t| !t.inactive && !matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder)) {
             if heard.contains(&t.id) {
                 continue;
             }
@@ -438,10 +438,10 @@ impl FolderSolo {
     }
 }
 
-/// `t` makes the solo: it plays and is soloed, by itself, through its VCA or by a folder. A VCA passes no audio, so it
-/// is no source.
+/// `t` makes the solo: it plays and is soloed, by itself, through its VCA or by a folder. A VCA and a
+/// basic folder pass no audio, so neither is a source, whatever a session file says.
 fn solo_source(s: &Session, i: usize, t: &Track, folders: &FolderSolo) -> bool {
-    !t.inactive && t.kind != TrackKind::Vca && soloed(s, i, t, folders)
+    !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && soloed(s, i, t, folders)
 }
 
 /// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.
@@ -452,14 +452,18 @@ pub(crate) fn any_solo(s: &Session) -> bool {
         return false;
     }
     // Folders need no look: a soloed folder that holds a track is a source itself.
-    s.tracks.iter().any(|t| !t.inactive && t.kind != TrackKind::Vca && own_or_vca_solo(s, t))
+    s.tracks.iter().any(|t| !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && own_or_vca_solo(s, t))
 }
 
 /// The solo is on, and `t`, at index `i` of the session's tracks, is neither soloed, Solo Safe nor fed by a soloed
 /// track. A VCA passes no audio, so the solo never mutes it: its fader still drives the members that sound. A folder
 /// may still be heard for what is in it ([`solo_muted_tracks`]).
 fn muted_by_itself(s: &Session, i: usize, t: &Track, any_solo: bool, folders: &FolderSolo) -> bool {
-    any_solo && t.kind != TrackKind::Vca && !t.mixer.solo_safe && !soloed(s, i, t, folders) && !receives_solo(s, t, folders)
+    any_solo
+        && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder)
+        && !t.mixer.solo_safe
+        && !soloed(s, i, t, folders)
+        && !receives_solo(s, t, folders)
 }
 
 /// Whether the solo mutes each track, in session order, into `muted`. A folder is heard when anything that
@@ -475,7 +479,12 @@ pub(crate) fn solo_muted_tracks(s: &Session, folders: &FolderSolo, muted: &mut V
         opened = false;
         for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Folder) {
             let is_muted = |i: usize| muted.get(i).copied().unwrap_or(false);
-            if is_muted(i) && s.tracks.iter().enumerate().any(|(j, o)| !o.inactive && o.kind != TrackKind::Vca && !is_muted(j) && feeds(o, t)) {
+            if is_muted(i)
+                && s.tracks
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| !o.inactive && !matches!(o.kind, TrackKind::Vca | TrackKind::BasicFolder) && !is_muted(j) && feeds(o, t))
+            {
                 if let Some(m) = muted.get_mut(i) {
                     *m = false;
                 }
@@ -502,10 +511,12 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
         return true;
     }
     seen.push(t.id);
-    !s.tracks
-        .iter()
-        .enumerate()
-        .any(|(j, o)| !o.inactive && o.kind != TrackKind::Vca && feeds(o, t) && !muted_with_feeders(s, j, o, any_solo, folders, seen))
+    !s.tracks.iter().enumerate().any(|(j, o)| {
+        !o.inactive
+            && !matches!(o.kind, TrackKind::Vca | TrackKind::BasicFolder)
+            && feeds(o, t)
+            && !muted_with_feeders(s, j, o, any_solo, folders, seen)
+    })
 }
 
 /// Whether `t`'s external MIDI output is silent at `at`. On a MIDI track that is its Mute, the

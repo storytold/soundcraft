@@ -364,12 +364,6 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Ok(None);
     }
     let fmt = tr.format;
-    if fmt.channels() > soundcraft_mix::MAX_CHANNELS {
-        return Err(EngineError::BadParams(
-            "track.commit".into(),
-            format!("track commit supports at most {} channels; cannot render {}", soundcraft_mix::MAX_CHANNELS, fmt.label()),
-        ));
-    }
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
     let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
     let frames = usize::try_from(end).map_err(|_| too_long())?;
