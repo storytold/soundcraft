@@ -276,9 +276,7 @@ fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
             app.run("edit.select_all", serde_json::json!({})).unwrap();
             menus::invoke_menu(app, "edit.repeat", "Edit > Repeat...");
         });
-        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.event(Event::Text(typed.into()));
-        h.run_steps(2);
+        type_over(&mut h, typed);
         // Tab away so the field commits what was typed, then accept with OK.
         press(&mut h, Key::Tab);
         let shown = h.get_by_role_and_label(Role::SpinButton, "Value").accesskit_node().value().unwrap_or_default();
