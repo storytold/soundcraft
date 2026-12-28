@@ -19,9 +19,9 @@
 //! stopped). AppKit's handler ended the process at once and left the changes to autosave recovery.
 //! While a Save Changes question waits for its answer, what arrived after it waits too, so a later
 //! open or quit can't take the place of the action the question belongs to; when the question is
-//! canceled, what waited behind it is dropped. Requests wait as well while an audio file is still
-//! importing, so it lands in the session it was opened for. A minimized window is restored and brought to the
-//! front when a request asks such a question. The session that is already open isn't opened
+//! canceled, what waited behind it is dropped. A file to open waits as well while an audio file is
+//! still importing, so that lands in the session it was opened for (a quit doesn't wait). A
+//! minimized window is restored and brought to the front when a request asks such a question. The session that is already open isn't opened
 //! again (its window just comes to the front), and when a session fails to open, the files that
 //! came with it aren't imported into the session that is still open.
 //! A hidden SoundCraft (⌘H) is unhidden when either event arrives, so that it can come to the front
@@ -148,9 +148,10 @@ fn is_open_session(app: &SoundApp, path: &Path) -> bool {
 /// the rest wait in `requests` for a later frame: the question keeps only one action to carry on
 /// with, and a later request would replace it. After Save or Don't Save they run on the session
 /// that is open then; when the question a request asked is canceled, those that waited behind it
-/// are dropped, and ones that arrived since still run. The rest wait as well while an audio file
-/// is still importing (success or failure), so it is placed in the session it was opened for.
-/// Once the app quits, nothing more runs.
+/// are dropped, and ones that arrived since still run. A file to open waits as well while an audio
+/// file is still importing (success or failure), so that is placed in the session it was opened
+/// for; a quit at the front runs at once, as the Quit menu item does. Once the app quits, nothing
+/// more runs.
 ///
 /// The session that is already open isn't opened again (that would read it from disk, clear Undo
 /// and stop a take): its window just comes to the front. A session that fails to open, or whose
@@ -168,9 +169,12 @@ pub(crate) fn apply(app: &mut SoundApp, ctx: &egui::Context, requests: &mut Requ
             requests.queue.drain(..behind);
         }
     }
-    // A file still importing belongs to the session that is open now: a session opened before it
-    // is placed would receive it, and a quit would drop it.
-    while !app.quit_requested && !app.dialogs.deciding_save() && !app.imports.busy() {
+    while !app.quit_requested && !app.dialogs.deciding_save() {
+        // A file still importing belongs to the session that is open now: a session opened before
+        // it is placed would receive it. A quit doesn't wait: the Quit menu item doesn't either.
+        if app.imports.busy() && matches!(requests.queue.front(), Some(Request::Open(..))) {
+            break;
+        }
         let Some(request) = requests.queue.pop_front() else { break };
         match request {
             // A URL without a path.
@@ -452,8 +456,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A file still importing holds the requests behind it: a session opened before the import is
-    /// placed would receive it. They go on once it has finished.
+    /// A file still importing holds the files to open behind it: a session opened before the import
+    /// is placed would receive it. They go on once it has finished.
     #[test]
     fn requests_wait_for_an_import_in_progress() {
         let dir = scratch("import");
@@ -636,5 +640,19 @@ mod tests {
         assert_eq!(asked(&app), Some("session.open"));
         assert!(requests.queue.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A quit at the front doesn't wait for an import, whoever started it (the Quit menu item doesn't
+    /// either); a file to open behind it does.
+    #[test]
+    fn a_quit_does_not_wait_for_an_import() {
+        let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
+        let ctx = egui::Context::default();
+        dialogs::open_path(&mut app, Path::new("/nonexistent/kick.wav"));
+        assert!(app.imports.busy());
+        let mut requests = Requests::from_events(vec![Event::Quit, Event::Open(vec![PathBuf::from("/nonexistent/Gone.scraft")])]);
+        apply(&mut app, &ctx, &mut requests);
+        assert!(app.quit_requested);
+        assert_eq!(requests.queue.len(), 1, "once the app quits, nothing more runs");
     }
 }
