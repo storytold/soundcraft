@@ -5911,13 +5911,13 @@ fn short_post_roll_drains_midi_without_moving_the_playhead_past_the_end() {
     tx.send(Cmd::Punch(Some(Range::new(48_000, 48_960)), true)).unwrap();
     tx.send(Cmd::Play { from: 48_000, end: Some(49_080), looped: None }).unwrap();
     st.fill(&mut [0.0; 2400], 2);
-    assert!(st.playing);
-    assert_eq!(st.pos, 49_080);
+    assert!(st.shared.playing.load(Ordering::Relaxed));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
     feed.set_clock(26_000);
     feed.receive(0, &[0x90, 60, 100]);
     st.fill(&mut [0.0; 960], 2);
-    assert!(!st.playing);
-    assert_eq!(st.pos, 49_080);
+    assert!(!st.shared.playing.load(Ordering::Relaxed));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
     let mut events = Vec::new();
     feed.take_recorded(&mut events);
     assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [48_720]);
