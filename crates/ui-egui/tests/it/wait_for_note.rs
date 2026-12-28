@@ -308,6 +308,8 @@ fn a_wait_cancelled_and_armed_again_in_one_frame_waits_for_a_new_event() {
     h.state_mut().run("transport.record_ready", json!({})).unwrap();
     h.run_steps(3);
     assert_eq!(state(&mut h), (true, true, false), "still waiting: {}", h.state().ui.status);
+    // The status line says it waits for a note, not that Play starts the pass.
+    assert!(h.state().ui.status.starts_with("Wait for Note:"), "{}", h.state().ui.status);
     play(&mut h, "Keys", &[0x90, 62, 100]);
     assert_eq!(state(&mut h), (false, false, true), "a new note starts it");
 }

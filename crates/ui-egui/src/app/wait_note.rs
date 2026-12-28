@@ -131,7 +131,9 @@ impl SoundApp {
         // insertion point or the start of the selection, without a pre-roll. A selection
         // made without locating leaves the transport's own position elsewhere until then.
         self.engine.transport.position = self.engine.session().edit.selection.start;
-        if !was {
+        // Also when Record Ready's own message took its place: a Stop and a Record in one frame
+        // arm the transport again while the wait goes on.
+        if !was || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
             self.ui.status = crate::localization::text(WAITING).into();
         }
         match feed.waited_event() {
