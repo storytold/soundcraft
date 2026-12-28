@@ -22,7 +22,7 @@ pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackId, ZoomState};
+use soundcraft_model::{BusId, Clip, Route, Session, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -88,7 +88,21 @@ pub enum EngineError {
     Internal(String, String),
 }
 
+impl EngineError {
+    /// Why `mix.record_arm` leaves an audio track as it is during a record pass. A refused call
+    /// returns it; a host shows it too when a call changed other tracks and left audio ones.
+    pub fn audio_record_arm_locked() -> Self {
+        Self::Disabled("mix.record_arm".into(), "an audio track's record enable can't change while recording".into())
+    }
+}
+
 pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// Whether `track` keeps its input while a record pass runs: a record-enabled audio track, whose
+/// take file holds that input. (A MIDI or instrument track may change: its take ends there.)
+pub(crate) fn keeps_input_in_pass(track: &soundcraft_model::Track) -> bool {
+    track.mixer.record_arm && track.kind.has_playlist() && !track.kind.is_midi()
+}
 
 /// Requests for the transport/audio engine, drained by the host app each frame.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -205,11 +219,22 @@ struct HistoryEntry {
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
+/// What the history has where Undo or Redo during a record pass left the current document
+/// otherwise ([`Engine::keep_recording_inputs`]).
+#[derive(Default)]
+struct HeldInputs {
+    /// Tracks and the input the history has for each.
+    inputs: Vec<(TrackId, Route)>,
+    /// Busses kept for those inputs that the history does not have.
+    busses: Vec<BusId>,
+}
+
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
+    held_inputs: HeldInputs,
     pub history_limit: usize,
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
@@ -264,6 +289,7 @@ impl Engine {
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
+            held_inputs: HeldInputs::default(),
             history_limit: 200,
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
@@ -343,6 +369,7 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
+        self.held_inputs = HeldInputs::default();
         self.last_selection = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
@@ -393,25 +420,31 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode and live input flags.
+    /// Restore the previous document while retaining current edit mode and live input flags (and,
+    /// during a record pass, the inputs of the audio tracks being recorded).
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur });
+        let past = self.history_doc(Arc::clone(&cur));
+        self.keep_recording_inputs(&cur);
+        self.redo.push(HistoryEntry { label: h.label, doc: past });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
     }
 
-    /// Restore the next document while retaining current edit mode and live input flags.
+    /// Restore the next document while retaining current edit mode and live input flags (and,
+    /// during a record pass, the inputs of the audio tracks being recorded).
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur });
+        let past = self.history_doc(Arc::clone(&cur));
+        self.keep_recording_inputs(&cur);
+        self.undo.push(HistoryEntry { label: h.label, doc: past });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -450,6 +483,54 @@ impl Engine {
         }
     }
 
+    /// Undo and Redo during a record pass leave the input of a record-enabled audio track as it
+    /// is, as `track.input` does: its take file holds that input. A bus it listens to stays too,
+    /// also when the restored document is from before that bus was made. What the restored
+    /// document had is noted, so that the history does not change ([`Self::history_doc`]).
+    fn keep_recording_inputs(&mut self, from: &Session) {
+        if !self.transport.recording {
+            return;
+        }
+        for kept in from.tracks.iter().filter(|t| keeps_input_in_pass(t)) {
+            let input = &kept.mixer.input;
+            if let Some(past) = self.doc.track(kept.id).map(|t| t.mixer.input.clone())
+                && past != *input
+                && let Some(t) = Arc::make_mut(&mut self.doc).track_mut(kept.id)
+            {
+                t.mixer.input = input.clone();
+                self.held_inputs.inputs.push((kept.id, past));
+            }
+            if let Route::Bus(id) = *input
+                && self.doc.track(kept.id).is_some()
+                && self.doc.bus(id).is_none()
+                && let Some(bus) = from.bus(id)
+            {
+                let doc = Arc::make_mut(&mut self.doc);
+                doc.busses.push(bus.clone());
+                // Its id must not be handed out again.
+                doc.next_id = doc.next_id.max(id.0.saturating_add(1));
+                self.held_inputs.busses.push(id);
+            }
+        }
+    }
+
+    /// `cur`, the current document on its way into the history, with what the history has where
+    /// [`Self::keep_recording_inputs`] left it otherwise.
+    fn history_doc(&mut self, mut cur: Arc<Session>) -> Arc<Session> {
+        let held = std::mem::take(&mut self.held_inputs);
+        if held.inputs.is_empty() && held.busses.is_empty() {
+            return cur;
+        }
+        let doc = Arc::make_mut(&mut cur);
+        for (id, input) in held.inputs {
+            if let Some(t) = doc.track_mut(id) {
+                t.mixer.input = input;
+            }
+        }
+        doc.busses.retain(|b| !held.busses.contains(&b.id));
+        cur
+    }
+
     /// Record an undo point manually (for interactive gestures committed by the UI).
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
         if Arc::ptr_eq(&before, &self.doc) {
@@ -457,6 +538,8 @@ impl Engine {
         }
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
         self.redo.clear();
+        // A new step starts from the current document as it is.
+        self.held_inputs = HeldInputs::default();
         if self.undo.len() > self.history_limit {
             let excess = self.undo.len() - self.history_limit;
             self.undo.drain(..excess);

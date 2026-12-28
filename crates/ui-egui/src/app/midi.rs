@@ -91,8 +91,9 @@ impl SoundApp {
     /// During a record pass, follow the MIDI and instrument tracks put in or taken out of record,
     /// or given another MIDI input, since the last look: a track put in record records from now;
     /// one taken out ends its take now; one given another input ends its take now and records
-    /// again once it is taken out of record and put back. (Audio tracks cannot change during a
-    /// pass: the commands refuse it.) Runs after every command during a pass, so a change counts
+    /// again once it is taken out of record and put back. (No audio track's record enable, nor
+    /// a record-enabled one's input, changes during a pass: the commands refuse it and Undo and
+    /// Redo keep them.) Runs after every command during a pass, so a change counts
     /// from when it was made, and every frame, before the transport requests.
     ///
     /// The moment of a change is where the player hears the playhead now, as the entries of the
@@ -439,17 +440,29 @@ fn track_sounding(sounding: &mut Vec<Sounding>, session: &soundcraft_model::Sess
 /// The entries of the take from where `span`'s track went on sounding its input
 /// ([`MidiTakeSpan::sounding`]) up to the start of `span`, without the keys pressed there that an
 /// input the track played through from then on did not take, as the mixer goes by them: such a
-/// key did not sound through the track, or stopped sounding when the input changed. `devices`
-/// names the devices of the entries.
+/// key did not sound through the track, or stopped sounding when the input changed. Nor those
+/// that All Sound Off or All Notes Off on their device and channel ended there. `devices` names
+/// the devices of the entries.
 fn heard_before(events: &[MidiTakeEvent], span: &MidiTakeSpan, devices: &[String]) -> Vec<MidiTakeEvent> {
     let end = span.from.map_or(0, |p| p.entry).min(events.len());
     let begin = span.sounding.min(end);
+    // Where each device and channel was last told to end its notes (the two channel mode
+    // messages the mixer acts on).
+    let silenced: std::collections::HashMap<(u8, u8), usize> = events[begin..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.status & 0xF0 == 0xB0 && matches!(e.data1 & 0x7F, 120 | 123))
+        .map(|(i, e)| ((e.device, e.status & 0x0F), i))
+        .collect();
     events[begin..end]
         .iter()
         .enumerate()
         .filter(|(i, e)| {
             if e.status & 0xF0 != 0x90 || e.data2 & 0x7F == 0 || matches!(e.status, MidiTakeEvent::WRAP | MidiTakeEvent::LOST) {
                 return true;
+            }
+            if silenced.get(&(e.device, e.status & 0x0F)).is_some_and(|off| off > i) {
+                return false;
             }
             let at = begin + i;
             let device = devices.get(usize::from(e.device)).map(String::as_str);
@@ -898,23 +911,62 @@ mod tests {
     }
 
     /// Moving the transport back during a loop pass is not the loop going round: a key held when
-    /// the track is taken out of record afterwards ends there, in that round.
+    /// the track is taken out of record afterwards ends there, in that round. So for every command
+    /// that moves it.
     #[test]
     fn a_move_back_during_a_loop_pass_is_not_a_round() {
-        let mut app = recording(&["A"]);
-        loop_pass(&mut app);
-        play_to(&mut app, 48_000);
-        app.run("transport.locate", serde_json::json!({"at": 24_000})).unwrap();
-        app.handle_transport(0.0);
-        play_to(&mut app, 30_000);
-        entry(&mut app, 30_000, 0x90, 60);
-        play_to(&mut app, 36_000);
-        let out = app.engine.transport.position;
-        arm(&mut app, 0, false);
-        app.handle_transport(0.0);
-        play_to(&mut app, 60_000);
-        stop(&mut app);
-        assert_eq!(note_spans(&app, 0), [vec![(30_000, out)]]);
+        for (command, params) in [
+            ("transport.locate", serde_json::json!({"at": 24_000})),
+            ("transport.play", serde_json::json!({"from": 24_000})),
+            ("transport.play_selection", serde_json::json!({})),
+            ("transport.half_speed", serde_json::json!({})),
+        ] {
+            let mut app = recording(&["A"]);
+            loop_pass(&mut app);
+            play_to(&mut app, 48_000);
+            app.run(command, params).unwrap();
+            app.handle_transport(0.0);
+            play_to(&mut app, 30_000);
+            entry(&mut app, 30_000, 0x90, 60);
+            play_to(&mut app, 36_000);
+            let out = app.engine.transport.position;
+            arm(&mut app, 0, false);
+            app.handle_transport(0.0);
+            play_to(&mut app, 60_000);
+            stop(&mut app);
+            assert_eq!(note_spans(&app, 0), [vec![(30_000, out)]], "{command}");
+        }
+    }
+
+    /// A key that All Notes Off or All Sound Off ended before its monitored track was put in
+    /// record does not sound any more and is not recorded; one on another channel is.
+    #[test]
+    fn a_key_ended_by_a_channel_mode_message_is_not_carried_into_a_take() {
+        for looped in [false, true] {
+            for off in [120, 123] {
+                let mut app = recording(&["A", "B"]);
+                let id = app.engine.session().tracks[0].id.0;
+                app.run("mix.input_monitor", serde_json::json!({"tracks": [id], "value": true})).unwrap();
+                if looped {
+                    app.run("options.loop_record", serde_json::json!({"value": true})).unwrap();
+                    app.run("edit.select", serde_json::json!({"start": 0, "end": 96_000})).unwrap();
+                }
+                arm(&mut app, 1, true);
+                app.run("transport.record", serde_json::json!({})).unwrap();
+                app.handle_transport(0.0);
+                entry(&mut app, 24_000, 0x90, 60);
+                entry(&mut app, 24_000, 0x91, 62);
+                entry(&mut app, 36_000, 0xB0, off);
+                play_to(&mut app, 48_000);
+                arm(&mut app, 0, true);
+                app.handle_transport(0.0);
+                let armed = app.engine.transport.position;
+                entry(&mut app, 80_000, 0x81, 62);
+                play_to(&mut app, 90_000);
+                stop(&mut app);
+                assert_eq!(note_spans(&app, 0), [vec![(armed, 80_000)]], "CC {off}, looped: {looped}");
+            }
+        }
     }
 
     /// A key held while its track is taken out of record and put back in is not recorded from
@@ -1079,5 +1131,25 @@ mod tests {
         assert!(app.run("mix.record_arm", serde_json::json!({"tracks": [mic], "value": true})).is_err());
         assert!(!app.engine.session().tracks[1].mixer.record_arm);
         assert!(app.ui.status.contains("while recording"), "{}", app.ui.status);
+    }
+
+    /// R on an audio track grouped with an instrument track changes that one during a pass, and
+    /// the status line says why the clicked track stayed as it was, on each press.
+    #[test]
+    fn an_r_click_that_leaves_an_audio_track_as_it_was_says_why() {
+        let mut app = recording(&["A"]);
+        app.run("track.new", serde_json::json!({"name": "Mic", "format": "mono"})).unwrap();
+        let (keys, mic) = (app.engine.session().tracks[0].id.0, app.engine.session().tracks[1].id.0);
+        arm(&mut app, 0, true);
+        app.run("track.group", serde_json::json!({"tracks": [keys, mic]})).unwrap();
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.0);
+        for armed in [false, true] {
+            app.ui.status.clear();
+            app.run("mix.record_arm", serde_json::json!({"track": mic})).unwrap();
+            assert_eq!(app.engine.session().tracks[0].mixer.record_arm, armed);
+            assert!(!app.engine.session().tracks[1].mixer.record_arm);
+            assert!(app.ui.status.contains("while recording"), "{}", app.ui.status);
+        }
     }
 }

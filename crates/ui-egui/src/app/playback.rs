@@ -41,6 +41,11 @@ impl SoundApp {
         } else {
             self.sim = Some((from, end, looped));
         }
+        // Restarting during a record pass (Play Edit, Half-Speed Playback) moves the transport.
+        // (The start of a pass comes here before it has a take plan.)
+        if self.take_plan.is_some() {
+            self.midi_take_located(from);
+        }
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.engine.transport.playing = true;
@@ -456,6 +461,7 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
+                        self.midi_take_located(at);
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);

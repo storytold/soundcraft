@@ -551,9 +551,9 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
-/// During a record pass an audio track keeps its record enable and its input (its take file is
-/// open); a MIDI or instrument track changes both. A call that also names a MIDI track changes
-/// that one and lists the audio tracks it left.
+/// During a record pass an audio track keeps its record enable, and a record-enabled one its input
+/// (its take file is open); a MIDI or instrument track changes both. A call that also names a MIDI
+/// track changes that one and lists the audio tracks it left.
 #[test]
 fn a_record_pass_keeps_the_audio_tracks_arm_and_input() {
     let mut e = Engine::default();
@@ -616,5 +616,73 @@ fn a_toggle_during_a_pass_goes_by_the_midi_tracks_a_group_reaches() {
     assert!(arm(&e, keys) && !arm(&e, mic));
     let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
     assert_eq!(r["value"], json!(false), "the second press takes the grouped MIDI track out");
+    assert_eq!(r["unchanged"], json!([mic.0]), "the audio track that was clicked is still left as it was");
     assert!(!arm(&e, keys) && !arm(&e, mic));
+}
+
+/// During a pass, `unchanged` lists an audio track once however many named tracks reach it, and a
+/// call naming a MIDI track that already is as asked is not refused over the audio track with it.
+#[test]
+fn a_record_pass_lists_a_left_audio_track_once_and_accepts_a_midi_track_already_as_asked() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys, pad) = (new(&mut e, "audio"), new(&mut e, "instrument"), new(&mut e, "instrument"));
+    e.execute("track.group", &json!({"tracks": [mic.0, keys.0, pad.0]})).unwrap();
+    e.transport.recording = true;
+    for tracks in [[mic.0, keys.0], [keys.0, pad.0]] {
+        let r = e.execute("mix.record_arm", &json!({"tracks": tracks, "value": true})).unwrap();
+        assert_eq!(r["unchanged"], json!([mic.0]), "{tracks:?}");
+    }
+    let r = e.execute("mix.record_arm", &json!({"tracks": [keys.0], "value": true})).unwrap();
+    assert_eq!(r["unchanged"], json!([mic.0]));
+    // Naming only the audio track asks for what cannot be done.
+    assert!(matches!(e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})), Err(EngineError::Disabled(..))));
+}
+
+/// Undo and Redo during a pass leave a recording audio track's input (and the bus it is) as it is;
+/// other tracks' inputs follow the history, and after the pass so does that one, whether or not
+/// the steps undone during the pass were redone in it.
+#[test]
+fn undo_and_redo_during_a_pass_keep_the_recording_audio_tracks_input() {
+    use soundcraft_model::Route;
+    for (in_use, redo_in_pass) in [("In 2", true), ("In 2", false), ("Talkback", true), ("Talkback", false)] {
+        let case = format!("{in_use}, redone in the pass: {redo_in_pass}");
+        let mut e = Engine::default();
+        let new = |e: &mut Engine| TrackId(e.execute("track.new", &json!({})).unwrap()["tracks"][0].as_u64().unwrap());
+        let (mic, spare) = (new(&mut e), new(&mut e));
+        let input = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.input.clone();
+        let first = input(&e, mic);
+        e.execute("track.input", &json!({"tracks": [mic.0], "input": in_use})).unwrap();
+        e.execute("track.input", &json!({"tracks": [spare.0], "input": "In 3"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})).unwrap();
+        e.transport.recording = true;
+        let recorded = input(&e, mic);
+        for _ in 0..2 {
+            assert!(e.undo());
+            assert_eq!(input(&e, mic), recorded, "{case}: undo");
+        }
+        assert_eq!(input(&e, spare), first, "{case}: a track not in record follows Undo");
+        if let Route::Bus(bus) = recorded {
+            assert!(e.session().bus(bus).is_some(), "{case}: the bus it records from stays");
+            assert!(e.session().next_id > bus.0, "{case}: and its id is not handed out again");
+        }
+        let redo_both = |e: &mut Engine| {
+            for _ in 0..2 {
+                assert!(e.redo());
+                assert_eq!(input(e, mic), recorded, "{case}: redo");
+            }
+        };
+        if redo_in_pass {
+            redo_both(&mut e);
+        }
+        e.transport.recording = false;
+        if !redo_in_pass {
+            redo_both(&mut e);
+        }
+        for _ in 0..2 {
+            assert!(e.undo());
+        }
+        assert_eq!(input(&e, mic), first, "{case}: after the pass Undo restores the input");
+        assert!(e.session().bus_by_name("Talkback").is_none(), "{case}");
+    }
 }

@@ -40,6 +40,11 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                if id == "mix.record_arm" && v["unchanged"].as_array().is_some_and(|left| !left.is_empty()) {
+                    // Other tracks changed, but not every audio track: say why, as a refusal does.
+                    let why = soundcraft_engine::EngineError::audio_record_arm_locked();
+                    self.ui.status = crate::localization::error_text(&why.to_string());
+                }
                 if self.engine.transport.recording && !id.starts_with("transport.") {
                     // A track put in or out of record (or given another input) during a pass:
                     // its MIDI take starts or ends now, not at the next frame.
