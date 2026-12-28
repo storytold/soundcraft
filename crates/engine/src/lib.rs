@@ -431,13 +431,21 @@ impl Clipboard {
     /// Put back the copied markers `state` held before Revert to Saved reloaded the same session
     /// ([`marker_state`](Self::marker_state)). The saved session keeps the IDs of the tracks it
     /// has, so a copied track marker whose track is still there can be pasted; one whose track the
-    /// saved session lacks is left out, as when a track is deleted.
+    /// saved session lacks is left out, as when a track is deleted. A track marker whose track ID
+    /// `same_track` does not vouch for as the saved session's track of that ID (the ID may have gone
+    /// to another track since) is dropped for good and counted as skipped.
     pub(crate) fn restore_track_markers(
         &mut self,
         state: (Vec<soundcraft_model::MemoryLocation>, usize, Vec<soundcraft_model::TrackId>),
         now: &Session,
+        same_track: impl Fn(soundcraft_model::TrackId) -> bool,
     ) {
         (self.markers, self.dropped_markers, self.gone_tracks) = state;
+        let before = self.markers.len();
+        self.markers.retain(|m| m.track.is_none_or(&same_track));
+        self.dropped_markers += before - self.markers.len();
+        let kept = &self.markers;
+        self.gone_tracks.retain(|g| kept.iter().any(|m| m.track == Some(*g)));
         self.forget_gone_tracks(now, true);
     }
 
@@ -864,6 +872,11 @@ pub struct Engine {
     next_take: u64,
     /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
     file_replaced: bool,
+    /// The lowest ID counter (`Session::next_id`) a document Undo, Redo or a cancelled gesture brought
+    /// back since the session was opened or saved, `u64::MAX` if none. The counter goes back with
+    /// the document, so a later track can take the ID of one the saved file has: a track ID from
+    /// here up may no longer be the saved file's track of that ID.
+    id_floor: u64,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -1142,6 +1155,7 @@ impl Engine {
             revision: 1,
             dirty: false,
             file_replaced: false,
+            id_floor: u64::MAX,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
@@ -1492,6 +1506,7 @@ impl Engine {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.file_replaced = false;
+        self.id_floor = u64::MAX;
         self.serial = next_session_serial();
     }
 
@@ -1587,6 +1602,7 @@ impl Engine {
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.file_replaced = false;
+        self.id_floor = u64::MAX;
         // A list of its own, so a document from before this save is known by its older one.
         self.takes = Arc::new(self.takes.to_vec());
         self.saved_takes = Arc::clone(&self.takes);
@@ -1910,6 +1926,7 @@ impl Engine {
         let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
+        self.id_floor = self.id_floor.min(self.doc.next_id);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.forget_dropped_plugins(&cur, &gens);
@@ -1941,6 +1958,7 @@ impl Engine {
         let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
+        self.id_floor = self.id_floor.min(self.doc.next_id);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.forget_dropped_plugins(&cur, &gens);
@@ -2634,6 +2652,7 @@ impl Engine {
         self.state_gens = h.gens;
         self.takes = h.takes;
         self.zoom_fit.forget_gone(&cur, &self.doc);
+        self.id_floor = self.id_floor.min(self.doc.next_id);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);

@@ -791,6 +791,64 @@ mod save_tests {
         assert!(e.session().markers.iter().any(|m| m.name == "Saved" && m.start == 110 && m.track == Some(saved)));
     }
 
+    /// Revert to Saved keeps a copied track marker only for the saved file's own track: an ID that Undo made free and
+    /// a later track took is another track, and so is any track once the file was written over by another session.
+    #[test]
+    fn revert_drops_copied_track_markers_whose_track_id_went_to_another_track() {
+        let dir = Scratch::new("revert-reused-id");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let guitar = e.session().tracks[0].id;
+        e.execute("session.save", &json!({"path": path})).unwrap();
+        while e.session().track(guitar).is_some() {
+            assert!(e.undo());
+        }
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        assert_eq!(e.session().tracks[0].id, guitar, "the new track takes the undone track's ID");
+        e.execute("markers.add", &json!({"name": "Vox", "at": 10, "track": guitar.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [guitar.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        assert!(e.session().track(guitar).is_some(), "the saved file has a track of that ID");
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+        assert!(e.session().markers.is_empty());
+
+        // The file written over by something else is no longer the session the markers were copied in.
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        e.execute("session.save", &json!({"path": path, "replace": true})).unwrap();
+        let track = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": track.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [track.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        let own = e.path.clone().unwrap();
+        e.wrote_other_session(std::path::Path::new(&own));
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+    }
+
+    /// An Undo of what came after the save frees no ID the saved file uses.
+    #[test]
+    fn revert_keeps_copied_track_markers_after_an_undo_of_a_later_edit() {
+        let dir = Scratch::new("revert-later-undo");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let saved = e.session().tracks[0].id;
+        e.execute("session.save", &json!({"path": path})).unwrap();
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        assert!(e.undo());
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": saved.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [saved.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
+    }
+
     /// #2920: a file that was cut off behind its header opens with the audio it still holds, and is named.
     #[test]
     fn opening_names_a_file_that_was_cut_off() {
