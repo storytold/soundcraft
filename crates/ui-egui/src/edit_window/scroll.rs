@@ -373,9 +373,10 @@ pub(super) enum ScrollFollowMode {
 }
 
 impl ScrollFollowMode {
+    /// `center` pages like `page` here: Center Playhead has no behaviour of its own yet.
     pub(super) fn parse(mode: &str) -> Self {
         match mode {
-            "page" => Self::Page,
+            "page" | "center" => Self::Page,
             "continuous" => Self::Continuous,
             _ => Self::None,
         }
@@ -395,8 +396,9 @@ pub(super) fn centered_scroll(pos: Samples, width_px: f32, samples_per_px: f64) 
 ///   banks to the stopped position in `stop_play`).
 /// - `Page`: delegates to [`follow_update`], banking when the playhead leaves the window.
 /// - `Continuous`: while playing, scrolls continuously so the timeline glides right-to-left past
-///   the centred playhead; manual horizontal pans pause follow until playback restarts or the mode
-///   is re-selected, while playhead-centred zooms keep following.
+///   the centred playhead; any other move of the view (a pan, the scrollbar, a jump) pauses follow
+///   until playback restarts or the mode is re-selected. A zoom is no pan: the caller reports it
+///   by passing the scroll it left as `last_scroll`, and the view is centred again.
 pub(super) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
     match mode {
         ScrollFollowMode::None => (false, None),
@@ -406,8 +408,7 @@ pub(super) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, wid
                 return (false, None);
             }
             let target = centered_scroll(frame.pos, width_px, samples_per_px);
-            let tol = soundcraft_time::to_samples(samples_per_px.max(0.01) * 2.0).max(2);
-            let moved_outside = frame.cur != frame.last_scroll && Some(frame.cur) != frame.last_follow_to && (frame.cur - target).abs() > tol;
+            let moved_outside = frame.cur != frame.last_scroll && Some(frame.cur) != frame.last_follow_to;
             if moved_outside {
                 return (true, None);
             }
@@ -436,6 +437,11 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
         (ScrollFollowMode::parse(&s.edit.scrolling), s.edit.zoom.scroll, s.edit.zoom.samples_per_px, x >= tl.min.x && x <= tl.max.x)
     };
     let layout = &mut app.edit_layout;
+    // A zoom moves the scroll (it keeps the spot under the pointer, or the insertion point, in place),
+    // which Continuous scrolling must not take for a pan: it centres the playhead again.
+    let zoomed = layout.followed_spp.is_some_and(|before| before != spp);
+    layout.followed_spp = Some(spp);
+    let last_scroll = if zoomed && mode == ScrollFollowMode::Continuous { cur } else { layout.last_scroll };
     let (hold, follow_to) = follow_mode_update(
         mode,
         FollowFrame {
@@ -443,7 +449,7 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
             mode_follow: mode != ScrollFollowMode::None,
             playhead_visible: visible,
             cur,
-            last_scroll: layout.last_scroll,
+            last_scroll,
             last_follow_to: layout.last_follow_to,
             hold: layout.follow_hold,
             pos,
@@ -451,6 +457,9 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
         tl.width(),
         spp,
     );
+    // Not under a held button: what it drags would land a page further on. The deferred target is no
+    // follow: the view stays as it is, so once the button is let go the next frame follows as usual.
+    let follow_to = follow_to.filter(|_| layout.press_view.is_none());
     layout.follow_hold = hold;
     layout.last_scroll = follow_to.unwrap_or(cur);
     layout.last_follow_to = follow_to;
@@ -479,8 +488,8 @@ pub(super) struct FollowFrame {
 /// follow target, something else (a manual pan, scrollbar, universe jump,
 /// or programmatic scroll) took over, so the follow pauses (`hold`) and no
 /// jump is issued. Stopping, or scrolling back to the playhead, clears the
-/// hold. Only `page`/`continuous`/`center` ever issue follow jumps while
-/// playing; `none`/`after_playback` leave the view alone.
+/// hold. This is the Page follow (also used for `center`); Continuous has its own in
+/// [`follow_mode_update`], and `none`/`after_playback` leave the view alone.
 pub(super) fn follow_update(frame: FollowFrame) -> (bool, Option<Samples>) {
     let FollowFrame { playing, mode_follow, playhead_visible, cur, last_scroll, last_follow_to, hold, pos } = frame;
     if !playing || playhead_visible {

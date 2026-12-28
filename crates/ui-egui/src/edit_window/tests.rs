@@ -413,9 +413,48 @@ fn continuous_scroll_tracks_centered_playhead_and_pauses_on_manual_pan() {
     let panned = FollowFrame { cur: 300_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 201_000, ..playing };
     assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, panned, 1000.0, 100.0), (true, None));
 
-    // A playhead-centred zoom changes `cur` to the new centred target -> keeps following.
-    let zoomed = FollowFrame { cur: 175_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
-    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, zoomed, 1000.0, 50.0), (false, None));
+    // A pan of a pixel or two is a pan too, however slowly the playhead moves: it is not overwritten.
+    let nudged = FollowFrame { cur: 150_100, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, nudged, 1000.0, 100.0), (true, None));
+
+    // A zoom moved the view off the centre: the caller reports it as seen (`last_scroll == cur`),
+    // so it is not a pan and the playhead is centred again.
+    let zoomed = FollowFrame { cur: 160_000, last_scroll: 160_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, zoomed, 1000.0, 50.0), (false, Some(175_000)));
+
+    // ... but a hold from an earlier pan stays.
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, FollowFrame { hold: true, ..zoomed }, 1000.0, 50.0), (true, None));
+}
+
+/// A pinch or Cmd+scroll during playback moves the view off the playhead: Continuous scrolling centres it
+/// again, and a pan after it still pauses the follow.
+#[test]
+fn a_pointer_zoom_while_playing_leaves_continuous_scrolling_on() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let tl = timeline(&h);
+    let centred = |h: &Harness<SoundApp>| {
+        let x = x_of(h.state().engine.session(), tl, h.state().position());
+        (x - tl.center().x).abs() < 2.0
+    };
+    assert!(centred(&h), "centred before the zoom");
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let away = pos2(tl.min.x + 100.0, row(&h, 0).center().y);
+    h.hover_at(away);
+    h.event(egui::Event::Zoom(2.0));
+    h.run_steps(3);
+    let zoom = h.state().engine.session().edit.zoom;
+    assert!(zoom.samples_per_px < 100.0, "zoomed in");
+    assert!(!h.state().edit_layout.follow_hold, "a zoom is no pan");
+    assert!(centred(&h), "the playhead is centred again after the zoom (scroll was {scroll})");
+    h.run_steps(3);
+    assert!(centred(&h), "and it keeps following");
+    scroll_by(&mut h, 30.0);
+    h.run_steps(2);
+    assert!(h.state().edit_layout.follow_hold, "a pan pauses the follow");
 }
 
 #[test]

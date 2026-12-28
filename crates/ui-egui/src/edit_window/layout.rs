@@ -87,15 +87,19 @@ pub struct EditLayout {
     /// Follow-hold: the view was moved by something other than the playhead
     /// follow (a manual pan, scrollbar, universe jump, or programmatic
     /// scroll) during playback, so timeline auto-scroll stays paused until
-    /// the playhead is scrolled back into view (or the transport
-    /// stops/starts, or a scrolling mode is re-selected). Lets the timeline
-    /// be inspected anywhere while playing.
+    /// the transport stops/starts or a scrolling mode is re-selected; in Page
+    /// (and Center Playhead) scrolling the playhead back into view ends it
+    /// too. Lets the timeline be inspected anywhere while playing.
     pub follow_hold: bool,
-    /// Session `zoom.scroll` seen by the last overlay frame, for telling our
+    /// Session `zoom.scroll` seen by the last follow frame, for telling our
     /// own follow jumps apart from outside view moves.
     pub last_scroll: Samples,
-    /// Follow target issued by the last overlay frame (`None` when none).
+    /// Follow target issued by the last follow frame (`None` when none).
     pub last_follow_to: Option<Samples>,
+    /// Session `zoom.samples_per_px` seen by the last follow frame: a zoom (pointer, key or
+    /// command) moves the scroll too, and that is no manual pan of Continuous scrolling.
+    #[serde(skip)]
+    pub(crate) followed_spp: Option<f64>,
     #[serde(skip)]
     pub scroll_carry: f64,
     /// Last pointer position while the middle button owns timeline navigation.
