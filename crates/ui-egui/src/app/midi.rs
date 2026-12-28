@@ -175,7 +175,8 @@ impl SoundApp {
         let sysex = std::mem::take(&mut self.midi_take_sysex);
         let data = MidiTakeData { events: &events, sysex: &sysex.messages };
         let take = soundcraft_engine::io::add_midi_take(&mut self.engine, range, pass, data, &devices, &inputs, with_audio);
-        (take.clips.len(), midi_take_problem(take.gaps, uncollected, confirmed, sysex_dropped))
+        let dropped = dropped_inputs(&events, range, &devices);
+        (take.clips.len(), midi_take_problem(take.gaps, &dropped, uncollected, confirmed, sysex_dropped))
     }
 
     /// Work out what the record pass under way has recorded so far on each track that records
@@ -503,26 +504,81 @@ pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
     engine.map_or(ui, |at| at.max(ui))
 }
 
+/// The inputs whose events were dropped within `range` ([`MidiTakeEvent::LOST`] marks among the
+/// events the take keeps), by their names in `devices`, in the order of their first mark.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Dropped {
+    /// The inputs named by their marks.
+    names: Vec<String>,
+    /// How many of the marks those are.
+    named: usize,
+    /// A mark for every input (the record queue was full): what every input held ends there.
+    every: bool,
+}
+
+/// The [`Dropped`] inputs of a take. A mark of an input without a name, or of no single input,
+/// names nothing; one for every input sets `every`. Only the events the take keeps count, as for
+/// its gaps.
+fn dropped_inputs(events: &[MidiTakeEvent], range: Range, devices: &[String]) -> Dropped {
+    let mut out = Dropped::default();
+    let kept = events.iter().take(soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS);
+    for e in kept.filter(|e| e.status == MidiTakeEvent::LOST && e.at >= range.start && e.at < range.end) {
+        if e.device == u8::MAX {
+            out.every = true;
+        } else if let Some(name) = devices.get(usize::from(e.device)).filter(|n| !n.is_empty()) {
+            out.named += 1;
+            if !out.names.contains(name) {
+                out.names.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
 /// What to tell the user about a MIDI take that is not complete: input was dropped at `gaps`
-/// places, `uncollected` recorded events never reached this thread, or the audio engine did not
+/// places, some of them on the `dropped` inputs (the notes held on such an input end there; those
+/// on the others do not, unless a mark was for every input), `uncollected` recorded events never
+/// reached this thread, `sysex_dropped` SysEx messages did not make it, or the audio engine did not
 /// confirm the end of the pass (`confirmed` false). `None` for a complete take.
-fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool, sysex_dropped: u32) -> Option<String> {
+fn midi_take_problem(gaps: usize, dropped: &Dropped, uncollected: u64, confirmed: bool, sysex_dropped: u32) -> Option<String> {
     let mut problems = Vec::new();
     if gaps > 0 || uncollected > 0 {
-        log::warn!("MIDI recording: input was dropped at {gaps} place(s); {uncollected} recorded event(s) were not collected");
-        problems.push(crate::localization::text("MIDI input was dropped during the take: it is incomplete, and notes held at that point end there"));
+        log::warn!(
+            "MIDI recording: input was dropped at {gaps} place(s) ({}); {uncollected} recorded event(s) were not collected",
+            dropped.names.join(", ")
+        );
+    }
+    if dropped.every {
+        // Every input's held notes end at such a mark, so naming inputs would say too little.
+        problems.push(
+            crate::localization::text("MIDI input was dropped during the take: it is incomplete, and notes held at that point end there").to_string(),
+        );
+    } else {
+        for device in &dropped.names {
+            problems.push(crate::localized_format!(
+                "MIDI input “{device}” was dropped during the take: it is incomplete, and only the notes held on that input end there",
+                device = device
+            ));
+        }
+        if gaps > dropped.named || uncollected > 0 {
+            problems.push(crate::localization::text("Some MIDI input was lost during the take: it is incomplete").to_string());
+        }
     }
     if sysex_dropped > 0 {
         log::warn!("MIDI recording: {sysex_dropped} SysEx message(s) were dropped");
-        problems.push(crate::localization::text(
-            "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete",
-        ));
+        problems.push(
+            crate::localization::text(
+                "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete",
+            )
+            .to_string(),
+        );
     }
     if !confirmed {
         log::warn!("MIDI recording: the audio engine did not confirm the end of the pass; the last notes may be missing");
-        problems.push(crate::localization::text(
-            "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take",
-        ));
+        problems.push(
+            crate::localization::text("The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take")
+                .to_string(),
+        );
     }
     (!problems.is_empty()).then(|| problems.join("; "))
 }
@@ -530,8 +586,8 @@ fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool, sysex_dropp
 #[cfg(test)]
 mod tests {
     use super::{
-        MidiInputs, MidiPass, MidiTakeEvent, PassStop, Range, RecordedMidi, Samples, SoundApp, midi_pass_waits, midi_take_problem, midi_take_span,
-        pass_stop, pass_with_known_stop, span_keeping_captured,
+        Dropped, MidiInputs, MidiPass, MidiTakeEvent, PassStop, Range, RecordedMidi, Samples, SoundApp, dropped_inputs, midi_pass_waits,
+        midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop, span_keeping_captured,
     };
     use crate::TransportRequest;
     use serde_json::json;
@@ -1161,17 +1217,64 @@ mod tests {
 
     #[test]
     fn a_take_whose_end_was_not_confirmed_is_reported_as_incomplete() {
-        assert_eq!(midi_take_problem(0, 0, true, 0), None, "a complete take has nothing to report");
+        let none = Dropped::default();
+        assert_eq!(midi_take_problem(0, &none, 0, true, 0), None, "a complete take has nothing to report");
         // The audio engine never answered: no loss was counted, but the last notes may be missing.
-        let unconfirmed = midi_take_problem(0, 0, false, 0).unwrap();
+        let unconfirmed = midi_take_problem(0, &none, 0, false, 0).unwrap();
         assert!(unconfirmed.contains("did not answer") && unconfirmed.contains("may be missing"), "{unconfirmed}");
-        let dropped = midi_take_problem(1, 0, true, 0).unwrap();
-        assert!(dropped.contains("was dropped") && !dropped.contains("did not answer"), "{dropped}");
-        assert!(midi_take_problem(0, 3, true, 0).is_some());
-        let both = midi_take_problem(2, 0, false, 0).unwrap();
-        assert!(both.contains("was dropped") && both.contains("did not answer"), "{both}");
+        let lost = midi_take_problem(0, &none, 3, true, 0).unwrap();
+        assert!(lost.contains("was lost") && !lost.contains("held"), "events that never arrived end no notes: {lost}");
+        let both = midi_take_problem(2, &none, 0, false, 0).unwrap();
+        assert!(both.contains("was lost") && both.contains("did not answer"), "{both}");
         // SysEx that did not make it has its own message: it ends no notes.
-        let sysex = midi_take_problem(0, 0, true, 2).unwrap();
+        let sysex = midi_take_problem(0, &none, 0, true, 2).unwrap();
         assert!(sysex.contains("SysEx") && !sysex.contains("notes held"), "{sysex}");
+    }
+
+    fn named(names: &[&str], named: usize, every: bool) -> Dropped {
+        Dropped { names: names.iter().map(|n| n.to_string()).collect(), named, every }
+    }
+
+    #[test]
+    fn a_dropped_input_is_named_and_only_its_notes_are_said_to_end() {
+        let dropped = midi_take_problem(1, &named(&["KB"], 1, false), 0, true, 0).unwrap();
+        assert!(dropped.contains("“KB” was dropped") && dropped.contains("only the notes held on that input"), "{dropped}");
+        assert!(!dropped.contains("was lost"), "every gap is KB's: {dropped}");
+        // Two inputs dropped, and a loss no input is known for.
+        let all = midi_take_problem(3, &named(&["KB", "Pads"], 2, false), 0, true, 0).unwrap();
+        assert!(all.contains("“KB”") && all.contains("“Pads”") && all.contains("was lost"), "{all}");
+    }
+
+    #[test]
+    fn a_loss_on_every_input_says_that_every_held_note_ends() {
+        // KB dropped, and the record queue was full once: every input's held notes ended there,
+        // so the status does not say that only KB's did.
+        let every = midi_take_problem(2, &named(&["KB"], 1, true), 0, true, 0).unwrap();
+        assert!(every.contains("notes held at that point end there") && !every.contains("only"), "{every}");
+    }
+
+    #[test]
+    fn the_inputs_dropped_in_the_range_are_found_by_their_marks() {
+        let ev = |at, device, status| MidiTakeEvent { at, device, status, data1: 0, data2: 0 };
+        let devices = ["KB".to_string(), "SYN".to_string(), String::new()];
+        let events = [
+            ev(10, 0, 0x90),
+            ev(20, 0, MidiTakeEvent::LOST),
+            ev(30, 0, MidiTakeEvent::LOST),
+            ev(40, 2, MidiTakeEvent::LOST),
+            ev(500, u8::MAX, MidiTakeEvent::LOST),
+            ev(600, 1, MidiTakeEvent::LOST),
+        ];
+        // SYN's mark and the every-input one are after the range; device 2 has no name.
+        assert_eq!(dropped_inputs(&events, Range::new(0, 100), &devices), named(&["KB"], 2, false));
+        assert_eq!(dropped_inputs(&events, Range::new(0, 1000), &devices), named(&["KB", "SYN"], 3, true));
+    }
+
+    #[test]
+    fn marks_past_the_events_a_take_keeps_name_nothing() {
+        let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
+        let mut events = vec![MidiTakeEvent { at: 10, device: 0, status: 0x90, data1: 60, data2: 100 }; most];
+        events.push(MidiTakeEvent { at: 20, device: 0, status: MidiTakeEvent::LOST, data1: 0, data2: 0 });
+        assert_eq!(dropped_inputs(&events, Range::new(0, 100), &["KB".to_string()]), Dropped::default(), "as the take's gaps count them");
     }
 }
