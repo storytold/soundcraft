@@ -1261,7 +1261,13 @@ impl SoundApp {
         // pending audio without starting a second MIDI handshake.
         let midi_pass = match self.take_tail.take() {
             Some(tail) => tail.end.midi_pass,
-            None => self.end_capture(),
+            None => {
+                let pass = self.end_capture();
+                // A negative offset can arm a fresh input tail on punch-out.
+                // Nothing remains to place when the take is discarded.
+                self.take_tail = None;
+                pass
+            }
         };
         self.midi_punch = None;
         self.engine.transport.recording = false;
