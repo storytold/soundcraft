@@ -433,11 +433,6 @@ pub(crate) fn reference_kept_by_undo(from: &Session, to: &Session) -> Vec<(Strin
 
 fn reference_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.reference_tracks";
-    // `tracks_param` reads only a list, so a name or number there would fall through to the
-    // selected tracks and change the wrong ones.
-    if p.get("tracks").is_some_and(|v| !v.is_null() && !v.is_array()) {
-        return Err(bad(CMD, "`tracks` must be a list of track ids or names"));
-    }
     let tracks = tracks_required(e, CMD, p)?;
     let s = e.session();
     if let Some(t) = tracks.iter().find_map(|id| s.track(*id).filter(|t| !t.kind.is_midi())) {
@@ -539,8 +534,11 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"note": edited, "index": new_of.get(idx), "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
 }
 
-fn indices(p: &Value) -> Vec<usize> {
-    p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default()
+/// The note indices in `p`'s `indices`. One too large for this platform's `usize` (on wasm32, say)
+/// comes back as `usize::MAX`, out of range, rather than wrapped onto another note.
+pub(super) fn indices(p: &Value) -> Vec<usize> {
+    let index = |x: u64| usize::try_from(x).unwrap_or(usize::MAX);
+    p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(index).collect()).unwrap_or_default()
 }
 
 fn note_delete(e: &mut Engine, p: &Value) -> Result<Value> {
