@@ -976,7 +976,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         // The donor's source ids mean nothing here: remap what each plugin plays, or drop it when it didn't come along.
         for plugin in crate::track_plugins_mut(&mut tr) {
-            plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
+            crate::remap_sources(plugin, |sid| map.get(&sid.0).copied());
         }
         // Busses are matched by name (created when missing); output paths by `import_output_route`.
         // A donor bus missing here whose name an output path holds is not created (one name, one

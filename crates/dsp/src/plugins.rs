@@ -4,6 +4,7 @@ pub mod auto_pan;
 pub mod cleanq;
 pub mod console;
 pub mod convolution;
+pub mod daft_mug;
 pub mod drums;
 pub mod dynamics;
 pub mod eq;
@@ -58,6 +59,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &synth::SYNTH_INFO,
     &drums::DRUM_INFO,
     &sampler::SAMPLER_INFO,
+    &daft_mug::INFO,
 ];
 
 /// Constructs an (unprepared) plugin by id.
@@ -98,6 +100,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "subtractive_synth" => Box::new(synth::SubtractiveSynth::new()),
         "drum_synth" => Box::new(drums::DrumSynth::new()),
         "sampler" => Box::new(sampler::Sampler::new()),
+        "daft_mug" => Box::new(daft_mug::DaftMug::new()),
         _ => return None,
     })
 }
@@ -109,6 +112,7 @@ pub(crate) fn view(id: &str) -> Option<PluginView> {
         "eq_1band" => PluginView::Eq(&eq::EQ1_VIEW),
         "cleanq" => PluginView::CleanQ,
         "relay" => PluginView::Relay,
+        "daft_mug" => PluginView::DaftMug,
         _ => return None,
     })
 }

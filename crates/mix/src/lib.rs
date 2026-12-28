@@ -85,6 +85,7 @@ mod midi;
 mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 mod overview;
+pub mod pads;
 mod pan;
 mod param_steps;
 mod parts;
@@ -914,12 +915,14 @@ impl MixEngine {
                 cx.retire(old);
                 strip.instrument = want.and_then(|i| cx.make(s, t, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
+                strip.pads = Default::default();
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
                 strip.held.clear();
                 strip.chase = true;
             }
             sync_sample(strip, want, s);
+            pads::sync_pads(strip, want, s, t.id);
         }
         // Instances nobody claimed (the session changed again before they arrived).
         for (_, p) in cx.adopt.drain() {

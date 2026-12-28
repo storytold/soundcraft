@@ -17,6 +17,8 @@ pub enum PluginView {
     CleanQ,
     /// RELAY's own window: the device's channels, the levels and the round trip.
     Relay,
+    /// Daft Mug's own window: the 16 pads and the settings of the one on show.
+    DaftMug,
 }
 
 /// An equalizer's response and its bands.

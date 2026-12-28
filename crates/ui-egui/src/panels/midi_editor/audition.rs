@@ -64,13 +64,13 @@ pub(super) fn hold(app: &mut SoundApp, track: TrackId, pitch: u8) {
 }
 
 /// The pointer went down on a note in the roll: it sounds until no pass keeps it ([`keep`]).
-pub(super) fn press(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
+pub(crate) fn press(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     sound(app, track, pitch, velocity, None);
 }
 
 /// The pointer still holds the note it pressed ([`press`]). It is never struck again here: one that
 /// ended meanwhile, or could not sound, waits for a new press.
-pub(super) fn keep(app: &mut SoundApp, track: TrackId, pitch: u8) {
+pub(crate) fn keep(app: &mut SoundApp, track: TrackId, pitch: u8) {
     let pass = app.midi.audition.pass;
     if let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.track == track && h.pitch == pitch && h.until.is_none()) {
         h.claimed = pass;
@@ -86,7 +86,7 @@ pub(super) fn clicked(app: &mut SoundApp, track: TrackId, pitch: u8) {
 }
 
 /// Sound `pitch` on `track` for [`TAP_SECS`].
-pub(super) fn tap(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
+pub(crate) fn tap(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     let until = app.uptime + TAP_SECS;
     sound(app, track, pitch, velocity, Some(until));
 }

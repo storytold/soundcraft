@@ -230,12 +230,25 @@ impl SoundApp {
             return;
         }
         let mut claimed = false;
+        // Pads take every file dropped on them: the first on the pad under the pointer, the others on the next ones.
+        let mut for_pads: Option<(soundcraft_model::TrackId, usize, Vec<String>)> = None;
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
             // While a session is being opened, all of them are: they wait for it.
             let claim = !claimed && !self.opening.pending() && sampler_window::is_audio_name(file.path());
             let sampler = self.drop_track_in_front(pos).filter(|_| claim);
+            let pad = self.drop_pad_in_front(pos).filter(|(.., front)| sampler.is_none_or(|(_, other)| *front >= other)).map(|(t, pad, _)| (t, pad));
+            let pad = pad.or_else(|| sampler.and_then(|(t, _)| Some((t, self.free_pad(t)?))));
+            let pad = for_pads.as_ref().map(|(t, pad, _)| (*t, *pad)).or(pad.filter(|_| claim));
+            if let Some((track, pad)) = pad.filter(|_| sampler_window::is_audio_name(file.path()) && file.path().is_absolute()) {
+                claimed = true;
+                match crate::dialogs::unicode(file.path()) {
+                    Ok(path) => for_pads.get_or_insert_with(|| (track, pad, Vec::new())).2.push(path.to_string()),
+                    Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
+                }
+                continue;
+            }
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
             // Where an IR Reverb window and a sampler target are both under the pointer, the one
             // drawn in front takes the drop.
@@ -268,6 +281,9 @@ impl SoundApp {
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
             }
+        }
+        if let Some((track, pad, paths)) = for_pads {
+            self.load_pads(track, pad, &paths);
         }
     }
 

@@ -74,7 +74,7 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
         let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
         // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
         let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
-        let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
+        let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).flat_map(crate::sources_of);
         let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
             let place = (t.id, source);
@@ -385,7 +385,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
     let inserts = tr.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass);
-    if tr.instrument.iter().chain(inserts).filter_map(|i| i.sample).any(|sample| s.pool.get(sample).is_none()) {
+    if tr.instrument.iter().chain(inserts).flat_map(crate::sources_of).any(|sample| s.pool.get(sample).is_none()) {
         return Err(EngineError::BadParams("track.commit".into(), format!("a sample is unavailable for a plug-in on `{}`", tr.name)));
     }
     let mut late = Vec::new();

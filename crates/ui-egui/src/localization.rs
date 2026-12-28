@@ -117,12 +117,32 @@ impl Language {
         match self {
             Self::English => source,
             Self::PortugueseBrazil => pt_br::translate(source).unwrap_or(source),
-            Self::French => fr::translate(source).unwrap_or(source),
+            Self::French => fr::translate(source).or_else(|| pad_parameter(source)).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
             Self::Finnish => fi::translate(source).unwrap_or(source),
         }
     }
+}
+
+/// The French of a Daft Mug parameter: `Pad 03 EQ 2 Gain` is `Pad 03 EQ 2 Gain`, its last part translated. There are more
+/// than a thousand, so they are put together from their parts.
+fn pad_parameter(source: &str) -> Option<&'static str> {
+    static ALL: std::sync::LazyLock<std::collections::HashMap<&'static str, String>> = std::sync::LazyLock::new(|| {
+        let names = soundcraft_dsp::plugins::daft_mug::INFO.params.iter().map(|p| p.name);
+        let translated = names.filter_map(|name| {
+            let what = name.strip_prefix("Pad ")?.get(3..)?;
+            let (band, last) = match what.strip_prefix("EQ ").and_then(|w| w.split_once(' ')) {
+                Some((band, last)) => (format!("EQ {band} "), last),
+                None => (String::new(), what),
+            };
+            let words = fr::translate(last)
+                .map_or_else(|| last.split(' ').map(|w| fr::translate(w).unwrap_or(w)).collect::<Vec<_>>().join(" "), str::to_owned);
+            Some((name, format!("{}{band}{words}", name.get(..7)?)))
+        });
+        translated.collect()
+    });
+    source.strip_prefix("Pad ").and_then(|_| ALL.get(source)).map(String::as_str)
 }
 
 /// Sets the language used by text widgets on this thread for the duration of a UI frame.

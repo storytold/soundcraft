@@ -245,6 +245,8 @@ pub(crate) struct Strip {
     pub(crate) instrument: Option<PluginSlot>,
     /// The pool audio handed to the instrument with `set_sample` (sample-playing instruments).
     pub(crate) sample: Option<Arc<SourceAudio>>,
+    /// The audio the pads of the instrument were given.
+    pub(crate) pads: crate::pads::Held,
     /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek. Room
     /// for [`HELD_NOTES`] from the start, so the audio thread never grows it.
     pub(crate) held: Vec<Voice>,
@@ -575,6 +577,7 @@ impl Strip {
             plugins: Vec::new(),
             instrument: None,
             sample: None,
+            pads: Default::default(),
             held: Vec::with_capacity(HELD_NOTES),
             live: LiveNotes::default(),
             chase: true,

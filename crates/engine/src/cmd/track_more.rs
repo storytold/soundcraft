@@ -306,6 +306,13 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
     let mut incomplete = Vec::new();
     let sample = tr.instrument.as_ref().and_then(|i| i.sample).map_or(Value::Null, |id| describe_source(e, id, SAMPLE, &mut incomplete));
+    // The samples and responses of a Daft Mug's pads, by the id the preset names them with.
+    let pads: serde_json::Map<String, Value> = tr
+        .instrument
+        .iter()
+        .flat_map(soundcraft_mix::pads::pad_sources)
+        .map(|id| (id.0.to_string(), describe_source(e, id, SAMPLE, &mut incomplete)))
+        .collect();
     // One per insert slot, null where the slot plays no source.
     let mut responses = Vec::new();
     let insert_samples: Vec<Value> = tr
@@ -324,6 +331,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         "mixer": tr.mixer,
         "instrument": tr.instrument,
         "sample": sample,
+        "pad_samples": pads,
         "insert_samples": insert_samples,
         "elastic": tr.elastic,
         "comments": tr.comments,
@@ -428,6 +436,11 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
         rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
     }
+    if let Some(ins) = instrument.as_mut().filter(|_| taken) {
+        soundcraft_mix::pads::remap_pads(ins, |id| {
+            found_or_missing(e, v.get("pad_samples").and_then(|p| p.get(id.0.to_string())), SAMPLE, &mut missing)
+        });
+    }
     // The same for the impulse response of each reverb in the insert slots, which every destination takes.
     let described = v.get("insert_samples");
     let mut responses = Vec::new();
@@ -517,8 +530,13 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
 /// `missing` gets the name (`unnamed` where the preset has none). A plugin plays from memory: audio
 /// the session streams from its file is loaded whole, as opening a session does for its plugins.
 fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) {
+    ins.sample = found_or_missing(e, saved, unnamed, missing);
+}
+
+/// The source [`rebind`] finds, with its audio in memory.
+fn found_or_missing(e: &mut Engine, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) -> Option<SourceId> {
     let found = saved.and_then(|x| find_source(e, x));
-    ins.sample = found.as_ref().map(|(id, _)| *id);
+    let source = found.as_ref().map(|(id, _)| *id);
     match found {
         Some((id, audio)) => {
             // What is known of the file goes with the audio, so the next preset doesn't read it again.
@@ -532,6 +550,7 @@ fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str
         }
         None => push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed)),
     }
+    source
 }
 
 /// A source of the session, with its audio in memory.

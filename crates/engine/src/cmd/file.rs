@@ -545,7 +545,7 @@ fn strip_to_template(s: &mut Session) {
         }
         // What a plugin plays names a source, and the sources go.
         for plugin in crate::track_plugins_mut(t) {
-            plugin.sample = None;
+            crate::remap_sources(plugin, |_| None);
         }
     }
     s.sources.clear();

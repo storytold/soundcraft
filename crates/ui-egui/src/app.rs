@@ -151,6 +151,7 @@ impl SoundApp {
             pointer_down: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
+            daft_mug: panels::daft_mug::State::default(),
             file_drops: Default::default(),
             impulse_drop_targets: Vec::new(),
             sample_drop_fronts: Vec::new(),
@@ -644,6 +645,7 @@ impl SoundApp {
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
+        self.daft_mug.targets.clear();
         self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
         self.sample_drop_fronts.clear();

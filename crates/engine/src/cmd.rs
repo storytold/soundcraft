@@ -26,6 +26,7 @@ mod edit_more;
 mod event;
 pub use event::marker_target;
 pub use track_more::trim_param;
+pub mod daft_mug;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;
@@ -251,6 +252,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
+        v.extend(daft_mug::specs());
         v.extend(impulse::specs());
         v.extend(impulse_library::specs());
         v.extend(relay::specs());

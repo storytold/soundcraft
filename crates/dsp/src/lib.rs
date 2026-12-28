@@ -417,6 +417,17 @@ pub trait Plugin: Send {
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
+    /// Samplers with several pads (Daft Mug): the audio pad `pad` plays, `None` to clear it. `false`
+    /// when there is no such pad. Does not allocate or free; hits that sound go on with what they have.
+    fn set_pad(&mut self, _pad: usize, _sample: Option<Arc<dyn SampleSource>>) -> bool {
+        false
+    }
+    /// The impulse response of a pad's own reverb, as [`Plugin::set_pad`] has its sample.
+    fn set_pad_response(&mut self, _pad: usize, _response: Option<Arc<dyn SampleSource>>) -> bool {
+        false
+    }
+    /// The track an instrument plays on, for its window to find it by.
+    fn set_track(&mut self, _track: u64) {}
     /// Effects that play an impulse response (the IR Reverb): the recorded response to
     /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
     /// transforms the response, so it is for the thread that makes and prepares plugins, never for

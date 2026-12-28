@@ -423,6 +423,11 @@ fn draw_knob(p: &egui::Painter, r: Rect, at: f32, from: f32, lit: Color32) {
     console_skin::knob(p, c, rad, at);
 }
 
+/// A knob turned to `at`, 0 to 1, lit from `from` to there in `lit`.
+pub(crate) fn lit_knob(p: &egui::Painter, r: Rect, at: f32, from: f32, lit: Color32) {
+    draw_knob(p, r, at, from, lit);
+}
+
 /// A knob from nothing to all, 0 to 1. Dragging turns it, Ctrl finely; the arrow keys turn it while it has the focus; a
 /// double-click sets `reset`. Dimmed while what it sets is off.
 pub fn amount_knob(ui: &mut Ui, size: f32, value: &mut f32, reset: f32, on: bool, name: &str) -> Response {

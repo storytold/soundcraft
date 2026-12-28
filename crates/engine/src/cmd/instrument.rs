@@ -81,8 +81,9 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.instrument", "only instrument and MIDI tracks have an instrument"));
     }
     let mut ins = Insert::new(info.id);
-    for pi in info.params {
-        ins.params.insert(pi.id.to_string(), pi.default);
+    // Daft Mug has more than a thousand: it keeps those that are not at their default.
+    if !soundcraft_mix::pads::has_pads(&ins) {
+        ins.params.extend(info.params.iter().map(|pi| (pi.id.to_string(), pi.default)));
     }
     // Validate and parse the parameters before touching the session. The resolver borrows the
     // live plugins, so it ends before the session is mutated.

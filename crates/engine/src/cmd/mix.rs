@@ -2083,7 +2083,7 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             _ => Vec::new(),
         },
         "mix.insert_remove" => track_slot(e, p, id, INSERT_SLOTS).map(|slot| vec![slot]).unwrap_or_default(),
-        "mix.instrument" | "mix.sampler_load" => {
+        "mix.instrument" | "mix.sampler_load" | "mix.pad_load" | "mix.kit_open" => {
             tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
         }
         "track.duplicate" | "track.delete" | "track.load_preset" => {

@@ -59,6 +59,18 @@ impl Params {
         Some(idx)
     }
 
+    /// Clamps and stores the parameter at `idx`.
+    pub(crate) fn set_at(&mut self, idx: usize, value: f32) {
+        if let (Some(info), Some(slot)) = (self.info.get(idx), self.values.get_mut(idx)) {
+            *slot = info.clamp(value);
+        }
+    }
+
+    /// Every value, in the table's order.
+    pub(crate) fn all(&self) -> &[f32] {
+        &self.values
+    }
+
     pub(crate) fn get(&self, id: &str) -> Option<f32> {
         let idx = self.info.iter().position(|p| p.id == id)?;
         self.values.get(idx).copied()

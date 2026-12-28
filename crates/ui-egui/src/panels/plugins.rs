@@ -166,7 +166,7 @@ fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
         bypass: ins.bypass,
         active: ins.active,
         preset: ins.preset.clone(),
-        state: None,
+        state: ins.state.clone().filter(|_| soundcraft_mix::pads::has_pads(ins)),
         sample: ins.sample,
     }
 }
@@ -224,6 +224,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let width = match info.view() {
             Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
             Some(soundcraft_dsp::PluginView::Relay) => super::relay_window::WIDTH,
+            Some(soundcraft_dsp::PluginView::DaftMug) => super::daft_mug::SIZE.x + 20.0,
             Some(_) => 560.0,
             None => 340.0,
         };
@@ -238,6 +239,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         if info.id == soundcraft_dsp::plugins::relay::ID {
             // Tall enough for the notes and the photo's buttons.
             window = window.default_height(480.0_f32.min(ctx.content_rect().height() - 60.0));
+        }
+        if ins.plugin == soundcraft_dsp::plugins::daft_mug::INFO.id {
+            // Every pad on show; a smaller screen scrolls them.
+            window = window.default_height((super::daft_mug::SIZE.y + 76.0).min(ctx.content_rect().height() - 60.0));
         }
         // EQ 7-Band has every control on show, so its window opens wide enough for them, and stays so when it takes the
         // place of a smaller one; a screen with less room scrolls them.
@@ -421,6 +426,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 Some(soundcraft_dsp::PluginView::Relay) if !instrument => {
                     egui::ScrollArea::vertical().show(ui, |ui| super::relay_window::show(app, ui, tid, slot, info, &ins));
+                    return;
+                }
+                Some(soundcraft_dsp::PluginView::DaftMug) if instrument => {
+                    super::daft_mug::show(app, ui, tid, &ins);
                     return;
                 }
                 // The response with a node per band; the parameter list stays below it.

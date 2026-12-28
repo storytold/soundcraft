@@ -1,7 +1,7 @@
 //! The MIDI Editor: a piano roll with a velocity lane, a step sequencer or a fretboard, docked under the Edit window.
 //! Its piano keys, frets and notes sound on the track's instrument ([`audition`]).
 
-mod audition;
+pub(crate) mod audition;
 mod fretboard;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 

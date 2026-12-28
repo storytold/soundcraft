@@ -61,17 +61,28 @@ pub fn plugins_playing<'a>(
     s: &'a Session,
     files: &'a BTreeSet<soundcraft_model::SourceId>,
 ) -> impl Iterator<Item = (&'a Track, &'a soundcraft_model::Insert)> {
-    s.tracks
-        .iter()
-        .flat_map(|t| track_plugins(t).map(move |plugin| (t, plugin)))
-        .filter(|(_, plugin)| plugin.sample.is_some_and(|f| files.contains(&f)))
+    s.tracks.iter().flat_map(|t| track_plugins(t).map(move |plugin| (t, plugin))).filter(|(_, plugin)| sources_of(plugin).any(|f| files.contains(&f)))
+}
+
+/// Every source one plugin plays: its sample, or those of its pads.
+pub fn sources_of(plugin: &soundcraft_model::Insert) -> impl Iterator<Item = soundcraft_model::SourceId> + '_ {
+    plugin.sample.into_iter().chain(soundcraft_mix::pads::pad_sources(plugin))
+}
+
+/// Gives what a plugin plays the ids `other` has for them, or takes it away.
+pub(crate) fn remap_sources(
+    plugin: &mut soundcraft_model::Insert,
+    mut other: impl FnMut(soundcraft_model::SourceId) -> Option<soundcraft_model::SourceId>,
+) {
+    plugin.sample = plugin.sample.and_then(&mut other);
+    soundcraft_mix::pads::remap_pads(plugin, other);
 }
 
 /// Every source a track's plugins play: a Sampler's sample, an IR Reverb's impulse response. What
 /// copies, strips or reads a track's audio goes by this, so no plugin is left naming a source of
 /// another session.
 pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model::SourceId> + '_ {
-    track_plugins(t).filter_map(|plugin| plugin.sample)
+    track_plugins(t).flat_map(sources_of)
 }
 
 pub use clip_effects::ClipEffects;

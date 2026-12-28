@@ -42,6 +42,7 @@ pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
+pub(crate) mod daft_mug;
 pub mod extra_windows;
 pub mod impulse_window;
 pub(crate) mod look_window;
@@ -126,6 +127,7 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     transport_window(app, ctx);
     big_counter(app, ctx);
     plugin_windows(app, ctx);
+    daft_mug::settle(app, ctx);
     crate::mix_window::send_window(app, ctx);
     crate::mix_window::output_window(app, ctx);
     about(app, ctx);

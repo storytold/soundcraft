@@ -57,6 +57,7 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | Path | Author | Source | License |
 |---|---|---|---|
 | `assets/console/` (all files) | Images de fader, de bouton et de potard | fournies par le propriétaire d'Orion-Studio (declic29), détourées | Orion-Studio |
+| `assets/daft_mug/` (all files) | Fond et logo de Daft Mug, Oxy Gen Prod. | fournis par leur auteur, propriétaire d'Orion-Studio (<https://github.com/Tigroufou29/daft_mug>), réduits | Orion-Studio |
 | `assets/relay/relay-256.png` | Logo de RELAY | fourni par le propriétaire d'Orion-Studio (declic29) | Orion-Studio |
 | `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |

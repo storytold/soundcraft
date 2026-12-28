@@ -1,6 +1,7 @@
 //! The plug-ins offered in place of the built-in effects: free ones by other authors, each a file of its own that the
 //! CLAP and VST3 hosts load, from the folder [`FOLDER`] beside the app or the system's plug-in folders. They keep their
-//! own licences and are no part of the app: nothing of them is compiled into it.
+//! own licences and are no part of the app: nothing of them is compiled into it. Daft Mug, whose author made it for this
+//! app too, is the exception: it is built in.
 //!
 //! The built-in effects they replace are still there for the sessions that use them, and for what uses them inside the
 //! app (clip effects, the fader's console color): they are only no longer offered ([`built_ins`]).
@@ -17,8 +18,8 @@ pub const FOLDER: &str = "plug-ins";
 pub enum Found {
     /// By its CLAP id, which is the same everywhere.
     Clap(&'static str),
-    /// By its name: the id of a VST3 plug-in is spelled differently on Windows.
-    Vst3(&'static str),
+    /// It is built in, by its id.
+    BuiltIn(&'static str),
 }
 
 /// What choosing one does.
@@ -93,8 +94,8 @@ pub const MENUS: &[(&str, &[PackPlugin])] = &[
         &[PackPlugin {
             name: "Daft Mug",
             kind: Kind::Instrument,
-            found: Found::Vst3("Daft Mug"),
-            home: "https://github.com/Tigroufou29/daft_mug/releases",
+            found: Found::BuiltIn(soundcraft_dsp::plugins::daft_mug::INFO.id),
+            home: "https://github.com/Tigroufou29/daft_mug",
         }],
     ),
 ];
@@ -171,7 +172,7 @@ impl PackPlugin {
     pub fn installed(&self) -> Installed {
         let id = match self.found {
             Found::Clap(id) => soundcraft_clap_host::cached().map(|l| l.iter().any(|d| d.id == id).then(|| id.to_owned())),
-            Found::Vst3(name) => soundcraft_vst3_host::cached().map(|l| l.iter().find(|d| d.name == name).map(|d| d.id.clone())),
+            Found::BuiltIn(id) => Some(Some(id.to_owned())),
         };
         match id {
             None => Installed::NotScanned,
@@ -193,6 +194,9 @@ mod tests {
         }
         let all: Vec<&PackPlugin> = MENUS.iter().flat_map(|(_, l)| *l).collect();
         assert_eq!(all.len(), 16);
+        let sampler = all.iter().find(|p| p.kind == Kind::Instrument).unwrap();
+        assert_eq!(sampler.installed(), Installed::Yes("daft_mug".into()));
+        assert!(soundcraft_dsp::plugin_info("daft_mug").is_some_and(|p| p.is_instrument));
         for (i, p) in all.iter().enumerate() {
             assert!(all[..i].iter().all(|o| o.found != p.found && o.name != p.name), "{}", p.name);
             assert!(p.home.starts_with("https://github.com/"));

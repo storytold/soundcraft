@@ -105,6 +105,11 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
         sample.hash(&mut h);
         // Which decoded audio it is, so new audio under the same id (another session) re-syncs.
         sample.and_then(|id| s.pool.get(id)).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
+        for sample in t.instrument.iter().flat_map(crate::pads::pad_sources) {
+            sample.hash(&mut h);
+            s.pool.get(sample).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
+        }
+        t.instrument.as_ref().filter(|i| crate::pads::has_pads(i)).and_then(|i| i.state.as_deref()).hash(&mut h);
     }
     for b in &s.busses {
         b.id.hash(&mut h);

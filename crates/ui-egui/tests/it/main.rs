@@ -27,6 +27,7 @@ mod command_reachability;
 mod commands_filter;
 mod commit_plugin_settings;
 mod console_color;
+mod daft_mug;
 mod damaged_sessions;
 mod delete_playlists_dialog;
 mod dialog_access;
