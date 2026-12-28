@@ -599,6 +599,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.color_palette_held = app.ui.color_palette_held;
     st.color_palette_target = app.ui.color_palette_target;
     st.color_palette_item = app.ui.color_palette_item;
+    // The tuner's reference and input are preferences, and whether it is open isn't saved.
+    st.tuner_a4 = app.ui.tuner_a4;
+    st.tuner_input = app.ui.tuner_input;
+    st.show_tuner = app.ui.show_tuner;
     // The person's shortcuts are a preference like the theme, and an open Keyboard Shortcuts dialog stays open with
     // what Cancel goes back to.
     st.shortcuts = app.ui.shortcuts.clone();

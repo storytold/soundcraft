@@ -150,10 +150,21 @@ fn hearing(app: &SoundApp) -> Hearing {
     }
 }
 
+/// Says that the input listened to is a fallback, not the one expected: its notes would be taken for that one's.
+fn fallback_notice(app: &SoundApp) -> Option<String> {
+    let r = app.recorder.as_ref().filter(|r| r.fell_back)?;
+    Some(match &app.ui.audio.input {
+        Some(chosen) => crate::localized_format!("Listening to “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+        None => crate::localized_format!("Listening to “{name}”: the default audio input did not open.", name = r.device_name),
+    })
+}
+
 /// `ui.tuner {input?, reference?}`: chooses the input channel, from 1, and what A4 is, in Hz, if given. Returns
-/// `{open, status, input, reference, note, name, cents, hz}`, what the open window shows. `status` is "closed",
-/// "no input", "waiting" (for the output device, before the input can open), "listening" or "heard". `note` is a MIDI
-/// number; it, the name, the cents and the frequency are null unless a note is heard.
+/// `{open, status, input, reference, note, name, cents, hz, notice}`, what the open window shows. `status` is "closed",
+/// "no input", "waiting" (for the output device, before the input can open), "hidden" (SoundCraft's window is hidden or
+/// minimised, and nothing is listened to until it shows), "listening" or "heard". `note` is a MIDI number; it, the name,
+/// the cents and the frequency are null unless a note is heard. `notice` is null unless another input than the expected
+/// one is listened to, which it then says.
 pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let given = |name: &str| p.get(name).filter(|v| !v.is_null());
     let channels = app.recorder.as_ref().map(|r| r.channels.max(1));
@@ -183,10 +194,12 @@ pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde
         app.ui.tuner_a4 = a4;
     }
     let a4 = reference(app);
-    let r = app.ui.show_tuner.then(|| app.tuner.reading(a4)).flatten();
+    // What was heard before the window was hidden is no longer what plays.
+    let r = (app.ui.show_tuner && !app.window_hidden).then(|| app.tuner.reading(a4)).flatten();
     let status = match hearing(app) {
         _ if !app.ui.show_tuner => "closed",
         _ if r.is_some() => "heard",
+        Hearing::Listening if app.window_hidden => "hidden",
         Hearing::Listening => "listening",
         Hearing::Waiting => "waiting",
         Hearing::NoInput => "no input",
@@ -200,6 +213,7 @@ pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde
         "name": r.map(Reading::name),
         "cents": r.map(|r| r.cents),
         "hz": r.map(|r| r.hz),
+        "notice": app.ui.show_tuner.then(|| fallback_notice(app)).flatten(),
     }))
 }
 
@@ -257,6 +271,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             app.ui.tuner_a4 = value;
         }
     });
+    if let Some(notice) = fallback_notice(app) {
+        let said = ui.add(egui::Label::new(&notice).wrap());
+        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
 }
 
 /// How strongly the circles behind a note that is in tune are drawn, the wider one first.
@@ -459,6 +477,79 @@ mod tests {
         }
     }
 
+    /// Arms a new audio track, which then asks for the input.
+    fn arm(app: &mut SoundApp) -> u64 {
+        app.run("track.new", serde_json::json!({"kind": "audio"})).unwrap();
+        let track = app.engine.session().tracks[0].id.0;
+        app.run("mix.record_arm", serde_json::json!({"track": track, "value": true})).unwrap();
+        track
+    }
+
+    /// Without a player nothing is opened here, so what is left shows what the track would open anew.
+    #[test]
+    fn a_track_does_not_inherit_what_only_the_tuner_met() {
+        for fell_back in [false, true] {
+            let mut h = window();
+            let app = h.state_mut();
+            app.recorder.as_mut().unwrap().fell_back = fell_back;
+            app.tuner_only_input = true;
+            arm(app);
+            app.ensure_input();
+            assert_eq!(app.recorder.is_none(), fell_back, "only a fallback is opened anew");
+        }
+        let mut h = window();
+        let app = h.state_mut();
+        (app.recorder, app.recorder_failed, app.tuner_only_input) = (None, true, true);
+        arm(app);
+        app.ensure_input();
+        assert!(!app.recorder_failed, "the track tries for itself");
+        // Nor does one that asks after the tuner has closed.
+        (app.recorder_failed, app.tuner_only_input) = (true, true);
+        app.release_tuner_input();
+        assert!(!app.recorder_failed);
+        // What a track met itself stays.
+        app.recorder_failed = true;
+        app.ensure_input();
+        app.release_tuner_input();
+        assert!(app.recorder_failed);
+    }
+
+    #[test]
+    fn an_input_it_opened_closes_once_the_track_is_done_with_it() {
+        let mut h = window();
+        h.state_mut().tuner_opened_input = true;
+        let track = arm(h.state_mut());
+        h.state_mut().run("window.tuner", serde_json::json!({})).unwrap();
+        h.step();
+        assert!(h.state().recorder.is_some(), "the track uses it");
+        h.state_mut().run("mix.record_arm", serde_json::json!({"track": track, "value": false})).unwrap();
+        h.step();
+        assert!(h.state().recorder.is_none());
+    }
+
+    #[test]
+    fn says_when_it_listens_to_a_fallback_input() {
+        let mut h = window();
+        let told = h.state_mut().run("ui.tuner", serde_json::json!({})).unwrap();
+        assert!(told["notice"].is_null(), "{told}");
+        h.state_mut().recorder.as_mut().unwrap().fell_back = true;
+        h.state_mut().ui.audio.input = Some("Interface".into());
+        h.step();
+        assert!(h.query_by_label_contains("“Interface” is not connected").is_some());
+        let told = h.state_mut().run("ui.tuner", serde_json::json!({})).unwrap();
+        assert!(told["notice"].as_str().is_some_and(|said| said.contains("Guitar")), "{told}");
+    }
+
+    #[test]
+    fn a_recalled_window_configuration_leaves_the_tuner_as_it_is() {
+        let mut h = window();
+        h.state_mut().ui.tuner_a4 = 442.0;
+        let saved = serde_json::to_value(crate::UiState::default()).unwrap();
+        crate::panels::windows::recall_configuration(h.state_mut(), &saved).unwrap();
+        let ui = &h.state().ui;
+        assert_eq!((ui.show_tuner, ui.tuner_input, ui.tuner_a4), (true, 1, 442.0));
+    }
+
     #[test]
     fn a_note_in_tune_reads_in_both_themes() {
         for light in [false, true] {
@@ -504,6 +595,11 @@ mod tests {
             assert!(run(bad.clone()).is_err(), "{bad}");
         }
         assert_eq!(run(serde_json::json!({})).unwrap()["input"], 2, "what is refused changes nothing");
+        h.state_mut().window_hidden = true;
+        let told = h.state_mut().run("ui.tuner", serde_json::json!({})).unwrap();
+        assert_eq!((&told["status"], &told["note"]), (&"hidden".into(), &serde_json::Value::Null), "{told}");
+        h.state_mut().window_hidden = false;
+        let mut run = |p: serde_json::Value| h.state_mut().run("ui.tuner", p);
         let told = run(serde_json::json!({"input": 1})).unwrap();
         assert_eq!((&told["status"], &told["input"], &told["note"]), (&"listening".into(), &1.into(), &serde_json::Value::Null), "{told}");
     }
@@ -549,6 +645,9 @@ mod tests {
                 crate::theme::apply(&h.ctx, light);
                 hear(&mut h, 82.4069 * 2f64.powf(cents / 1200.0));
                 h.render().unwrap().save(format!("{dir}/tuner-{name}-{light}.png")).unwrap();
+                h.state_mut().recorder.as_mut().unwrap().fell_back = true;
+                h.run_steps(2);
+                h.render().unwrap().save(format!("{dir}/tuner-fallback-{name}-{light}.png")).unwrap();
             }
         }
     }

@@ -51,6 +51,8 @@ impl SoundApp {
             recorder: None,
             tuner: Default::default(),
             tuner_opened_input: false,
+            tuner_only_input: false,
+            window_hidden: false,
             record_start: 0,
             record_heard_lag: 0,
             punch: None,
@@ -371,6 +373,7 @@ impl SoundApp {
             self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
         };
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -472,14 +475,13 @@ impl SoundApp {
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
         let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
-        if !output_pending
-            && self.recorder.is_none()
-            && !self.recorder_failed
-            && (self.ui.show_tuner || audio::wants_audio_input(self.engine.session()))
-        {
+        // Here too and not only where the window is drawn: a hidden SoundCraft draws nothing, and an agent can close it.
+        if !self.ui.show_tuner {
+            self.release_tuner_input();
+        }
+        // Tracks ask even with an input open or failed: one that only the tuner asked for may have to be opened anew.
+        if !output_pending && (audio::wants_audio_input(self.engine.session()) || (self.ui.show_tuner && self.recorder.is_none())) {
             self.ensure_input();
-            // The tuner may be closed again before it has listened to it.
-            self.tuner_opened_input = self.ui.show_tuner && self.recorder.is_some();
         }
         self.say_low_latency_monitoring();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.

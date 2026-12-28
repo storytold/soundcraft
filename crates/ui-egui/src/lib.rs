@@ -712,8 +712,12 @@ pub struct SoundApp {
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
-    /// The input was opened for the tuner, which hasn't closed since.
+    /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,
+    /// No track or take has asked for the input since the tuner did, whether it opened or not.
+    tuner_only_input: bool,
+    /// The window was hidden or minimised at the latest frame: nothing is drawn then, and the Tuner doesn't listen.
+    window_hidden: bool,
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
