@@ -482,8 +482,9 @@ impl SubtractiveSynth {
             } else {
                 v.freq = v.target;
             }
-            v.body_target *= self.body_decay;
-            v.body = v.body_target + (v.body - v.body_target) * self.body_onset;
+            // Flushed so a held note never lingers in denormal arithmetic.
+            v.body_target = crate::util::flush(v.body_target * self.body_decay);
+            v.body = crate::util::flush(v.body_target + (v.body - v.body_target) * self.body_onset);
             let a = v.amp.next(&self.amp_rates);
             let fe = v.filt.next(&self.filt_rates);
             let s1 = v.osc1.next(w1, v.freq * bend / sr);
