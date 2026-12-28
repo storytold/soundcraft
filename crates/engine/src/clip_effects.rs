@@ -1,16 +1,19 @@
 //! Clip Effects: a clip's own equalizer, compressor and gain. The session keeps them beside the clip, by its id: the
 //! settings as `clip_fx.<clip>.<setting>` in `EditState::values`, and the flag `clip_fx.bypass.<clip>` while they are
-//! bypassed. A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
+//! bypassed. The flag `clip_gain.bypass.<clip>`, set while the clip's gain line is bypassed, goes with them.
+//! A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
 
-use soundcraft_model::{ClipId, Session};
-use std::collections::BTreeSet;
+use soundcraft_model::{ClipId, Session, Track};
+use soundcraft_time::Samples;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// The Clip Effects of one clip.
+/// The Clip Effects of one clip, and whether its clip gain is bypassed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClipEffects {
     settings: Vec<(String, f64)>,
     bypassed: bool,
+    gain_bypassed: bool,
 }
 
 impl ClipEffects {
@@ -19,7 +22,7 @@ impl ClipEffects {
         let prefix = prefix(clip);
         let settings =
             s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value))).collect();
-        ClipEffects { settings, bypassed: s.edit.flag(&bypass(clip)) }
+        ClipEffects { settings, bypassed: s.edit.flag(&bypass(clip)), gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, clip) }
     }
 
     /// Gives them to `clip`, a new one.
@@ -28,6 +31,9 @@ impl ClipEffects {
         s.edit.values.extend(self.settings.iter().map(|(setting, value)| (format!("{prefix}{setting}"), *value)));
         if self.bypassed {
             s.edit.set_flag(&bypass(clip), true);
+        }
+        if self.gain_bypassed {
+            bypass_gain(s, clip, true);
         }
     }
 }
@@ -40,8 +46,43 @@ fn bypass(clip: ClipId) -> String {
     format!("clip_fx.bypass.{}", clip.0)
 }
 
+/// Bypasses the clip gain of `clip`, or makes it count again.
+pub(crate) fn bypass_gain(s: &mut Session, clip: ClipId, on: bool) {
+    s.edit.set_flag(&format!("{GAIN_BYPASS}{}", clip.0), on);
+}
+
+/// The clips whose clip gain is bypassed.
+pub(crate) fn bypassed_gains(s: &Session) -> BTreeSet<ClipId> {
+    s.edit.flags.iter().filter_map(|key| key.strip_prefix(GAIN_BYPASS)?.parse().ok().map(ClipId)).collect()
+}
+
+/// The gains that [`lift_bypassed_gains`] took off: the clip, its gain and its gain line.
+pub(crate) type LiftedGains = Vec<(ClipId, f32, Vec<(Samples, f32)>)>;
+
+/// Takes the gain off the `bypassed` clips of `tr` while the others' gain moves to the volume line, so that they count
+/// as what they sound like: clips without a gain. [`put_back_gains`] ends it.
+pub(crate) fn lift_bypassed_gains(tr: &mut Track, bypassed: &BTreeSet<ClipId>) -> LiftedGains {
+    let clips = tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten();
+    clips.filter(|c| bypassed.contains(&c.id)).map(|c| (c.id, std::mem::take(&mut c.gain_db), std::mem::take(&mut c.gain_env))).collect()
+}
+
+/// Gives the clips of `tr` their gains back.
+pub(crate) fn put_back_gains(tr: &mut Track, lifted: LiftedGains) {
+    let mut lifted: BTreeMap<_, _> = lifted.into_iter().map(|(clip, db, line)| (clip, (db, line))).collect();
+    for c in tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten() {
+        if let Some(gain) = lifted.remove(&c.id) {
+            (c.gain_db, c.gain_env) = gain;
+        }
+    }
+}
+
+const GAIN_BYPASS: &str = "clip_gain.bypass.";
+
 /// The clip whose Clip Effects the key of a value, or a flag, belongs to.
 fn owner(key: &str) -> Option<ClipId> {
+    if let Some(id) = key.strip_prefix(GAIN_BYPASS) {
+        return id.parse().ok().map(ClipId);
+    }
     let key = key.strip_prefix("clip_fx.")?;
     let id = key.strip_prefix("bypass.").or_else(|| Some(key.split_once('.')?.0))?;
     id.parse().ok().map(ClipId)
