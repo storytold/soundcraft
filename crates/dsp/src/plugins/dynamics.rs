@@ -571,11 +571,14 @@ impl PeakFinder {
 /// ceiling. Gain is a min-hold over the lookahead window followed by an equal-length moving
 /// average, which ramps the gain down before each peak reaches the output.
 ///
-/// With `true_peak` on, the ceiling also holds for the signal between the samples, as a converter
-/// or a lossy encoder makes it. Such a peak is known only [`PEAK_TAPS`] / 2 samples later, so the
-/// average is shorter: the gain is down in time without more latency, and stays down over every
-/// sample the peak was worked out from. Switched during playback, the gain goes over from one average
-/// to the other. Switched off, that waits until the sound that came in before is out ([`Self::due`]).
+/// With `true_peak` on, it also turns down for the peaks between the samples, as a converter or a
+/// lossy encoder makes them. Those are estimates, so there the ceiling is no absolute guarantee:
+/// sound close to half the sample rate can still go over it. Such a peak is known only
+/// [`PEAK_TAPS`] / 2 samples later, so the average is shorter: the gain is down in time without more
+/// latency, and stays down over every sample the peak was worked out from. Switched during playback,
+/// the gain goes over from one average to the other. Switched on, this is for the sound that comes in
+/// from then on: what is already waiting may only have its samples held. Switched off, the change waits
+/// until the sound that came in before is out ([`Self::due`]).
 pub struct Maximizer {
     p: Params,
     sr: f32,
