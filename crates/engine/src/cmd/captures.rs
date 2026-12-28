@@ -7,7 +7,7 @@
 //! the file and from the names of its folders, and what a person set goes before both. That is kept in [`TYPES_FILE`]
 //! in the folder itself, so it moves with it.
 
-use super::impulse_library::{hidden, is_audio};
+use super::impulse_library::{hidden, is_audio, stereo_part};
 use super::mix::optional_slot;
 use super::{CommandSpec, always, bad, has_selection, str_param, tracks_required};
 use crate::{Engine, EngineError, Result, cmd, file_access, io};
@@ -114,7 +114,7 @@ const RESPONSE_WORDS: [(&str, &str); 6] = [
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "mix.capture_list", "List Captures", [], None, "{folder, filter?: part of the name, pack, gear or type} → {captures: [{name, path, pack (the folders it is in, \"\" at the top), plugin: \"captured_amp\" | \"ir_reverb\" (what plays it), type, type_from: \"file\" | \"name\" | \"set\", gear?, color?: \"#rrggbb\" when one was set, speakers?: such as \"4x12\", when one was set or its names say so, error?: why it can't be played}]}: the .nam files and impulse responses in the folder and the folders in it, by type, pack and name. Load one with mix.load_plugin_preset or mix.impulse_load", always, list),
+        cmd!(query "mix.capture_list", "List Captures", [], None, "{folder, filter?: part of the name, pack, gear or type} → {captures: [{name, path, pack (the folders it is in, \"\" at the top), plugin: \"captured_amp\" | \"ir_reverb\" (what plays it), type, type_from: \"file\" | \"name\" | \"set\", gear?, color?: \"#rrggbb\" when one was set, speakers?: such as \"4x12\", when one was set or its names say so, error?: why it can't be played}], skipped: [{path, reason}] (folders that can't be read)}: the .nam files and impulse responses in the folder and the folders in it, by type, pack and name. Load one with mix.load_plugin_preset or mix.impulse_load", always, list),
         cmd!(query "mix.capture_info", "Show Capture Details", [], None, "{path: a .nam file or an impulse response} → {gear?, made_by?, tone?, sample_rate, rings_seconds?, echo_ms?, repeats?}: what is fixed in a capture, as far as the file tells. `rings_seconds` is how long a response is heard, `echo_ms` the time between its echoes and `repeats` how many are heard, both measured in its sound and only there when the echoes come evenly", always, info),
         cmd!(
             noundo
@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Capture Type",
             [],
             None,
-            "{folder, path: a capture in it, or a folder in it for all captures there, type: one of Boost, Overdrive, Distortion, Fuzz, Compressor, EQ, Modulation, Pedal, Preamp, Amp, Amp with Speaker, Speaker Cabinet, Delay, Reverb, Other, or a name of your own up to 40 characters; null: go by the file again} → {path, type}. A type set for a capture goes before one set for its folder. Kept in soundcraft-captures.json in the folder. Can't be undone: set it again",
+            "{folder, path: a capture in it, or a folder in it for all captures there, type: one of Boost, Overdrive, Distortion, Fuzz, Compressor, EQ, Modulation, Pedal, Preamp, Amp, Amp with Speaker, Speaker Cabinet, Delay, Reverb, Other, or a name of your own up to 40 characters; null: go by the file again} → {path, type}. A type set for a capture goes before one set for its folder, until the folder's is set again. Kept in soundcraft-captures.json in the folder. Can't be undone: set it again",
             always,
             set_type
         ),
@@ -248,21 +248,33 @@ fn check_folder(library: &Path) -> Result<()> {
 
 fn list(_: &mut Engine, p: &Value) -> Result<Value> {
     let filter = str_param(p, "filter").unwrap_or_default().trim().to_lowercase();
-    let found = captures(folder_param(LIST, p)?)?;
-    Ok(json!({"captures": found.iter().filter(|c| c.matches(&filter)).map(Capture::json).collect::<Vec<_>>()}))
+    let found = library(folder_param(LIST, p)?)?;
+    let skipped: Vec<_> = found.skipped.iter().map(|(folder, why)| json!({"path": folder.to_string_lossy(), "reason": why})).collect();
+    Ok(json!({"captures": found.captures.iter().filter(|c| c.matches(&filter)).map(Capture::json).collect::<Vec<_>>(), "skipped": skipped}))
+}
+
+/// What is in a folder of captures.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Library {
+    pub captures: Vec<Capture>,
+    /// The folders in it that could not be read, and why.
+    pub skipped: Vec<(PathBuf, String)>,
 }
 
 /// The captures in `library`: by type in the order of [`TYPES`], a person's own types after them, then by pack and name.
 /// Reads every `.nam` file, so a large library is best listed off the window's thread.
-pub fn captures(library: &Path) -> Result<Vec<Capture>> {
+pub fn library(library: &Path) -> Result<Library> {
     check_folder(library)?;
     let set = notes(library)?;
-    let (mut found, mut folders, mut looked_at) = (Vec::new(), vec![library.to_path_buf()], 0);
+    let (mut found, mut skipped, mut folders, mut looked_at) = (Vec::new(), Vec::new(), vec![library.to_path_buf()], 0);
     while let Some(folder) = folders.pop() {
         let (files, inner) = match io::folder_contents(&folder) {
             Ok(contents) => contents,
             // The rest of the library is still of use.
-            Err(_) if folder != library => continue,
+            Err(e) if folder != library => {
+                skipped.push((folder, e.to_string()));
+                continue;
+            }
             Err(e) => return Err(e),
         };
         looked_at += files.len() + inner.len();
@@ -272,11 +284,34 @@ pub fn captures(library: &Path) -> Result<Vec<Capture>> {
         folders.extend(inner.into_iter().filter(|f| !hidden(f)));
         found.extend(files.into_iter().filter(|f| !hidden(f)).filter_map(|f| capture(library, f, &set)));
     }
+    refuse_stereo_sets(&mut found);
     found.sort_by_cached_key(|c| {
         let place = TYPES.iter().position(|t| *t == c.kind).unwrap_or(TYPES.len());
         (place, c.kind.to_lowercase(), c.pack.to_lowercase(), c.name.to_lowercase(), c.path.clone())
     });
-    Ok(found)
+    Ok(Library { captures: found, skipped })
+}
+
+/// Four mono files can be the parts of one true-stereo response, as [`super::impulse_library`] finds them. One of them
+/// alone is not what the pack holds, so none can be played.
+fn refuse_stereo_sets(found: &mut [Capture]) {
+    let mut sets: BTreeMap<(PathBuf, String), BTreeMap<[char; 2], usize>> = BTreeMap::new();
+    for (i, c) in found.iter().enumerate().filter(|(_, c)| c.plugin == RESPONSE) {
+        if let Some((name, part)) = stereo_part(&c.name) {
+            let folder = c.path.parent().unwrap_or(&c.path).to_path_buf();
+            sets.entry((folder, name.to_string())).or_default().entry(part).or_insert(i);
+        }
+    }
+    for parts in sets.into_values().filter(|parts| parts.len() == 4) {
+        if parts.values().all(|i| found.get(*i).is_some_and(|c| io::probe_file(&c.path).is_ok_and(|info| info.channels == 1))) {
+            for i in parts.into_values() {
+                if let Some(c) = found.get_mut(i) {
+                    c.error =
+                        Some(format!("{}: one of four mono files that make one true-stereo response, which the IR Reverb doesn't play yet", c.name));
+                }
+            }
+        }
+    }
 }
 
 fn is_nam(path: &Path) -> bool {
@@ -524,7 +559,7 @@ fn word_in(words: &[(&str, &'static str)], names: [&str; 2]) -> Option<&'static 
     names.iter().find_map(|name| {
         let name = name.to_lowercase();
         let parts: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
-        words.iter().find(|(word, _)| parts.iter().any(|part| part.strip_suffix('s').unwrap_or(part) == *word)).map(|(_, kind)| *kind)
+        words.iter().find(|(word, _)| parts.iter().any(|part| part == word || part.strip_suffix('s') == Some(*word))).map(|(_, kind)| *kind)
     })
 }
 
@@ -544,8 +579,12 @@ fn notes(library: &Path) -> Result<Notes> {
     if !io::is_there(&path)? {
         return Ok(Notes::default());
     }
-    let data = io::read_file_capped(&path, MAX_TYPES_BYTES as u64)?;
     let refuse = |why: &str| EngineError::Io(format!("{}: {why}", path.display()));
+    // What a link leads to is another's file, which a new type would write over.
+    if path.is_symlink() {
+        return Err(refuse("a link, not the folder's own list of capture types"));
+    }
+    let data = io::read_file_capped(&path, MAX_TYPES_BYTES as u64)?;
     if data.len() > MAX_TYPES_BYTES {
         return Err(refuse("too large for a list of capture types"));
     }
@@ -562,6 +601,9 @@ fn note(cmd: &str, p: &Value, of: fn(&mut Notes) -> &mut BTreeMap<String, String
         return Err(EngineError::Io(format!("{path}: no such file or folder")));
     }
     let mut notes = notes(library)?;
+    // A whole folder means every capture in it.
+    let inside = format!("{key}/");
+    of(&mut notes).retain(|at, _| !at.starts_with(&inside));
     match value {
         Some(value) => of(&mut notes).insert(key, value.to_string()),
         None => of(&mut notes).remove(&key),
@@ -647,8 +689,11 @@ fn set_type(_: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn add(_: &mut Engine, p: &Value) -> Result<Value> {
-    let library = folder_param(ADD, p)?;
-    let path = Path::new(str_param(p, "path").ok_or_else(|| bad(ADD, "`path` required"))?);
+    add_file(folder_param(ADD, p)?, Path::new(str_param(p, "path").ok_or_else(|| bad(ADD, "`path` required"))?))
+}
+
+/// `mix.capture_add` without an engine, for a thread of its own: a large pack takes a while.
+pub fn add_file(library: &Path, path: &Path) -> Result<Value> {
     check_folder(library)?;
     if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
         return add_pack(library, path);
@@ -707,10 +752,10 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
     let top: BTreeSet<_> = wanted.iter().map(|(_, name)| (name.iter().count() > 1).then(|| name.iter().next().map(ToOwned::to_owned))).collect();
     let shared = usize::from(top.len() == 1 && !top.contains(&None));
     let pack = library.join(pack_name(path));
-    let added = io::in_new_folder(&pack, || {
+    let added = io::in_new_folder(&pack, |making| {
         let (mut added, mut left) = (Vec::new(), MAX_PACK_BYTES);
         for (i, name) in &wanted {
-            let to = pack.join(name.iter().skip(shared).collect::<PathBuf>());
+            let inside: PathBuf = name.iter().skip(shared).collect();
             let shown = name.display();
             let limit = most(name).min(left);
             let entry = zip.by_index(*i).map_err(|e| refuse(&format!("{shown} can't be unpacked: {e}")))?;
@@ -721,8 +766,8 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
                 return Err(refuse(&format!("{shown} is too large for a capture")));
             }
             left -= data.len() as u64;
-            io::write_new_file(&to, &data)?;
-            added.push(to.to_string_lossy().into_owned());
+            io::write_new_file(&making.join(&inside), &data)?;
+            added.push(pack.join(inside).to_string_lossy().into_owned());
         }
         Ok(added)
     })?;
@@ -777,7 +822,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{TYPES_FILE, captures};
+    use super::{Capture, TYPES_FILE};
     use crate::Engine;
     use craft_audio::{AudioBuffer, EncodeOptions};
     use serde_json::{Value, json};
@@ -812,6 +857,10 @@ mod tests {
         Engine::default().execute(cmd, &p).map_err(|e| e.to_string())
     }
 
+    fn captures(library: &Path) -> crate::Result<Vec<Capture>> {
+        super::library(library).map(|found| found.captures)
+    }
+
     fn kind(library: &Path, name: &str) -> String {
         captures(library).unwrap().into_iter().find(|c| c.name == name).unwrap().kind
     }
@@ -822,6 +871,8 @@ mod tests {
         put(d.path(), "Twin Reverb/Twin.nam", &nam("amp_cab"));
         put(d.path(), "Big Fuzz/Loud.nam", &nam("pedal"));
         put(d.path(), "Screamer/Mild.nam", &nam("pedal"));
+        put(d.path(), "Chorus/Slow.nam", &nam("pedal"));
+        put(d.path(), "Two Overdrives/Warm.nam", &nam("pedal"));
         put(d.path(), "Box Delay/Slap.wav", &wav(0.1));
         put(d.path(), "Loose/Short.wav", &wav(0.1));
         put(d.path(), "Loose/Long.wav", &wav(2.0));
@@ -831,6 +882,8 @@ mod tests {
             ("Twin", "Amp with Speaker"),
             ("Loud", "Fuzz"),
             ("Mild", "Pedal"),
+            ("Slow", "Modulation"),
+            ("Warm", "Overdrive"),
             ("Slap", "Delay"),
             ("Short", "Speaker Cabinet"),
             ("Long", "Reverb or Delay"),
@@ -872,10 +925,63 @@ mod tests {
         run("mix.capture_speakers", json!({"folder": d.path(), "path": d.path().join("Cab 1x12"), "speakers": "2X12"})).unwrap();
         assert_eq!(speakers(), Some("2x12"));
         assert!(run("mix.capture_speakers", json!({"folder": d.path(), "path": d.path().join("Cab 1x12"), "speakers": "3x12"})).is_err());
+        // The whole pack is every capture in it.
+        set("Screamer/B.nam", json!("Boost")).unwrap();
+        set("Screamer", json!("Fuzz")).unwrap();
+        assert_eq!((kind(d.path(), "A"), kind(d.path(), "B")), ("Fuzz".to_string(), "Fuzz".to_string()));
+        // The whole pack is painted too.
+        paint("Screamer", "red").unwrap();
+        assert!(captures(d.path()).unwrap().iter().filter(|c| c.pack == "Screamer").all(|c| c.color == super::named_color("Red")));
         // A list that can't be read is not written over.
         put(d.path(), TYPES_FILE, b"{");
         assert!(set("Screamer", json!("Fuzz")).is_err());
         assert_eq!(std::fs::read(d.path().join(TYPES_FILE)).unwrap(), b"{");
+    }
+
+    /// Setting a type writes the list, and a link in its place leads to a file that is not the folder's.
+    #[cfg(unix)]
+    #[test]
+    fn a_type_is_not_written_through_a_link() {
+        let (d, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(d.path(), "A.nam", &nam("amp"));
+        put(other.path(), "notes.json", b"{\"mine\": 1}");
+        std::os::unix::fs::symlink(other.path().join("notes.json"), d.path().join(TYPES_FILE)).unwrap();
+        run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join("A.nam"), "type": "Boost"})).unwrap_err();
+        assert_eq!(std::fs::read(other.path().join("notes.json")).unwrap(), b"{\"mine\": 1}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_read_is_named_beside_the_captures_that_can() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), "Open/A.nam", &nam("amp"));
+        put(d.path(), "Closed/B.nam", &nam("amp"));
+        let closed = d.path().join("Closed");
+        let allow = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        // (an administrator may read it all the same)
+        let shut = std::fs::read_dir(&closed).is_err();
+        let listed = run("mix.capture_list", json!({"folder": d.path()}));
+        allow(0o755);
+        let listed = listed.unwrap();
+        assert_eq!(listed["skipped"].as_array().unwrap().len(), usize::from(shut), "{listed}");
+        assert_eq!(listed["captures"].as_array().unwrap().len(), if shut { 1 } else { 2 });
+    }
+
+    /// Each of the four alone would play as if it were the whole response.
+    #[test]
+    fn the_parts_of_a_true_stereo_response_cant_be_played_one_by_one() {
+        let d = tempfile::tempdir().unwrap();
+        let stereo = AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.1; 800]; 2] };
+        let stereo = craft_audio::encode(&stereo, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+        for part in ["LL", "LR", "RL", "RR"] {
+            put(d.path(), &format!("Mono/Hall {part}.wav"), &wav(0.1));
+            put(d.path(), &format!("Stereo/Room {part}.wav"), &stereo);
+        }
+        let found = captures(d.path()).unwrap();
+        assert_eq!(found.len(), 8);
+        assert!(found.iter().all(|c| c.error.is_some() == (c.pack == "Mono")), "{found:?}");
     }
 
     #[test]
@@ -955,6 +1061,9 @@ mod tests {
             e.execute("edit.undo", &json!({})).unwrap();
         }
         assert_eq!(held(&e), before);
+        // A host stores the settings of what is replaced first, so Undo brings them back.
+        let taken = |p: Value| e.plugin_slots_taken("mix.capture_insert", &p).len();
+        assert_eq!((taken(json!({"track": "Guitar", "path": "A.nam", "slot": 2})), taken(json!({"track": "Guitar", "path": "A.nam"}))), (1, 0));
     }
 
     #[test]

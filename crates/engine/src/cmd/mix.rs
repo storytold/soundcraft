@@ -2051,6 +2051,10 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             (Ok(InsertTargets::One(t)), Some(slot)) => vec![(t, slot)],
             _ => Vec::new(),
         },
+        // Without a slot it goes after the last insert.
+        "mix.capture_insert" if p.get("slot").is_some_and(|slot| !slot.is_null()) => {
+            track_slot(e, p, id, INSERT_SLOTS).map(|slot| vec![slot]).unwrap_or_default()
+        }
         "mix.insert_remove" => track_slot(e, p, id, INSERT_SLOTS).map(|slot| vec![slot]).unwrap_or_default(),
         "mix.instrument" | "mix.sampler_load" => {
             tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()

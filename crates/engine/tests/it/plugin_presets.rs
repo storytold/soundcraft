@@ -268,6 +268,17 @@ fn a_captured_amp_plays_its_file_until_undone_and_after_a_save() {
     assert_eq!(peak(&e), played);
 }
 
+/// An amp without its file would pass the clip unchanged and call it processed.
+#[test]
+fn audiosuite_refuses_a_plugin_that_plays_a_file() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let before = e.session().clone();
+    let clip = before.tracks.iter().find_map(|t| t.clips().first()).unwrap().id.0;
+    let why = e.execute("audiosuite.process", &json!({"process": "captured_amp", "clips": [clip]})).unwrap_err().to_string();
+    assert!(why.contains("insert"), "{why}");
+    assert!(e.session().tracks == before.tracks);
+}
+
 /// Of two linked amps where one plays a file, a preset of knob values names only the other, whichever of them it is
 /// loaded on.
 #[test]

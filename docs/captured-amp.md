@@ -34,8 +34,9 @@ Choose one folder for everything you download, and the Captured Amp's window lis
 1. Make an empty folder, for example `Captures` in your Music folder.
 2. In the Captured Amp's window, press **Captures Folder…** and choose it. SoundCraft remembers it for
    every session.
-3. Press **Add Captures…** and choose what you downloaded, a `.zip` pack or a single file, or drop it on
-   the window. A pack gets a folder of its own there. Only captures are taken out of it, and nothing
+3. Press **Add Captures…** and choose what you downloaded, a `.zip` pack or a single file. A pack can also
+   be dropped on the window; a single file dropped there is played, but not put in the folder. A pack gets
+   a folder of its own there. Only captures are taken out of it, and nothing
    that is there already is replaced. You can also copy files into the folder yourself and press
    **Read Folder Again**.
 
@@ -45,7 +46,7 @@ Below the list stands what the file says about the capture that plays: the gear,
 
 The type comes from the file, or from words in the pack's name, such as "Fuzz". If it is wrong, choose
 another under **Type** while the capture plays, or write one of your own and press **Set Type**. **Whole
-pack** sets it for all the captures in the same folder. The types are kept in a small file in the folder,
+pack** sets it for all the captures in the same folder, also those you gave a type of their own. The types are kept in a small file in the folder,
 `soundcraft-captures.json`, and the captures themselves are not changed.
 
 Impulse responses, the audio files that hold a speaker cabinet, a reverb or an echo, can lie in the same

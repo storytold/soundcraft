@@ -5,8 +5,10 @@ use egui::{DroppedFile, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
+use soundcraft_engine::file_access::{self, AutomationRoots};
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -132,6 +134,37 @@ fn the_pedalboard_adds_switches_moves_and_removes_the_tracks_inserts() {
     drop(d);
 }
 
+/// The list opened with Change replaces the effect it was opened for, wherever that is by then, and never another's.
+#[test]
+fn a_change_follows_its_effect_and_ends_on_another_track() {
+    let (_d, mut h, kick) = harness();
+    h.state_mut().ui.plugin_windows.clear();
+    let bass = h.state().engine.session().track_by_name("Bass").unwrap().id;
+    for slot in 0..5 {
+        h.state_mut().run("mix.insert_remove", json!({"track": kick.0, "slot": slot})).unwrap();
+    }
+    h.state_mut().run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    h.state_mut().run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+    h.state_mut().run("mix.insert", json!({"track": bass.0, "slot": 0, "plugin": "compressor"})).unwrap();
+    h.state_mut().run("edit.select", json!({"tracks": [kick.0]})).unwrap();
+    h.state_mut().run("window.pedalboard", json!({})).unwrap();
+    h.run_steps(3);
+    let gain = soundcraft_dsp::plugin_info("gain").unwrap().name;
+    press(&mut h, &format!("Change: {gain}"));
+    h.state_mut().run("mix.insert_move", json!({"track": kick.0, "from": 0, "to": 1})).unwrap();
+    h.run_steps(2);
+    press(&mut h, "Clean");
+    let on = |h: &Harness<'_, SoundApp>, t: TrackId| -> Vec<String> {
+        h.state().engine.session().track(t).unwrap().mixer.inserts.iter().flatten().map(|i| i.plugin.clone()).collect()
+    };
+    assert_eq!(on(&h, kick), ["compressor", "captured_amp"]);
+    let before = on(&h, bass);
+    h.state_mut().run("edit.select", json!({"tracks": [bass.0]})).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label("Loud").is_none(), "the list is closed");
+    assert_eq!(on(&h, bass), before);
+}
+
 /// A box dragged past the others takes its place among them, in one step. Escape, or a drop away from the board, moves
 /// nothing.
 #[test]
@@ -217,12 +250,11 @@ impl DroppedFile for Dropped {
     }
 }
 
-#[test]
-fn an_amp_file_dropped_on_the_window_plays_and_is_not_imported_too() {
-    let (d, mut h, kick) = harness();
-    let r = h.state().impulse_drop_targets.iter().find(|(_, t, slot)| *t == kick && *slot == 0).map(|(r, ..)| *r).unwrap();
+/// Drops `file` on the window of the first insert of `t`.
+fn drop_file(h: &mut Harness<'_, SoundApp>, t: TrackId, file: PathBuf) {
+    let r = h.state().impulse_drop_targets.iter().find(|(_, on, slot)| *on == t && *slot == 0).map(|(r, ..)| *r).unwrap();
     h.state_mut().synthetic.push(egui::Event::PointerMoved(r.center()));
-    h.input_mut().dropped_files.push(Arc::new(Dropped(d.path().join("Combo/Loud.nam"))));
+    h.input_mut().dropped_files.push(Arc::new(Dropped(file)));
     for _ in 0..4 {
         let mut raw = std::mem::take(h.input_mut());
         let ctx = h.ctx.clone();
@@ -230,6 +262,69 @@ fn an_amp_file_dropped_on_the_window_plays_and_is_not_imported_too() {
         *h.input_mut() = raw;
         h.step();
     }
+}
+
+#[test]
+fn an_amp_file_dropped_on_the_window_plays_and_is_not_imported_too() {
+    let (d, mut h, kick) = harness();
+    drop_file(&mut h, kick, d.path().join("Combo/Loud.nam"));
     assert_eq!(plays(&h, kick), "Loud");
     assert!(h.state_mut().take_dropped_files().is_empty());
+}
+
+/// Two packs with a file of the same name: the window knows which one plays, however it was loaded and after Undo.
+#[test]
+fn the_capture_that_plays_is_told_from_one_with_the_same_name() {
+    let (d, mut h, kick) = harness();
+    nam(&d.path().join("Stack/Clean.nam"), "amp", 0.2);
+    press(&mut h, "Read Folder Again");
+    until(&mut h, |h| h.query_all_by_label("Clean").count() == 2);
+    // The rows are listed by pack: Combo, then Stack.
+    let marked = |h: &Harness<'_, SoundApp>| -> Vec<bool> {
+        // (the window says the name elsewhere too)
+        h.query_all_by_label("Clean").filter_map(|row| row.accesskit_node().toggled()).map(|on| on == egui::accesskit::Toggled::True).collect()
+    };
+    let first = h.query_all_by_label("Clean").next().unwrap();
+    first.click();
+    h.run_steps(4);
+    assert_eq!(marked(&h), [true, false]);
+    drop_file(&mut h, kick, d.path().join("Stack/Clean.nam"));
+    h.run_steps(2);
+    assert_eq!(marked(&h), [false, true]);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(marked(&h), [true, false]);
+}
+
+/// What the person's folder holds is not shown to an agent that may not read it, and is there again for the person.
+#[test]
+fn an_agent_sees_no_captures_outside_its_folders() {
+    let (_d, mut h, _) = harness();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let agent = AutomationRoots::new(&[elsewhere.path()], &[]).unwrap();
+    file_access::confine(agent.as_ref(), || {
+        h.get_by_label("Read Folder Again").click();
+        h.run_steps(4);
+    });
+    for _ in 0..20 {
+        h.step();
+        assert!(h.query_by_label("Clean").is_none());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.get_by_label("Read Folder Again").click();
+    until(&mut h, |h| h.query_by_label("Clean").is_some());
+}
+
+#[test]
+fn a_dropped_pack_is_added_to_the_folder_and_listed() {
+    let (d, mut h, kick) = harness();
+    let from = tempfile::tempdir().unwrap();
+    let pack = from.path().join("New Pack.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&pack).unwrap());
+    zip.start_file("Crunch.nam", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(&std::fs::read(d.path().join("Combo/Clean.nam")).unwrap()).unwrap();
+    zip.finish().unwrap();
+    drop_file(&mut h, kick, pack);
+    until(&mut h, |h| h.query_by_label("Crunch").is_some());
+    assert!(d.path().join("New Pack/Crunch.nam").is_file());
 }

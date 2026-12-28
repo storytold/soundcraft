@@ -324,23 +324,47 @@ pub(crate) fn open_to_read(path: &Path) -> Result<impl std::io::Read + std::io::
     open_regular(path)
 }
 
-/// Makes the folder `path` and lets `fill` put files in it. When something is there already nothing is done, and when
-/// `fill` fails the folder is taken away again.
-pub(crate) fn in_new_folder<T>(path: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Makes the folder `path` out of the files `fill` puts in the folder it is given: a hidden one beside `path`, which
+/// gets the name once `fill` is done, so nobody finds half of them, not even after a crash. When something is at
+/// `path` already nothing is done, and when `fill` fails nothing is left.
+pub(crate) fn in_new_folder<T>(path: &Path, fill: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    // (it fails when the folder is there, so all that is in it later came from `fill`)
-    std::fs::create_dir(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => EngineError::Io(format!("{}: there already", path.display())),
-        _ => EngineError::Io(format!("{}: {e}", path.display())),
-    })?;
-    fill().inspect_err(|_| {
-        if let Err(e) = std::fs::remove_dir_all(path) {
-            log::warn!("{}: {e}", path.display());
+    let refuse = |e: std::io::Error| EngineError::Io(format!("{}: {e}", path.display()));
+    let taken = || EngineError::Io(format!("{}: there already", path.display()));
+    if path.symlink_metadata().is_ok() {
+        return Err(taken());
+    }
+    let mut number = 0;
+    let made = loop {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_name().unwrap_or_default());
+        name.push(format!(".{}-{number}.partial", std::process::id()));
+        let made = path.with_file_name(name);
+        crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+        match std::fs::create_dir(&made) {
+            Ok(()) => break made,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && number < 100 => number += 1,
+            Err(e) => return Err(refuse(e)),
+        }
+    };
+    let done = fill(&made).and_then(|done| {
+        // (a folder is never put in the place of one that holds something)
+        if path.symlink_metadata().is_ok() {
+            return Err(taken());
+        }
+        std::fs::rename(&made, path).map_err(refuse)?;
+        Ok(done)
+    });
+    done.inspect_err(|_| {
+        if let Err(e) = std::fs::remove_dir_all(&made) {
+            log::warn!("{}: {e}", made.display());
         }
     })
 }
 
-/// Writes a file that isn't there yet, and makes the folders it is in.
+/// Writes a file that isn't there yet, and makes the folders it is in. One that another program puts there meanwhile
+/// is left alone.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_new_file(path: &Path, data: &[u8]) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     if path.symlink_metadata().is_ok() {
@@ -349,7 +373,17 @@ pub(crate) fn write_new_file(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|e| EngineError::Io(format!("{}: {e}", folder.display())))?;
     }
-    write_file(&path.to_string_lossy(), data)
+    let mut file = create_new_file(path)?.ok_or_else(|| EngineError::Io(format!("{}: there already", path.display())))?;
+    std::io::Write::write_all(&mut file, data).map_err(|e| {
+        remove_written(path);
+        EngineError::Io(format!("{}: {e}", path.display()))
+    })
+}
+
+/// The browser has no folder to put a file in.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_new_file(path: &Path, _data: &[u8]) -> Result<()> {
+    Err(EngineError::Io(format!("{}: this build has no folders to write to", path.display())))
 }
 
 /// The regular files directly in `folder`, unsorted; none when the folder does not exist (yet).

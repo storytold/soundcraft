@@ -49,6 +49,58 @@ pub(crate) struct Pedalboard {
     /// The track chosen in the window, else the selected one.
     track: Option<TrackId>,
     choosing: Option<Choose>,
+    /// What the list was opened for.
+    chosen_for: Option<ChosenFor>,
+}
+
+/// The document and track whose board the list of captures was opened on, and the effect to replace.
+#[derive(Clone, Debug, PartialEq)]
+struct ChosenFor {
+    document: u64,
+    track: TrackId,
+    effect: Option<Effect>,
+}
+
+/// An effect as its slot holds it, whatever its knobs say.
+type Effect = (String, String, Option<soundcraft_model::SourceId>);
+
+fn effect_of(ins: &Insert) -> Effect {
+    (ins.plugin.clone(), ins.preset.clone(), ins.sample)
+}
+
+impl Pedalboard {
+    /// Follows the effect that is to be replaced to another slot, and gives up when it is gone, or when the board shows
+    /// another track or document: the slot holds somebody else's effect then.
+    fn follow(&mut self, document: u64, track: TrackId, inserts: &[(usize, Insert)]) {
+        let Some(choose) = self.choosing else {
+            self.chosen_for = None;
+            return;
+        };
+        let in_slot = |at: usize| inserts.iter().find(|(slot, _)| *slot == at).map(|(_, ins)| effect_of(ins));
+        let mut now = ChosenFor { document, track, effect: None };
+        if let Choose::Replace(at) = choose {
+            now.effect = in_slot(at);
+            if let Some(was) = self.chosen_for.as_ref().and_then(|was| was.effect.clone())
+                && now.effect.as_ref() != Some(&was)
+            {
+                if let Some((moved, ins)) = inserts.iter().find(|(_, ins)| effect_of(ins) == was) {
+                    self.choosing = Some(Choose::Replace(*moved));
+                    now.effect = Some(effect_of(ins));
+                } else if now.effect.as_ref().is_none_or(|(plugin, ..)| *plugin != was.0) {
+                    // (another preset or capture in the same plugin, as after Undo, is still that effect)
+                    self.choosing = None;
+                }
+            }
+            if now.effect.is_none() {
+                self.choosing = None;
+            }
+        }
+        let elsewhere = |was: &ChosenFor| was.document != document || was.track != track && matches!(choose, Choose::Replace(_));
+        if self.chosen_for.as_ref().is_some_and(elsewhere) {
+            self.choosing = None;
+        }
+        self.chosen_for = self.choosing.map(|_| now);
+    }
 }
 
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -64,6 +116,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             .track(tid)
             .map(|t| t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.clone()?))).collect())
             .unwrap_or_default();
+        app.captures.follow(ctx);
+        app.pedalboard.follow(app.doc_epoch, tid, &inserts);
         ui.horizontal(|ui| add_buttons(app, ui, tid, &inserts));
         // A full row goes on in the next one. More rows than the screen has room for scroll, above the list if it is there.
         let below = if app.pedalboard.choosing.is_some() { 480.0 } else { 160.0 };
@@ -448,6 +502,7 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, name: &st
         named(ui, &change, &format!("{}: {name}", text("Change")));
         if change.clicked() {
             app.pedalboard.choosing = Some(Choose::Replace(slot));
+            app.pedalboard.chosen_for = None;
         }
         let open = ui.button(text("Open"));
         named(ui, &open, &format!("{}: {name}", text("Open")));
@@ -551,7 +606,9 @@ fn chooser(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, inserts: &[(usize, Ins
         }
         if let Ok(done) = app.run("mix.capture_insert", params) {
             if let Some(slot) = done["slot"].as_u64() {
-                app.captures.note_loaded((tid, slot as usize), &capture.path);
+                captures::note_loaded(app, (tid, slot as usize), &capture.path.to_string_lossy());
+                // What was put in is the one to replace next.
+                app.pedalboard.chosen_for = None;
             }
             app.ui.say(crate::localized_format!("Added {name}", name = capture.name));
             // Adding goes on for a whole chain; a replacement can be tried against the next one.
