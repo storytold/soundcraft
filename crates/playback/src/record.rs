@@ -18,10 +18,24 @@ use soundcraft_model::TrackId;
 /// order, and the first problem met.
 pub type Takes = (Vec<(TrackId, PathBuf)>, Option<String>);
 
+/// Keep the writer's handle until the recording plan has been retired.
+/// The name alone cannot identify the file after an autosave.
+pub struct EmptyTake {
+    file: File,
+    path: PathBuf,
+}
+
+impl EmptyTake {
+    /// Recheck ownership at cleanup, as a folder or file may have been replaced.
+    pub fn created_path(&self) -> Option<PathBuf> {
+        still_the_created_file(&self.file, &self.path).then(|| self.path.clone())
+    }
+}
+
 #[derive(Default)]
 struct TakeReport {
     silent: Vec<usize>,
-    empty: Vec<PathBuf>,
+    empty: Vec<EmptyTake>,
 }
 
 /// How big a take's files get: each holds at most `samples` samples (frames × channels), so it can
@@ -844,7 +858,7 @@ impl Recorder {
 
     pub fn finish(&mut self) -> Takes {
         let (done, empty) = self.finish_before_cleanup();
-        for path in empty {
+        for path in empty.iter().filter_map(EmptyTake::created_path) {
             let _ = std::fs::remove_file(path);
         }
         done
@@ -852,7 +866,7 @@ impl Recorder {
 
     /// Like [`Self::finish`], but leave empty files in place and return them
     /// separately so a shared folder can reserve names until plan retirement.
-    pub fn finish_before_cleanup(&mut self) -> (Takes, Vec<PathBuf>) {
+    pub fn finish_before_cleanup(&mut self) -> (Takes, Vec<EmptyTake>) {
         self.stop_capture();
         self.shared.watch(&[]);
         let ((takes, problem), report) = self.writer.take().map_or_else(Default::default, |(writer, takes)| {
@@ -921,7 +935,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
-            empty.push(t.path);
+            empty.push(EmptyTake { file: t.file, path: t.path });
         } else {
             done.push((t.id, t.path));
         }
@@ -932,6 +946,31 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
     silent.sort_unstable();
     silent.dedup();
     ((done, problem), TakeReport { silent, empty })
+}
+
+/// Whether `path` still names the regular file `file` is open on. On Unix that compares device
+/// and inode, which also catches a folder above `path` replaced by a link; elsewhere it checks
+/// that the pathname is a regular file that is not a link and that its length and creation time
+/// equal those of the open file. That is a best effort, not a file identity. It catches a link, a
+/// file of another length and a replacement in another folder (a swapped parent folder), but not
+/// a header-sized file put at the same path in the same folder shortly after the take's file was
+/// moved or deleted: Windows can give it the old creation time (file-system tunneling).
+fn still_the_created_file(file: &File, path: &Path) -> bool {
+    let Ok(opened) = file.metadata() else { return false };
+    let Ok(named) = std::fs::symlink_metadata(path) else { return false };
+    if !named.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Best effort, not a file identity: an unreadable creation time keeps the file.
+        opened.len() == named.len() && matches!((opened.created(), named.created()), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// The files a take writer made for a take, in order, for [`Recorder::finish`] should the writer be gone.
@@ -1122,6 +1161,38 @@ mod tests {
 
     /// Files no take in these tests fills.
     const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+
+    #[test]
+    fn empty_take_cleanup_only_removes_the_file_the_take_created() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-empty-take-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        assert!(still_the_created_file(&take.file, &path));
+        // The pathname is now a different file with the same name: it is not ours to remove.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"someone else's").unwrap();
+        assert!(!still_the_created_file(&take.file, &path));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &path).unwrap();
+            assert!(!still_the_created_file(&take.file, &path));
+            // A take's file moved away and a file of the same length put at its path: only the
+            // identity tells them apart. Not armed, the writer stops at once with an empty take.
+            let path = dir.join("moved-take.wav");
+            let moved = TakeWriter::create(TrackId(2), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+            let replacement = vec![0x55; std::fs::read(&path).unwrap().len()];
+            std::fs::rename(&path, dir.join("aside.wav")).unwrap();
+            std::fs::write(&path, &replacement).unwrap();
+            let ((done, problem), report) = write_takes(&Shared::new(CaptureRing::new(64), 1), vec![moved], 1);
+            assert_eq!(report.empty.len(), 1);
+            assert!(report.empty[0].created_path().is_none());
+            assert_eq!((done, problem), (Vec::new(), None));
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        }
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_managed_take_cannot_recreate_a_disconnected_folder() {
@@ -1831,9 +1902,16 @@ pub struct InputRing {
     rate: u32,
     /// Most samples kept: half a second of input, or 24 000 frames when the rate is unknown.
     cap: usize,
+    /// The mix's buffers for this input, made ahead, or what they replaced ([`InputRing::swap_block`]).
+    pub(crate) block: Mutex<Vec<Vec<f32>>>,
     /// Tests: `keep_latest` acts as if the input callback held the lock.
     #[cfg(test)]
     pub(crate) busy: std::sync::atomic::AtomicBool,
+}
+
+/// A block of silence in `channels` channels.
+fn new_block(channels: usize) -> Vec<Vec<f32>> {
+    vec![vec![0.0; crate::BLOCK]; channels]
 }
 
 impl InputRing {
@@ -1845,9 +1923,29 @@ impl InputRing {
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
             cap: frames * ch,
+            block: Mutex::new(new_block(ch)),
             #[cfg(test)]
             busy: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Control thread, before a callback gets this ring: makes the buffers again when an earlier callback took them.
+    pub(crate) fn prepare_block(&self) {
+        let mut block = self.block.lock().unwrap_or_else(PoisonError::into_inner);
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        if block.len() != ch {
+            *block = new_block(ch);
+        }
+    }
+
+    /// Audio thread: gives `input` the buffers made for this ring and keeps the ones it had, which the control thread
+    /// frees with the ring. Nothing happens when they are gone already.
+    pub(crate) fn swap_block(&self, input: &mut Vec<Vec<f32>>) {
+        if let Ok(mut block) = self.block.try_lock()
+            && block.len() == self.channels.load(Ordering::Relaxed).max(1)
+        {
+            std::mem::swap(&mut *block, input);
+        }
     }
 
     pub fn push(&self, samples: &[f32]) {

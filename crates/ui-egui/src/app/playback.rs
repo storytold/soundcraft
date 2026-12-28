@@ -55,6 +55,30 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     }
 }
 
+/// The status line for a cancelled take (`looped`: of a loop record pass), and what went wrong with
+/// it, if anything: the files `left` on disk and an autosave that still has its plan. In the
+/// language in force.
+fn cancelled_take_report(looped: bool, left: &[String], plan_cleared: bool) -> (String, Option<String>) {
+    let mut status = if looped {
+        crate::localization::text("Loop record cancelled: every take of the pass was discarded")
+    } else {
+        crate::localization::text("Record take cancelled: nothing was kept")
+    }
+    .to_string();
+    let mut problems = Vec::new();
+    if !left.is_empty() {
+        problems.push(crate::localized_format!("could not delete {files}", files = left.join("; ")));
+    }
+    if !plan_cleared {
+        problems.push(crate::localization::text("the autosave could not be updated, so the take may come back after a crash").into());
+    }
+    let problems = (!problems.is_empty()).then(|| problems.join("; "));
+    if let Some(p) = &problems {
+        status = format!("{status} ({p})");
+    }
+    (status, problems)
+}
+
 /// The status line while a file is listened to.
 fn previewing(path: &std::path::Path) -> String {
     crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
@@ -503,10 +527,14 @@ impl SoundApp {
                 self.recent_changed = true;
             }
         }
+        let no_input = || crate::localization::text("no audio input device").to_string();
+        if self.recorder.is_none() {
+            return Err(no_input());
+        }
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
-        let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
+        let r = self.recorder.as_mut().ok_or_else(no_input)?;
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
         // put right afterwards. (An input the user chose, or the default, keeps that wrapping.)
@@ -938,7 +966,6 @@ impl SoundApp {
             None => plan.clone(),
         };
         let (placed, kept, mut unused) = soundcraft_engine::io::place_before_cleanup(&mut self.engine, &placing, takes);
-        unused.extend(empty);
         // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
         self.dialogs.session_changed(self.engine.session());
         // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
@@ -1043,13 +1070,14 @@ impl SoundApp {
             self.take_notice = Some(self.ui.status.clone());
             self.ui.announce_status();
         }
-        if !unused.is_empty() {
+        if !unused.is_empty() || !empty.is_empty() {
             // Never free a shared name while a published plan could still
             // claim it. A retry of another part may still need the first file.
             if soundcraft_engine::io::has_allocated_takes(&self.engine) && (waiting || !self.clear_plan_from_autosave()) {
                 let note = crate::localization::text("The recording plan may still be needed. Unused files remain in the recording folder.");
                 self.ui.status = format!("{} {note}", self.ui.status);
             } else {
+                unused.extend(empty.iter().filter_map(|take| take.created_path()));
                 for err in soundcraft_engine::io::delete_takes(&self.engine, &unused) {
                     log::warn!("recording: couldn't remove the unused take: {err}");
                 }
@@ -1093,38 +1121,59 @@ impl SoundApp {
     }
 
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
-    /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
-    /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
-    fn cancel_take(&mut self) {
+    /// the disk (but those the session uses, see [`soundcraft_engine::io::delete_takes`]), no clip
+    /// or playlist is added and nothing reaches the undo history; in Loop Record every pass of it
+    /// goes. Destructive Record does not allow it. While only playing it is Stop; stopped, it
+    /// changes nothing. Returns what it did, in English, for the reply to a control request
+    /// ([`Self::cancel_take_requested`]); the status line is in the interface's language.
+    fn cancel_take(&mut self) -> serde_json::Value {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
+                return json!({"result": "stopped", "reason": "no take was recording; playback stopped"});
             }
-            return;
+            return json!({"result": "nothing", "reason": "no take was recording and the transport was stopped"});
         }
         if self.engine.session().edit.record_mode == "destructive" {
-            self.ui.status = crate::localization::text("Cannot cancel the take while Destructive Record is on").into();
-            return;
+            let why = || crate::localization::text("Cannot cancel the take while Destructive Record is on").to_owned();
+            self.ui.status = why();
+            let _english = crate::localization::enter(crate::localization::Language::English);
+            return json!({"result": "refused", "reason": why()});
         }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
-        let kept = self.discard_recording();
+        let (left, plan_cleared) = self.discard_recording();
         self.stop_play();
-        self.ui.status = if looped {
-            crate::localization::text("Loop record cancelled: every take of the pass was discarded")
-        } else {
-            crate::localization::text("Record take cancelled: nothing was kept")
-        }
-        .to_string();
-        if let Some(p) = kept {
+        let (status, problems) = cancelled_take_report(looped, &left, plan_cleared);
+        if let Some(p) = &problems {
             log::warn!("cancelled take: {p}");
-            self.ui.status = crate::localized_format!("Record take cancelled. {}", p);
         }
+        self.ui.status = status;
+        let _english = crate::localization::enter(crate::localization::Language::English);
+        let (status, problems) = cancelled_take_report(looped, &left, plan_cleared);
+        json!({"result": "cancelled", "status": status, "problems": problems})
+    }
+
+    /// [`Self::cancel_take`] for a control request, carried out at once instead of in the frame's
+    /// transport pass ([`Self::run`]). The player's Stop resets the instruments, so a note the
+    /// editor shows as sounding goes dark, as after a Stop request.
+    pub(super) fn cancel_take_requested(&mut self) -> serde_json::Value {
+        let _language = crate::localization::enter(self.ui.language);
+        let cuts = self.audition_cuts();
+        let reply = self.cancel_take();
+        if self.audition_cuts() != cuts {
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
+        }
+        reply
     }
 
     /// Ends recording without placing anything: the audio input and the MIDI pass stop as for
-    /// [`Self::finish_recording`], then the take's files are deleted and its MIDI dropped. Returns
-    /// the files that could not be deleted, if any.
-    fn discard_recording(&mut self) -> Option<String> {
+    /// [`Self::finish_recording`], then the take's files are deleted (but those the session uses)
+    /// and its MIDI dropped. Returns the files that could not be deleted, with the reason, and
+    /// whether the autosave was written without the take's plan
+    /// ([`Self::clear_plan_from_autosave`]).
+    fn discard_recording(&mut self) -> (Vec<String>, bool) {
         let midi_pass = self.end_capture();
         // The take is thrown away: no tail to wait for, and no punch range left for the next pass.
         self.take_tail = None;
@@ -1142,13 +1191,13 @@ impl SoundApp {
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
-        // The recorder names every file of a long take, but not one it got no input for.
-        let mut files: Vec<std::path::PathBuf> = plan.iter().flat_map(|p| &p.takes).map(|t| t.path.clone()).collect();
-        if let Some(recorder) = &mut self.recorder {
+        // With a recorder, only its report can identify the files it actually made.
+        let (mut files, empty) = if let Some(recorder) = &mut self.recorder {
             let ((recorded, _), empty) = recorder.finish_before_cleanup();
-            files.extend(empty);
-            files.extend(recorded.into_iter().map(|(_, path)| path));
-        }
+            (recorded.into_iter().map(|(_, path)| path).collect::<Vec<_>>(), empty)
+        } else {
+            (plan.iter().flat_map(|p| &p.takes).map(|t| t.path.clone()).collect(), Vec::new())
+        };
         files.sort();
         files.dedup();
         // The audio engine still answers for the pass, so the next one does not wait on it.
@@ -1160,22 +1209,10 @@ impl SoundApp {
         // An allocated folder may be shared with another session. Until the
         // old plan is gone, deleting a take would free its name for reuse.
         if !plan_cleared && soundcraft_engine::io::has_allocated_takes(&self.engine) {
-            return Some(
-                crate::localization::text(
-                    "The autosave could not be updated. The cancelled files remain in the recording folder and may reappear after a crash.",
-                )
-                .to_owned(),
-            );
+            return (files.iter().map(|path| path.display().to_string()).collect(), false);
         }
-        let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
-        let mut problems = Vec::new();
-        if !left.is_empty() {
-            problems.push(crate::localized_format!("could not delete {files}", files = left.join("; ")));
-        }
-        if !plan_cleared {
-            problems.push(crate::localization::text("the autosave could not be updated, so the take may come back after a crash").into());
-        }
-        (!problems.is_empty()).then(|| problems.join("; "))
+        files.extend(empty.iter().filter_map(|take| take.created_path()));
+        (soundcraft_engine::io::delete_takes(&self.engine, &files), plan_cleared)
     }
 
     /// Writes the autosave without the plan of the take and waits for it (for [`WAITING_TAKE_SAVE_LIMIT`] at most), so the
@@ -2129,7 +2166,9 @@ impl SoundApp {
                         self.start_recording(asked);
                     }
                 }
-                TransportRequest::CancelTake => self.cancel_take(),
+                TransportRequest::CancelTake => {
+                    self.cancel_take();
+                }
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
@@ -2161,7 +2200,14 @@ impl SoundApp {
                     self.play_from_selection();
                 }
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
-                TransportRequest::AllNotesOff => {}
+                // The external MIDI output ports get a Note-Off per held note, then sustain up,
+                // All Notes Off and All Sound Off on every channel. (Instrument plug-ins release
+                // their notes on Stop and on a locate.)
+                TransportRequest::AllNotesOff => {
+                    if let Some(p) = &self.player {
+                        p.midi_output_panic();
+                    }
+                }
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
                 // One that a later request of this batch ends anyway opens no file.
                 TransportRequest::Preview { .. } if reqs.as_slice().iter().any(ends_preview) => {
@@ -3780,6 +3826,21 @@ mod tests {
         assert!(!app.engine.transport.recording && app.take_plan.is_none(), "Return to Zero ends the pass");
     }
 
+    /// Stems asked for over the control channel during a punch tail (not through `run`) hold the punch.
+    #[test]
+    fn stems_asked_for_during_a_punch_tail_place_the_take_first() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-stems-in-tail-{}", std::process::id()));
+        let mut app = app_punching(-480);
+        app.engine.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Vox"));
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let (reply, _answer) = std::sync::mpsc::channel();
+        crate::bounce::start_stems(&mut app, &json!({"dir": dir.to_string_lossy()}), reply).unwrap();
+        (app.bounce, app.stems) = (None, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the stems started");
+    }
+
     /// Bounce Mix started from its dialog during a punch tail (not through `run`) bounces the punch
     /// too: the take is placed first.
     #[test]
@@ -3987,6 +4048,16 @@ mod tests {
         assert!(a.is_dir());
         assert_eq!(app.fallback_take_dir().unwrap(), a, "the same folder for the rest of the run");
         let _ = std::fs::remove_dir_all(&a);
+    }
+
+    #[test]
+    fn a_recording_refused_without_an_input_makes_no_folder() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.start_recording(None);
+        assert!(app.ui.status.contains("no audio input device"), "{}", app.ui.status);
+        assert_eq!(app.fallback_take_dir, None);
     }
 
     /// An instrument track recording MIDI from 192 000, half a second into the pass, with a note
@@ -5580,6 +5651,98 @@ mod tests {
         app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
         press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
         assert_eq!(app.engine.session().edit.selection, Range::new(48_000, 96_000));
+    }
+
+    /// A crash right after Cancel returns brings no take back on the next launch: recovery from what
+    /// is on disk then, with nothing written since, places nothing.
+    #[test]
+    fn a_crash_right_after_cancel_brings_no_take_back() {
+        let root = tempfile::tempdir().unwrap();
+        // Where an unsaved session records, so recovery would place the take if its file were there.
+        let name = soundcraft_engine::Engine::default().session().name.clone();
+        let take = root.path().join(soundcraft_engine::io::sanitize_name(&name)).join("Audio Files/take.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        // A file as the recorder writes it: its header, then mono float samples.
+        let audio: Vec<u8> = (0..4_800).flat_map(|i| (i as f32 / 10_000.0).to_le_bytes()).collect();
+        std::fs::write(&take, [soundcraft_engine::io::take_header(&take, 48_000, 1, 4_800).unwrap(), audio].concat()).unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.path().to_path_buf());
+        app.queue_autosave(root.path().to_path_buf());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(!take.exists(), "{}", app.ui.status);
+        // The crash: the autosave thread stops with nothing more handed to it.
+        drop(app.autosaver.take());
+        let left = soundcraft_engine::autosave::leftovers(root.path());
+        assert!(!left.is_empty(), "the autosave is still there to recover from");
+        assert!(left.iter().all(|l| !l.recording), "the plan went before the take's file did");
+        for l in &left {
+            let mut r = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut r, l).expect("the autosave Cancel left recovers");
+            assert!(r.session().tracks.iter().all(|t| t.clips().is_empty()), "no take comes back");
+        }
+        assert!(!take.exists(), "recovery doesn't make the file again");
+    }
+
+    /// A cancelled take whose file couldn't be deleted is gone from the autosave by the time Cancel
+    /// returns: a crash right after must not bring the take back on the next launch.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_that_leaves_a_file_takes_the_plan_out_of_the_autosave_at_once() {
+        let take = take_file("cancel-autosave-left", 48_000);
+        let dir = take.parent().unwrap().to_path_buf();
+        // A folder with a file in it where the take is: removing it as a file fails for every user, root too.
+        std::fs::remove_file(&take).unwrap();
+        std::fs::create_dir(&take).unwrap();
+        std::fs::write(take.join("held"), "x").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.path().to_path_buf());
+        app.queue_autosave(root.path().to_path_buf());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let plans = || std::fs::read_dir(root.path()).unwrap().flatten().filter(|d| d.path().join("recording.json").is_file()).count();
+        assert_eq!(plans(), 1, "the take is in the autosave while it records");
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(take.exists() && app.ui.status.contains("take.wav"), "{}", app.ui.status);
+        assert_eq!(plans(), 0, "no take plan is left in the autosave");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control request is told what Cancel Take did: refused with the reason, cancelled, or that
+    /// there was nothing to cancel.
+    #[test]
+    fn a_control_request_is_told_what_cancel_take_did() {
+        let take = take_file("cancel-reply", 48_000);
+        let (mut app, _) = recording_into(&take, None);
+        app.remote_request = true;
+        // The reply is English whatever the interface's language.
+        app.ui.language = crate::localization::Language::French;
+        app.run("options.destructive_record", json!({"value": true})).unwrap();
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "refused", "{reply}");
+        assert_eq!(reply["reason"], "Cannot cancel the take while Destructive Record is on", "{reply}");
+        assert!(app.engine.transport.recording && take.exists());
+        app.run("options.destructive_record", json!({"value": false})).unwrap();
+        // Behind another transport request the cancel waits for the frame, and the reply says so.
+        app.run("transport.play", json!({})).unwrap();
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "queued", "{reply}");
+        assert!(app.engine.transport.recording && take.exists(), "not carried out yet");
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.engine.transport.recording && !take.exists());
+        std::fs::write(&take, b"RIFF").unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.remote_request = true;
+        app.ui.language = crate::localization::Language::French;
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert_eq!(reply["status"], "Record take cancelled: nothing was kept", "{reply}");
+        assert!(reply["problems"].is_null(), "every file went and the autosave was updated: {reply}");
+        assert!(!app.engine.transport.recording && !take.exists());
+        assert!(app.engine.transport_requests.is_empty(), "carried out, not left queued");
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "nothing", "{reply}");
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
     /// A take file that cannot be removed is reported, not passed over: the take is still not

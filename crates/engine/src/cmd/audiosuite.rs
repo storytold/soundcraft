@@ -194,7 +194,11 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
+        // A ramp runs between normal speed and a stop, so its length says nothing about the tempo: Extend and Fit To
+        // average the same speed. Only the stretch already in the audio comes out of the recorded tempo.
+        let new_len = if name == "speed_ramp" { clip.length } else { nc.length };
         super::more_util::replace_clip(s, track, id, nc);
+        super::more_util::audio_rendered(s, &clip, new_len);
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
