@@ -894,8 +894,13 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         mono(11.0),
         t.counter_text,
     );
-    wait_for_note_key(app, ui, Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 25.0), vec2(26.0, 14.0)));
-    ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 32.0), Align2::RIGHT_CENTER, crate::localization::text("Meter"), regular(11.0), t.counter_label);
+    let wait_key = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 25.0), vec2(22.0, 14.0));
+    wait_for_note_key(app, ui, wait_key);
+    // Right-aligned before the Tap key, and clear of the Wait for Note key in every language.
+    let label = crate::localization::text("Meter");
+    let painter = ui.painter();
+    let size = fitted_label_size(|size| painter.layout_no_wrap(label.to_owned(), regular(size), t.counter_label).size().x, METER_LABEL_ROOM);
+    painter.text(pos2(r.min.x + 70.0, r.min.y + 32.0), Align2::RIGHT_CENTER, label, regular(size), t.counter_label);
     ui.painter().text(pos2(r.max.x - 8.0, r.min.y + 32.0), Align2::RIGHT_CENTER, meter, mono(11.0), t.counter_text);
     ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 48.0), Align2::RIGHT_CENTER, crate::localization::text("Tempo"), regular(11.0), t.counter_label);
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 82.0, r.min.y + 48.0), vec2(13.0, 13.0)), "note", t.counter_text);
@@ -908,6 +913,17 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     if resp.on_hover_text(crate::localization::text("Click")).clicked() {
         let _ = app.run("options.click", json!({}));
     }
+}
+
+/// The room for the Meter label of the toolbar's MIDI controls: from 3 px after the Wait for Note
+/// key (which ends at 28) to its right edge at 70.
+const METER_LABEL_ROOM: f32 = 70.0 - 28.0 - 3.0;
+
+/// The size of a counter label that has `room` (`width_at` measures it at a size): 11 pt, or
+/// smaller for a translation too long for that, down to 7 pt.
+fn fitted_label_size(width_at: impl Fn(f32) -> f32, room: f32) -> f32 {
+    let width = width_at(11.0);
+    if width <= room { 11.0 } else { (11.0 * room / width).max(7.0) }
 }
 
 /// The Wait for Note key of the toolbar's MIDI controls, beside Count Off: lit while on,
@@ -1022,6 +1038,22 @@ mod tests {
         );
         harness.run_steps(3);
         harness
+    }
+
+    /// The Meter label of the MIDI controls never runs into the Wait for Note key beside it, in
+    /// any language: a longer translation is set smaller.
+    #[test]
+    fn the_meter_label_clears_the_wait_for_note_key_in_every_language() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for language in crate::localization::Language::ALL {
+            let label = language.text("Meter");
+            let width_at = |size: f32| ctx.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), regular(size), Color32::WHITE).size().x);
+            let size = fitted_label_size(width_at, METER_LABEL_ROOM);
+            assert!(width_at(size) <= METER_LABEL_ROOM + 0.5, "{label:?} ({}): {} px at {size} pt", language.id(), width_at(size));
+        }
     }
 
     /// Opens a toolbar value menu and lets the popup settle.
