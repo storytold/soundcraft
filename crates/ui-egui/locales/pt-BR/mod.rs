@@ -1598,7 +1598,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{sr} Hz{note}" => "{sr} Hz{note}",
         "Autosave failed: {e}" => "Falha ao salvar automaticamente: {e}",
         "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
-            "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)"
+            "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
         }
         "Cannot record: {err}" => "Não foi possível gravar: {err}",
         "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)" => {
