@@ -26,6 +26,7 @@ soundcraft-dsp = { path = "crates/dsp" }
 soundcraft-clap-host = { path = "crates/clap-host" }
 soundcraft-vst3-host = { path = "crates/vst3-host" }
 soundcraft-au-host = { path = "crates/au-host" }
+soundcraft-valvra = { path = "crates/valvra" }
 soundcraft-unmix = { path = "crates/unmix" }
 soundcraft-transcribe = { path = "crates/transcribe" }
 soundcraft-model = { path = "crates/model" }
@@ -157,6 +158,9 @@ debug = 0
 # 10 December 2026 (RustAudio/cpal#1468). To be dropped once cpal has it.
 [patch."https://github.com/storytold/cpal"]
 asio-sys = { path = "vendor/asio-sys" }
+
+[patch."https://github.com/storytold/craft-libs"]
+craft-scraft-format = { path = "vendor/craft-scraft-format" }
 
 [patch.crates-io]
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }

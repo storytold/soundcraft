@@ -23,21 +23,13 @@ fn number(ui: &mut Ui, r: Rect, name: String, drag: egui::DragValue<'_>) -> egui
     c.add_sized(r.size(), drag).accessible_name(name)
 }
 
-/// Mic Preamps: the level the input of an audio track enters the inserts at.
+/// Mic Preamps: the track's preamp, as on its strip in the mixer.
 pub(super) fn preamp(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, bg: Color32) {
     let mut ui = column(ui, r, "mic_preamps", bg);
-    if track.kind != TrackKind::Audio || r.height() < 20.0 {
-        return;
+    if soundcraft_engine::cmd::preamp::takes_one(track) && r.height() >= 20.0 {
+        let tall = if r.height() >= 40.0 { 36.0 } else { 18.0 };
+        crate::mix_window::preamp::controls(app, &mut ui, track, Rect::from_min_size(r.min + vec2(4.0, 2.0), vec2(r.width() - 7.0, tall)));
     }
-    let mut db = track.mixer.trim_db;
-    let field = Rect::from_min_size(r.min + vec2(5.0, 3.0), vec2(r.width() - 9.0, 15.0));
-    let drag = egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1);
-    let resp = number(&mut ui, field, format!("{}, {}", text("Input Trim"), track.name), drag);
-    let step = format!("trim:{}", track.id.0);
-    if resp.changed() {
-        let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [track.id.0], "db": db}), &step);
-    }
-    crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
 }
 
 /// Real-Time Properties: what playback changes in a track's MIDI notes, which stay as they are.

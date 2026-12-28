@@ -65,7 +65,7 @@ const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
     // Historical catalog paths remain valid when their display names change.
     ("Clip > Elastic Properties", "clip.elastic_properties"),
     ("Options > QuickPunch", "options.quickpunch"),
-    ("Options > Activate HEAT", "mix.console_color_all"),
+    ("Options > Activate HEAT", "mix.preamp_all"),
     ("Options > TrackPunch", "options.trackpunch"),
     ("Event > Beat Detective", "event.beat_detective"),
     ("File > Export > Sibelius...", "file.export_sibelius"),

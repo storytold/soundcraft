@@ -178,13 +178,13 @@ pub struct UiState {
     pub midi_window: bool,
     pub show_universe: bool,
     pub narrow_mix: bool,
-    /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color, console.
+    /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color, mic_preamps.
     pub mix_views: Vec<String>,
     /// The rows of the Mix window sections that show fewer than they have (`view.mix_rows`).
     pub mix_rows: mix_window::rows::Rows,
-    /// Settings saved before the mixer had Console Color don't have this: it is shown to them once.
+    /// Settings saved before the strips had a preamp don't have this: the section is shown to them once.
     #[serde(default)]
-    pub console_shown: bool,
+    pub preamp_shown: bool,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
     /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
@@ -421,8 +421,8 @@ impl Default for UiState {
             show_universe: false,
             narrow_mix: false,
             mix_rows: Default::default(),
-            mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "console".into(), "color".into()],
-            console_shown: true,
+            mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "mic_preamps".into(), "color".into()],
+            preamp_shown: true,
             edit_views: vec!["color".into()],
             track_tint: 0.5,
             my_colors: Vec::new(),

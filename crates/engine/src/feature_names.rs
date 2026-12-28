@@ -12,8 +12,7 @@ pub fn display_label(label: &str) -> &str {
         "x-form" => "Rendered (High Quality)",
         "QuickPunch" => "Punch Recording",
         "Pro Tools Search" => "Search",
-        "HEAT" => "Analog Saturation",
-        "Activate HEAT" => "Activate Analog Saturation",
+        "Activate HEAT" => "Activate Preamps",
         "Sibelius" => "MusicXML",
         "Sibelius..." => "MusicXML...",
         _ => label,
@@ -31,8 +30,7 @@ mod tests {
             ("x-form", "Rendered (High Quality)"),
             ("QuickPunch", "Punch Recording"),
             ("Pro Tools Search", "Search"),
-            ("HEAT", "Analog Saturation"),
-            ("Activate HEAT", "Activate Analog Saturation"),
+            ("Activate HEAT", "Activate Preamps"),
             ("Sibelius...", "MusicXML..."),
         ] {
             assert_eq!(display_label(old), new);

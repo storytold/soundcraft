@@ -1,0 +1,25 @@
+# craft-scraft-format of https://github.com/storytold/craft-libs, revision abe14c9, with one change: a mixer strip may hold
+# one plug-in more than its inserts, its preamp (`Mixer::sanitize`).
+[package]
+name = "craft-scraft-format"
+description = "SoundCraft's versioned native session document model and JSON schema"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+repository = "https://github.com/storytold/craft-libs"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016", features = ["lossless-encode", "peaks", "serde"] }
+craft-midi = { git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016", features = ["serde"] }
+craft-time = { git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[workspace]

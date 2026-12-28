@@ -18,6 +18,7 @@ pub mod sampler;
 pub mod strip;
 pub mod synth;
 pub mod utility;
+pub mod valvra;
 
 use crate::view::PluginView;
 use crate::{Plugin, PluginInfo};
@@ -43,6 +44,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &modulation::RING_INFO,
     &freq_shifter::FREQ_SHIFTER_INFO,
     &console::INFO,
+    &valvra::INFO,
     &harmonic::SAT_INFO,
     &harmonic::LOFI_INFO,
     &harmonic::RECT_INFO,
@@ -84,6 +86,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "ring_mod" => Box::new(modulation::RingMod::new()),
         "freq_shifter" => Box::new(freq_shifter::FreqShifter::new()),
         "console_color" => Box::new(console::ConsoleColor::new()),
+        "valvra" => Box::new(valvra::Valvra::new()),
         "saturator" => Box::new(harmonic::Saturator::new()),
         "lofi" => Box::new(harmonic::LoFi::new()),
         "rectifier" => Box::new(harmonic::Rectifier::new()),
@@ -113,6 +116,7 @@ pub(crate) fn view(id: &str) -> Option<PluginView> {
         "cleanq" => PluginView::CleanQ,
         "relay" => PluginView::Relay,
         "daft_mug" => PluginView::DaftMug,
+        "valvra" => PluginView::Valvra,
         _ => return None,
     })
 }

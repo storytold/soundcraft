@@ -1760,7 +1760,6 @@ dependencies = [
 [[package]]
 name = "craft-scraft-format"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
  "craft-audio",
  "craft-midi",
@@ -6831,6 +6830,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "soundcraft-valvra",
 ]
 
 [[package]]
@@ -7020,6 +7020,13 @@ dependencies = [
  "rten-tensor",
  "soundcraft-dsp",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "soundcraft-valvra"
+version = "0.21.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

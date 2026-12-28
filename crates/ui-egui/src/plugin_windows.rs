@@ -320,6 +320,8 @@ impl SoundApp {
         let track = self.engine.session().track(at.0).map(|t| t.name.clone()).unwrap_or_default();
         let slot = if at.1 == soundcraft_mix::INSTRUMENT_SLOT {
             crate::localization::text("Instrument").to_string()
+        } else if at.1 == soundcraft_model::PREAMP_SLOT {
+            crate::localization::text("Preamp").to_string()
         } else {
             crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(at.1 as u8)))
         };
@@ -480,13 +482,14 @@ fn slot_arg(app: &SoundApp, id: &str, p: &Value) -> Result<Slot, String> {
     let slot = match p.get("slot") {
         Some(Value::Number(n)) => n.as_u64().and_then(|n| usize::try_from(n).ok()),
         Some(Value::String(s)) if s.eq_ignore_ascii_case("instrument") => Some(soundcraft_mix::INSTRUMENT_SLOT),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("preamp") => Some(soundcraft_model::PREAMP_SLOT),
         Some(Value::String(s)) => match s.as_bytes() {
             [c] if c.is_ascii_alphabetic() => Some(usize::from(c.to_ascii_lowercase() - b'a')),
             _ => s.parse().ok(),
         },
         _ => None,
     };
-    let slot = slot.ok_or_else(|| format!("{id}: `slot` must be an insert number from 0, its letter, or \"instrument\""))?;
+    let slot = slot.ok_or_else(|| format!("{id}: `slot` must be an insert number from 0, its letter, \"preamp\" or \"instrument\""))?;
     Ok((track, slot))
 }
 

@@ -19,6 +19,8 @@ pub enum PluginView {
     Relay,
     /// Daft Mug's own window: the 16 pads and the settings of the one on show.
     DaftMug,
+    /// Valvra's own window: the preamp of a mixer strip.
+    Valvra,
 }
 
 /// An equalizer's response and its bands.

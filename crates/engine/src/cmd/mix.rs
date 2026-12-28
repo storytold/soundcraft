@@ -8,7 +8,8 @@ use super::track::output_path_route;
 use crate::{Engine, EngineError, Result, cmd, record_safe as safe};
 use serde_json::{Value, json};
 use soundcraft_model::{
-    AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, Route, SEND_SLOTS, SendSlot, Session, TrackId, TrackPlugins,
+    AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, PLUGIN_SLOTS, PREAMP_SLOT, Route, SEND_SLOTS, SendSlot, Session, TrackId,
+    TrackPlugins,
 };
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
@@ -810,7 +811,13 @@ fn slot_value(v: &Value, max: usize) -> Option<usize> {
     } else {
         let s = v.as_str()?.trim().to_ascii_lowercase();
         let c = s.chars().next()?;
-        if s.len() == 1 && c.is_ascii_lowercase() { (c as u8 - b'a') as usize } else { s.parse().ok()? }
+        if s == "preamp" {
+            PREAMP_SLOT
+        } else if s.len() == 1 && c.is_ascii_lowercase() {
+            (c as u8 - b'a') as usize
+        } else {
+            s.parse().ok()?
+        }
     };
     (i < max).then_some(i)
 }
@@ -843,7 +850,7 @@ pub(super) fn track_plugin_slot(e: &Engine, p: &Value, cmd: &str) -> Result<(Tra
         let t = tracks_required(e, cmd, p)?.first().copied().ok_or_else(|| bad(cmd, "no track"))?;
         return Ok((t, PluginSlot::Instrument));
     }
-    track_slot(e, p, cmd, INSERT_SLOTS).map(|(t, i)| (t, PluginSlot::Insert(i)))
+    track_slot(e, p, cmd, PLUGIN_SLOTS).map(|(t, i)| (t, PluginSlot::Insert(i)))
 }
 
 pub(super) fn plugin_mut<'a>(s: &'a mut Session, t: TrackId, slot: PluginSlot, cmd: &str) -> Result<&'a mut Insert> {
@@ -1580,7 +1587,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                     return Err(bad("mix.insert", reason));
                 }
                 explicit
-                    .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
+                    .or_else(|| tr.mixer.inserts.iter().take(INSERT_SLOTS).position(Option::is_none))
                     .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?
             };
             let ins = new_insert(e, p, info, rate, Some((t, slot)))?;
@@ -1652,7 +1659,7 @@ fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
 }
 
 pub(super) fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.insert_remove", INSERT_SLOTS)?;
+    let (t, slot) = track_slot(e, p, "mix.insert_remove", PLUGIN_SLOTS)?;
     if let Some(tr) = e.session_mut().track_mut(t) {
         empty_insert_slot(tr, slot);
     }
@@ -1664,6 +1671,9 @@ pub(super) fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(super) fn empty_insert_slot(tr: &mut soundcraft_model::Track, slot: usize) {
     if tr.mixer.inserts.get_mut(slot).is_some_and(|s| s.take().is_some()) {
         drop_insert_lanes(tr, slot);
+    }
+    if slot == PREAMP_SLOT {
+        tr.mixer.inserts.truncate(INSERT_SLOTS);
     }
 }
 
@@ -1720,13 +1730,13 @@ fn single_track(e: &Engine, p: &Value) -> Result<Vec<TrackId>> {
 fn bypass_slots(p: &Value) -> Result<Vec<usize>> {
     let list = match (p.get("slot"), p.get("slots")) {
         (Some(_), Some(_)) => return Err(bad(BYPASS, "pass `slot` or `slots`, not both")),
-        (Some(_), None) => return slot_of(p, "slot", INSERT_SLOTS).map(|s| vec![s]).ok_or_else(|| slot_error(BYPASS, INSERT_SLOTS)),
+        (Some(_), None) => return slot_of(p, "slot", PLUGIN_SLOTS).map(|s| vec![s]).ok_or_else(|| slot_error(BYPASS, PLUGIN_SLOTS)),
         (None, Some(Value::Array(a))) if !a.is_empty() => a,
-        _ => return Err(bad(BYPASS, format!("`slot` or `slots` (a non-empty list of {}) required", slot_range(INSERT_SLOTS)))),
+        _ => return Err(bad(BYPASS, format!("`slot` or `slots` (a non-empty list of {}) required", slot_range(PLUGIN_SLOTS)))),
     };
     let mut out = Vec::with_capacity(list.len());
     for v in list {
-        let s = slot_value(v, INSERT_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be {}, not {v}", slot_range(INSERT_SLOTS))))?;
+        let s = slot_value(v, PLUGIN_SLOTS).ok_or_else(|| bad(BYPASS, format!("`slots` entries must be {}, not {v}", slot_range(PLUGIN_SLOTS))))?;
         if !out.contains(&s) {
             out.push(s);
         }
@@ -1946,7 +1956,7 @@ pub(super) fn linked_plugin_tracks(s: &Session, t: TrackId, slot: usize, plugin:
 
 /// Apply many parameters at once (preset recall); values are clamped. Unknown keys and
 /// invalid values are errors, not silent no-ops: a typo must not look like success.
-fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, "mix.insert_params")?;
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let preset = str_param(p, "preset").map(str::to_string);
@@ -2087,13 +2097,13 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             (Ok(InsertTargets::One(t)), Some(slot)) => vec![(t, slot)],
             _ => Vec::new(),
         },
-        "mix.insert_remove" => track_slot(e, p, id, INSERT_SLOTS).map(|slot| vec![slot]).unwrap_or_default(),
+        "mix.insert_remove" => track_slot(e, p, id, PLUGIN_SLOTS).map(|slot| vec![slot]).unwrap_or_default(),
         "mix.instrument" | "mix.sampler_load" | "mix.pad_load" | "mix.kit_open" => {
             tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
         }
         "track.duplicate" | "track.delete" | "track.load_preset" => {
             // A copy without its inserts still has its instrument.
-            let inserts = if id == "track.duplicate" && !bool_or(p, "inserts", true) { 0 } else { INSERT_SLOTS };
+            let inserts = if id == "track.duplicate" && !bool_or(p, "inserts", true) { 0 } else { PLUGIN_SLOTS };
             let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
         }
@@ -2106,13 +2116,13 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
                 let then = soundcraft_model::Track { format, ..now.clone() };
                 let made_again =
                     move |slot: &usize| soundcraft_mix::instance_channels(now, main, *slot) != soundcraft_mix::instance_channels(&then, main, *slot);
-                Some((0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
+                Some((0..PLUGIN_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
             };
             tracks_required(e, id, p).unwrap_or_default().into_iter().filter_map(slots).flatten().collect()
         }
         "setup.main_format" => {
             let masters = e.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Master).map(|t| t.id);
-            masters.flat_map(|t| (0..INSERT_SLOTS).map(move |slot| (t, slot))).collect()
+            masters.flat_map(|t| (0..PLUGIN_SLOTS).map(move |slot| (t, slot))).collect()
         }
         "edit.undo" => e.plugin_slots_undone(),
         _ => Vec::new(),

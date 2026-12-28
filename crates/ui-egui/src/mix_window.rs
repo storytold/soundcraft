@@ -11,7 +11,6 @@ use serde_json::json;
 use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
-mod console;
 mod delays;
 pub(crate) mod drop_notice;
 pub(crate) mod fader_select;
@@ -22,6 +21,7 @@ mod modifiers;
 mod output;
 pub(crate) mod place;
 mod plugin_menu;
+pub(crate) mod preamp;
 mod route_context;
 mod routing;
 pub(crate) mod rows;
@@ -834,7 +834,6 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = eq_section(ui, &cx, app.engine.session().sample_rate.hz() as f32, y);
     y = io_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
-    y = console::section(app, ui, &cx, y);
     y = object_section(app, ui, &cx, y);
     y = delays::section(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
@@ -864,79 +863,19 @@ fn object_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) ->
     y + 24.0
 }
 
-/// Input gain stage ahead of the inserts (the track's trim). Only audio tracks have an input to trim:
-/// instrument and MIDI tracks take MIDI in. Other strips keep the row's height, empty, so sections line up.
-fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
-    let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
-    let t = Tokens::current();
-    if cx.shows("mic_preamps") {
-        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
-        inset(ui.painter(), sec, t.strip_section);
-        if track.kind == TrackKind::Audio {
-            section_label(ui, sec, "PREAMP", narrow);
-            // The row of the strip's other sections, drawn as the volume readout: the value in the
-            // readout colour on its dark box. It still drags, and a click types a value.
-            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
-            inset(ui.painter(), kr, t.counter_bg);
-            let mut db = track.mixer.trim_db;
-            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
-            readout_style(c.style_mut(), t.counter_text);
-            let resp = c
-                .add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1))
-                // Starts with the row's visible label, in the interface language.
-                .accessible_name(format!(
-                    "{}, {}, {} (dB)",
-                    crate::localization::text("PREAMP"),
-                    crate::localization::text("Input Trim"),
-                    track.name
-                ));
-            let step = format!("trim:{}", id.0);
-            if resp.changed() {
-                let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &step);
-            }
-            crate::widgets::end_value_edit(&mut app.engine, &resp, &step);
-        } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
-            // No input to trim, but a trim saved on this track (by an older session) still sets its
-            // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
-            // mixer reads no trim on a Master or VCA strip, so those show none.
-            section_label(ui, sec, "PREAMP", narrow);
-            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
-            inset(ui.painter(), kr, t.counter_bg);
-            // The signed amount is the visible label, so it shows whole in a narrow strip; the
-            // name starts with it and adds the action, and the hover help says both.
-            let db = format!("{:+.1}", track.mixer.trim_db);
-            let shown = format!("{db} dB");
-            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
-            readout_style(c.style_mut(), t.counter_text);
-            let resp = c
-                .add_sized(kr.size(), egui::Button::new(shown.as_str()).truncate())
-                .accessible_name(format!("{shown}, {}, {}", crate::localization::text("reset PREAMP trim"), track.name))
-                .on_hover_text(crate::localized_format!(
-                    "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB.",
-                    db = db.as_str()
-                ));
-            if resp.clicked() {
-                let _ = app.run("mix.trim", json!({"tracks": [id.0], "db": 0.0}));
-            }
-        }
-        y = sec.max.y + 4.0;
+/// The preamp ahead of the inserts. A strip without a sound of its own keeps the row's height, empty, so sections line up.
+fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
+    if !cx.shows("mic_preamps") {
+        return y;
     }
-    y
-}
-
-/// A value widget drawn on a readout box: no fill of its own in any state, so the box shows through,
-/// the value in `text` in the readout's font. Hover and focus keep egui's outline, so the keyboard
-/// focus stays visible.
-fn readout_style(style: &mut egui::Style, text: Color32) {
-    style.override_font_id = Some(regular(9.0));
-    style.visuals.override_text_color = Some(text);
-    let w = &mut style.visuals.widgets;
-    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
-        state.bg_fill = Color32::TRANSPARENT;
-        state.weak_bg_fill = Color32::TRANSPARENT;
+    let sec = Rect::from_min_size(pos2(cx.x0, y), vec2(cx.inner_w, 36.0));
+    inset(ui.painter(), sec, Tokens::current().strip_section);
+    if soundcraft_engine::cmd::preamp::takes_one(cx.track) {
+        let label = sec.with_min_x(sec.min.x + 16.0);
+        section_label(ui, label, "PREAMP", cx.narrow);
+        preamp::controls(app, ui, cx.track, sec);
     }
-    w.inactive.bg_stroke = Stroke::NONE;
-    style.visuals.extreme_bg_color = Color32::TRANSPARENT;
+    sec.max.y + 4.0
 }
 
 /// The instrument slot. Instrument and MIDI tracks, and any track already holding an instrument

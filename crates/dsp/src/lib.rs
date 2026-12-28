@@ -426,7 +426,7 @@ pub trait Plugin: Send {
     fn set_pad_response(&mut self, _pad: usize, _response: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
-    /// The track an instrument plays on, for its window to find it by.
+    /// The track an instrument or a preamp plays on, for its window to find it by.
     fn set_track(&mut self, _track: u64) {}
     /// Effects that play an impulse response (the IR Reverb): the recorded response to
     /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and

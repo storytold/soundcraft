@@ -191,7 +191,6 @@ const MIX_VIEW_LABELS: &[&str] = &[
     "Minimal",
     "Mic Preamps",
     "Instruments",
-    "HEAT",
     "Object",
     "Delay Compensation",
 ];
@@ -749,7 +748,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
-        Some("mix.console_color_all") => soundcraft_engine::cmd::console_color::any_on(app.engine.session()),
+        Some("mix.preamp_all") => soundcraft_engine::cmd::preamp::any_on(app.engine.session()),
         Some("options.pre_post_roll") => e.pre_post_roll,
         Some("options.link_timeline_edit") => e.link_timeline_edit,
         Some("options.link_track_edit") => e.link_track_edit,
@@ -822,7 +821,6 @@ fn mix_section_id(label: &str) -> &'static str {
         "Minimal" => "minimal",
         "Mic Preamps" => "mic_preamps",
         "Instruments" => "instruments",
-        "HEAT" => "console",
         "Object" => "object",
         "Delay Compensation" => "delays",
         _ => "",
@@ -1986,7 +1984,7 @@ mod tests {
         for (path, expected) in [
             ("AudioSuite > Pitch Shift > Vari-Fi", "Speed Ramp"),
             ("AudioSuite > Harmonic > Lo-Fi", "Bit Crusher"),
-            ("Options > Activate HEAT", "Activate Analog Saturation"),
+            ("Options > Activate HEAT", "Activate Preamps"),
         ] {
             assert_eq!(display_menu_label(path, path.rsplit(" > ").next().unwrap()), expected);
         }
