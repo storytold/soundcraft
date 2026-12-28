@@ -200,8 +200,8 @@ impl Drop for OutputHold {
 /// On Windows, a MIDI input port that was removed and created again is heard by a new
 /// connection only while no other handle the process opened before it is open, an output's
 /// included (#1890): the MIDI inputs close their connections and these before they open again.
-/// An open still under way on an opener thread is not waited for: its connection is closed when
-/// the worker takes it.
+/// A worker with a port being opened on an opener thread answers once that open has ended and
+/// its connection is closed; when that is after `wait`, the caller takes its ports as not closed.
 pub(crate) fn hold_outputs(wait: Duration) -> (OutputHold, bool) {
     // Not under the list's lock while waiting: an `Output` made or dropped meanwhile does not wait.
     let mut alive = workers().clone();
@@ -832,6 +832,55 @@ fn drive<C: SyncPort>(
     drive_ports(view, session, rx, trouble, stats, open);
 }
 
+/// Whether a worker keeps every port closed ([`Update::Hold`]), and the answer to a hold that came
+/// while a port was being opened elsewhere: given once that open has ended and what it opened is
+/// closed (the reap wants nothing while held).
+#[derive(Default)]
+struct Held {
+    on: bool,
+    answer: Option<Sender<()>>,
+}
+
+impl Held {
+    fn start<C: SyncPort>(
+        &mut self,
+        ack: Sender<()>,
+        ports: &mut BTreeMap<String, Port<C>>,
+        stats: &Stats,
+        open: &mut impl ports::Connect<C>,
+        now: Instant,
+    ) {
+        self.on = true;
+        close_for_hold(ports, stats, open, now);
+        if open.opening() {
+            self.answer = Some(ack);
+        } else {
+            let _ = ack.send(());
+        }
+    }
+
+    fn end<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, now: Instant) {
+        self.on = false;
+        self.answer = None;
+        for p in ports.values_mut().filter(|p| p.link.is_none()) {
+            p.retry = now;
+        }
+    }
+
+    /// Answer the hold once no port is being opened any more; until then, look again shortly
+    /// (`soon`): the open's end does not wake the worker.
+    fn settle<C>(&mut self, open: &impl ports::Connect<C>, now: Instant, soon: &mut impl FnMut(Instant)) {
+        if !self.on || self.answer.is_none() {
+            return;
+        }
+        if open.opening() {
+            soon(now + OPENING_POLL);
+        } else if let Some(answer) = self.answer.take() {
+            let _ = answer.send(());
+        }
+    }
+}
+
 /// [`Update::Hold`]: end what the open ports hold and close them, and close what was opened and
 /// not taken yet. They are opened again after [`Update::Release`].
 fn close_for_hold<C: SyncPort>(ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, open: &mut impl ports::Connect<C>, now: Instant) {
@@ -884,7 +933,7 @@ fn drive_ports<C: SyncPort>(
     let mut pending = Vec::<Event>::new();
     let mut failures = String::new();
     // Every port is kept closed ([`Update::Hold`]).
-    let mut held = false;
+    let mut hold = Held::default();
     loop {
         #[cfg(test)]
         stats.iterations.fetch_add(1, Relaxed);
@@ -919,17 +968,8 @@ fn drive_ports<C: SyncPort>(
                         messages(&mut |msg| send_now(name, p, msg, &stats));
                     }
                 }
-                Update::Hold(ack) => {
-                    held = true;
-                    close_for_hold(&mut ports, &stats, &mut open, now);
-                    let _ = ack.send(());
-                }
-                Update::Release => {
-                    held = false;
-                    for p in ports.values_mut().filter(|p| p.link.is_none()) {
-                        p.retry = now;
-                    }
-                }
+                Update::Hold(ack) => hold.start(ack, &mut ports, &stats, &mut open, now),
+                Update::Release => hold.end(&mut ports, now),
                 Update::Wake(before, stop) => {
                     // A Stop the callback has not answered yet still ends the notes, by its own
                     // deadline, when another command follows it.
@@ -953,7 +993,7 @@ fn drive_ports<C: SyncPort>(
         let due: BTreeSet<String> = ports.iter().filter(|(_, p)| p.link.is_some() && now >= p.retry).map(|(name, _)| name.clone()).collect();
         let listed = if due.is_empty() { None } else { open.listed(&due) };
         for (name, p) in &mut ports {
-            if !held {
+            if !hold.on {
                 keep_open(name, p, listed.as_ref(), now, &stats, &mut open);
             }
             if p.link.is_some() && open.lists() {
@@ -962,7 +1002,7 @@ fn drive_ports<C: SyncPort>(
             if let Some(at) = p.poll(name, now, &session, &view, &stats, &mut pending) {
                 // A closed port's retry does not wake a held worker: nothing opens before the
                 // release, which comes on the channel.
-                if !(held && p.link.is_none()) {
+                if !(hold.on && p.link.is_none()) {
                     soon(at);
                 }
             }
@@ -983,7 +1023,8 @@ fn drive_ports<C: SyncPort>(
                 *old = err.map(str::to_owned);
             }
         }
-        drop_unrouted(&mut ports, held, &stats, &mut open, now, &mut soon);
+        drop_unrouted(&mut ports, hold.on, &stats, &mut open, now, &mut soon);
+        hold.settle(&open, now, &mut soon);
         let connected = ports.values().any(|p| p.link.is_some());
         if let Some((previous, deadline, stop)) = transition {
             if !connected || observed_state != previous {

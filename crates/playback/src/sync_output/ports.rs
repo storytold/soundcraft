@@ -343,6 +343,10 @@ pub(super) trait Connect<C> {
         let _ = (now, wants);
         None
     }
+    /// Whether a port is being opened elsewhere ([`Opener`]): its handle may be open already.
+    fn opening(&self) -> bool {
+        false
+    }
 }
 
 impl<C, F: FnMut(&str) -> Result<(C, Option<String>), String>> Connect<C> for F {
@@ -433,6 +437,10 @@ impl<C: Send + 'static> Connect<C> for Opener<C> {
         let unwanted = self.asked.iter().any(|label| !wants(label)).then_some(now + REAP_POLL);
         oldest.into_iter().chain(unwanted).min()
     }
+
+    fn opening(&self) -> bool {
+        !self.asked.is_empty()
+    }
 }
 
 /// The native ports: opened through the [`Registry`] on the [`Opener`]'s thread, and listed
@@ -471,6 +479,10 @@ impl Connect<MidiOutputConnection> for Native {
 
     fn reap(&mut self, now: std::time::Instant, wants: impl Fn(&str) -> bool) -> Option<std::time::Instant> {
         self.opener.reap(now, wants)
+    }
+
+    fn opening(&self) -> bool {
+        self.opener.opening()
     }
 }
 
