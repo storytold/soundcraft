@@ -157,6 +157,8 @@ pub struct Dialogs {
     /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
     /// as it is and an answer a host client gives it before the next pass is for the form still shown.
     in_place: bool,
+    /// A record pass asked for the Place Take question and it has not opened yet, or another dialog replaced it.
+    place_takes_due: bool,
 }
 
 impl Dialogs {
@@ -206,6 +208,7 @@ impl Dialogs {
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
     /// session can reuse those ids for other objects.
     pub(crate) fn session_replaced(&mut self) {
+        self.place_takes_due = false;
         if matches!(
             self.open,
             Some(
@@ -271,10 +274,23 @@ impl Dialogs {
         true
     }
 
+    /// A record pass held takes that would change an edit-locked clip: the question is due. It opens once no other
+    /// dialog is open ([`Self::open_due_place_takes`]), so it never closes one.
+    pub(crate) fn ask_place_takes(&mut self) {
+        self.place_takes_due = true;
+    }
+
+    /// Open the due Place Take question when no dialog is open. It is dropped when nothing is left to ask about.
+    fn open_due_place_takes(&mut self, e: &Engine) {
+        if self.open.is_none() && std::mem::take(&mut self.place_takes_due) {
+            self.open_place_takes(e);
+        }
+    }
+
     /// A record pass held takes that would change an edit-locked clip: ask whether to place them, naming the
-    /// edit-locked clips. False when no take is held.
+    /// edit-locked clips. False when no take is held, or no edit-locked clip is under one any more.
     pub fn open_place_takes(&mut self, e: &Engine) -> bool {
-        let Some(message) = place_takes_message(&e.locked_takes) else { return false };
+        let Some(message) = place_takes_message(e) else { return false };
         let held = e.locked_takes.held.clone();
         let under = soundcraft_engine::io::edit_locked_under_held(e.session(), &held);
         self.set(Dialog::PlaceTakes { message, held, under });
@@ -290,8 +306,11 @@ impl Dialogs {
     }
 
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
-    /// dialog opened when none was open.
+    /// dialog opened when none was open. A Place Take question it replaces is due again, after `d`.
     pub(crate) fn set(&mut self, d: Dialog) {
+        if matches!(self.open, Some(Dialog::PlaceTakes { .. })) && !matches!(d, Dialog::PlaceTakes { .. }) {
+            self.place_takes_due = true;
+        }
         self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d);
         self.open = Some(d);
         self.shown = false;
@@ -445,18 +464,13 @@ fn delete_tracks_message(s: &Session, tracks: &[TrackId]) -> Option<String> {
     Some(text)
 }
 
-/// The Place Take question: the edit-locked clips the held takes would change (the first few by name), what
-/// placing does, and where a take not placed stays. None when no take is held.
-fn place_takes_message(locked: &soundcraft_engine::io::LockedTakes) -> Option<String> {
+/// The Place Take question: the edit-locked clips the held takes would change now (the first few by name), what
+/// placing does, and where a take not placed stays. None when no take is held over an edit-locked clip.
+fn place_takes_message(e: &Engine) -> Option<String> {
     const NAMED: usize = 5;
-    if locked.held.is_empty() {
+    let names = soundcraft_engine::io::edit_locked_names_under_held(e.session(), &e.locked_takes.held);
+    if names.is_empty() {
         return None;
-    }
-    let mut names: Vec<&str> = Vec::new();
-    for n in locked.held.iter().flat_map(|h| &h.locked) {
-        if !names.contains(&n.as_str()) {
-            names.push(n);
-        }
     }
     let mut listed = names.iter().take(NAMED).map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
     if names.len() > NAMED {
@@ -717,12 +731,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     setup_forms::finish(app);
     setup_forms::close_stale(app);
+    app.dialogs.open_due_place_takes(&app.engine);
     let Some(mut d) = app.dialogs.open.take() else {
         app.dialogs.shown = false;
         return;
     };
     if place_takes_question_is_stale(app, &d) {
         app.dialogs.shown = false;
+        // A later pass may have asked for its own question.
+        if app.dialogs.place_takes_due {
+            ctx.request_repaint();
+        }
         return;
     }
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
@@ -879,7 +898,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                Dialog::PlaceTakes { message, .. } => action = place_takes_form(ui, message, enter, first_frame).or(action.take()),
+                Dialog::PlaceTakes { message, .. } => action = place_takes_form(ui, message, first_frame).or(action.take()),
                 Dialog::Unloop { clips } => {
                     ui.set_max_width(340.0);
                     ui.label(crate::localization::text(
@@ -1091,13 +1110,16 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.open = Some(d);
     }
     setup_forms::close_stale(app);
+    // The dialog just closed may have been what a due Place Take question waited for.
+    if app.dialogs.place_takes_due && app.dialogs.open.is_none() {
+        ctx.request_repaint();
+    }
 }
 
 /// Run the command a dialog's OK chose (`run_then`), and say on the status line what it did when that is not
 /// shown elsewhere, or why it failed.
 fn run_dialog_action(app: &mut SoundApp, cmd: &str, params: Value) {
     match run_then(app, cmd, params) {
-        Ok(v) if cmd == "transport.place_held_takes" => app.ui.status = placed_takes_status(&v),
         Ok(v) if cmd == "file.export_clips" => {
             app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
         }
@@ -1108,7 +1130,7 @@ fn run_dialog_action(app: &mut SoundApp, cmd: &str, params: Value) {
 
 /// What the status line says after `transport.place_held_takes`: the clips placed, whether a locked clip was cut,
 /// and the takes left out because their track, playlist or file is gone.
-fn placed_takes_status(v: &Value) -> String {
+pub(crate) fn placed_takes_status(v: &Value) -> String {
     let n = |key: &str| v[key].as_u64().unwrap_or(0);
     let left_out = crate::localized_format!("{} take(s) not placed: their track, playlist or file is no longer in the session", n("left_out"));
     if n("placed") == 0 {
@@ -1124,12 +1146,14 @@ fn placed_takes_status(v: &Value) -> String {
     text
 }
 
-/// The Place Take question; the command to run once Place is pressed. The keyboard focus starts on Place (`focus`,
-/// the first frame), so Enter places, Tab reaches Cancel and Escape keeps the take off the timeline.
-fn place_takes_form(ui: &mut egui::Ui, message: &str, enter: bool, focus: bool) -> Option<(String, Value)> {
+/// The Place Take question; the command to run once Place is pressed. The question opens by itself at the end of a
+/// pass, so the keyboard focus starts on Cancel (`focus`, the first frame): a Space or Enter meant for the transport
+/// leaves the locked clip alone. Tab reaches Place, and Escape keeps the take off the timeline.
+fn place_takes_form(ui: &mut egui::Ui, message: &str, focus: bool) -> Option<(String, Value)> {
     ui.set_max_width(340.0);
     ui.label(message);
-    buttons_focused(ui, "Place", enter, focus).then(|| ("transport.place_held_takes".into(), json!({})))
+    // Enter presses the focused button only: it is never OK by default here.
+    dialog_buttons(ui, "Place", false, true, focus.then_some(Focus::Cancel), true).then(|| ("transport.place_held_takes".into(), json!({})))
 }
 
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
@@ -1148,33 +1172,31 @@ fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
 
 /// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works.
 pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
-    dialog_buttons(ui, ok, enter, ready, false, false)
+    dialog_buttons(ui, ok, enter, ready, None, false)
 }
 
 /// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
 /// only a fresh Enter or Space, the pointer, or an assistive-technology click. egui presses a focused button on a repeated key too, so an Enter
 /// still held from the action that opened the question would otherwise answer it.
 fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> bool {
-    dialog_buttons(ui, ok, enter, true, focus, true)
+    dialog_buttons(ui, ok, enter, true, focus.then_some(Focus::Ok), true)
 }
 
-fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: bool, fresh_keys_only: bool) -> bool {
+/// The button of a Cancel/OK row that takes the keyboard focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Cancel,
+    Ok,
+}
+
+fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Option<Focus>, fresh_keys_only: bool) -> bool {
     let mut pressed = enter && ready;
     let mut canceled = false;
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button(crate::localization::text("Cancel")).clicked() {
-            canceled = true;
-            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
-        }
-        let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
-        let r = ui.add_enabled(ready, b);
-        if focus {
-            r.request_focus();
-        }
         // With `fresh_keys_only`, a frame whose only Enter or Space presses are a held key's repeats does not press
-        // OK by the keyboard. The filter drops keyboard repeats only: a pointer click or an assistive-technology click
-        // on OK in such a frame still presses it.
+        // a button by the keyboard. The filter drops keyboard repeats only: a pointer click or an
+        // assistive-technology click on a button in such a frame still presses it.
         let held_key_only = fresh_keys_only
             && ui.input(|i| {
                 let keys = i.events.iter().filter_map(|e| match e {
@@ -1188,8 +1210,24 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
                 }
                 any && !fresh
             });
-        let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
-        if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only) {
+        let clicked = |ui: &egui::Ui, r: &egui::Response| {
+            let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
+            r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only)
+        };
+        let cancel = ui.button(crate::localization::text("Cancel"));
+        if focus == Some(Focus::Cancel) {
+            cancel.request_focus();
+        }
+        if clicked(ui, &cancel) {
+            canceled = true;
+            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
+        }
+        let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
+        let r = ui.add_enabled(ready, b);
+        if focus == Some(Focus::Ok) {
+            r.request_focus();
+        }
+        if clicked(ui, &r) {
             pressed = true;
         }
     });
@@ -2184,8 +2222,14 @@ mod tests {
         (e, ids)
     }
 
-    /// The Place Take question names the edit-locked clip the held take would change. Escape keeps the take off
-    /// the timeline; Place cuts the locked clip around it, the pieces staying edit-locked, as one undo step.
+    /// Tab from Cancel, which has the focus as the Place Take question opens, to Place.
+    fn tab_to_place(ctx: &egui::Context, app: &mut SoundApp) {
+        dialog_frame(ctx, app, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+    }
+
+    /// The Place Take question names the edit-locked clip the held take would change. Escape, or a Space or Enter
+    /// meant for the transport, keeps the take off the timeline; Place cuts the locked clip around it, the pieces
+    /// staying edit-locked, as one undo step.
     #[test]
     fn place_take_question_names_the_locked_clip_and_places_only_on_place() {
         let ctx = egui::Context::default();
@@ -2208,8 +2252,20 @@ mod tests {
         assert_eq!(clips(&app), before, "Escape places nothing");
         assert!(!app.engine.locked_takes.held.is_empty(), "the take is still held");
 
+        for stray in [egui::Key::Space, egui::Key::Enter] {
+            assert!(app.dialogs.open_place_takes(&app.engine));
+            dialog_frame(&ctx, &mut app, vec![]);
+            dialog_frame(&ctx, &mut app, vec![key(stray, egui::Modifiers::NONE)]);
+            // Released, so the next press of the key is a fresh one.
+            let release = egui::Event::Key { key: stray, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+            dialog_frame(&ctx, &mut app, vec![release]);
+            assert!(app.dialogs.open.is_none(), "{stray:?} answers Cancel");
+            assert_eq!(clips(&app), before, "{stray:?} places nothing");
+        }
+
         assert!(app.dialogs.open_place_takes(&app.engine));
         dialog_frame(&ctx, &mut app, vec![]);
+        tab_to_place(&ctx, &mut app);
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         let after = clips(&app);
         assert!(after.windows(2).all(|w| w[0].1 <= w[1].0), "no overlap: {after:?}");
@@ -2238,6 +2294,7 @@ mod tests {
         let before = clips(&app);
         assert!(app.dialogs.open_place_takes(&app.engine));
         dialog_frame(&ctx, &mut app, vec![]);
+        tab_to_place(&ctx, &mut app);
         // Another pass ends while the question is open: its take replaces the held one.
         app.engine.locked_takes = LockedTakes::default();
         assert!(soundcraft_engine::io::add_recording(&mut app.engine, 12_000, vec![(t, later_take)], None).is_empty());
@@ -2267,6 +2324,7 @@ mod tests {
         let clips = |app: &SoundApp| app.engine.session().tracks[0].clips().iter().map(|c| (c.start, c.end(), c.edit_locked)).collect::<Vec<_>>();
         assert!(app.dialogs.open_place_takes(&app.engine));
         dialog_frame(&ctx, &mut app, vec![]);
+        tab_to_place(&ctx, &mut app);
         let held = app.engine.locked_takes.held.clone();
         app.run("clip.edit_lock", json!({"clips": [b.0]})).unwrap();
         let before = clips(&app);
@@ -2307,6 +2365,7 @@ mod tests {
             let mut app = SoundApp::new(e, None, crate::Services::default());
             assert!(app.dialogs.open_place_takes(&app.engine));
             dialog_frame(&ctx, &mut app, vec![]);
+            tab_to_place(&ctx, &mut app);
             dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
             let status = app.ui.status.clone();
             if both_gone {
@@ -2315,6 +2374,45 @@ mod tests {
                 assert!(status.contains("Placed 1 clip(s)") && status.contains("cut") && status.contains("1 take(s) not placed"), "{status}");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A due Place Take question never closes another dialog, and another dialog never loses it: it opens once no
+    /// other is open, and comes back after Unsaved Changes is canceled.
+    #[test]
+    fn place_take_question_waits_for_other_dialogs() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-waits-{}", std::process::id()));
+        let (e, ids) = held_audio_take(&dir, &[(0, 96_000)], 1, (48_000, 24_000));
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        // A dialog open when a pass ends stays.
+        app.dialogs.open_rename_clip(ids[0], "typed");
+        app.dialogs.ask_place_takes();
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.dialogs.open_name(), Some("rename_clip"));
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.dialogs.open_name(), Some("place_takes"));
+        // Closing the session asks to save over the question, which follows the Cancel.
+        assert!(ask_to_save(&mut app, "session.close", &json!({})));
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.dialogs.open_name(), Some("place_takes"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Place Held Takes run from the command palette or a menu says what it did, as the question's Place does.
+    #[test]
+    fn place_held_takes_from_the_palette_updates_the_status() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-palette-{}", std::process::id()));
+        let (e, _) = held_audio_take(&dir, &[(0, 96_000)], 1, (48_000, 24_000));
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        app.ui.status = "1 take(s) not placed".into();
+        crate::menus::invoke_menu(&mut app, "transport.place_held_takes", "");
+        assert!(app.ui.status.contains("Placed 1 clip(s)"), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

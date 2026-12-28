@@ -345,8 +345,9 @@ fn saved_name(file: &Path) -> Option<String> {
 }
 
 /// Open `left` as an unsaved version of the session it came from, so Save writes it back there,
-/// with the takes of a recording that never finished placed as Stop would have. Returns the
-/// media that couldn't be loaded.
+/// with the takes of a recording that never finished placed as Stop would have, except that no
+/// edit-locked clip is cut: an audio take that would change one is held ([`Engine::locked_takes`]).
+/// Returns the media that couldn't be loaded.
 pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
@@ -371,6 +372,9 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     *e.session_mut() = s;
     e.path = left.origin.clone();
     if let Some((plan, takes)) = unfinished {
+        // Nobody allowed this pass to cut an edit-locked clip: the choice of a pass run earlier in
+        // this process is not its choice, and the plan stores none.
+        e.over_edit_locked = crate::io::OverEditLocked::Keep;
         crate::io::place_recording(e, &plan, takes);
     }
     Ok(missing)
@@ -837,6 +841,38 @@ mod tests {
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
         assert_eq!(clips, [("Vox_01".into(), 48_000, 300), ("Vox_01-2".into(), 48_300, 300), ("Vox_01-3".into(), 48_600, 250)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pass that was allowed to cut an edit-locked clip, run earlier in the same process, does not allow the
+    /// recovered one to: its take is held, and the locked clip stays whole.
+    #[test]
+    fn recovery_never_cuts_an_edit_locked_clip_by_an_earlier_passs_choice() {
+        use crate::io::{OverEditLocked, Take};
+        let dir = folder("autosave-locked-take");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let takes = root.join(sanitize_name(&e.session().name)).join("Audio Files");
+        std::fs::create_dir_all(&takes).unwrap();
+        let audio = |n: usize| (0..n).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect::<Vec<u8>>();
+        let (base, take) = (takes.join("Base_01.wav"), takes.join("Vox_01.wav"));
+        std::fs::write(&base, [take_header(1, 48_000, 900).unwrap(), audio(900)].concat()).unwrap();
+        std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
+        let clip = crate::io::add_recording(&mut e, 0, vec![(track, base)], None)[0];
+        e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
+        let plan = Recording { start: 300, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let mut r = Engine::default();
+        r.execute("transport.record", &json!({"over_edit_locked": "place"})).unwrap();
+        assert_eq!(r.over_edit_locked, OverEditLocked::Place);
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+        assert_eq!(clips, [(0, 900, true)]);
+        assert_eq!(r.locked_takes.held.len(), 1, "the take is held");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

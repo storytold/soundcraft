@@ -145,6 +145,12 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                // A take of the unfinished pass was held over an edit-locked clip: say so, and ask.
+                if !self.engine.locked_takes.held.is_empty() {
+                    let held = super::playback::held_takes_status(&self.engine.locked_takes);
+                    self.ui.status = format!("{} {held}", self.ui.status);
+                    self.dialogs.ask_place_takes();
+                }
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
         }

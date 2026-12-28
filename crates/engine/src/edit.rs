@@ -399,9 +399,49 @@ pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
 /// the take, as [`place_take`] cuts it. The take is cut where an edit-locked clip starts or ends inside
 /// it; a note of the take that sounds across such an edge goes on from there in the next piece. The
 /// parts of the take outside every edit-locked clip are placed as [`place_take`] places a take.
+/// A muted edit-locked MIDI clip does not play, so the two never sound together: it is left whole,
+/// neither recorded into nor cut, and the take goes over it.
 /// Returns the ids of the clips that received the take (the edit-locked clips recorded into, then the
 /// new clips), and how many pieces of the take cut a time-locked clip.
 pub fn record_midi_take(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipId>, usize) {
+    let range = take.range();
+    // Set the muted edit-locked MIDI clips aside while the take is placed: nothing here touches them.
+    let is_midi = matches!(take.content, ClipContent::Midi { .. });
+    let muted = take_out(s, track, |c| {
+        is_midi && c.muted && c.edit_locked && matches!(c.content, ClipContent::Midi { .. }) && c.start < range.end && c.end() > range.start
+    });
+    let recorded = record_into_locked(s, track, take);
+    put_back(s, track, muted);
+    recorded
+}
+
+/// Remove the clips `pick` names from `track`'s active playlist and return them.
+fn take_out(s: &mut Session, track: TrackId, pick: impl Fn(&Clip) -> bool) -> Vec<Clip> {
+    let mut out = Vec::new();
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips.retain(|c| {
+            let picked = pick(c);
+            if picked {
+                out.push(c.clone());
+            }
+            !picked
+        });
+    }
+    out
+}
+
+/// Return clips [`take_out`] removed to `track`'s active playlist.
+fn put_back(s: &mut Session, track: TrackId, clips: Vec<Clip>) {
+    if !clips.is_empty()
+        && let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut())
+    {
+        pl.clips.extend(clips);
+        pl.sort();
+    }
+}
+
+/// [`record_midi_take`] with the muted edit-locked clips out of the way.
+fn record_into_locked(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipId>, usize) {
     let range = take.range();
     let hosts: Vec<(ClipId, Samples, Samples)> = s.track(track).map_or_else(Vec::new, |t| {
         t.clips()
@@ -441,22 +481,10 @@ pub fn record_midi_take(s: &mut Session, track: TrackId, take: Clip) -> (Vec<Cli
         };
         // Every other clip over the piece (pieces end at each edit-locked clip's edges, so these
         // hold none) is cut around it, as `place_take` would: set the hosts aside meanwhile.
-        let mut set_aside = Vec::with_capacity(inside.len());
-        if let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) {
-            pl.clips.retain(|c| {
-                let host = inside.contains(&c.id);
-                if host {
-                    set_aside.push(c.clone());
-                }
-                !host
-            });
-        }
+        let set_aside = take_out(s, track, |c| inside.contains(&c.id));
         cut += usize::from(holds_locked(s, track, piece.range()));
         clear_all_range(s, track, piece.range(), false);
-        if let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) {
-            pl.clips.extend(set_aside);
-            pl.sort();
-        }
+        put_back(s, track, set_aside);
         let ClipContent::Midi { sequence: new } = &piece.content else { continue };
         let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) else { continue };
         // Clips overlapping one another can both hold the range: each gives way, the first takes the notes.

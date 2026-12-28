@@ -68,6 +68,10 @@ impl SoundApp {
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
                 }
+                // Said here for every way in: the question, the command palette, `ui.menu.invoke`.
+                if id == "transport.place_held_takes" {
+                    self.ui.status = crate::dialogs::placed_takes_status(&v);
+                }
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }

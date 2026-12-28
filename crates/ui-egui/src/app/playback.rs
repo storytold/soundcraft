@@ -286,8 +286,10 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        // The takes an earlier pass held give way to this pass's.
-        self.engine.locked_takes = soundcraft_engine::io::LockedTakes::default();
+        // The takes an earlier pass held give way to this pass's; their files are still looked after.
+        let session = self.engine.session_arc();
+        self.engine.locked_takes.next_pass(&session);
+        drop(session);
         let ids = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
@@ -311,7 +313,8 @@ impl SoundApp {
         self.ui.status = if held && ids.is_empty() && midi_clips == 0 {
             held_takes_status(locked)
         } else if plan.pass.is_some() && midi_clips == 0 {
-            crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+            // Rounded up: a pass counts when at least one track placed it (a held one places none).
+            crate::localized_format!("Loop-recorded {} take(s)", ids.len().div_ceil(tracks))
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
@@ -325,9 +328,9 @@ impl SoundApp {
         if locked.cut > 0 {
             self.ui.status += crate::localization::text("; a locked clip was cut around the take");
         }
-        // Started from the window: ask now whether to place the held takes.
+        // Started from the window: ask whether to place the held takes, once no other dialog is open.
         if held && self.engine.over_edit_locked == soundcraft_engine::io::OverEditLocked::Ask {
-            self.dialogs.open_place_takes(&self.engine);
+            self.dialogs.ask_place_takes();
         }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
@@ -624,7 +627,7 @@ impl SoundApp {
 
 /// What the status line says about the takes a record pass held because they would change an
 /// edit-locked clip, and where they are.
-fn held_takes_status(locked: &soundcraft_engine::io::LockedTakes) -> String {
+pub(super) fn held_takes_status(locked: &soundcraft_engine::io::LockedTakes) -> String {
     let tracks: std::collections::BTreeSet<_> = locked.held.iter().map(|h| h.track).collect();
     let mut text = crate::localized_format!("{} take(s) not placed: they would change an edit-locked clip", tracks.len());
     text += crate::localization::text(" (they stay in the Clip List)");
@@ -718,6 +721,33 @@ mod tests {
             assert_eq!(streamed, !punch_out, "punch-out: {punch_out}");
         }
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// One loop pass on two tracks, one of which holds its take over an edit-locked clip: the other track's
+    /// take counts, though only one clip was placed for two files.
+    #[test]
+    fn a_loop_pass_placed_on_one_of_two_tracks_counts_as_a_take() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let tracks: Vec<TrackId> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-one-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = |name: &str| {
+            let path = dir.join(name);
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000]] };
+            std::fs::write(&path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+            path
+        };
+        soundcraft_engine::io::add_recording(&mut app.engine, 0, vec![(tracks[0], wav("Base.wav"))], None);
+        let base = app.engine.session().tracks[0].clips()[0].id;
+        app.run("clip.edit_lock", json!({"clips": [base.0]})).unwrap();
+        let takes =
+            tracks.iter().zip(["A.wav", "B.wav"]).map(|(t, n)| soundcraft_engine::io::Take { track: *t, path: wav(n), channels: 1 }).collect();
+        app.take_plan = Some(soundcraft_engine::io::Recording { start: 0, pass: Some(48_000), punch: None, rate: 48_000, takes });
+        app.engine.transport.recording = true;
+        app.stop_play();
+        assert!(app.ui.status.starts_with("Loop-recorded 1 take(s); 1 take(s) not placed"), "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)

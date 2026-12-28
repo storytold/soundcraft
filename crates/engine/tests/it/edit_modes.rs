@@ -1934,6 +1934,17 @@ fn placing_held_takes_that_places_nothing_adds_no_undo_step() {
     assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(0), Some(1)), "{placed}");
     assert_eq!(locks(&e, t), before);
     assert_eq!(e.undo_history().len(), steps, "no undo step: {:?}", e.undo_history());
+    assert_eq!(e.locked_takes.held.len(), 1, "the take left out is still held");
+    let _ = std::fs::remove_dir_all(&dir);
+    // Its playlist deleted: a Place leaves the take out, and after Undo of the delete a Place puts it there.
+    let (mut e, t, dir, _) = held_take_in_folder("nothing-deleted");
+    run(&mut e, "track.playlist_new", json!({"track": t.0}));
+    run(&mut e, "track.playlist_delete_unused", json!({"track": t.0}));
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(0), Some(1)), "{placed}");
+    assert!(e.undo(), "undo the delete");
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1974,4 +1985,153 @@ fn a_held_take_stays_placeable_through_autosave_a_first_save_and_reopen() {
     assert!(e2.execute("transport.place_held_takes", &json!({})).is_err(), "nothing to place");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// The ids of the Clip List entries named `name`.
+fn entries(e: &Engine, name: &str) -> Vec<SourceId> {
+    e.session().sources.iter().filter(|s| s.name == name).map(|s| s.id).collect()
+}
+
+/// A take held in an earlier pass keeps its file in the Clip List after the next pass, and so does one already
+/// placed: neither pass made an undo step that knows the file, so Undo of an earlier edit would drop it. Once
+/// Clip List › Clear has removed a file of a take no longer held, Redo of the Clear removes it again.
+#[test]
+fn a_take_held_before_keeps_its_file_in_the_clip_list_through_undo() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-earlier-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first, second) = (dir.join("Take_01.wav"), dir.join("Take_02.wav"));
+    std::fs::write(&first, wav_24k()).unwrap();
+    std::fs::write(&second, wav_24k()).unwrap();
+    for place_first in [false, true] {
+        let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+        run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+        assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, first.clone())], None).is_empty());
+        if place_first {
+            run(&mut e, "transport.place_held_takes", json!({}));
+            assert!(e.undo(), "undo the Place");
+        }
+        // The next pass ends, as the window ends one.
+        let s = e.session_arc();
+        e.locked_takes.next_pass(&s);
+        assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, second.clone())], None).is_empty());
+        assert!(e.undo(), "undo the lock");
+        assert_eq!((entries(&e, "Take_01").len(), entries(&e, "Take_02").len()), (1, 1), "{place_first}");
+        assert!(e.redo());
+        let file = entries(&e, "Take_01")[0].0;
+        run(&mut e, "clip.clear", json!({"sources": [file]}));
+        assert!(e.undo() && e.redo());
+        assert!(entries(&e, "Take_01").is_empty(), "{place_first}: the Clear is redone");
+        // A held take's track deleted by a command: a later Undo, which does not take the track away itself,
+        // does not let the take and its file go.
+        run(&mut e, "track.delete", json!({"tracks": [t.0]}));
+        new_track(&mut e);
+        assert!(e.undo() && e.undo());
+        assert_eq!(e.locked_takes.held.len(), 1, "{place_first}: the take on the track is still held");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Undo takes away the playlist a take is held on (Duplicate, New Playlist), and Redo brings it back: the take
+/// goes to it again. While it is away the take is left out, and it never goes to a playlist made instead of it.
+#[test]
+fn a_held_take_returns_to_its_playlist_when_redo_brings_it_back() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-redo-playlist-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    for (add, redo) in [("track.playlist_duplicate", true), ("track.playlist_duplicate", false), ("track.playlist_new", true)] {
+        let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+        run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+        run(&mut e, add, json!({"track": t.0}));
+        // A new playlist is empty: put a locked clip on it for the take to be held over.
+        if add == "track.playlist_new" {
+            let clip = e.session().track(t).unwrap().playlists[0].clips[0].clone();
+            e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip { id: ClipId(9_000), ..clip });
+        }
+        assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take.clone())], None).is_empty(), "{add}");
+        assert!(e.undo(), "{add}");
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(0), Some(1)), "{add}: {placed}");
+        if redo {
+            assert!(e.redo(), "{add}");
+        } else {
+            run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
+        }
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        assert_eq!(placed["placed"].as_u64(), Some(u64::from(redo)), "{add} {redo}: {placed}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A take held in a session never saved, or one that plays from its file, gets no second Clip List entry when
+/// Undo goes back to a step from before a Save that named its file anew.
+#[test]
+fn undo_after_a_save_keeps_one_clip_list_entry_for_a_held_take() {
+    // Long enough to play from disk, and short.
+    for (name, frames) in [("short", 24_000), ("streamed", 1 << 23)] {
+        let dir = std::env::temp_dir().join(format!("soundcraft-held-one-entry-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let take = dir.join("Take_01.wav");
+        std::fs::write(&take, wav_of(frames)).unwrap();
+        let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+        run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+        assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], None).is_empty());
+        new_track(&mut e);
+        soundcraft_engine::io::save_session(&mut e, dir.join("song").join("s.scraft").to_str().unwrap()).unwrap();
+        for undo in [true, false, true, true] {
+            assert!(if undo { e.undo() } else { e.redo() }, "{name}");
+            assert_eq!(entries(&e, "Take_01").len(), 1, "{name}: {:?}", e.session().sources);
+        }
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{name}: {placed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `transport.held_takes` names the edit-locked clips that placing would cut now, not those of the end of the pass.
+#[test]
+fn held_takes_names_the_clips_that_are_edit_locked_now() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 24_000, 0), (24_000, 24_000, 0)]);
+    for (id, name) in ids.iter().zip(["Verse", "Chorus"]) {
+        run(&mut e, "clip.rename", json!({"clip": id.0, "name": name}));
+    }
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], None).is_empty());
+    let named = |e: &mut Engine| e.execute("transport.held_takes", &json!({})).unwrap()["takes"][0]["edit_locked"].clone();
+    assert_eq!(named(&mut e), json!(["Verse"]));
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[1].0]}));
+    assert_eq!(named(&mut e), json!(["Verse", "Chorus"]));
+    assert!(e.undo() && e.undo());
+    assert_eq!(named(&mut e), json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A muted clip does not play: a MIDI take over a muted edit-locked clip is a clip of its own, which sounds, and
+/// the muted clip is left as it was.
+#[test]
+fn a_midi_take_over_a_muted_edit_locked_clip_leaves_it_whole() {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    use soundcraft_time::Range;
+    // Inside the muted clip, and going on past its end.
+    for range in [Range::new(72_000, 90_000), Range::new(72_000, 120_000)] {
+        let (mut e, _, id) = midi_clip(Range::new(48_000, 96_000));
+        run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
+        run(&mut e, "edit.mute_clips", json!({"clips": [id.0]}));
+        let muted = e.session().find_clip(id).unwrap().1.clone();
+        assert!(muted.muted);
+        let note = [
+            MidiTakeEvent { at: 76_800, device: 0, status: 0x90, data1: 60, data2: 100 },
+            MidiTakeEvent { at: 79_200, device: 0, status: 0x80, data1: 60, data2: 0 },
+        ];
+        let take = add_midi_recording(&mut e, range, &note, &[], false);
+        assert_eq!(take.clips.len(), 1, "{range:?}");
+        let new = e.session().find_clip(take.clips[0]).unwrap().1;
+        assert!(new.id != id && !new.muted && (new.start, new.end()) == (range.start, range.end), "{range:?}: {new:?}");
+        assert_eq!(e.session().find_clip(id).unwrap().1, &muted, "{range:?}");
+    }
 }
