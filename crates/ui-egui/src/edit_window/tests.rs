@@ -1383,6 +1383,45 @@ fn shift_and_cmd_click_on_track_names_extend_the_selection() {
     }
 }
 
+/// #1493: Alt-click on a track name selects every track, and on a selected track's name none, as in Pro Tools.
+#[test]
+fn alt_click_on_a_track_name_selects_or_deselects_every_track() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let alt = egui::Modifiers::ALT;
+    let name = |h: &Harness<SoundApp>, i: usize| row(h, i).min + vec2(60.0, 10.0);
+    let at = name(&h, 1);
+    click_with(&mut h, at, egui::Modifiers::NONE);
+    let at = name(&h, 2);
+    click_with(&mut h, at, alt);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, ids, "Alt-click on an unselected name selects every track");
+    let at = name(&h, 0);
+    click_with(&mut h, at, alt);
+    assert!(h.state().engine.session().edit.selected_tracks.is_empty(), "Alt-click on a selected name deselects every track");
+}
+
+/// Alt-click selects the tracks the window shows only: a hidden member of an active edit group stays unselected,
+/// while a plain click still selects the whole group.
+#[test]
+fn alt_click_on_a_track_name_leaves_hidden_edit_group_members_unselected() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 3})).unwrap();
+    let all: Vec<u64> = engine.session().tracks.iter().map(|t| t.id.0).collect();
+    engine.execute("track.group", &json!({"tracks": [all[0], all[2]], "name": "Pair", "edit": true})).unwrap();
+    engine.execute("track.hide", &json!({"tracks": [all[2]], "hidden": true})).unwrap();
+    let mut h = harness_with(engine);
+    let shown = row_ids(&h);
+    assert_eq!(shown, [TrackId(all[0]), TrackId(all[1])], "the grouped third track is hidden");
+    let first = row(&h, 0).min + vec2(60.0, 10.0);
+    let second = row(&h, 1).min + vec2(60.0, 10.0);
+    click_with(&mut h, first, egui::Modifiers::NONE);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [TrackId(all[0]), TrackId(all[2])], "a plain click still selects the edit group");
+    click_with(&mut h, second, egui::Modifiers::ALT);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, shown, "Alt-click selects the shown tracks only");
+    click_with(&mut h, first, egui::Modifiers::ALT);
+    assert!(h.state().engine.session().edit.selected_tracks.is_empty(), "Alt-click on a selected name deselects every track");
+}
+
 /// #1254: double-clicking a track's colour strip selects the track and opens the Color Palette;
 /// a single click only selects it.
 #[test]
