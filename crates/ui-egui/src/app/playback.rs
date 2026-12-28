@@ -2056,10 +2056,13 @@ impl SoundApp {
     fn follow_audition_path(&mut self, running: bool) {
         let session = self.engine.session();
         let now = soundcraft_mix::path_setting(session, soundcraft_mix::AUDITION_PATH_KEY);
-        if self.workspace.audition_seen.as_ref().map(Option::as_deref) == Some(now) {
+        let off = soundcraft_mix::audition_off(session);
+        // A note kept while a path is chosen no longer holds, also where the setting is back to the
+        // one last seen (a delete and its Undo between two passes).
+        let stale_note = self.workspace.audition_note.is_some() && !off;
+        if self.workspace.audition_seen.as_ref().map(Option::as_deref) == Some(now) && !stale_note {
             return;
         }
-        let off = soundcraft_mix::audition_off(session);
         self.workspace.audition_seen = Some(now.map(str::to_owned));
         if off {
             return;

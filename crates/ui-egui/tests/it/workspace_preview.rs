@@ -547,3 +547,29 @@ fn the_line_about_a_preview_follows_the_audition_path_and_goes_when_it_stops() {
     h.run_steps(3);
     assert!(!h.state().ui.status.contains("Previewing"), "{}", h.state().ui.status);
 }
+
+/// A delete of the Audition Path's output and its Undo, both before the next frame: the note the
+/// delete said no longer holds, so it goes, with a preview under way or without one.
+#[test]
+fn a_delete_and_its_undo_in_one_frame_leave_no_note() {
+    let (mut h, _dir) = workspace(60);
+    let run = |h: &mut Harness<'static, SoundApp>, id: &str, args: serde_json::Value| {
+        h.state_mut().run(id, args).unwrap();
+        h.run_steps(3);
+    };
+    run(&mut h, "setup.io", serde_json::json!({"action": "create_output", "name": "Phones", "first_channel": 2}));
+    run(&mut h, "setup.audition_path", serde_json::json!({"path": "Phones"}));
+    let note = "Audition Path set to No Output: its output path was deleted";
+    preview(&mut h, "Bass.wav");
+    h.state_mut().run("setup.io", serde_json::json!({"action": "delete_output", "name": "Phones"})).unwrap();
+    assert_eq!(h.state().ui.status, note);
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, "Previewing Bass.wav", "the line goes back to the preview");
+    click(&mut h, Role::Button, "Stop Preview");
+    h.state_mut().run("setup.io", serde_json::json!({"action": "delete_output", "name": "Phones"})).unwrap();
+    assert_eq!(h.state().ui.status, note);
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, "", "with no preview, the note goes");
+}
