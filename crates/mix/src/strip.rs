@@ -1,12 +1,12 @@
 use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
-use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
+use super::pan::{PanSpec, apply_matrix, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
-use super::routing::active_vca;
+use super::routing::{active_vca, reads_bus};
 use super::send_automation::{Clock, SignalAge};
 use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, SampleSource, Samples, Session, SourceAudio, Track, TrackId,
@@ -339,6 +339,23 @@ pub(crate) struct Strip {
     /// The low-passes of this strip's LFE sends, when the session filters them.
     pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
+    /// What the track plays while it is frozen, instead of its clips and plugins.
+    pub(crate) frozen: Option<Arc<SourceAudio>>,
+    /// How late the sound in it is.
+    pub(crate) frozen_age: SignalAge,
+    /// Whether this block plays it ([`crate::freeze::plays_frozen`]).
+    pub(crate) plays_frozen: bool,
+    /// The tracks a frozen aux was fed by.
+    pub(crate) frozen_feeds: Vec<TrackId>,
+    /// How late an aux's bus is in this block: a frozen one plays as late, to stay in time.
+    pub(crate) bus_latency: usize,
+    /// It has played since the engine was reset (a start or a seek).
+    pub(crate) running: bool,
+    /// It goes over to its frozen audio in the middle of playback: its delay is filled from there.
+    pub(crate) joins_frozen: bool,
+    /// The latency its plugins had when it went over in the middle of playback: the mix keeps
+    /// waiting as long until playback starts anew, or every other track would skip ahead.
+    pub(crate) held_latency: usize,
 }
 
 /// Most clip notes a strip keeps track of for their note-offs.
@@ -485,6 +502,39 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+    /// How many of the latest input frames the line still holds.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+    /// Copy `frames` of the input that came `back` frames before the newest, oldest first, into `dst`
+    /// (each channel is cleared first). Stays within what the line holds and what `dst` has room for.
+    pub(crate) fn read_back(&self, dst: &mut [Vec<f32>], back: usize, frames: usize) {
+        for (ring, out) in self.bufs.iter().zip(dst) {
+            out.clear();
+            let cap = ring.len();
+            if cap == 0 || back > self.held.min(cap) || frames > back {
+                out.resize(frames, 0.0);
+                continue;
+            }
+            let start = (self.idx % cap + cap - back) % cap;
+            let first = frames.min(cap - start);
+            out.extend_from_slice(ring.get(start..start + first).unwrap_or(&[]));
+            out.extend_from_slice(ring.get(..frames - first).unwrap_or(&[]));
+        }
+    }
+
+    /// Replaces what the line holds with what `past` writes: the `len` samples before this block,
+    /// into silent buffers.
+    fn refill(&mut self, past: impl FnOnce(&mut [Vec<f32>], usize)) {
+        for ring in &mut self.bufs {
+            ring.iter_mut().take(self.len).for_each(|x| *x = 0.0);
+        }
+        if self.len > 0 {
+            past(&mut self.bufs, self.len);
+        }
+        self.idx = self.len;
+        self.held = self.len;
+    }
 
     /// Whether it has rings to hold anything in.
     pub(crate) fn has_rings(&self) -> bool {
@@ -511,6 +561,19 @@ impl DelayLine {
 }
 
 impl Strip {
+    /// The track starts playing its frozen audio: its plugins stop here, so they start afresh when
+    /// they are used again, the clips' notes held there struck anew.
+    pub(crate) fn rest_plugins(&mut self) {
+        for p in self.plugins.iter_mut().flatten().chain(self.instrument.as_mut()) {
+            p.plugin.all_notes_off();
+            p.plugin.reset();
+        }
+        self.clip_fx.values_mut().for_each(ClipFx::reset);
+        self.held.clear();
+        self.live.clear();
+        self.chase = true;
+    }
+
     /// The next block doesn't follow on the last one, so a fader moved meanwhile starts at its new level, instead of ramping to it.
     pub(crate) fn forget_faders(&mut self) {
         self.fader_db = None;
@@ -633,6 +696,14 @@ impl Strip {
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
+            frozen: None,
+            frozen_age: SignalAge::Known(0),
+            plays_frozen: false,
+            frozen_feeds: Vec::new(),
+            bus_latency: 0,
+            running: false,
+            joins_frozen: false,
+            held_latency: 0,
         }
     }
 }
@@ -714,7 +785,7 @@ impl SlotCtx<'_> {
             return Some(slot);
         } else {
             self.offered.made_here();
-            let state = if third { ins.state_bytes() } else { None };
+            let state = if has_state(&ins.plugin) { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
         let room = match self.offered.room(t, idx, &ins.plugin) {
@@ -870,11 +941,14 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
+/// The bus an aux or folder has as its input.
+fn bus_read<'a>(t: &Track, busses: &'a HashMap<BusId, BusBuf>) -> Option<&'a BusBuf> {
+    if let Route::Bus(b) = &t.mixer.input { busses.get(b) } else { None }
+}
+
 /// An aux or folder reads the bus its input is routed from.
 fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, frames: usize) -> SignalAge {
-    if let Route::Bus(b) = &t.mixer.input
-        && let Some(src) = busses.get(b)
-    {
+    if let Some(src) = bus_read(t, busses) {
         strip.resting = src.age == SignalAge::Empty;
         let input_age = src.age.input(src.resting_age.input(strip.fed_age));
         if src.fed {
@@ -882,21 +956,28 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         }
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
-        let m = if src.fmt == dst_fmt && ns == nd {
-            identity_matrix(ns)
-        } else if ns == 1 && nd == 2 {
-            // A mono bus feeds both sides of a stereo aux.
-            let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
-            m[0][0] = 1.0;
-            m[0][1] = 1.0;
-            m
+        // A unity mapping writes the whole strip. Adding positive zero
+        // preserves the signed-zero behavior of the matrix accumulator.
+        let duplicate = ns == 1 && nd == 2;
+        if ((src.fmt == dst_fmt && ns == nd) || duplicate) && nd <= MAX_CHANNELS {
+            for (i, output) in strip.buf.iter_mut().enumerate() {
+                let input = src.buf.get(if duplicate { 0 } else { i }).map(Vec::as_slice).unwrap_or_default();
+                let n = frames.min(output.len()).min(input.len());
+                let (head, tail) = output.split_at_mut(n);
+                for (y, x) in head.iter_mut().zip(input) {
+                    *y = 0.0 + *x;
+                }
+                tail.iter_mut().take(frames - n).for_each(|x| *x = 0.0);
+            }
         } else {
+            zero_buf(&mut strip.buf, frames);
             let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
-            build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
-        };
-        apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+            let m = build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3);
+            apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+        }
         return input_age;
     }
+    zero_buf(&mut strip.buf, frames);
     // Without an input, it may still play what went in before.
     strip.resting = true;
     strip.fed_age
@@ -1134,21 +1215,23 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.send_post_age = send_age;
 }
 
-/// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master.
+/// The levels a strip's fader applies: its volume and that of `vca`, its active VCA Master, and the trim
+/// automation (an offset on top of the volume curve).
+fn fader_levels<'a>(t: &'a Track, vca: Option<&'a Track>) -> ([Level<'a>; 2], Level<'a>) {
+    ([volume_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], trim_level(t))
+}
+
+/// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master:
+/// its fader offsets the member's, and its mute mutes the member.
 fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
-    let trim = trim_level(t);
-    // An active VCA master: its fader offsets the member's, and its mute mutes the member.
-    let mut vca_level = Level::Fixed(0.0);
-    if let Some(vca) = vca {
-        vca_level = volume_level(vca);
-        if vca.mixer.mute {
-            strip.muted = true;
-        }
-    }
-    let volume = volume_level(t);
-    let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], strip.clock, frames);
-    let levels =
-        if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
+    let (faders, trim) = fader_levels(t, vca);
+    strip.muted |= vca.is_some_and(|v| v.mixer.mute);
+    let ramp = fader_ramp(&mut strip.fader_db, faders, strip.clock, frames);
+    let levels = if strip.muted {
+        [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)]
+    } else {
+        [faders[0], trim, faders[1], ramp]
+    };
     apply_gain(&levels, strip.clock, frames, crate::FADER_MAX_DB, &mut strip.buf);
 }
 
@@ -1179,11 +1262,11 @@ pub(crate) fn mute_automation_at<'a>(t: &'a Track, vca: Option<&'a Track>) -> Op
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy. The lane is read by the
 /// fader's clock.
-fn gate_mute_automation(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+fn gate_mute_automation(t: &Track, vca: Option<&Track>, clock: Clock, frames: usize, buf: &mut [Vec<f32>]) {
     if let Some(muted) = mute_automation_at(t, vca) {
         for i in 0..frames {
-            if muted(strip.clock.at(i)) {
-                for channel in strip.buf.iter_mut() {
+            if muted(clock.at(i)) {
+                for channel in buf.iter_mut() {
                     if let Some(sample) = channel.get_mut(i) {
                         *sample = 0.0;
                     }
@@ -1204,8 +1287,11 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
-    let Block { pos, frames, soloed_out, .. } = blk;
-    zero_buf(&mut strip.buf, frames);
+    let Block { pos, frames, .. } = blk;
+    // Bus readers initialize the entire strip in read_aux_bus. A frozen track's render is played into a zeroed one.
+    if strip.plays_frozen || !crate::routing::reads_bus(t) || crate::plays_live_input(t) {
+        zero_buf(&mut strip.buf, frames);
+    }
     strip.input_level = [0.0; MAX_CHANNELS];
     let hears_input = t.kind == TrackKind::Audio
         && !live.input.is_empty()
@@ -1241,6 +1327,15 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     strip.direct_monitor = direct_monitor;
+    strip.running = true;
+    strip.resting = false;
+    if strip.plays_frozen {
+        // As when it plays live: one that nothing goes into has no say in the delay of its folder.
+        strip.resting = reads_bus(t) && bus_read(t, busses).is_none_or(|b| b.age == SignalAge::Empty);
+        play_frozen(t, strip, pos, frames);
+        finish_strip(s, t, strip, blk);
+        return;
+    }
     if direct_monitor {
         // While playing, its clips are rendered under the input that replaces them, as below.
         if !live.monitor_only {
@@ -1258,7 +1353,6 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // The frames that are live input, set with it.
     let mut heard = 0..0;
     let mut input_age = SignalAge::Known(0);
-    strip.resting = false;
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
         TrackKind::Audio if hears_input => {
@@ -1343,6 +1437,68 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }
+    finish_strip(s, t, strip, blk);
+}
+
+/// The frozen audio of the block, in place of everything up to the last insert.
+fn play_frozen(t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
+    // Only what reads a bus waits for it here. On any other track the line is the pre-fader
+    // sends', which take the block in later.
+    let waits = reads_bus(t);
+    let late = if waits { strip.bus_latency } else { 0 };
+    if waits {
+        strip.align_pre.set(late, strip.buf.len());
+    }
+    if let Some(audio) = &strip.frozen {
+        if strip.joins_frozen && waits {
+            // What the delay holds is from the last time the render played.
+            strip.align_pre.refill(|bufs, n| super::freeze::play(audio, pos.saturating_sub_unsigned(n as u64), n, bufs));
+        }
+        super::freeze::play(audio, pos, frames, &mut strip.buf);
+    }
+    if waits {
+        strip.align_pre.process(&mut strip.buf, frames);
+    }
+    strip.listening = false;
+    strip.heard = 0..0;
+    strip.gr = 0.0;
+    strip.latency = 0;
+    strip.input_age = strip.frozen_age.delayed(late);
+    strip.send_pre_age = strip.input_age;
+    strip.send_post_age = strip.input_age;
+}
+
+/// A strip that starts playing its frozen audio while the mix runs: puts what it would have played
+/// just before this block into its alignment delays, whose lengths are set. Its plugins' latency is
+/// gone, so they are longer than before by that much, and what they hold ends that much too early.
+pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    if !std::mem::take(&mut strip.joins_frozen) {
+        return;
+    }
+    let Some(audio) = &strip.frozen else { return };
+    // An aux plays its frozen audio as late as the bus it reads.
+    let late = strip.bus_latency;
+    let from = |n: usize| blk.pos.saturating_sub_unsigned(n as u64);
+    let (muted, vca) = (strip.muted, active_vca(s, t));
+    strip.align.refill(|bufs, n| {
+        if muted {
+            return;
+        }
+        super::freeze::play(audio, from(n.saturating_add(late)), n, bufs);
+        let (faders, trim) = fader_levels(t, vca);
+        // By the clock the fader has in every block: that of the sound.
+        let clock = Block { pos: from(n), ..blk }.clock(strip.frozen_age.delayed(late));
+        apply_gain(&[faders[0], trim, faders[1]], clock, n, crate::FADER_MAX_DB, bufs);
+        gate_mute_automation(t, vca, clock, n, bufs);
+    });
+    if !reads_bus(t) && t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+        strip.align_pre.refill(|bufs, n| super::freeze::play(audio, from(n), n, bufs));
+    }
+}
+
+/// The end of [`process_strip`], the same for a frozen track: pre-fader copy, mute and fader.
+fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    let Block { frames, soloed_out, .. } = blk;
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         // Room for the longest block from the start: this one may be short.
@@ -1353,10 +1509,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             d.extend_from_slice(src.get(..frames).unwrap_or(&[]));
         }
     }
+    // A frozen track's sound is as late as its render plays, whatever its plugins' delay was.
     strip.clock = blk.clock(strip.send_post_age);
     let vca = active_vca(s, t);
     apply_fader(t, vca, strip, frames);
-    gate_mute_automation(t, vca, strip, frames);
+    gate_mute_automation(t, vca, strip.clock, frames, &mut strip.buf);
 }
 
 /// Silences a block the plugin filled with NaN or infinity and takes the plugin out until the
@@ -1390,7 +1547,9 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
 /// late the sound is that the inserts will get.
 pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age: SignalAge) {
     let mut latency = 0usize;
-    for (i, ins) in t.mixer.inserts.iter().enumerate() {
+    // A frozen track's inserts are in its audio already.
+    let inserts = if strip.plays_frozen { &[] } else { t.mixer.inserts.as_slice() };
+    for (i, ins) in inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;

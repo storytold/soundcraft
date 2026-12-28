@@ -1090,8 +1090,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "minute" => "minuto",
         "hour" => "hora",
         "day" => "dia",
-        "{n} {unit} ago" => "há {n} {unit}",
-        "{n} {unit}s ago" => "há {n} {unit}s",
+        "{n} minute ago" => "há {n} minuto",
+        "{n} minutes ago" => "há {n} minutos",
+        "{n} hour ago" => "há {n} hora",
+        "{n} hours ago" => "há {n} horas",
+        "{n} day ago" => "há {n} dia",
+        "{n} days ago" => "há {n} dias",
         // Command, menu and dialog labels. The menus, the command palette and the Keyboard
         // Shortcuts window all read these, so one entry serves every surface.
         "Add Automation Breakpoint" => "Adicionar ponto de automação",
@@ -1644,6 +1648,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Parte da entrada MIDI foi perdida durante o take: ele está incompleto, e as notas que estavam pressionadas terminam nesse ponto"
         }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Mensagens SysEx foram descartadas durante o take (grandes demais, corrompidas ou não terminadas quando a gravação parou): ele está incompleto"
+        }
         "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take" => {
             "O mecanismo de áudio não respondeu quando a passagem terminou: as últimas notas MIDI tocadas podem estar faltando no take"
         }
@@ -1882,6 +1889,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "French" => "Francês",
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
+        "German" => "Alemão",
         "Finnish" => "Finlandês",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
@@ -2180,8 +2188,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
             "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com {mute_key} para silenciar · clique com o botão direito para opções"
         }
-        "1 {what}" => "1 {what}",
-        "{n} {what}s" => "{n} {what}s",
+        "1 clip" => "1 clipe",
+        "{n} clips" => "{n} clipes",
+        "1 file" => "1 arquivo",
+        "{n} files" => "{n} arquivos",
         "the clip \"{name}\"" => "o clipe \"{name}\"",
         "the file \"{name}\"" => "o arquivo \"{name}\"",
         "{clips} and {files}" => "{clips} e {files}",

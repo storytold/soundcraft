@@ -10,8 +10,9 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use soundcraft_mix::RecordedOverview;
 use soundcraft_model::TrackId;
 
 /// What [`Recorder::finish`] returns: the files of the takes that hold audio, a take's files in
@@ -131,6 +132,9 @@ impl CaptureRing {
         self.tail.store(head, Ordering::Release);
     }
 }
+
+/// Most frames the input callback converts and pushes at once; longer callbacks go in pieces.
+const PUSH_FRAMES: usize = 8192;
 
 /// Whether an input sample is a signal: anything but exact zero. Shifting out the sign bit makes
 /// −0.0 zero too; NaN, infinities and denormals count as a signal.
@@ -328,6 +332,18 @@ impl Shared {
         self.taken.fetch_add((data.len() / frame.max(1)) as u64, Ordering::Release);
     }
 
+    /// The input callback for one interleaved `block` of a recorder with no device (see [`Recorder::feed`]).
+    fn deliver(&self, block: &[f32], channels: usize) {
+        let frame = channels.max(1);
+        self.period.store((block.len() / frame) as u64, Ordering::Relaxed);
+        self.guarded(|| {
+            self.listen(block, frame);
+            if self.armed.load(Ordering::Acquire) {
+                self.take_in(block, frame, &mut 0);
+            }
+        });
+    }
+
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
     /// as silence before the next block, so the take keeps its timing.
     fn capture(&self, data: &[f32], owed: &mut usize) {
@@ -384,7 +400,8 @@ where
     use cpal::traits::DeviceTrait;
     let (sh, errors) = (Arc::clone(shared), Arc::clone(shared));
     let mon = Arc::clone(monitor);
-    let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
+    let channels = usize::from(config.channels).max(1);
+    let mut scratch = vec![0.0f32; PUSH_FRAMES * channels];
     let chunk = scratch.len();
     let frame = usize::from(config.channels).max(1);
     let rate = f64::from(config.sample_rate).max(1.0);
@@ -409,6 +426,9 @@ where
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
             let captured = crate::latency::capture_clock(info, device_latency, clock);
             sh.guarded(|| {
+                // The whole delivery, before it is cut to the scratch buffer: the monitor plans
+                // its reserve by what the device delivers at once.
+                mon.delivery(data.len() / channels);
                 for (index, part) in data.chunks(chunk).enumerate() {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
                     for (o, x) in s.iter_mut().zip(part) {
@@ -470,6 +490,20 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
+/// Feeds a [`Recorder::without_device`] while something else holds it, as an input device would.
+#[doc(hidden)]
+pub struct TestInput {
+    shared: Arc<Shared>,
+    channels: usize,
+}
+
+impl TestInput {
+    /// One input callback with this interleaved block, as [`Recorder::feed`].
+    pub fn send(&self, block: &[f32]) {
+        self.shared.deliver(block, self.channels);
+    }
+}
+
 /// The input configuration the recorder opens, which the routing menu also uses for its width:
 /// at the chosen rate when the device offers it, so input and output run together (the best
 /// format first, then the most channels); else the device default in a format these callbacks
@@ -504,18 +538,28 @@ fn open_input(
     let channels = usize::from(config.channels).max(1);
     let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
     let shared = Arc::new(Shared::new(ring, channels));
-    let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
-    let build = |config: cpal::StreamConfig| match format {
-        cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
-        cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
-        _ => build_input::<f32>(device, config, &shared, &monitor),
+    // The monitor ring is sized for the stream's callbacks before the stream starts; when the
+    // host picks the buffer size, for the largest one Setup offers.
+    let monitor_for = |buffer: cpal::BufferSize| {
+        let callback = match buffer {
+            cpal::BufferSize::Fixed(n) => n as usize,
+            cpal::BufferSize::Default => InputRing::LARGEST_CALLBACK,
+        };
+        InputRing::sized(usize::from(config.channels), config.sample_rate, callback)
     };
-    let stream = match build(config) {
+    let mut monitor = monitor_for(config.buffer_size);
+    let build = |config: cpal::StreamConfig, monitor: &Arc<InputRing>| match format {
+        cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, monitor),
+        cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, monitor),
+        _ => build_input::<f32>(device, config, &shared, monitor),
+    };
+    let stream = match build(config, &monitor) {
         Ok(s) => s,
         Err(e) if config.buffer_size != cpal::BufferSize::Default => {
             log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
             config.buffer_size = cpal::BufferSize::Default;
-            build(config).map_err(|e| e.to_string())?
+            monitor = monitor_for(config.buffer_size);
+            build(config, &monitor).map_err(|e| e.to_string())?
         }
         Err(e) => return Err(e.to_string()),
     };
@@ -814,14 +858,13 @@ impl Recorder {
     /// [`Recorder::without_device`]). Not for a recorder with a device.
     #[doc(hidden)]
     pub fn feed(&self, block: &[f32]) {
-        let frame = self.channels.max(1);
-        self.shared.period.store((block.len() / frame) as u64, Ordering::Relaxed);
-        self.shared.guarded(|| {
-            self.shared.listen(block, frame);
-            if self.shared.armed.load(Ordering::Acquire) {
-                self.shared.take_in(block, frame, &mut 0);
-            }
-        });
+        self.shared.deliver(block, self.channels);
+    }
+
+    /// [`Recorder::feed`] for another thread, or a closure, while this recorder is held elsewhere.
+    #[doc(hidden)]
+    pub fn test_input(&self) -> TestInput {
+        TestInput { shared: Arc::clone(&self.shared), channels: self.channels }
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.
@@ -864,7 +907,10 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.finish();
+        // Nobody places the takes of a recorder dropped while armed: their kept overviews go too.
+        let (takes, _) = self.finish();
+        let paths: Vec<PathBuf> = takes.into_iter().map(|(_, path)| path).collect();
+        soundcraft_mix::forget_recorded(&paths);
     }
 }
 
@@ -895,7 +941,11 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         std::thread::sleep(Duration::from_millis(10));
     }
     let (mut done, mut problem, mut silent, mut heard) = (Vec::new(), None, Vec::new(), Vec::new());
+    // The files whose overviews are kept, until `done` is returned: a writer that panics before
+    // that hands nobody their paths, so they are let go of here.
+    let mut unplaced = Unplaced::default();
     for mut t in takes {
+        unplaced.0.append(&mut t.unplaced.0);
         t.guarded(TakeWriter::write_header);
         if t.frames > 0 || t.before > 0 {
             for (&channel, &was_heard) in t.inputs.iter().zip(&t.heard) {
@@ -904,17 +954,87 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
-            let _ = std::fs::remove_file(&t.path);
+            // Only remove the file this take created: if the pathname now names something else
+            // (a folder above it was swapped for a link, the file was replaced), leave it alone.
+            if still_the_created_file(&t.file, &t.path) {
+                let _ = std::fs::remove_file(&t.path);
+            }
         } else {
-            done.push((t.id, t.path));
+            done.push((t.id, t.path.clone()));
+        }
+        // Closed first: on Windows only that settles when the file was last changed.
+        drop(t.file);
+        if t.frames > 0
+            && let Some(overview) = t.overview
+        {
+            unplaced.0.push(t.path.clone());
+            keep(overview, &t.path, t.rate, t.left);
         }
         problem = problem.or(t.error);
     }
+    // Handed over: the caller places them, or lets go of them ([`Recorder::finish`]).
+    unplaced.0.clear();
     // A channel that any take kept a signal from is not silent, whatever another take of it holds.
     silent.retain(|channel| !heard.contains(channel));
     silent.sort_unstable();
     silent.dedup();
     ((done, problem), silent)
+}
+
+/// A file's size and last change.
+type Stamp = (u64, SystemTime);
+
+fn stamp(metadata: std::io::Result<std::fs::Metadata>) -> Option<Stamp> {
+    let m = metadata.ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Keeps `overview` for the take file at `path`, now closed, unless the file isn't as the writer
+/// left it (`left`): the file is then read when it is placed.
+fn keep(overview: RecordedOverview, path: &Path, rate: u32, left: Option<Stamp>) {
+    overview.keep(path, rate);
+    // Looked at after `keep`, which notes what the file holds now to know it again when placed.
+    if left.is_none() || stamp(std::fs::metadata(path)) != left {
+        soundcraft_mix::forget_recorded(&[path.to_path_buf()]);
+    }
+}
+
+/// The files of a take writer whose overviews are kept ([`RecordedOverview::keep`]) and not handed
+/// over yet. Dropped with paths in it, as when the writer panics, it lets go of those overviews.
+#[derive(Default)]
+struct Unplaced(Vec<PathBuf>);
+
+impl Drop for Unplaced {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            soundcraft_mix::forget_recorded(&self.0);
+        }
+    }
+}
+
+/// Whether `path` still names the regular file `file` is open on. On Unix that compares device
+/// and inode, which also catches a folder above `path` replaced by a link; elsewhere it checks
+/// that the pathname is a regular file that is not a link and that its length and creation time
+/// equal those of the open file. That is a best effort, not a file identity. It catches a link, a
+/// file of another length and a replacement in another folder (a swapped parent folder), but not
+/// a header-sized file put at the same path in the same folder shortly after the take's file was
+/// moved or deleted: Windows can give it the old creation time (file-system tunneling).
+fn still_the_created_file(file: &File, path: &Path) -> bool {
+    let Ok(opened) = file.metadata() else { return false };
+    let Ok(named) = std::fs::symlink_metadata(path) else { return false };
+    if !named.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Best effort, not a file identity: an unreadable creation time keeps the file.
+        opened.len() == named.len() && matches!((opened.created(), named.created()), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// The files a take writer made for a take, in order, for [`Recorder::finish`] should the writer be gone.
@@ -944,6 +1064,13 @@ struct TakeWriter {
     /// `error` is a bug, not a failed write.
     bug: bool,
     live: Arc<Mutex<LiveTake>>,
+    /// The waveform overview of `path`, while it can be built and nothing else has written to the
+    /// file. Those of the files in `full` are kept as each is closed.
+    overview: Option<RecordedOverview>,
+    /// The size and last change of `path` as the writer's last write left it.
+    left: Option<Stamp>,
+    /// The files in `full` whose overviews are kept.
+    unplaced: Unplaced,
     /// Per input: whether it delivered a sample that is not exactly zero into this take.
     heard: Vec<bool>,
 }
@@ -961,6 +1088,8 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let made = Arc::new(Mutex::new(vec![path.clone()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
+        let overview = RecordedOverview::new(inputs.len());
+        let left = stamp(file.metadata());
         let heard = vec![false; inputs.len()];
         let mut take = TakeWriter {
             id,
@@ -978,6 +1107,9 @@ impl TakeWriter {
             bug: false,
             live,
             heard,
+            overview,
+            left,
+            unplaced: Unplaced::default(),
         };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
@@ -1008,12 +1140,12 @@ impl TakeWriter {
             }
             let room = usize::try_from(self.limit - self.frames).unwrap_or(usize::MAX).saturating_mul(channels);
             let (now, rest) = block.split_at(room.min(block.len()));
-            let bytes: Vec<u8> = now
-                .chunks_exact(channels)
-                .flat_map(|f| self.inputs.iter().flat_map(move |&i| f.get(i).copied().unwrap_or(0.0).to_le_bytes()))
-                .collect();
-            match self.file.write_all(&bytes) {
+            let samples: Vec<f32> =
+                now.chunks_exact(channels).flat_map(|f| self.inputs.iter().map(move |&i| f.get(i).copied().unwrap_or(0.0))).collect();
+            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            match self.write_file(|f| f.write_all(&bytes)) {
                 Ok(()) => {
+                    self.overview = self.overview.take().and_then(|o| o.push(&samples));
                     // Counted before anything else can go wrong: a file of no frames is removed.
                     let from = self.frames;
                     self.frames += (now.len() / channels) as u64;
@@ -1039,8 +1171,17 @@ impl TakeWriter {
         match create_take_file(&next, &self.files) {
             Ok(file) => {
                 self.made.lock().unwrap_or_else(PoisonError::into_inner).push(next.clone());
+                // The full file is closed here, after its final header: the overview is bound to the
+                // file as it is now, so a change before Stop makes it be read again.
                 self.file = file;
-                self.full.push(std::mem::replace(&mut self.path, next));
+                let left = std::mem::replace(&mut self.left, stamp(self.file.metadata()));
+                let full = std::mem::replace(&mut self.path, next);
+                let overview = std::mem::replace(&mut self.overview, RecordedOverview::new(self.inputs.len()));
+                if let Some(overview) = overview {
+                    self.unplaced.0.push(full.clone());
+                    keep(overview, &full, self.rate, left);
+                }
+                self.full.push(full);
                 self.before += std::mem::take(&mut self.frames);
                 self.write_header();
             }
@@ -1074,10 +1215,31 @@ impl TakeWriter {
             Ok(h) => h,
             Err(e) => return self.fail(e),
         };
-        let f = &mut self.file;
-        if let Err(e) = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&header)).and_then(|()| f.seek(SeekFrom::End(0))) {
+        let written = self.write_file(|f| {
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&header)?;
+            f.seek(SeekFrom::End(0))?;
+            // Set by hand, Windows settles the last change now rather than as the file is closed,
+            // and later writes leave it until the next header. If it can't be set and then moves,
+            // the file is only read again when it is placed.
+            let _ = f.set_modified(SystemTime::now());
+            Ok(())
+        });
+        if let Err(e) = written {
             self.fail(e);
         }
+    }
+
+    /// Writes to the file with `write`. The overview is summed up from the samples the writer
+    /// wrote, so it is given up once the file isn't as the last write left it: another program
+    /// wrote to it, which this write's own change of the file would hide.
+    fn write_file(&mut self, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<()> {
+        if self.overview.is_some() && stamp(self.file.metadata()) != self.left {
+            self.overview = None;
+        }
+        let written = write(&mut self.file);
+        self.left = stamp(self.file.metadata());
+        written
     }
 
     fn fail(&mut self, e: impl std::fmt::Display) {
@@ -1105,6 +1267,36 @@ mod tests {
 
     /// Files no take in these tests fills.
     const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+
+    #[test]
+    fn empty_take_cleanup_only_removes_the_file_the_take_created() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-empty-take-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        assert!(still_the_created_file(&take.file, &path));
+        // The pathname is now a different file with the same name: it is not ours to remove.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"someone else's").unwrap();
+        assert!(!still_the_created_file(&take.file, &path));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &path).unwrap();
+            assert!(!still_the_created_file(&take.file, &path));
+            // A take's file moved away and a file of the same length put at its path: only the
+            // identity tells them apart. Not armed, the writer stops at once with an empty take.
+            let path = dir.join("moved-take.wav");
+            let moved = TakeWriter::create(TrackId(2), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+            let replacement = vec![0x55; std::fs::read(&path).unwrap().len()];
+            std::fs::rename(&path, dir.join("aside.wav")).unwrap();
+            std::fs::write(&path, &replacement).unwrap();
+            let ((done, problem), _) = write_takes(&Shared::new(CaptureRing::new(64), 1), vec![moved], 1);
+            assert_eq!((done, problem), (Vec::new(), None));
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        }
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_managed_take_cannot_recreate_a_disconnected_folder() {
@@ -1580,6 +1772,156 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a take's waveform is drawn from, as bits, so two that differ in anything differ, and
+    /// whether opening it read all its audio for that.
+    fn waveform(path: &Path) -> (Vec<Vec<u32>>, bool) {
+        let audio = soundcraft_mix::open_streamed(path, 48_000, 1).unwrap().expect("a take plays from disk");
+        let take = soundcraft_mix::streamed(&audio).unwrap();
+        let peaks = take.overview().iter().map(|c| c.iter().flat_map(|p| [p.0.to_bits(), p.1.to_bits()]).collect());
+        (peaks.chain(take.power().iter().map(|c| c.iter().map(|m| m.to_bits()).collect())).collect(), !take.overview_loaded())
+    }
+
+    /// The waveform is summed up while the take is recorded: placing it doesn't read the take's
+    /// files again, and draws just what reading them would. A file changed since is read.
+    #[test]
+    fn a_recorded_take_opens_without_reading_its_audio_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-overview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Longer than is summed up at once. Gtr's first file is full, which ends it with a whole run, as a
+        // file of the most an import takes does; the others end with a run of an odd length.
+        let files = TakeFiles { samples: 2 * 131_072, ..ONE_FILE };
+        let gtr = TakeWriter::create(TrackId(1), vec![2, 0], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
+        let vox = TakeWriter::create(TrackId(2), vec![1], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20), 3));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let input: Vec<f32> = (0..3 * 140_777).map(|i| ((i * 7 + i / 700) % 2_001) as f32 / 700.0 - 1.4).collect();
+        for block in input.chunks(3 * 4_801) {
+            shared.capture(block, &mut 0);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        shared.armed.store(false, Ordering::Release);
+        let ((done, problem), _) = writer.join().unwrap();
+        assert_eq!((done.len(), problem), (3, None));
+        assert_eq!(shared.dropped.load(Ordering::Relaxed), 0);
+        let copies: Vec<PathBuf> = done.iter().map(|(_, path)| path.with_extension("copy.wav")).collect();
+        for ((_, path), copy) in done.iter().zip(&copies) {
+            std::fs::copy(path, copy).unwrap();
+        }
+        // The last file changes in place, as long as it was.
+        let mut changed = File::options().write(true).open(&done[2].1).unwrap();
+        changed.seek(SeekFrom::End(-4)).unwrap();
+        changed.write_all(&9.0f32.to_le_bytes()).unwrap();
+        drop(changed);
+        for ((_, path), copy) in done.iter().zip(&copies).take(2) {
+            let (recorded, read) = waveform(path);
+            assert!(!read, "{} was read again", path.display());
+            assert_eq!((recorded, true), waveform(copy), "{}", path.display());
+        }
+        assert!(waveform(&done[2].1).1, "a changed file is read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full file's waveform belongs to the file as it was closed: one changed while the take
+    /// goes on, to the same length, is read at Stop, though its header and size still match.
+    #[test]
+    fn a_file_changed_before_stop_is_read_though_it_was_full() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-changed-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        take.write(&input, 1);
+        assert_eq!(take.full.len(), 1);
+        let mut changed = File::options().write(true).open(&take.full[0]).unwrap();
+        changed.seek(SeekFrom::End(-4)).unwrap();
+        changed.write_all(&9.0f32.to_le_bytes()).unwrap();
+        drop(changed);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        assert_eq!((done.len(), problem), (2, None));
+        assert!(waveform(&done[0].1).1, "the file changed before Stop is read");
+        assert!(!waveform(&done[1].1).1, "the one after it is not");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program that overwrites samples of a file the writer still writes to, keeping its
+    /// length, is not hidden by the writer's next write: the file is read when it is placed.
+    #[test]
+    fn a_file_overwritten_while_it_records_is_read() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-overwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let overwrite = |path: &Path| {
+            let mut file = File::options().write(true).open(path).unwrap();
+            let old = file.metadata().unwrap().modified().unwrap();
+            file.seek(SeekFrom::End(-4)).unwrap();
+            file.write_all(&9.0f32.to_le_bytes()).unwrap();
+            // A second later whatever the file system's clock resolves.
+            file.set_modified(old + Duration::from_secs(1)).unwrap();
+        };
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        // The first file is written to again after the change, the second only gets its last header.
+        take.write(&input[..1_000], 1);
+        overwrite(&take.path);
+        take.write(&input[1_000..], 1);
+        overwrite(&take.path);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        assert_eq!((done.len(), problem), (2, None));
+        for (_, path) in &done {
+            assert!(waveform(path).1, "{} was changed, so it is read", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recorder dropped while armed finishes its takes, and nobody places them: the waveforms
+    /// kept for them go too.
+    #[test]
+    fn a_recorder_dropped_while_armed_keeps_no_waveforms() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-dropped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20), 1));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let mut owed = 0;
+        for block in (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect::<Vec<f32>>().chunks(4_801) {
+            shared.capture(block, &mut owed);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let mut r = recorder(&shared);
+        r.writer = Some((writer, Vec::new()));
+        drop(r);
+        assert!(waveform(&dir.join("Vox_01.wav")).1, "no waveform is kept for a take nobody places");
+        assert!(waveform(&dir.join("Vox_01-2.wav")).1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take writer that panics outside the steps that are guarded, after a file was kept, hands
+    /// over no paths: the waveform kept for that file goes with it.
+    #[test]
+    fn a_writer_that_panics_keeps_no_waveforms() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-panicked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        take.write(&input, 1);
+        assert_eq!(take.full.len(), 1);
+        let writer = std::thread::spawn(move || {
+            let _take = take;
+            panic!("a bug in the take writer");
+        });
+        assert!(writer.join().is_err(), "the writer panicked");
+        assert!(waveform(&dir.join("Vox_01.wav")).1, "no waveform is kept for a file nobody is told of");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Files of 100 stereo or 200 mono frames: blocks that straddle a file's end are split there.
     #[test]
     fn a_take_that_fills_its_file_goes_on_in_the_next() {
@@ -1796,29 +2138,77 @@ mod tests {
     }
 }
 
-/// Ring state behind the lock: interleaved input frames at the input device's rate, plus the
-/// fractional read position (in input frames) of the next output sample.
-struct RingState {
-    data: std::collections::VecDeque<f32>,
+/// The reading side of an [`InputRing`]: the read position and how well the streams keep step.
+struct Reader {
+    /// Fractional position (input frames) of the next output sample past the ring's tail.
     phase: f64,
+    /// Reading has started: enough input is buffered. Cleared when the input runs dry.
+    primed: bool,
+    /// Largest delivery of the input device (frames) since reading was given up last: what the
+    /// reserve is planned by. It only grows while someone listens.
+    block: usize,
+    /// Extra frames kept in hand, grown each time the input ran dry, until reading is given up.
+    extra: usize,
+    /// Fewest frames left after a read in the current half-second window, and its length so far.
+    low: usize,
+    window: usize,
+    /// Largest reserve asked for in that window: what `low` is compared with.
+    target: usize,
+    /// Read speed correction (±0.5 %) that holds the reserve steady across two device clocks.
+    trim: f64,
+    /// The steady part of `trim`: the clock difference learned so far.
+    drift: f64,
+    /// The input frame before the ring's tail, one sample per channel: the curve through the
+    /// samples needs it, and the input callback may have overwritten it in the ring.
+    before: Box<[f32]>,
 }
 
-/// A small interleaved FIFO from the input callback to the output callback, for input
-/// monitoring. Both sides only `try_lock`; it holds at most ~0.5 s and drops the oldest frames.
-/// The input device may run at a different rate than the session, so the reader converts
-/// rates with linear interpolation (cheap, allocation-free, fine for monitoring).
+/// Most the read speed bends, beside the clock difference learned, to work off input that piled up
+/// or ran short: 0.12 %, two cents, which is not heard as out of tune. When two clocks differ, the
+/// callbacks slip past each other now and then, and a whole input block appears or is missing at
+/// once: that is worked off slowly. Half of this no longer follows a clock 0.1 % off.
+const BEND: f64 = 0.0012;
+
+/// The value at `t` (0 to 1) between the samples `a` and `b`, on a cubic (Hermite) curve that also
+/// goes by their neighbours: exactly `a` at 0. A straight line dulls the top end, by 2 dB at
+/// 10 kHz halfway between samples at 48 kHz.
+fn between(before: f32, a: f32, b: f32, after: f32, t: f32) -> f32 {
+    let c1 = 0.5 * (b - before);
+    let c2 = before - 2.5 * a + 2.0 * b - 0.5 * after;
+    let c3 = 0.5 * (after - before) + 1.5 * (a - b);
+    ((c3 * t + c2) * t + c1) * t + a
+}
+
+/// Live input from the input callback to the output callback, for input monitoring. The samples
+/// cross lock-free; the reader's own state sits behind a lock only the output callback tries.
+/// The reader keeps a small reserve and steers its speed to hold it; it also converts the rate.
 pub struct InputRing {
-    state: Mutex<RingState>,
-    pub channels: std::sync::atomic::AtomicUsize,
+    slots: Box<[AtomicU32]>,
+    mask: usize,
+    /// Samples written and samples read so far (wrapping).
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    pub channels: AtomicUsize,
     /// Input device sample rate in Hz (0 when unknown, which reads as "same as the session").
     rate: u32,
-    /// Most samples kept: half a second of input, or 24 000 frames when the rate is unknown.
-    cap: usize,
+    /// Largest delivery of the input device (frames; a callback, whole) in the current second of
+    /// input and in the one before, and the frames counted in the current one. Only the input
+    /// callback writes them.
+    delivery: AtomicUsize,
+    delivery_before: AtomicUsize,
+    counted: AtomicUsize,
+    /// Times the input ran dry while being read (each is a gap in what is heard).
+    underruns: AtomicUsize,
+    /// The input found the ring full and dropped a block: what is buffered is stale.
+    overflowed: AtomicBool,
+    /// Where the samples written stood (`head`) when the last block was dropped.
+    dropped_at: AtomicUsize,
+    /// Peak of each input channel since [`InputRing::take_peaks`] (bits of a non-negative f32).
+    peaks: Box<[AtomicU32]>,
+    /// Only the reader locks this (`try_lock`, never contended in normal running).
+    reader: Mutex<Reader>,
     /// The mix's buffers for this input, made ahead, or what they replaced ([`InputRing::swap_block`]).
     pub(crate) block: Mutex<Vec<Vec<f32>>>,
-    /// Tests: `keep_latest` acts as if the input callback held the lock.
-    #[cfg(test)]
-    pub(crate) busy: std::sync::atomic::AtomicBool,
 }
 
 /// A block of silence in `channels` channels.
@@ -1827,17 +2217,53 @@ fn new_block(channels: usize) -> Vec<Vec<f32>> {
 }
 
 impl InputRing {
+    /// Frames per callback planned for when the input's callback size is not known: the largest
+    /// buffer size Setup offers.
+    pub const LARGEST_CALLBACK: usize = 8192;
+
+    /// A ring for an input whose callback size is not known.
     pub fn new(channels: usize, rate: u32) -> Arc<InputRing> {
+        InputRing::sized(channels, rate, InputRing::LARGEST_CALLBACK)
+    }
+
+    /// A ring for an input delivering `callback_frames` frames per callback (at most 65 536 are
+    /// planned for). Allocated whole here, before the stream starts.
+    pub fn sized(channels: usize, rate: u32, callback_frames: usize) -> Arc<InputRing> {
         let ch = channels.max(1);
-        let frames = if rate == 0 { 24_000 } else { rate as usize / 2 };
+        // Half a second of input, and at least room for the reader's start (a read, the reserve
+        // and the extra it may grow) with the next callbacks behind it: far more than the reader
+        // keeps, room for a stalled reader.
+        let half_second = if rate == 0 { 24_000 } else { rate as usize / 2 };
+        let callbacks = callback_frames.clamp(1, 65_536).saturating_mul(8).saturating_add(8_192);
+        let frames = half_second.max(callbacks).clamp(4_096, 1 << 20);
+        let n = frames.saturating_mul(ch).next_power_of_two();
         Arc::new(InputRing {
-            state: Mutex::new(RingState { data: std::collections::VecDeque::with_capacity(rate.max(48_000) as usize * ch), phase: 0.0 }),
-            channels: std::sync::atomic::AtomicUsize::new(ch),
+            slots: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            mask: n - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            channels: AtomicUsize::new(ch),
             rate,
-            cap: frames * ch,
+            delivery: AtomicUsize::new(0),
+            delivery_before: AtomicUsize::new(0),
+            counted: AtomicUsize::new(0),
+            underruns: AtomicUsize::new(0),
+            overflowed: AtomicBool::new(false),
+            dropped_at: AtomicUsize::new(0),
+            peaks: (0..ch.min(64)).map(|_| AtomicU32::new(0)).collect(),
+            reader: Mutex::new(Reader {
+                phase: 0.0,
+                primed: false,
+                block: 0,
+                extra: 0,
+                low: usize::MAX,
+                window: 0,
+                target: 0,
+                trim: 0.0,
+                drift: 0.0,
+                before: vec![0.0; ch].into(),
+            }),
             block: Mutex::new(new_block(ch)),
-            #[cfg(test)]
-            busy: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1860,72 +2286,253 @@ impl InputRing {
         }
     }
 
+    /// Frames per callback the input device delivers: the most in the last second or two (0
+    /// before the first).
+    pub fn input_block(&self) -> usize {
+        // The current second first: when it has just begun anew, the one before is there too.
+        let block = self.delivery.load(Ordering::Acquire);
+        block.max(self.delivery_before.load(Ordering::Relaxed))
+    }
+
+    /// The peak level of each input channel since the last call (linear, 1.0 is full scale).
+    pub fn take_peaks(&self) -> Vec<f32> {
+        self.peaks.iter().map(|p| f32::from_bits(p.swap(0, Ordering::Relaxed))).collect()
+    }
+
+    /// How often the input ran dry while it was being listened to.
+    pub fn underruns(&self) -> usize {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
+    /// Input callback: the device delivered `frames` frames at once, which [`InputRing::push`]
+    /// then gets in one piece or in several.
+    pub fn delivery(&self, frames: usize) {
+        let most = self.delivery.fetch_max(frames, Ordering::Relaxed).max(frames);
+        let counted = self.counted.load(Ordering::Relaxed).saturating_add(frames);
+        let second = if self.rate == 0 { 48_000 } else { self.rate as usize };
+        if counted >= second {
+            self.delivery_before.store(most, Ordering::Relaxed);
+            self.delivery.store(0, Ordering::Release);
+        }
+        self.counted.store(if counted >= second { 0 } else { counted }, Ordering::Relaxed);
+    }
+
+    /// Input callback: queue interleaved samples. A block that finds the ring full is dropped.
     pub fn push(&self, samples: &[f32]) {
-        if let Ok(mut s) = self.state.try_lock() {
-            s.data.extend(samples.iter().copied().map(finite));
-            while s.data.len() > self.cap {
-                s.data.pop_front();
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        // Levels for the input meters, also of a block the full ring drops: the device still
+        // receives it. Non-negative floats order like their bits.
+        for (c, peak) in self.peaks.iter().enumerate() {
+            let top = samples.iter().skip(c).step_by(ch).fold(0.0f32, |m, s| m.max(finite(*s).abs()));
+            peak.fetch_max(top.to_bits(), Ordering::Relaxed);
+        }
+        // The block size goes before the samples: the reader that sees them (the release store
+        // to `head` below) sizes its reserve by it.
+        self.delivery.fetch_max(samples.len() / ch, Ordering::Relaxed);
+        let head = self.head.load(Ordering::Relaxed);
+        let free = self.slots.len().saturating_sub(head.wrapping_sub(self.tail.load(Ordering::Acquire)));
+        if samples.len() > free {
+            self.dropped_at.store(head, Ordering::Relaxed);
+            self.overflowed.store(true, Ordering::Release);
+            return;
+        }
+        for (i, s) in samples.iter().enumerate() {
+            if let Some(slot) = self.slots.get(head.wrapping_add(i) & self.mask) {
+                slot.store(finite(*s).to_bits(), Ordering::Relaxed);
             }
         }
+        self.head.store(head.wrapping_add(samples.len()), Ordering::Release);
     }
 
-    /// Drop everything buffered, so monitoring that starts later begins with fresh input instead
-    /// of up to half a second of stale frames. Skipped if the input callback holds the lock.
+    fn sample(&self, at: usize) -> f32 {
+        self.slots.get(at & self.mask).map_or(0.0, |s| f32::from_bits(s.load(Ordering::Relaxed)))
+    }
+
+    /// Output callback: drop everything buffered, so monitoring that starts again begins with
+    /// fresh input: what arrives from now on, once there is enough of it to start reading.
     pub fn clear(&self) {
-        if let Ok(mut s) = self.state.try_lock() {
-            s.data.clear();
-            s.phase = 0.0;
+        // A block dropped before now belongs to the input given up here, not to what comes
+        // next: its notice is taken back. One the input callback raises this instant is told by
+        // where it was dropped (see `pop_into`).
+        self.overflowed.store(false, Ordering::Release);
+        // Only the output callback moves `tail`, and this is the output callback: the input
+        // callback cannot be in the way, whatever it is doing.
+        self.tail.store(self.head.load(Ordering::Acquire), Ordering::Release);
+        if let Ok(mut r) = self.reader.try_lock() {
+            r.primed = false;
+            // One long delivery or a gap some time ago does not make every later start wait for
+            // as much.
+            r.block = 0;
+            r.extra = 0;
         }
     }
 
-    /// Drop all but the newest input for `frames` session frames at `session_rate` (rounded up to
-    /// whole input frames), so monitoring that starts again begins with fresh input. Works in place, no
-    /// allocation. False, changing nothing, if the input callback holds the lock.
-    pub fn keep_latest(&self, frames: usize, session_rate: u32) -> bool {
-        #[cfg(test)]
-        if self.busy.load(Ordering::Relaxed) {
-            return false;
-        }
-        let Ok(mut s) = self.state.try_lock() else { return false };
-        let ch = self.channels.load(Ordering::Relaxed).max(1);
-        let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
-        let keep = ((frames as f64 * step).ceil() as usize).saturating_mul(ch);
-        let excess = s.data.len().saturating_sub(keep);
-        // Whole frames only, so the channels stay in step.
-        s.data.drain(..excess - excess % ch);
-        s.phase = 0.0;
-        true
-    }
-
-    /// Fill `out` (planar, at `session_rate`) with up to `frames` frames, converting from the
-    /// input rate. Missing frames are silence.
-    pub fn pop_into(&self, out: &mut [Vec<f32>], frames: usize, session_rate: u32) {
+    /// Output callback: fill `out` (planar, at `session_rate`) with `frames` frames, one read of
+    /// an output callback that takes `callback` frames in all (in as many reads as it needs, with
+    /// no input arriving between them). Silence until enough input is buffered, and where it
+    /// runs dry.
+    pub fn pop_into(&self, out: &mut [Vec<f32>], frames: usize, callback: usize, session_rate: u32) {
         let ch = self.channels.load(Ordering::Relaxed).max(1);
         for c in out.iter_mut() {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
-        let Ok(mut s) = self.state.try_lock() else { return };
+        let Ok(mut r) = self.reader.try_lock() else { return };
         // Input frames consumed per output frame.
-        let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
-        for f in 0..frames {
-            // Drop input frames we have moved past; keep the one at `phase` and the next one.
-            while s.phase >= 1.0 && s.data.len() >= 2 * ch {
-                s.data.drain(..ch);
-                s.phase -= 1.0;
+        let ratio = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
+        // Before `head`: when a block was dropped, the `head` read next covers all the input
+        // published before the drop, so none of it is kept and played next to fresh input.
+        let overflowed = self.overflowed.swap(false, Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        // A block dropped where reading now starts was dropped for input that [`InputRing::clear`]
+        // has given up since: what was written after it is fresh.
+        let overflowed = overflowed && self.dropped_at.load(Ordering::Relaxed) != tail;
+        let mut avail = head.wrapping_sub(tail) / ch;
+        // What the whole output callback takes (not only this read of it), the input's own block,
+        // and the reserve beyond the callback: a callback of the longer side and a little more,
+        // so that a late input block is not a gap.
+        // Reading runs a little off the nominal ratio, by the clock difference learned so far
+        // (what a start takes up) or the correction in force: the callback takes that much.
+        let pace = ratio * (1.0 + if r.primed && !overflowed { r.trim } else { r.drift });
+        let read = (frames as f64 * pace).ceil() as usize + 2;
+        if overflowed {
+            r.block = 0;
+        }
+        r.block = r.block.max(self.input_block());
+        let push = r.block.max(1);
+        // No more than the ring can hold, so that a ring filled by fresh input starts reading.
+        let room = self.slots.len() / ch;
+        // A callback too long for the ring (with an input block beside it) counts for what fits
+        // twice, itself and its reserve, beside the input blocks around them: it is then heard
+        // as well as the ring allows, where waiting for a start the ring cannot hold is never
+        // heard. A callback the ring holds counts whole: reading that starts on less runs dry
+        // at the end of every callback.
+        let fits = room.saturating_sub(push.saturating_mul(2)).saturating_sub(r.extra).saturating_sub(64) / 2;
+        let demand = ((frames.max(callback) as f64 * pace).ceil() as usize).saturating_add(2);
+        let holds = demand.saturating_add(push) <= room;
+        let need = if holds { demand } else { demand.min(fits).max(read) };
+        // Input and output come in bursts: the longer of the two callbacks is how far what is
+        // buffered rises and falls, the shorter how far a burst can be early. The ring is sized
+        // by the input's callback as planned for, not by the output's nor by a longer delivery
+        // of the host's choosing: the reserve (what is left at the lowest) leaves room for a
+        // burst above it, twice early. A burst that overflows the ring makes it drop it all;
+        // at every callback, that is never heard.
+        let (burst, early) = (demand.max(push), demand.min(push));
+        let beside = room.saturating_sub(burst).saturating_sub(early.saturating_mul(2));
+        let reserve = need.max(push.saturating_add(2)).saturating_add(16).saturating_add(r.extra).min(beside);
+        // What a start keeps: this callback, the reserve and one input block more. How much of
+        // that block is used up before the next one comes depends on how the callbacks fall
+        // (on one interface they come together, now one first, now the other): with less, some
+        // starts are short of the reserve and play flat until they have it.
+        let keep = need.saturating_add(reserve).saturating_add(push).min(beside.saturating_add(burst));
+        // Reading starts once that much is there; a whole burst, where the ring is too small for
+        // that much reserve, so that what is left before the next burst is not nothing.
+        let start = need.saturating_add(reserve.max(burst)).max(keep);
+        // The input side dropped a block: reading stood still and all of it is old. A ring that
+        // is merely full holds fresh input that has not been read yet.
+        if overflowed {
+            tail = head;
+            avail = 0;
+            r.primed = false;
+        }
+        if !r.primed {
+            // Wait for the start while the ring has room for another burst, and for the callback
+            // itself in any case; then read from the newest input.
+            let more_fits = avail.saturating_add(burst) <= room;
+            if avail < need || (avail < start && more_fits) {
+                // A callback of more than half the ring: the input of the next one does not fit
+                // behind all of this one's, and a ring that overflows is dropped whole, at every
+                // callback. Waiting gives up the oldest input instead, and the next callback
+                // finds its start.
+                if holds && !more_fits && avail > beside {
+                    tail = head.wrapping_sub(beside * ch);
+                }
+                self.tail.store(tail, Ordering::Release);
+                return;
             }
-            if s.phase >= 1.0 || s.data.len() < 2 * ch {
+            avail = keep.min(avail);
+            tail = head.wrapping_sub(avail * ch);
+            // The buffer for the frame before moves over: nothing is allocated or freed here.
+            let mut before = std::mem::take(&mut r.before);
+            // Nothing was heard before the first frame.
+            before.iter_mut().enumerate().for_each(|(c, x)| *x = self.sample(tail.wrapping_add(c)));
+            *r = Reader {
+                primed: true,
+                block: r.block,
+                extra: r.extra,
+                phase: 0.0,
+                low: usize::MAX,
+                window: 0,
+                target: 0,
+                trim: r.drift,
+                drift: r.drift,
+                before,
+            };
+        }
+        let step = ratio * (1.0 + r.trim);
+        for f in 0..frames {
+            // Move past the input frames already read; keep the one at `phase` and the next.
+            while r.phase >= 1.0 && avail >= 2 {
+                r.before.iter_mut().enumerate().for_each(|(c, x)| *x = self.sample(tail.wrapping_add(c)));
+                tail = tail.wrapping_add(ch);
+                avail -= 1;
+                r.phase -= 1.0;
+            }
+            if r.phase >= 1.0 || avail < 2 {
+                // Ran dry: a gap. Keep more in hand from now on (up to four input blocks more).
+                r.primed = false;
+                r.extra = r.extra.saturating_add(reserve / 2 + 1).min(push.saturating_mul(4).max(256));
+                self.underruns.fetch_add(1, Ordering::Relaxed);
                 break;
             }
-            let fr = s.phase as f32;
+            let fr = r.phase as f32;
             for c in 0..ch {
-                let a = s.data.get(c).copied().unwrap_or(0.0);
-                let b = s.data.get(ch + c).copied().unwrap_or(a);
+                let (a, b) = (self.sample(tail.wrapping_add(c)), self.sample(tail.wrapping_add(ch + c)));
+                // The frame after is missing only just before the input runs dry.
+                let after = if avail > 2 { self.sample(tail.wrapping_add(2 * ch + c)) } else { b };
+                let before = r.before.get(c).copied().unwrap_or(a);
                 if let Some(x) = out.get_mut(c).and_then(|o| o.get_mut(f)) {
-                    *x = a + (b - a) * fr;
+                    *x = between(before, a, b, after, fr);
                 }
             }
-            s.phase += step;
+            r.phase += step;
         }
+        if r.primed {
+            // Every half second, compare the least that was left after a read with the reserve:
+            // the largest one the window asked for, so that a callback shorter than the others
+            // does not make what the longer ones need look like a backlog.
+            r.low = r.low.min(avail);
+            r.window = r.window.saturating_add(frames);
+            r.target = r.target.max(reserve);
+            // Before the end of an output callback, input the rest of it takes is still there: a
+            // window is never shorter than a callback, so that it sees the end of one.
+            let window = (session_rate as usize / 2).max(frames).max(callback);
+            if r.window >= window {
+                let over = r.low as f64 - r.target as f64;
+                // Up to an input block over the reserve (and the few frames `need` rounds up) is
+                // no backlog: it depends on which callback comes first. Correcting it would put a
+                // start out of tune, on one clock too.
+                let over = if over > 0.0 { (over - (push + 4) as f64).max(0.0) } else { over };
+                if over > (push.max(need) + self.rate.max(1) as usize / 100) as f64 {
+                    // Far behind (more than 10 ms late): drop the excess at once.
+                    let skip = (over as usize).min(avail.saturating_sub(2));
+                    if skip > 0 {
+                        tail = tail.wrapping_add(skip * ch);
+                        r.before.iter_mut().enumerate().for_each(|(c, x)| *x = self.sample(tail.wrapping_sub(ch).wrapping_add(c)));
+                    }
+                    r.trim = r.drift;
+                } else {
+                    // The two clocks differ: learn by how much, and work the rest off.
+                    let bend = (0.5 * over / (window as f64 * ratio)).clamp(-BEND, BEND);
+                    r.drift = (r.drift + 0.004 * bend).clamp(-0.005, 0.005);
+                    r.trim = (r.drift + bend).clamp(-0.005, 0.005);
+                }
+                r.low = usize::MAX;
+                r.window = 0;
+                r.target = 0;
+            }
+        }
+        self.tail.store(tail, Ordering::Release);
     }
 }
 
@@ -1933,66 +2540,505 @@ impl InputRing {
 mod ring_tests {
     use super::InputRing;
 
-    /// A 1 kHz sine recorded at 16 kHz must come out as a 1 kHz sine at 48 kHz, across calls.
+    fn sine(k: usize, rate: f64) -> f32 {
+        (2.0 * std::f64::consts::PI * 1_000.0 * k as f64 / rate).sin() as f32
+    }
+
+    /// Runs input callbacks of `push` frames at `in_rate` (clock off by `drift`) against output
+    /// callbacks of `pop` frames at 48 kHz, read as the output callback does: in blocks of at
+    /// most 512 frames. Returns the output and how often the input ran dry.
+    fn run(in_rate: u32, push: usize, pop: usize, seconds: f64, drift: f64) -> (Vec<f32>, usize) {
+        run_ring(&InputRing::new(1, in_rate), in_rate, push, pop, seconds, drift)
+    }
+
+    /// [`run`] on a given mono ring.
+    fn run_ring(ring: &InputRing, in_rate: u32, push: usize, pop: usize, seconds: f64, drift: f64) -> (Vec<f32>, usize) {
+        run_at(ring, in_rate, 48_000, push, pop, seconds, drift)
+    }
+
+    /// [`run_ring`] with output callbacks at the session rate `rate`.
+    fn run_at(ring: &InputRing, in_rate: u32, rate: u32, push: usize, pop: usize, seconds: f64, drift: f64) -> (Vec<f32>, usize) {
+        let (mut out, mut block) = (Vec::new(), vec![vec![0.0f32; 512]]);
+        let (mut pushed, mut k) = (0.0f64, 0usize);
+        let total = (f64::from(rate) * seconds) as usize;
+        while out.len() < total {
+            // Input frames due by the end of this output block.
+            let due = (out.len() + pop) as f64 * f64::from(in_rate) / f64::from(rate) * (1.0 + drift);
+            while pushed + push as f64 <= due {
+                // As the input callback does: the delivery, in pieces of at most 8192 frames.
+                let data: Vec<f32> = (0..push).map(|i| sine(k + i, f64::from(in_rate))).collect();
+                ring.delivery(push);
+                data.chunks(8192).for_each(|part| ring.push(part));
+                k += push;
+                pushed += push as f64;
+            }
+            let mut left = pop;
+            while left > 0 {
+                let n = left.min(512);
+                ring.pop_into(&mut block, n, pop, rate);
+                out.extend_from_slice(&block[0][..n]);
+                left -= n;
+            }
+        }
+        (out, ring.underruns())
+    }
+
+    /// The largest jump between neighbouring samples: 0.131 at most for the sine, far more at a gap.
+    fn roughness(out: &[f32]) -> f32 {
+        let start = out.iter().position(|v| v.abs() > 0.5).unwrap_or(out.len());
+        out.get(start..).unwrap_or_default().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
     #[test]
-    fn monitor_converts_input_rate_to_session_rate() {
-        let ring = InputRing::new(1, 16_000);
-        let input: Vec<f32> = (0..4_000).map(|i| (2.0 * std::f64::consts::PI * 1_000.0 * f64::from(i) / 16_000.0).sin() as f32).collect();
-        ring.push(&input);
-        let mut out = vec![vec![0.0f32; 48]];
-        let mut k = 0usize;
-        for _ in 0..10 {
-            ring.pop_into(&mut out, 48, 48_000);
-            for v in &out[0] {
-                let want = (2.0 * std::f64::consts::PI * 1_000.0 * k as f64 / 48_000.0).sin() as f32;
-                assert!((v - want).abs() < 0.05, "sample {k}: got {v}, want {want}");
-                k += 1;
+    fn monitoring_is_continuous_for_small_and_large_buffers_on_one_clock() {
+        for (rate, push, pop) in [(48_000, 64, 64), (48_000, 1024, 1024), (48_000, 256, 64), (48_000, 64, 512), (44_100, 441, 480), (96_000, 128, 64)]
+        {
+            let (out, dry) = run(rate, push, pop, 3.0, 0.0);
+            assert_eq!(dry, 0, "{rate} Hz, {push} in, {pop} out");
+            assert!(roughness(&out) < 0.14, "{rate} Hz, {push} in, {pop} out: {}", roughness(&out));
+            assert!(out.iter().skip(48_000).any(|v| v.abs() > 0.9), "the input is heard");
+        }
+    }
+
+    /// With one clock nothing has to be corrected, whatever the two callback sizes and whichever
+    /// callback comes first: from the first sample on, what is heard is the input, only later. A
+    /// read speed off by anything (out of tune) or a read between samples (a duller top end)
+    /// changes the samples.
+    #[test]
+    fn on_one_clock_the_input_is_heard_unchanged_from_the_start() {
+        // Input that repeats nowhere, so that it matches the output at one delay only.
+        let noise = |k: usize| ((k as u32).wrapping_mul(0x9E37_79B9).rotate_left(13).wrapping_mul(0x85EB_CA51) >> 8) as f32 / 16_777_216.0 + 0.01;
+        for (push, pop) in [(64, 64), (128, 128), (512, 512), (1024, 1024), (1024, 256), (256, 1024), (512, 480), (480, 512), (512, 24_576)] {
+            for first in [0, push / 2, push - 1] {
+                let ring = InputRing::sized(1, 48_000, push.max(pop));
+                let (mut out, mut block) = (Vec::new(), vec![vec![0.0f32; 512]]);
+                let mut k = 0;
+                while out.len() < 4 * 48_000 {
+                    while k + first <= out.len() {
+                        ring.push(&(k..k + push).map(noise).collect::<Vec<f32>>());
+                        k += push;
+                    }
+                    let mut left = pop;
+                    while left > 0 {
+                        let n = left.min(512);
+                        ring.pop_into(&mut block, n, pop, 48_000);
+                        out.extend_from_slice(&block[0][..n]);
+                        left -= n;
+                    }
+                }
+                let start = out.iter().position(|v| *v != 0.0).expect("the input is heard");
+                let from = (0..k).find(|k| noise(*k) == out[start]).expect("what is heard first is an input sample");
+                let off = out[start..].iter().enumerate().position(|(i, v)| *v != noise(from + i));
+                assert_eq!(off, None, "{push} in, {pop} out, first input {first} late: not the input any more after so many samples");
             }
         }
     }
 
-    /// Input faster than the session (96 kHz into 48 kHz): every other frame is read, in order.
+    /// Two clocks 0.1 % apart: the callbacks slip past each other every few seconds, and an input
+    /// block more or less is there at once. That is worked off without being heard: the read
+    /// speed stays within five cents of the input's (about where a tone starts to sound out of
+    /// tune), and a 10 kHz tone, always read between samples, keeps its level within 1 dB.
     #[test]
-    fn monitor_decimates_when_input_is_faster() {
-        let ring = InputRing::new(1, 96_000);
-        let input: Vec<f32> = (0..1_000).map(|i| i as f32).collect();
-        ring.push(&input);
-        let mut out = vec![vec![0.0f32; 100]];
-        ring.pop_into(&mut out, 100, 48_000);
-        for (k, v) in out[0].iter().enumerate() {
-            assert_eq!(*v, (2 * k) as f32, "output {k}");
+    fn two_clocks_slip_without_a_change_in_pitch_or_level() {
+        for (push, pop) in [(256, 256), (512, 512), (1024, 1024)] {
+            for drift in [0.001, -0.001] {
+                let (ring, tone) = (InputRing::sized(1, 48_000, push), InputRing::sized(1, 48_000, push));
+                let (mut out, mut block, mut k) = (Vec::new(), vec![vec![0.0f32; 512]], 0usize);
+                let mut level = Vec::new();
+                while out.len() < 30 * 48_000 {
+                    while (k + push) as f64 <= (out.len() + pop) as f64 * (1.0 + drift) {
+                        // A ramp counts the input frames read; it is heard as it is between samples too.
+                        ring.push(&(k..k + push).map(|i| i as f32).collect::<Vec<f32>>());
+                        tone.push(
+                            &(k..k + push).map(|i| (std::f64::consts::TAU * 10_000.0 * i as f64 / 48_000.0).sin() as f32).collect::<Vec<f32>>(),
+                        );
+                        k += push;
+                    }
+                    let mut left = pop;
+                    while left > 0 {
+                        let n = left.min(512);
+                        ring.pop_into(&mut block, n, pop, 48_000);
+                        out.extend_from_slice(&block[0][..n]);
+                        tone.pop_into(&mut block, n, pop, 48_000);
+                        level.extend_from_slice(&block[0][..n]);
+                        left -= n;
+                    }
+                }
+                let case = format!("{push} in, {pop} out, drift {drift}");
+                assert_eq!(ring.underruns(), 0, "{case}");
+                let start = out.iter().position(|v| *v > 0.0).expect("the input is heard");
+                for (i, w) in out[start..].as_chunks::<4_800>().0.iter().enumerate() {
+                    let cents = 1_200.0 * (f64::from(w[4_799] - w[0]) / 4_799.0).log2();
+                    assert!(cents.abs() < 5.0, "{case}: {cents} cents off after {} s", i as f64 / 10.0);
+                }
+                for w in level[start + 48..].as_chunks::<480>().0 {
+                    let rms = (w.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / 480.0).sqrt();
+                    let db = 20.0 * (rms * std::f64::consts::SQRT_2).log10();
+                    assert!(db.abs() < 1.0, "{case}: the 10 kHz tone at {db} dB");
+                }
+            }
         }
     }
 
-    /// Same rate: samples pass through unchanged.
+    /// An output callback longer than a render block reads the ring several times with no input
+    /// arriving in between: the reserve covers the whole callback, not one read of it. 8192
+    /// frames out against 64-frame input blocks is the reviewed case.
     #[test]
-    fn monitor_passes_through_at_equal_rates() {
-        let ring = InputRing::new(2, 48_000);
-        let input: Vec<f32> = (0..200).map(|i| i as f32).collect();
-        ring.push(&input);
-        let mut out = vec![vec![0.0f32; 50], vec![0.0f32; 50]];
-        ring.pop_into(&mut out, 50, 48_000);
-        assert_eq!(out[0][0], 0.0);
-        assert_eq!(out[1][0], 1.0);
-        assert_eq!(out[0][49], 98.0);
+    fn monitoring_is_continuous_for_output_callbacks_of_many_render_blocks() {
+        for (rate, push, pop) in [(48_000, 64, 8192), (48_000, 256, 2048), (48_000, 64, 1024), (44_100, 128, 4096), (96_000, 64, 8192)] {
+            let (out, dry) = run(rate, push, pop, 4.0, 0.0);
+            assert_eq!(dry, 0, "{rate} Hz, {push} in, {pop} out");
+            assert!(roughness(&out) < 0.14, "{rate} Hz, {push} in, {pop} out: {}", roughness(&out));
+            assert!(out.iter().skip(96_000).any(|v| v.abs() > 0.9), "{rate} Hz, {push} in, {pop} out: the input is heard");
+        }
     }
 
-    /// Nothing buffered: silence, not stale data.
+    /// An output callback that takes more input than the ring holds twice over (16 384 frames
+    /// in one callback, the largest buffer played at double speed, from a ring of 32 768) is
+    /// still heard.
     #[test]
-    fn monitor_underrun_is_silence() {
+    fn a_callback_too_long_for_the_ring_is_still_heard() {
+        let ring = InputRing::sized(1, 48_000, 480);
+        assert_eq!(ring.slots.len(), 32_768);
+        let (out, _) = run_ring(&ring, 48_000, 480, 16_384, 4.0, 0.0);
+        assert!(out.iter().any(|v| v.abs() > 0.9), "the input is never heard");
+    }
+
+    /// The ring is sized by the input's callback (64 frames: 32 768 slots), and an output
+    /// callback of 12 288 frames asks for a start of two callbacks: with the input of the third
+    /// that is more than the ring holds. The start leaves room for it, and the input is heard.
+    #[test]
+    fn an_output_callback_far_longer_than_the_inputs_is_heard() {
+        let ring = InputRing::sized(1, 48_000, 64);
+        assert_eq!(ring.slots.len(), 32_768);
+        let (out, dry) = run_ring(&ring, 48_000, 64, 12_288, 4.0, 0.0);
+        assert!(out.iter().any(|v| v.abs() > 0.9), "the input is never heard");
+        assert_eq!(dry, 0);
+        assert!(roughness(&out) < 0.14, "{}", roughness(&out));
+    }
+
+    /// An output callback of half the ring (16 384 frames, 32 768 slots): the limit on the start
+    /// does not go below the callback itself, or every callback would run dry at its end.
+    #[test]
+    fn an_output_callback_of_half_the_ring_does_not_run_dry() {
+        let ring = InputRing::sized(1, 48_000, 64);
+        assert_eq!(ring.slots.len(), 32_768);
+        let (out, dry) = run_ring(&ring, 48_000, 64, 16_384, 4.0, 0.0);
+        assert!(out.iter().any(|v| v.abs() > 0.9), "the input is never heard");
+        assert_eq!(dry, 0);
+        assert!(roughness(&out) < 0.14, "{}", roughness(&out));
+    }
+
+    /// An output callback of just over half the ring (16 448 frames, 32 768 slots): its first
+    /// input is two frames short of a start, and with the second the ring would overflow and be
+    /// dropped whole, at every callback. The wait gives up the oldest input instead.
+    #[test]
+    fn an_output_callback_of_just_over_half_the_ring_is_heard() {
+        let ring = InputRing::sized(1, 48_000, 64);
+        assert_eq!(ring.slots.len(), 32_768);
+        let (out, dry) = run_ring(&ring, 48_000, 64, 16_448, 4.0, 0.0);
+        assert!(out.iter().any(|v| v.abs() > 0.9), "the input is never heard");
+        assert_eq!(dry, 0);
+        assert!(roughness(&out) < 0.14, "{}", roughness(&out));
+    }
+
+    /// A host that picks the buffer size may deliver far more than the largest size Setup
+    /// offers (65 536 frames here), which reaches the ring in pieces of 8192. The reserve is
+    /// planned by the delivery, not by the piece, or the reader runs dry before each delivery.
+    #[test]
+    fn a_delivery_longer_than_the_pieces_it_is_pushed_in_does_not_run_dry() {
+        let ring = InputRing::new(1, 48_000);
+        assert_eq!(ring.slots.len(), 131_072);
+        let (out, dry) = run_ring(&ring, 48_000, 65_536, 64, 12.0, 0.0);
+        assert_eq!(ring.input_block(), 65_536);
+        assert!(out.iter().any(|v| v.abs() > 0.9), "the input is never heard");
+        assert_eq!(dry, 0);
+        assert!(roughness(&out) < 0.14, "{}", roughness(&out));
+    }
+
+    /// A delivery of half the ring (65 536 frames, 131 072 slots) at 192 kHz, from an input
+    /// clock that runs slow: the reader waits for the second delivery, which the ring holds,
+    /// and then has one in reserve. Starting on the first leaves nothing when the next is late.
+    #[test]
+    fn a_delivery_of_half_the_ring_from_a_slow_clock_does_not_run_dry() {
+        let ring = InputRing::new(1, 192_000);
+        assert_eq!(ring.slots.len(), 131_072);
+        let (out, dry) = run_at(&ring, 192_000, 192_000, 65_536, 64, 12.0, -0.001);
+        assert!(out.iter().any(|v| v.abs() > 0.9), "the input is never heard");
+        assert_eq!(dry, 0);
+        assert!(roughness(&out) < 0.14, "{}", roughness(&out));
+    }
+
+    /// A reader that has learned that the input clock runs fast starts at that speed, and takes
+    /// more input for a callback than the nominal ratio says: the start counts it, and waits
+    /// where the callback would run dry at its end.
+    #[test]
+    fn the_start_counts_the_clock_difference_learned() {
+        let ring = InputRing::sized(1, 48_000, 64);
+        ring.reader.lock().unwrap().drift = 0.0003;
+        for _ in 0..256 {
+            ring.push(&[0.5; 64]);
+        }
+        // 16 382 frames at 1.0003 take 16 387 input frames and the one after; 16 384 are there.
+        let mut out = vec![vec![0.0f32; 512]];
+        let mut left = 16_382;
+        while left > 0 {
+            let n = left.min(512);
+            ring.pop_into(&mut out, n, 16_382, 48_000);
+            left -= n;
+        }
+        assert_eq!(ring.underruns(), 0, "started on less than the callback takes");
+    }
+
+    /// A block dropped before a pause says the input from before it is stale. That input is
+    /// given up at the pause; the input since is fresh and is heard. A block dropped during the
+    /// pause still means what is buffered is stale.
+    #[test]
+    fn a_block_dropped_before_a_pause_does_not_drop_the_input_since() {
+        let ring = InputRing::new(1, 48_000);
+        let mut out = vec![vec![0.0f32; 64]];
+        for _ in 0..ring.slots.len() / 64 + 2 {
+            ring.push(&[0.5; 64]);
+        }
+        ring.clear();
+        for _ in 0..4 {
+            ring.push(&[-0.5; 64]);
+        }
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out[0].iter().all(|v| *v == -0.5), "the input since the pause is dropped: {:?}", out[0]);
+        ring.clear();
+        for _ in 0..ring.slots.len() / 64 + 2 {
+            ring.push(&[0.25; 64]);
+        }
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out[0].iter().all(|v| *v == 0.0), "input left to overflow during the pause is stale");
+    }
+
+    /// Input from before a pause in reading is not heard after it: one new block is not enough
+    /// to start on, and the old input is not used to make up the rest.
+    #[test]
+    fn a_pause_drops_the_input_from_before_it() {
+        let ring = InputRing::new(1, 48_000);
+        let mut out = vec![vec![0.0f32; 64]];
+        for _ in 0..4 {
+            ring.push(&[0.5; 64]);
+        }
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out[0].iter().all(|v| *v == 0.5), "the input is heard");
+        ring.clear();
+        ring.push(&[-0.5; 64]);
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out[0].iter().all(|v| *v == 0.0), "input from before the pause: {:?}", out[0]);
+        for _ in 0..3 {
+            ring.push(&[-0.5; 64]);
+        }
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out[0].iter().all(|v| *v == -0.5), "the input since the pause is heard");
+    }
+
+    /// What went wrong while someone listened, or before, is not paid for by every later start:
+    /// after a long delivery (a stall made up for) or gaps, and seconds of short deliveries,
+    /// monitoring that starts again waits for no more input than on a fresh ring.
+    #[test]
+    fn trouble_long_ago_does_not_delay_a_start() {
+        let deliver = |ring: &InputRing, frames: usize| {
+            ring.delivery(frames);
+            ring.push(&vec![0.5; frames]);
+        };
+        let listen = |ring: &InputRing| {
+            let mut out = vec![vec![0.0f32; 64]];
+            ring.pop_into(&mut out, 64, 64, 48_000);
+            out[0].iter().any(|v| *v != 0.0)
+        };
+        let blocks_until_heard = |trouble: &dyn Fn(&InputRing)| {
+            let ring = InputRing::new(1, 48_000);
+            trouble(&ring);
+            (0..3 * 48_000 / 64).for_each(|_| deliver(&ring, 64));
+            ring.clear();
+            (1..1_000).find(|_| {
+                deliver(&ring, 64);
+                listen(&ring)
+            })
+        };
+        let usual = blocks_until_heard(&|_| {});
+        assert!(usual.is_some(), "the input is heard");
+        assert_eq!(blocks_until_heard(&|ring| deliver(ring, 8192)), usual, "a long delivery, nobody listens");
+        let long_while_listening = |ring: &InputRing| {
+            deliver(ring, 8192);
+            listen(ring);
+        };
+        assert_eq!(blocks_until_heard(&long_while_listening), usual, "a long delivery, someone listens");
+        let gaps = |ring: &InputRing| {
+            for _ in 0..10 {
+                (0..10).for_each(|_| deliver(ring, 64));
+                (0..20).for_each(|_| _ = listen(ring));
+            }
+            assert!(ring.underruns() > 1, "the input ran dry");
+        };
+        assert_eq!(blocks_until_heard(&gaps), usual, "gaps");
+    }
+
+    /// A few callbacks shorter than the others, the last of them closing the half-second window,
+    /// do not make what the long ones keep in hand look like a backlog to be skipped. 48 kHz
+    /// input into a 16 kHz session is the reviewed case.
+    #[test]
+    fn short_callbacks_among_long_ones_do_not_skip_input() {
+        let ring = InputRing::new(1, 48_000);
+        let (mut out, mut block) = (Vec::new(), vec![vec![0.0f32; 512]]);
+        let mut k = 0usize;
+        // 14 callbacks of 512 frames, then 64-frame ones across the end of the window (8000).
+        for pop in std::iter::repeat_n(512usize, 14).chain(std::iter::repeat_n(64, 40)) {
+            // Three input frames for each output frame: a ramp, so that a skip shows as a jump.
+            for _ in 0..pop * 3 / 64 {
+                let data: Vec<f32> = (k..k + 64).map(|i| i as f32).collect();
+                ring.push(&data);
+                k += 64;
+            }
+            ring.pop_into(&mut block, pop, pop, 16_000);
+            out.extend_from_slice(&block[0][..pop]);
+        }
+        let start = out.iter().position(|v| *v != 0.0).unwrap_or(out.len());
+        let heard = out.get(start..).unwrap_or_default();
+        assert!(heard.len() > 8_000, "the input is heard: {}", heard.len());
+        let jump = heard.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
+        assert!(jump < 3.5, "input was skipped: a jump of {jump} frames");
+        assert_eq!(ring.underruns(), 0);
+    }
+
+    /// The input meters show a block that the full ring dropped: the device still receives it.
+    #[test]
+    fn a_full_ring_still_meters_the_input() {
+        let ring = InputRing::new(1, 48_000);
+        for _ in 0..ring.slots.len() / 128 + 10 {
+            ring.push(&[0.0; 128]);
+        }
+        assert_eq!(ring.take_peaks(), vec![0.0]);
+        ring.push(&[0.5; 128]);
+        assert_eq!(ring.take_peaks(), vec![0.5], "nobody listens, the ring is full, and the input has signal");
+    }
+
+    #[test]
+    fn monitoring_follows_an_input_clock_that_runs_fast_or_slow() {
+        for drift in [0.0002, -0.0002, 0.001, -0.001] {
+            let (out, dry) = run(48_000, 64, 64, 20.0, drift);
+            assert_eq!(dry, 0, "drift {drift}");
+            assert!(roughness(&out) < 0.14, "drift {drift}: {}", roughness(&out));
+        }
+    }
+
+    #[test]
+    fn the_reserve_is_about_one_block_of_each_side_not_the_whole_ring() {
+        // A reader that comes late finds half a second waiting: it must start at the newest input.
+        let ring = InputRing::new(1, 48_000);
+        let ramp: Vec<f32> = (0..20_000).map(|i| i as f32).collect();
+        for block in ramp.chunks(64) {
+            ring.push(block);
+        }
+        let mut out = vec![vec![0.0f32; 64]];
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        // 64 + 2 to read, that and 16 more in reserve, 64 for the next input block.
+        assert_eq!(out[0][0], (20_000 - 212) as f32);
+        assert_eq!(out[0][63], (20_000 - 212 + 63) as f32);
+    }
+
+    #[test]
+    fn a_ring_left_full_starts_afresh_and_an_empty_one_is_silent() {
+        let ring = InputRing::new(2, 48_000);
+        let mut out = vec![vec![1.0f32; 64], vec![1.0f32; 64]];
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out.iter().flatten().all(|v| *v == 0.0));
+        assert_eq!(ring.underruns(), 0, "waiting for input is not a gap");
+        ring.push(&[0.1, -0.7, -0.3, 0.2]);
+        assert_eq!((ring.take_peaks(), ring.take_peaks()), (vec![0.3, 0.7], vec![0.0, 0.0]), "a level per input channel");
+        // Nobody reads until the ring overflows: old input must not be played back afterwards.
+        for _ in 0..ring.slots.len() / 128 + 10 {
+            ring.push(&[0.25; 128]);
+        }
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out.iter().flatten().all(|v| *v == 0.0), "the stale input is dropped");
+        for _ in 0..4 {
+            ring.push(&[0.5, -0.5].repeat(64));
+        }
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out[0].iter().all(|v| *v == 0.5) && out[1].iter().all(|v| *v == -0.5));
+    }
+
+    /// Input callbacks as large as Setup offers (8192 frames) at low device rates, where one
+    /// callback is a large part of the ring or all of it: the input is heard, without gaps.
+    /// Mono 16 kHz with 8192-frame callbacks into a 48 kHz session reading 512 frames is the
+    /// reviewed case (eight callbacks, 48 reads between them).
+    #[test]
+    fn monitoring_is_heard_with_callbacks_as_large_as_the_ring() {
+        for (rate, push) in [(16_000, 8192), (16_000, 4096), (22_050, 8192), (8_000, 4096), (8_000, 8192)] {
+            let (out, dry) = run(rate, push, 512, 8.0 * 8192.0 / 16_000.0, 0.0);
+            assert!(out.iter().any(|v| v.abs() > 0.9), "{rate} Hz, {push} in: the input is never heard");
+            assert_eq!(dry, 0, "{rate} Hz, {push} in");
+            assert!(roughness(&out) < 0.14, "{rate} Hz, {push} in: {}", roughness(&out));
+        }
+    }
+
+    /// One callback that exactly fills the ring is fresh input, not the stale overflow of a
+    /// reader that stood still: it is played, from its start.
+    #[test]
+    fn a_callback_that_fills_the_ring_is_fresh_not_stale() {
         let ring = InputRing::new(1, 16_000);
-        let mut out = vec![vec![1.0f32; 16]];
-        ring.pop_into(&mut out, 16, 48_000);
-        assert!(out[0].iter().all(|v| *v == 0.0));
+        let frames = ring.slots.len();
+        let ramp: Vec<f32> = (1..=frames).map(|i| i as f32).collect();
+        ring.push(&ramp);
+        let mut out = vec![vec![0.0f32; 512]];
+        let mut heard = Vec::new();
+        for _ in 0..48 {
+            ring.pop_into(&mut out, 512, 512, 48_000);
+            heard.extend(out[0].iter().copied().filter(|v| *v != 0.0));
+        }
+        assert!(!heard.is_empty(), "a full first callback is dropped as stale");
+        assert!(heard.windows(2).all(|w| w[1] >= w[0]), "played in order");
+    }
+
+    /// Whatever the device rate, channel count and callback size Setup can choose, a ring sized
+    /// for that callback has room for the reader's start (this read, its reserve and an input
+    /// block) plus the next input callback.
+    #[test]
+    fn the_ring_holds_the_readers_start_and_the_next_callback() {
+        for rate in [8_000u32, 11_025, 16_000, 22_050, 44_100, 48_000, 96_000, 192_000] {
+            for ch in [1usize, 2, 8] {
+                for push in crate::devices::STANDARD_BUFFERS.iter().map(|b| *b as usize) {
+                    holds_the_start(&InputRing::sized(ch, rate, push), rate, ch, push);
+                }
+            }
+        }
+    }
+
+    /// A ring for an input whose callback size is not known holds the same for the largest
+    /// callback Setup offers.
+    #[test]
+    fn the_default_ring_holds_the_largest_callback() {
+        for rate in [8_000u32, 11_025, 16_000, 22_050, 44_100, 48_000, 96_000, 192_000] {
+            for ch in [1usize, 2, 8] {
+                holds_the_start(&InputRing::new(ch, rate), rate, ch, InputRing::LARGEST_CALLBACK);
+            }
+        }
+    }
+
+    fn holds_the_start(ring: &InputRing, rate: u32, ch: usize, push: usize) {
+        let need = (512.0 * f64::from(rate) / 48_000.0).ceil() as usize + 2;
+        let start = need + need.max(push + 2) + 16 + push;
+        let room = ring.slots.len() / ch;
+        assert!(start + push < room, "{rate} Hz, {ch} ch, {push}-frame callbacks: start {start} + callback {push} >= ring {room}");
     }
 
     /// NaN and infinities from the device monitor as silence.
     #[test]
     fn monitor_silences_nan_and_infinite_input() {
         let ring = InputRing::new(1, 48_000);
-        ring.push(&[0.5, f32::NAN, f32::INFINITY, -0.5, 0.0, 0.0, 0.0, 0.0]);
-        let mut out = vec![vec![1.0f32; 4]];
-        ring.pop_into(&mut out, 4, 48_000);
-        assert_eq!(out[0], [0.5, 0.0, 0.0, -0.5]);
+        // Enough for the reader's reserve, so that it reads.
+        for _ in 0..4 {
+            ring.push(&[0.5, f32::NAN, f32::INFINITY, -0.5].repeat(16));
+        }
+        let mut out = vec![vec![1.0f32; 64]];
+        ring.pop_into(&mut out, 64, 64, 48_000);
+        assert!(out[0].iter().all(|v| v.is_finite() && v.abs() <= 0.5), "{:?}", out[0]);
+        assert!(out[0].iter().any(|v| *v > 0.25) && out[0].iter().any(|v| *v < -0.25), "{:?}", out[0]);
+        assert!(ring.take_peaks().iter().all(|p| *p == 0.5));
     }
 }

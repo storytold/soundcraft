@@ -286,6 +286,9 @@ pub trait Plugin: Send {
     /// of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
+    /// Drops what the plugin reported so far, so that the values it starts with come after its next
+    /// block, as if none had run: the silent one that starts it isn't playback.
+    fn forget_start(&mut self) {}
     fn reset(&mut self);
     /// Called instead of `reset` before the first block after some that went past the plugin (a
     /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
@@ -294,8 +297,17 @@ pub trait Plugin: Send {
         self.reset();
     }
     /// Takes in the edits passed on by [`PluginEditor::pass_on`] when no block is asked for (stopped),
-    /// so a state read then has them. Realtime-safe.
-    fn flush_edits(&mut self) {}
+    /// so a state read then has them. Realtime-safe. True when it had to start the plugin to do so
+    /// (as [`Plugin::start_ahead`] does): the caller counts that as the start for its callback.
+    fn flush_edits(&mut self) -> bool {
+        false
+    }
+    /// While the transport is stopped, on the audio thread: does now what the first `process` after
+    /// a `reset` would do before it plays, so that the block does not have to. True when there was
+    /// something to do.
+    fn start_ahead(&mut self) -> bool {
+        false
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
@@ -555,6 +567,11 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// Whether a plugin makes sound instead of processing its input (it ignores the input).
 pub fn is_generator(id: &str) -> bool {
     id == "signal_generator"
+}
+
+/// Whether a built-in plugin plays a file that an insert keeps as the plugin's state ([`Plugin::load_state`]).
+pub fn keeps_file(id: &str) -> bool {
+    id == plugins::captured_amp::INFO.id
 }
 
 /// Silence floor used by the dB helpers.

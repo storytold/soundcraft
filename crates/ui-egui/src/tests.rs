@@ -1946,14 +1946,15 @@ fn a_hidden_logic_tick_after_the_hook_keeps_the_held_key_and_pending_batch() {
     app.run("track.new", json!({"count": 1, "format": "stereo"})).unwrap();
     let depth = app.engine.undo_history().len();
     assert!(depth > 0, "the test needs an undoable edit");
-    // Alt+Z keeps Z physically down without firing the plain-Z Commands Focus undo.
+    // Alt+Shift+Z keeps Z physically down without firing the plain-Z Commands Focus undo. (Alt+Z alone is the menu
+    // bar's access key on Windows and Linux.)
     let mut held = raw(visible.clone());
     held.events.push(egui::Event::Key {
         key: egui::Key::Z,
         physical_key: Some(egui::Key::Z),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers { alt: true, ..egui::Modifiers::NONE },
+        modifiers: egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE },
     });
     let mut out = ctx.run_ui(held, |ui| {
         app.logic(ui.ctx());
@@ -1961,7 +1962,7 @@ fn a_hidden_logic_tick_after_the_hook_keeps_the_held_key_and_pending_batch() {
     });
     out.textures_delta.clear();
     assert!(ctx.input(|i| i.key_down(egui::Key::Z)));
-    assert_eq!(app.engine.undo_history().len(), depth, "holding Alt+Z is not a command");
+    assert_eq!(app.engine.undo_history().len(), depth, "holding Alt+Shift+Z is not a command");
     let modifiers = egui::Modifiers { command: true, ..egui::Modifiers::NONE };
     for pressed in [true, false] {
         app.synthetic.push(egui::Event::Key { key: egui::Key::Z, physical_key: Some(egui::Key::Z), pressed, repeat: false, modifiers });
@@ -2015,7 +2016,7 @@ fn a_multi_pass_frame_keeps_the_held_key_and_applies_the_scripted_press_once() {
         physical_key: Some(egui::Key::Z),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers { alt: true, ..egui::Modifiers::NONE },
+        modifiers: egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE },
     });
     let mut out = ctx.run_ui(held, |ui| {
         app.logic(ui.ctx());
@@ -2073,7 +2074,7 @@ fn a_focus_loss_clears_a_held_key_with_a_pending_scripted_press() {
         physical_key: Some(egui::Key::Z),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers { alt: true, ..egui::Modifiers::NONE },
+        modifiers: egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE },
     });
     let mut out = ctx.run_ui(held, |ui| {
         app.logic(ui.ctx());
@@ -5189,6 +5190,79 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
         |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin can give other settings each time it is asked, with nobody touching it.
+#[test]
+fn an_autosave_during_a_freeze_does_not_stop_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-freeze-autosave-{}", std::process::id()));
+    let mut e = soundcraft_engine::demo::demo_engine();
+    e.execute("mix.insert", &json!({"track": "Kick", "slot": "a", "plugin": "gain"})).unwrap();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let gives = |app: &SoundApp, state: &'static [u8]| {
+        app.player.as_ref().unwrap().set_state_reader(kick, 0, Box::new(move || Some(state.to_vec())));
+    };
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(dir.clone());
+    gives(&app, b"settings");
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(1);
+    let app = h.state_mut();
+    crate::freeze::start(app, json!({"tracks": ["Kick"]}));
+    assert!(app.freeze.is_some(), "{}", app.ui.status);
+    gives(app, b"settings, with an automated knob elsewhere");
+    app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+    for _ in 0..100_000 {
+        if h.state().freeze.is_none() {
+            break;
+        }
+        h.step();
+    }
+    let app = h.state();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(app.engine.session().track(kick).unwrap().frozen, "{}", app.ui.status);
+}
+
+/// What a plugin on another track changes by itself during a freeze is stored as soon as the freeze is over.
+#[test]
+fn an_autosave_due_during_a_freeze_follows_it() {
+    for cancel in [false, true] {
+        let dir = std::env::temp_dir().join(format!("soundcraft-freeze-autosave-due-{}-{cancel}", std::process::id()));
+        let mut e = soundcraft_engine::demo::demo_engine();
+        for track in ["Kick", "Snare"] {
+            e.execute("mix.insert", &json!({"track": track, "slot": "a", "plugin": "gain"})).unwrap();
+        }
+        let [kick, snare] = ["Kick", "Snare"].map(|t| e.session().track_by_name(t).unwrap().id);
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        let mut app = SoundApp::new(e, Some(player), Services::default());
+        app.autosave_dir = Some(dir.clone());
+        let gives = |app: &SoundApp, state: &'static [u8]| {
+            app.player.as_ref().unwrap().set_state_reader(snare, 0, Box::new(move || Some(state.to_vec())));
+        };
+        gives(&app, b"settings");
+        crate::freeze::start(&mut app, json!({"tracks": ["Kick"]}));
+        assert!(app.freeze.is_some(), "{}", app.ui.status);
+        gives(&app, b"another program");
+        app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+        app.autosave();
+        if cancel {
+            app.freeze = None;
+        }
+        let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+        for _ in 0..100_000 {
+            if h.state().freeze.is_none() {
+                break;
+            }
+            h.step();
+        }
+        h.run_steps(1);
+        let s = h.state().engine.session_arc();
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = s.track(snare).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
+        assert_eq!((s.track(kick).unwrap().frozen, kept.as_deref()), (!cancel, Some(&b"another program"[..])));
+    }
 }
 
 /// A knob turned in a plugin's window during playback with a track in Touch, and right after it a control dragged in

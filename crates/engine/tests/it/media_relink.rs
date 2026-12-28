@@ -145,7 +145,7 @@ fn save_as_cannot_publish_a_live_link_on_an_unavailable_share() {
     // Model the stored UNC spelling, without contacting any network file.
     e.session_mut().sources[0].path = r"\\studio.invalid\recordings\picked.wav".into();
     let dest = f.path("Copy.scraft");
-    let failure = io::save_session_copy(&e, dest.to_str().unwrap()).unwrap_err();
+    let failure = io::save_session_copy(&mut e, dest.to_str().unwrap()).unwrap_err();
     assert!(failure.to_string().contains("cannot reopen this link"), "{failure}");
     assert!(!dest.exists());
     assert!(e.session().pool.contains(id));

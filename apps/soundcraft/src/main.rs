@@ -54,6 +54,17 @@ struct App(
     #[cfg(windows)] Option<overdue::Overdue>,
 );
 
+/// eframe's hook for the Mix window's input, where macOS has its own, in its menu code.
+#[cfg(not(target_os = "macos"))]
+struct MixWindowInput;
+
+#[cfg(not(target_os = "macos"))]
+impl eframe::ViewportHooks for MixWindowInput {
+    fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        soundcraft_ui_egui::mix_window::separate_raw_input(ctx, raw);
+    }
+}
+
 /// Adds `notice` after what the status line says and has screen readers hear the whole line.
 fn say_notice(ui: &mut UiState, notice: &str) {
     let line = if ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", ui.status) };
@@ -166,7 +177,8 @@ impl eframe::App for App {
         let app_name = os_window::name_for(os_window::identity());
         let document = (self.0.engine.session().name.as_str(), self.0.engine.is_dirty());
         let title = if self.0.native_menu_bar {
-            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit { "Edit" } else { "Mix" };
+            // With Mix in its own window, the main window shows Edit whatever `ui.window` holds.
+            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit || self.0.ui.mix_separate { "Edit" } else { "Mix" };
             soundcraft_ui_egui::os_title_with_section(app_name, Some(document), section)
         } else {
             soundcraft_ui_egui::os_title(app_name, Some(document.0))
@@ -197,7 +209,15 @@ impl eframe::App for App {
         #[cfg(windows)]
         watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        #[cfg(target_os = "macos")]
+        let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
+        // The system menu bar syncs in `logic`, before this pass: ask for another pass when the
+        // Mix window was opened or closed here, so the menu's tick follows at once.
+        #[cfg(target_os = "macos")]
+        if self.0.ui.mix_separate != mix_separate {
+            ui.ctx().request_repaint();
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.4 {
             menu.after_ui(&mut self.0);
@@ -560,6 +580,11 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     {
         options.viewport_hooks = Some(other_viewports.clone());
+    }
+    // Elsewhere the Mix window's input has the app's say about a finger that the system takes back (Wayland).
+    #[cfg(not(target_os = "macos"))]
+    {
+        options.viewport_hooks = Some(std::sync::Arc::new(MixWindowInput));
     }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).

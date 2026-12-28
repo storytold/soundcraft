@@ -733,9 +733,13 @@ impl Plugin for Vst3Plugin {
         self.all_notes_off();
         self.held = [false; 128];
         // What the processor still holds (a reverb's tail) would play when the transport starts
-        // again (#2011). The releases above are sent with the next block, which processing
-        // again begins.
+        // again (#2011). The releases above are sent with the next block, whether that block or
+        // `start_ahead` begins processing again.
         self.inst.stop_processing();
+    }
+
+    fn start_ahead(&mut self) -> bool {
+        self.inst.start_processing()
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -848,10 +852,11 @@ impl Plugin for Vst3Plugin {
         self.controls.clear();
     }
 
-    fn flush_edits(&mut self) {
+    fn flush_edits(&mut self) -> bool {
         if !self.edits.any.load(Ordering::Acquire) || !self.inst.is_active() || self.max_block == 0 {
-            return;
+            return false;
         }
+        let was_processing = self.inst.is_processing();
         self.apply_edits();
         for c in 0..self.inputs.channels(0) {
             if let Some(x) = self.inputs.channel_mut(0, c).and_then(|d| d.first_mut()) {
@@ -874,6 +879,8 @@ impl Plugin for Vst3Plugin {
         if let Err(e) = r {
             log::debug!("{}: {e}", self.info.id);
         }
+        // `process` enters the processing state when it was not in it.
+        !was_processing && self.inst.is_processing()
     }
 
     fn latency(&self) -> usize {
