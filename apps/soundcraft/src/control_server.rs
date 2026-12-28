@@ -69,8 +69,9 @@ static TOKEN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// server it hasn't announced yet is never served.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the control thread's token step is over, and the signal [`remove_token`] waits on so
-/// the file is removed only once the step that writes it has ended.
+/// Whether the control thread's token step is over (the token made and announced, or given up), and
+/// the signal [`remove_token`] waits on so the file is removed only once the step that writes it
+/// has ended and the announcement of its path is out.
 static TOKEN_STEP_DONE: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
 
 /// How long [`remove_token`] waits for a token step still running: one helper run (10 s) and its
@@ -102,14 +103,26 @@ impl Drop for Settle {
 /// Remove this run's token file, if it made one: a client started after the app quit finds no
 /// token rather than one nothing accepts. Called on every controlled exit; a crash leaves the file,
 /// which the next run on that port replaces and clients pass over for a newer one. A token step
-/// still running is waited for, so the file it writes is removed too.
+/// still running is waited for, so the file it writes is removed too; if it outlasts
+/// [`TOKEN_SETTLE_LIMIT`], the file as far as written is removed and the control thread removes it
+/// again should it finish before the process ends.
 pub fn remove_token() {
     QUITTING.store(true, Ordering::SeqCst);
     let pending = TOKEN_FILE.lock().map(|file| file.is_some()).unwrap_or(false);
+    let mut settled = true;
     if pending && let Ok(done) = TOKEN_STEP_DONE.0.lock() {
-        let _ = TOKEN_STEP_DONE.1.wait_timeout_while(done, TOKEN_SETTLE_LIMIT, |done| !*done);
+        settled = TOKEN_STEP_DONE.1.wait_timeout_while(done, TOKEN_SETTLE_LIMIT, |done| !*done).is_ok_and(|(_, wait)| !wait.timed_out());
     }
-    discard_token();
+    if settled {
+        discard_token();
+    } else {
+        // The step is still running: remove what it has written so far, and keep the path so the
+        // control thread removes the file too if it finishes before the process ends.
+        let file = TOKEN_FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(path) = file.as_ref() {
+            soundcraft_automation::control_token::remove(path);
+        }
+    }
 }
 
 /// Give up this run's token file: the path is taken and the file removed while the lock is held, so
@@ -199,7 +212,8 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
             || soundcraft_automation::control_token::issue(settings.as_deref(), actual),
             sleep_unless_quitting,
         );
-        drop(settle);
+        // `settle` stays until the announcement below is out, so a quit that lands after the last
+        // check waits for it and removes the file after it, never before.
         let (token_file, token) = match issued {
             Ok(issued) => issued,
             Err(_) if QUITTING.load(Ordering::SeqCst) => {
@@ -222,6 +236,7 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
         log::info!("control server listening on 127.0.0.1:{actual}; token in {}", token_file.display());
         println!("SOUNDCRAFT_CONTROL_PORT={actual}");
         println!("SOUNDCRAFT_CONTROL_TOKEN_FILE={}", token_file.display());
+        drop(settle);
         let token: Arc<str> = token.into();
         accept_loop(listener, tx, ctx, token, LIMITS);
     });
