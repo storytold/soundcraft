@@ -454,6 +454,28 @@ mod tests {
         assert_eq!(app.engine.path.as_deref(), saved.song().to_str(), "{}", app.ui.status);
     }
 
+    /// Its stems render over many frames, and a session can't take over while they do.
+    #[test]
+    fn a_stems_bounce_asked_for_while_a_session_is_read_does_not_lose_that_session() {
+        let saved = Saved::new("stems");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let tx = start(&mut app, &saved.song());
+        let (reply, _answer) = std::sync::mpsc::channel();
+        assert!(crate::bounce::start_stems(&mut app, &json!({"dir": saved.0.join("Stems")}), reply).is_err());
+        tx.send(saved.read()).unwrap();
+        settle(&mut app);
+        assert_eq!(app.engine.path.as_deref(), saved.song().to_str(), "{}", app.ui.status);
+
+        // Nor while it is read and waits for the answer about unsaved changes.
+        let mut app = asked(&saved);
+        let (reply, _answer) = std::sync::mpsc::channel();
+        assert!(crate::bounce::start_stems(&mut app, &json!({"dir": saved.0.join("Stems")}), reply).is_err());
+        app.dialogs.open = None;
+        answer(&mut app, "session.open", json!({"path": saved.song(), "replace": true})).unwrap();
+        settle(&mut app);
+        assert_eq!(app.engine.path.as_deref(), saved.song().to_str(), "{}", app.ui.status);
+    }
+
     #[test]
     fn a_session_opens_once_it_is_read_and_the_open_one_stays_until_then() {
         let saved = Saved::new("reads");

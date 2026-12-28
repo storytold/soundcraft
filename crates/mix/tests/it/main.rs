@@ -2,6 +2,7 @@
 
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod automation_behind_delay;
+mod aux_input_routing;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod aux_routing_order;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

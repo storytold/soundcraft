@@ -22,6 +22,7 @@ pub struct ExtraState {
     pub tooltips: bool,
     /// Window › UI Customization's own state.
     pub look: super::look_window::LookWindowState,
+    pub insert_reveals: crate::mix_window::Reveals,
     last_auto_update: f64,
     applied: Option<(f32, bool)>,
 }
@@ -36,6 +37,7 @@ impl Default for ExtraState {
             ui_scale: 1.0,
             tooltips: true,
             look: super::look_window::LookWindowState::default(),
+            insert_reveals: crate::mix_window::Reveals::default(),
             last_auto_update: 0.0,
             applied: None,
         }
