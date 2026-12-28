@@ -387,7 +387,7 @@ fn further_outputs_do_not_change_what_the_main_device_plays() {
             let (_, mut audio, tx, _) = spike_session(0);
             let mut side = Side::new(48_000.0, channel().1);
             audio.set_outputs(channels, main);
-            let mut session = (*audio.session).clone();
+            let mut session = (**audio.session).clone();
             session.outputs[0].format = format;
             session.outputs[0].first_channel = first;
             publish(&mut side, &tx, session);
