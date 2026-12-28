@@ -12,6 +12,7 @@ use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 mod console;
+mod delays;
 pub(crate) mod drop_notice;
 mod find;
 mod insert_drag;
@@ -829,6 +830,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = group_selector(app, ui, &cx, y);
     y = console::section(app, ui, &cx, y);
     y = object_section(app, ui, &cx, y);
+    y = delays::section(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
     let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
@@ -1436,9 +1438,8 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         if track.mixer.solo_safe {
             crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
         }
-        if solo.clicked() {
-            crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
-        }
+        let mods = row.input(|i| i.modifiers);
+        crate::solo_mute::solo_button(app, id, &solo, mods);
         let mute_label = crate::localized_format!("Mute for {}", track.name);
         if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
             crate::solo_mute::mute_click(app, id, row.input(|i| i.modifiers));

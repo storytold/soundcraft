@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().edit.scrolling = m.clone();
             Ok(json!({"mode": m}))
         }),
-        cmd!(noundo "options.solo_mode", "Solo Mode", ["Options", "Solo Mode"], None, "{mode?: sip, xor?: bool} — what is left out keeps its value; AFL, PFL and Momentary are not available", always, solo_mode),
+        cmd!(noundo "options.solo_mode", "Solo Mode", ["Options", "Solo Mode"], None, "{mode?: sip|afl|pfl, xor?: bool, momentary?: bool, level_db?: -60..12} — where a solo is heard: in place (sip: it mutes the others), or alone past the master faders, after the track's fader (afl) or before it (pfl); xor: a solo clears the others; momentary: a Solo button solos while held; level_db: how loud afl and pfl are. What is left out keeps its value", always, solo_mode),
         cmd!(noundo "options.keyboard_focus", "Keyboard Focus", [], None, "{focus?: commands|clips|groups|none} — toggles Commands Keyboard Focus when omitted", always, |e, p| {
             let s = e.session_mut();
             let f = match str_param(p, "focus") {
@@ -105,22 +105,35 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Solo Mode: Solo In Place, the only mode there is, with Latch (`xor: false`) or X-OR. Each call
-/// changes only what it names. AFL and PFL need a listen path the mixer doesn't have, and Momentary
-/// a held Solo key, so they are refused rather than stored as if they worked.
+/// Solo Mode: where a solo is heard (in place, or alone after or before the fader) and what a click on a Solo button does to
+/// the other solos: Latch keeps them, X-OR clears them, Momentary solos only while the button is held. Each call changes only
+/// what it names.
 fn solo_mode(e: &mut Engine, p: &Value) -> Result<Value> {
-    if let Some(m) = str_param(p, "mode").filter(|m| *m != "sip") {
-        return Err(match m {
-            "afl" | "pfl" | "momentary" => {
-                bad("options.solo_mode", format!("the `{m}` solo mode isn't available yet: solos are heard in place (sip)"))
-            }
-            _ => bad("options.solo_mode", format!("unknown solo mode `{m}`")),
-        });
-    }
+    let id = "options.solo_mode";
+    let now = e.session().edit.solo_mode.clone();
+    let mode = match str_param(p, "mode") {
+        Some(m @ ("sip" | "afl" | "pfl")) => m.to_owned(),
+        Some(m) => return Err(bad(id, format!("unknown solo mode `{m}`"))),
+        None => now.split('+').next().filter(|m| matches!(*m, "afl" | "pfl")).unwrap_or("sip").to_owned(),
+    };
+    let level = match p.get("level_db").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_f64().filter(|v| (-60.0..=12.0).contains(v)).ok_or_else(|| bad(id, "`level_db` goes from -60 to 12"))?),
+        None => None,
+    };
+    let given = |key: &str| p.get(key).and_then(Value::as_bool);
+    let click = match (given("xor"), given("momentary")) {
+        (_, Some(true)) => "+momentary",
+        (Some(true), _) => "+xor",
+        (None, None) if now.contains("+momentary") => "+momentary",
+        (None, None) if now.contains("+xor") => "+xor",
+        _ => "",
+    };
     let s = e.session_mut();
-    let xor = p.get("xor").and_then(Value::as_bool).unwrap_or(s.edit.solo_mode.contains("xor"));
-    s.edit.solo_mode = if xor { "sip+xor".into() } else { "sip".into() };
-    Ok(json!({"mode": s.edit.solo_mode}))
+    s.edit.solo_mode = format!("{mode}{click}");
+    if let Some(level) = level {
+        s.edit.values.insert(soundcraft_mix::LISTEN_LEVEL.into(), level);
+    }
+    Ok(json!({"mode": s.edit.solo_mode, "level_db": s.edit.value(soundcraft_mix::LISTEN_LEVEL, 0.0)}))
 }
 
 fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
@@ -166,19 +179,24 @@ mod tests {
     use crate::Engine;
     use serde_json::json;
 
-    /// Solo Mode holds two choices: the mode (only Solo In Place exists) and Latch or X-OR. Each
-    /// call changes what it names and keeps the other; AFL and PFL are refused, not stored.
+    /// Solo Mode holds two choices: where a solo is heard, and Latch, X-OR or Momentary. Each call changes what it names.
     #[test]
-    fn solo_mode_keeps_the_other_choice_and_refuses_listen_modes() {
+    fn solo_mode_keeps_the_other_choice() {
         let mut e = Engine::default();
-        let mode = |e: &Engine| e.session().edit.solo_mode.clone();
-        assert_eq!(e.execute("options.solo_mode", &json!({"xor": true})).unwrap()["mode"], "sip+xor");
-        assert_eq!(e.execute("options.solo_mode", &json!({"mode": "sip"})).unwrap()["mode"], "sip+xor", "the mode alone keeps X-OR");
-        for listen in ["afl", "pfl", "momentary", "nonsense"] {
-            assert!(e.execute("options.solo_mode", &json!({"mode": listen})).is_err(), "{listen}");
-            assert_eq!(mode(&e), "sip+xor", "{listen}: nothing stored");
+        for (params, mode) in [
+            (json!({"xor": true}), "sip+xor"),
+            (json!({"mode": "pfl"}), "pfl+xor"),
+            (json!({"momentary": true}), "pfl+momentary"),
+            (json!({"mode": "afl"}), "afl+momentary"),
+            (json!({"xor": true}), "afl+xor"),
+            (json!({"xor": false}), "afl"),
+            (json!({"mode": "sip"}), "sip"),
+        ] {
+            assert_eq!(e.execute("options.solo_mode", &params).unwrap()["mode"], mode, "{params}");
         }
-        assert_eq!(e.execute("options.solo_mode", &json!({"xor": false})).unwrap()["mode"], "sip");
-        assert_eq!(e.execute("options.solo_mode", &json!({"mode": "sip", "xor": true})).unwrap()["mode"], "sip+xor");
+        assert!(e.execute("options.solo_mode", &json!({"mode": "nonsense"})).is_err());
+        assert!(e.execute("options.solo_mode", &json!({"mode": "pfl", "level_db": 40})).is_err());
+        assert_eq!(e.session().edit.solo_mode, "sip", "a refused call changes nothing");
+        assert_eq!(e.execute("options.solo_mode", &json!({"level_db": -12})).unwrap()["level_db"], -12.0);
     }
 }

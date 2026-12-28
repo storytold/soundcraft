@@ -6846,6 +6846,7 @@ dependencies = [
  "craft-media-catalog",
  "craft-score",
  "craft-scraft-format",
+ "craft-time",
  "craft-xml",
  "log",
  "nix",

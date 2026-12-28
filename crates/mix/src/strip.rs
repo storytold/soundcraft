@@ -305,6 +305,11 @@ pub(crate) struct Strip {
     pub(crate) keys: Vec<Option<Box<crate::key::KeyIn>>>,
     /// A sidechain listens to this track: [`Strip::pre`] is kept for it.
     pub(crate) tapped: bool,
+    /// It is listened to before its fader ([`crate::Listen::Pfl`]): [`Strip::pre`] is kept for it.
+    pub(crate) listened: bool,
+    /// It is soloed in a listen mode, and how far it has faded in (0 to 1).
+    pub(crate) soloed: bool,
+    pub(crate) listen_gain: f32,
     /// The solo mutes this track. As a ghost it is rendered anyway, for the sidechains that listen to it.
     pub(crate) soloed_out: bool,
     pub(crate) ghost: bool,
@@ -600,6 +605,9 @@ impl Strip {
             failures: PluginFailures::default(),
             keys: Vec::new(),
             tapped: false,
+            listened: false,
+            soloed: false,
+            listen_gain: 0.0,
             soloed_out: false,
             ghost: false,
         }
@@ -1317,7 +1325,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         strip.live.hear(loudest(&strip.buf, frames));
     }
     strip.muted = t.mixer.mute || soloed_out;
-    if strip.tapped || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+    if strip.tapped || strip.listened || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         // Room for the longest block from the start: this one may be short.
         let room = strip.buf.first().map_or(0, Vec::len);
         strip.pre.resize_with(strip.buf.len(), || Vec::with_capacity(room));

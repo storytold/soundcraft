@@ -1,4 +1,4 @@
-use super::{CommandSpec, always, bad, str_param};
+use super::{CommandSpec, always, bad, bool_or, has_selection, str_param, tracks_required};
 use crate::Engine;
 use crate::cmd;
 
@@ -21,6 +21,27 @@ pub fn specs() -> Vec<CommandSpec> {
                 let (session, report) = crate::aaf::import_into(e, p)?;
                 *e.session_mut() = session;
                 Ok(report)
+            }
+        ),
+        cmd!(
+            noundo "file.export_aaf",
+            "Selected Tracks as New AAF/OMF...",
+            ["File", "Export"],
+            None,
+            "{path: .aaf or .omf, tracks?, audio?: embedded|files, handles?: seconds, 2 by default, replace?: false} — audio tracks as an edit another program opens: clips, clip gain, fades, crossfades and (AAF) markers, a mono track for each channel; stretched clips and those with clip effects as they sound. `files`: the audio in a folder beside it → tracks, clips, rendered, warnings",
+            has_selection,
+            |e, p| {
+                let id = "file.export_aaf";
+                let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?;
+                let path = std::path::absolute(crate::io::written_file(id, path)).map_err(|err| crate::EngineError::Io(err.to_string()))?;
+                let embed = match str_param(p, "audio") {
+                    None | Some("embedded") => true,
+                    Some("files") => false,
+                    Some(_) => return Err(bad(id, "`audio` must be embedded or files")),
+                };
+                let handles = p.get("handles").and_then(serde_json::Value::as_f64).unwrap_or(2.0);
+                let options = crate::aaf::export::Options { embed, handles, replace: bool_or(p, "replace", false) };
+                Ok(serde_json::json!(crate::aaf::export::export(e, &path, &tracks_required(e, id, p)?, options)?))
             }
         ),
     ]

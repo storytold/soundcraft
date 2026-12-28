@@ -62,6 +62,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.disk_allocation", "Disk Allocation...", "Setup > Disk Allocation...", None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("window.export_aaf", "Export AAF/OMF", "File > Export > Selected Tracks as New AAF/OMF...", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
@@ -159,6 +161,7 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v.extend(AUDIOSUITE.iter().map(|(p, _)| (*p, "audiosuite.process")));
     v.extend(MENU_WINDOWS.iter().copied());
     v.extend(RULER_ITEMS.iter().copied());
+    v.extend(LISTEN_LEVELS.iter().map(|path| (*path, "options.solo_mode")));
     v
 }
 
@@ -166,8 +169,7 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
 const RULER_ITEMS: &[(&str, &str)] =
     &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
-/// The Mix Window Views leaves the Mix window implements. Delay
-/// Compensation is left out: its menu item stays disabled until the behaviour exists.
+/// The Mix Window Views leaves the Mix window implements.
 /// The insert sections come from [`INSERT_SECTIONS`]; [`mix_view_labels`] lists both.
 const MIX_VIEW_LABELS: &[&str] = &[
     "Sends A-E",
@@ -183,6 +185,7 @@ const MIX_VIEW_LABELS: &[&str] = &[
     "Instruments",
     "HEAT",
     "Object",
+    "Delay Compensation",
 ];
 
 fn mix_view_labels() -> impl Iterator<Item = &'static str> {
@@ -341,6 +344,9 @@ pub fn tree() -> Vec<MenuNode> {
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
     insert_path(&mut roots, "File > Export > ADM Broadcast Wave...");
+    for level in LISTEN_LEVELS {
+        insert_path(&mut roots, level);
+    }
     insert_path(&mut roots, "Track > Batch Rename Tracks");
     insert_path(&mut roots, "Track > Track Color...");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
@@ -639,8 +645,7 @@ pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[];
 
 /// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
-/// `ui.menu.invoke` refuses them. Search leaves them out too. (The Solo Mode leaves for AFL, PFL and
-/// Momentary are refused the same way, by `unavailable_solo_mode`.)
+/// `ui.menu.invoke` refuses them. Search leaves them out too.
 pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[];
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
@@ -658,9 +663,7 @@ pub fn unavailable(id: &str, path: &str) -> Option<String> {
 /// The command or menu leaf [`unavailable`] refuses, and what is missing, in English.
 fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
     let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
-    command
-        .or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
-        .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
+    command.or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
 }
 
 /// What is missing for engine command `id`, which [`NOT_IMPLEMENTED`] lists.
@@ -737,10 +740,13 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.pre_fader_metering") => e.pre_fader_metering,
         Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
         Some("options.solo_mode") => match path.rsplit(" > ").next().unwrap_or("") {
-            l if l.starts_with("SIP") => !unavailable_solo_mode(path),
+            l if l.starts_with("SIP") => soundcraft_mix::listen_mode(app.engine.session()).is_none(),
+            l if l.starts_with("AFL") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::Listen::Afl),
+            l if l.starts_with("PFL") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::Listen::Pfl),
             l if l.starts_with("X-OR") => e.solo_mode.contains("xor"),
-            "Latch" => !e.solo_mode.contains("xor"),
-            _ => false,
+            "Momentary" => e.solo_mode.contains("momentary"),
+            "Latch" => !e.solo_mode.contains('+'),
+            l => listen_level(l).is_some_and(|db| (e.value(soundcraft_mix::LISTEN_LEVEL, 0.0) - db).abs() < 0.05),
         },
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
@@ -795,17 +801,21 @@ fn mix_section_id(label: &str) -> &'static str {
         "Instruments" => "instruments",
         "HEAT" => "console",
         "Object" => "object",
+        "Delay Compensation" => "delays",
         _ => "",
     }
 }
 
-/// What is missing for the Solo Mode leaves [`unavailable_solo_mode`] names.
-const SOLO_MODE_UNAVAILABLE: &str = "solos are heard in place (sip)";
+/// The levels AFL and PFL are heard at, as the menu offers them.
+const LISTEN_LEVELS: [&str; 4] = [
+    "Options > Solo Mode > AFL/PFL Level > 0 dB",
+    "Options > Solo Mode > AFL/PFL Level > -6 dB",
+    "Options > Solo Mode > AFL/PFL Level > -12 dB",
+    "Options > Solo Mode > AFL/PFL Level > -18 dB",
+];
 
-/// Solo Mode leaves for modes the mixer doesn't have (`options.solo_mode` refuses them): never
-/// enabled, and `ui.menu.invoke` refuses them too.
-fn unavailable_solo_mode(path: &str) -> bool {
-    path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| ["AFL", "PFL", "Momentary"].iter().any(|m| leaf.starts_with(m)))
+fn listen_level(leaf: &str) -> Option<f64> {
+    leaf.strip_suffix(" dB")?.parse().ok()
 }
 
 /// Parameters implied by the menu item a command was reached through.
@@ -823,7 +833,8 @@ pub(crate) fn params_for(path: &str, id: &str) -> Value {
             "Latch" => json!({"xor": false}),
             l if l.starts_with("AFL") => json!({"mode": "afl"}),
             l if l.starts_with("PFL") => json!({"mode": "pfl"}),
-            "Momentary" => json!({"mode": "momentary"}),
+            "Momentary" => json!({"momentary": true}),
+            l if let Some(db) = listen_level(l) => json!({"level_db": db}),
             _ => json!({"mode": "sip"}),
         },
         "clip.rating" => json!({"rating": leaf.parse::<u8>().unwrap_or(0)}),
@@ -843,6 +854,8 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > I/O...", "window.io_setup"),
     ("Setup > Disk Allocation...", "window.disk_allocation"),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("File > Export > Selected Tracks as New AAF/OMF...", "window.export_aaf"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
     #[cfg(not(target_arch = "wasm32"))]
     ("Setup > Transcription Settings...", "window.transcribe"),
@@ -1349,6 +1362,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             r
         }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
+        #[cfg(not(target_arch = "wasm32"))]
+        "window.export_aaf" => toggle(&mut app.aaf_export.open),
         "window.disk_allocation" => toggle(&mut app.ui.show_disk_allocation),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
@@ -1584,30 +1599,41 @@ mod tests {
     use super::*;
     use crate::{Services, SoundApp};
 
-    /// Options › Solo Mode ticks the solo mode and the latch choice in effect, and picking one of
-    /// them leaves the other alone. AFL, PFL and Momentary aren't available, so they are disabled.
+    /// Options › Solo Mode ticks where a solo is heard, what a click does and how loud a listened track is; picking one of
+    /// them leaves the others alone.
     #[test]
     fn solo_mode_menu_ticks_the_choices_in_effect_and_keeps_them_apart() {
-        const SIP: &str = "Options > Solo Mode > SIP (Solo In Place)";
-        const XOR: &str = "Options > Solo Mode > X-OR (Cancels Previous Solo)";
-        const LATCH: &str = "Options > Solo Mode > Latch";
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let state = |app: &SoundApp, path: &str| item_state(app, path, Some("options.solo_mode"));
-        let ticked = |app: &SoundApp| [SIP, XOR, LATCH].map(|p| state(app, p).1);
-        assert_eq!(ticked(&app), [true, false, true], "a new session: SIP and Latch");
-        invoke_menu(&mut app, "options.solo_mode", XOR);
-        assert_eq!(ticked(&app), [true, true, false]);
-        invoke_menu(&mut app, "options.solo_mode", SIP);
-        assert_eq!(ticked(&app), [true, true, false], "picking SIP keeps X-OR");
-        invoke_menu(&mut app, "options.solo_mode", LATCH);
-        assert_eq!(ticked(&app), [true, false, true]);
-        for path in
-            ["Options > Solo Mode > AFL (After Fader Listen)", "Options > Solo Mode > PFL (Pre Fader Listen)", "Options > Solo Mode > Momentary"]
-        {
-            assert_eq!(state(&app, path), (false, false), "{path}: disabled, never ticked");
-            assert!(says_not_available_yet(path, None), "{path}: hovering says it isn't available yet");
+        let all = [
+            "SIP (Solo In Place)",
+            "AFL (After Fader Listen)",
+            "PFL (Pre Fader Listen)",
+            "Latch",
+            "X-OR (Cancels Previous Solo)",
+            "Momentary",
+            "AFL/PFL Level > 0 dB",
+            "AFL/PFL Level > -12 dB",
+        ];
+        let path = |leaf: &str| format!("Options > Solo Mode > {leaf}");
+        let mut paths = Vec::new();
+        fn leaves(nodes: &[MenuNode], out: &mut Vec<String>) {
+            for n in nodes {
+                out.push(n.path.clone());
+                leaves(&n.children, out);
+            }
         }
-        assert!(![SIP, XOR, LATCH].iter().any(|p| says_not_available_yet(p, None)));
+        leaves(&tree(), &mut paths);
+        let mut on = vec![0, 3, 6];
+        for (pick, now) in [(1, [1, 3, 6]), (4, [1, 4, 6]), (7, [1, 4, 7]), (5, [1, 5, 7]), (2, [2, 5, 7]), (3, [2, 3, 7]), (0, [0, 3, 7])] {
+            for (i, leaf) in all.iter().enumerate() {
+                assert!(paths.contains(&path(leaf)), "{leaf} is in the menu");
+                let id = command_for_path(&path(leaf), &ui_aliases());
+                assert_eq!(id.as_deref(), Some("options.solo_mode"), "{leaf}");
+                assert_eq!(item_state(&app, &path(leaf), id.as_deref()), (true, on.contains(&i)), "{leaf}");
+            }
+            invoke_menu(&mut app, "options.solo_mode", &path(all[pick]));
+            on = now.to_vec();
+        }
     }
 
     /// Preferences menu entries follow transport safety and the modal window locks every menu.
@@ -1791,11 +1817,7 @@ mod tests {
         let a = first.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         let b = second.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         assert!(std::ptr::eq(a, b));
-        assert_eq!(
-            first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(),
-            13 + INSERT_SECTIONS.len(),
-            "every Mix Window View but the unavailable Delay Compensation"
-        );
+        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 14 + INSERT_SECTIONS.len(), "every Mix Window View");
     }
 
     #[test]
@@ -1920,7 +1942,6 @@ mod tests {
         for (path, expected) in [
             ("AudioSuite > Pitch Shift > Vari-Fi", "Speed Ramp"),
             ("AudioSuite > Harmonic > Lo-Fi", "Bit Crusher"),
-            ("Track > ARA Plugins > Melodyne", "No ARA plug-ins"),
             ("Options > Activate HEAT", "Activate Analog Saturation"),
         ] {
             assert_eq!(display_menu_label(path, path.rsplit(" > ").next().unwrap()), expected);
@@ -2034,20 +2055,15 @@ mod tests {
         }
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let tree = tree();
-        for (path, label) in [
-            ("View > Transport > Ableton Link", "Tempo Sync"),
-            ("Track > ARA Plugins > Melodyne", "No ARA plug-ins"),
-            ("Clip > ARA Plugins > Melodyne", "No ARA plug-ins"),
-        ] {
+        for (path, label) in
+            [("Track > ARA Plugins > No ARA plug-ins", "No ARA plug-ins"), ("Clip > ARA Plugins > No ARA plug-ins", "No ARA plug-ins")]
+        {
             assert!(catalog::is_placeholder(path), "{path} is not listed as a placeholder");
             let node = leaf(&tree, path).unwrap_or_else(|| panic!("placeholder missing from the menu: {path}"));
             assert_eq!(node.label, label, "{path}");
             let id = command_for_path(path, &ui_aliases());
             assert!(!item_state(&app, path, id.as_deref()).0, "{path} must stay disabled");
         }
-        // The flag command behind Tempo Sync is still registered (ids stay), only its menu item is a
-        // placeholder: nothing claims a synchronization protocol we do not implement.
-        assert!(soundcraft_engine::find_command("view.transport_ableton_link").is_some());
     }
 
     /// Our own Window leaves resolve to their commands, so they draw enabled and open their windows.
@@ -2106,19 +2122,15 @@ mod tests {
         let all = "View > Mix Window Views > All";
         invoke_menu(&mut app, &command_for_path(all, &ui_aliases()).expect("All has a command"), all);
         let shown = app.ui.mix_views.clone();
-        let (mut on, mut off) = (0, 0);
+        let mut on = 0;
         for leaf in views.iter().filter(|n| !n.path.ends_with("> All") && !n.path.ends_with("> Minimal")) {
             let id = command_for_path(&leaf.path, &ui_aliases());
             let (enabled, checked) = item_state(&app, &leaf.path, id.as_deref());
             assert_eq!(checked, enabled, "{}: All should show exactly the available views", leaf.path);
-            if enabled {
-                on += 1;
-            } else {
-                off += 1;
-            }
+            assert!(enabled, "{}", leaf.path);
+            on += 1;
         }
         assert!(on > 7, "more views than the old fixed list: {on}");
-        assert!(off > 0, "the unavailable views stay off");
         // A script's All, from Minimal, turns on the same views and reports them.
         app.ui.mix_views.clear();
         let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");

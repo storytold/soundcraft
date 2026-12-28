@@ -14,6 +14,16 @@ pub struct StripMeter {
     pub gain_reduction_db: f32,
     pub plugin_failures: PluginFailures,
     pub late: Late,
+    pub delay: Delay,
+}
+
+/// The delays of a strip in samples, for the Mix window's Delay Compensation view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delay {
+    /// What its plugins report.
+    pub plugins: usize,
+    /// What it waits so that all tracks are in time.
+    pub added: usize,
 }
 
 /// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
@@ -40,6 +50,7 @@ impl StripMeter {
         self.gain_reduction_db = o.gain_reduction_db;
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
+        self.delay = o.delay;
     }
 
     /// Fold another (later) measurement in: per-channel peaks and the gain reduction keep their
@@ -61,6 +72,7 @@ impl StripMeter {
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
+        self.delay = o.delay;
     }
 
     /// Zero the levels (peaks and gain reduction) after a reader took them, keeping the channel

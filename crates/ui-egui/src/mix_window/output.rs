@@ -55,9 +55,8 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         if track.mixer.solo_safe {
                             crate::solo_mute::mark_solo_safe(ui, &solo, track.mixer.solo);
                         }
-                        if solo.clicked() {
-                            crate::solo_mute::solo_click(app, id, ui.input(|i| i.modifiers));
-                        }
+                        let mods = ui.input(|i| i.modifiers);
+                        crate::solo_mute::solo_button(app, id, &solo, mods);
                         if text_toggle(
                             ui,
                             vec2(22.0, 18.0),

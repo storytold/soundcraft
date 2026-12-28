@@ -74,6 +74,7 @@ use std::sync::Arc;
 mod ara;
 mod automation;
 mod clips;
+pub use clips::plays_as_recorded;
 mod instances;
 mod key;
 mod lfe;
@@ -113,7 +114,7 @@ pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
     MONITOR_ARMED_INPUT, MPE_CHANNEL, MidiPorts, midi_channel_key, midi_port_bit, midi_thru, monitors_armed_input,
 };
-pub use meter::{Late, Loudness, StripMeter};
+pub use meter::{Delay, Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, midi_offset, rtp_delay, silenced_pitches};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
@@ -129,11 +130,11 @@ pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
-use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use routing::{
-    device_inputs_needed, device_outputs_needed, hardware_inserts, hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes,
-    uses_hardware,
+    LISTEN_LEVEL, Listen, device_inputs_needed, device_outputs_needed, hardware_inserts, hears_audio_input, listen_mode, plays_live_input, reads_bus,
+    returns_behind, solo_mutes, uses_hardware,
 };
+use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -252,6 +253,15 @@ pub struct MixEngine {
     silent: Vec<bool>,
     ghosts: Vec<bool>,
     ghost_busses: HashMap<BusId, BusBuf>,
+    /// The soloed tracks in a listen mode ([`listen_mode`]), and how they are listened to in this block.
+    listen: Vec<Vec<f32>>,
+    /// The metronome alone, for the listen bus.
+    click: Vec<Vec<f32>>,
+    listening: Option<Listen>,
+    /// A track is soloed in a listen mode now (`listening` lasts until it has faded out).
+    listens: bool,
+    /// How far the mix has given way to `listen` (0 to 1): it fades over, so that a solo doesn't click.
+    listen_share: f32,
     /// A stem: a track that the solo mutes puts nothing into the busses, not even by a pre-fader send.
     stem: bool,
     /// When and how late each strip is rendered, worked out with `order`.
@@ -404,6 +414,11 @@ impl MixEngine {
             ghosts: Vec::new(),
             ghost_busses: HashMap::new(),
             stem: false,
+            listen: vec![vec![0.0; max_block]; MAIN_CHANNELS],
+            click: vec![vec![0.0; max_block]; MAIN_CHANNELS],
+            listening: None,
+            listens: false,
+            listen_share: 0.0,
             plan: key::Plan::default(),
             targets: Vec::new(),
             latency: 0,
@@ -760,6 +775,8 @@ impl MixEngine {
         let resized = self.main.len() != main_ch;
         if resized {
             self.main = vec![vec![0.0; self.max_block]; main_ch];
+            self.listen = self.main.clone();
+            self.click = self.main.clone();
         }
         if resized || fmt != self.main_fmt {
             // Another main format is another programme: what was measured no longer applies, and
@@ -1183,8 +1200,19 @@ impl MixEngine {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
         }
-        for c in self.main.iter_mut().chain(&mut self.physical) {
+        for c in self.main.iter_mut().chain(&mut self.physical).chain(&mut self.listen) {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+        }
+        // Not in a bounce: that is the mix.
+        let mode = listen_mode(s).filter(|_| !self.offline && routing::any_source(s));
+        self.listens = mode.is_some();
+        // The way the last solo was heard, until it has faded out.
+        self.listening = mode.or(self.listening.filter(|_| !self.offline && self.listen_share > 0.0));
+        for t in &s.tracks {
+            if let Some(st) = self.strips.get_mut(&t.id) {
+                st.soloed = self.listens && routing::solo_source(s, t);
+                st.listened = self.listening == Some(Listen::Pfl) && (st.soloed || st.listen_gain > 0.0);
+            }
         }
     }
 
@@ -1256,7 +1284,7 @@ impl MixEngine {
             st.align.set(align, ch);
             st.align.process_around(&mut st.buf, frames, st.heard.clone());
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+            if st.listened || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(align, ch);
                 st.align_pre.process_around(&mut st.pre, frames, st.heard.clone());
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
@@ -1339,7 +1367,7 @@ impl MixEngine {
             st.align.set(wait, ch);
             st.align.process_around(&mut st.buf, frames, st.heard.clone());
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            if !is_aux(t) && t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+            if st.listened || !is_aux(t) && t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(wait, ch);
                 st.align_pre.process_around(&mut st.pre, frames, st.heard.clone());
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
@@ -1451,17 +1479,30 @@ impl MixEngine {
         // start of the same beat would repeat every block as a buzz.
         if self.metronome && !self.monitor_only && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording) {
             click::render(s, pos, frames, &mut self.main);
+            if self.listening.is_some() {
+                // As loud over the soloed tracks: what the mix gives up of it, they get.
+                self.click.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = 0.0));
+                click::render(s, pos, frames, &mut self.click);
+                self.add_click(frames);
+            }
         }
+        let (from, step) = (self.listen_share, self.listen_step(self.listens));
         // Output: min(out.len(), main channels) channels; any further output channels are silent.
         for (c, o) in out.iter_mut().enumerate() {
-            let src = self.main.get(c);
+            let (src, solo) = (self.main.get(c), self.listen.get(c));
             for i in 0..frames {
-                let v = src.and_then(|m| m.get(i)).copied().unwrap_or(0.0);
+                let mut v = src.and_then(|m| m.get(i)).copied().unwrap_or(0.0);
+                let share = (from + step * (i + 1) as f32).clamp(0.0, 1.0);
+                if self.listening.is_some() {
+                    // (the soloed tracks have faded in, or out, themselves)
+                    v = v * (1.0 - share) + solo.and_then(|m| m.get(i)).copied().unwrap_or(0.0);
+                }
                 if let Some(d) = o.get_mut(i) {
                     *d = if v.is_finite() { v } else { 0.0 };
                 }
             }
         }
+        self.listen_share = (from + step * frames as f32).clamp(0.0, 1.0);
         self.main_meter.measure(&self.main, frames, 0.0);
     }
 
@@ -1512,8 +1553,53 @@ impl MixEngine {
     /// `own` is how late the strip is aligned to.
     fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, own: usize) {
         strip.lfe.mutes.mark(strip.muted);
+        self.listen_to(s, t, strip, blk);
         self.route_strip_feeds(s, t, strip, blk, own);
         strip.lfe.settle(blk.frames);
+    }
+
+    /// What a listen fade adds in one sample, in or out.
+    fn listen_step(&self, up: bool) -> f32 {
+        (if up { 1.0 } else { -1.0 }) / (LISTEN_FADE_SECONDS * self.sample_rate).max(1.0)
+    }
+
+    /// Adds the metronome (`click`) to the listen bus, by as much as the mix gives way to it.
+    fn add_click(&mut self, frames: usize) {
+        let (from, step) = (self.listen_share, self.listen_step(self.listens));
+        for (o, c) in self.listen.iter_mut().zip(&self.click) {
+            for (i, (o, c)) in o.iter_mut().zip(c).take(frames).enumerate() {
+                *o += c * (from + step * (i + 1) as f32).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    /// Puts a soloed track on the listen bus, fading it in, and out once it isn't soloed any more.
+    fn listen_to(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+        let (from, step) = (strip.listen_gain, self.listen_step(strip.soloed));
+        let to = (from + step * blk.frames as f32).clamp(0.0, 1.0);
+        strip.listen_gain = if self.listening.is_some() { to } else { 0.0 };
+        let Some(how) = self.listening.filter(|_| from > 0.0 || to > 0.0) else { return };
+        let (src, spec) = match how {
+            Listen::Afl => {
+                let at = blk.clock(strip.send_post_age).at(0);
+                (&strip.buf, PanSpec { stereo: pan_pair(t, strip.buf.len(), at), surround: t.mixer.surround.as_ref() })
+            }
+            // In the middle, or as wide as it is.
+            Listen::Pfl => (&strip.pre, PanSpec { stereo: if strip.buf.len() == 1 { [0.0, 0.0] } else { [-1.0, 1.0] }, surround: None }),
+        };
+        let gain = db_to_gain(s.edit.value(LISTEN_LEVEL, 0.0).clamp(-60.0, 12.0) as f32);
+        let m = build_matrix(strip_format(t, src.len()), src.len(), self.main_fmt, self.listen.len(), &spec, self.pan_law);
+        if from >= 1.0 && to >= 1.0 {
+            apply_matrix_span(src, 0..blk.frames, &mut self.listen, &m, gain);
+            return;
+        }
+        for (c, row) in src.iter().zip(&m) {
+            for (o, g) in self.listen.iter_mut().zip(row).filter(|(_, g)| **g != 0.0) {
+                for (i, (o, x)) in o.iter_mut().zip(c).take(blk.frames).enumerate() {
+                    *o += x * g * gain * (from + step * (i + 1) as f32).clamp(0.0, 1.0);
+                }
+            }
+        }
     }
 
     fn route_strip_feeds(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, own: usize) {
@@ -1522,6 +1608,7 @@ impl MixEngine {
         // Nobody hears a ghost: its meter is empty, as the others' that the solo mutes.
         m.measure(&strip.buf, if strip.ghost { 0 } else { frames }, strip.gr);
         m.plugin_failures = strip.failures;
+        m.delay = Delay { plugins: strip.latency, added: strip.align.len };
         m.late = Late {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),
@@ -1751,6 +1838,9 @@ impl MixEngine {
         }
     }
 }
+
+/// How long the main output takes to go over to the tracks that are listened to, and back.
+const LISTEN_FADE_SECONDS: f32 = 0.005;
 
 /// The spans of `spans` that have frames.
 fn nonempty(spans: &[(std::ops::Range<usize>, bool); 3]) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> + '_ {

@@ -2,6 +2,7 @@
 //! verifies and decodes media and maps new tracks into the destination as one undoable edit.
 #[cfg(not(target_arch = "wasm32"))]
 mod embedded;
+pub mod export;
 #[cfg(any(unix, windows))]
 mod linked;
 use crate::{Engine, EngineError, Result};

@@ -66,6 +66,36 @@ pub(crate) fn solo_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
     };
 }
 
+/// `track`'s Solo button `resp`, with the modifiers held: a click, or in Momentary mode (Options › Solo Mode) a solo that
+/// lasts while the button is held.
+pub(crate) fn solo_button(app: &mut SoundApp, track: TrackId, resp: &Response, mods: Modifiers) {
+    let plain = !(mods.alt || mods.command || mods.shift);
+    let momentary = app.engine.session().edit.solo_mode.contains("momentary");
+    if momentary && plain && resp.is_pointer_button_down_on() && app.held_solo.is_none() {
+        let soloed = app.engine.session().track(track).is_some_and(|t| t.mixer.solo);
+        app.held_solo = Some((track, soloed));
+        if !soloed {
+            let _ = app.run("mix.solo", json!({"track": track.0, "value": true}));
+        }
+    } else if resp.clicked() && app.held_solo.is_none() {
+        // The mouse let go again before it was seen to hold; a key holds nothing, and switches the solo.
+        let brief = momentary && plain && resp.ctx.input(|i| i.pointer.any_released());
+        if !brief {
+            solo_click(app, track, mods);
+        }
+    }
+}
+
+/// Ends a solo held with the mouse once it is let go, wherever the pointer is. A track that was soloed before is not any more.
+pub(crate) fn release_held_solo(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.held_solo.is_some()
+        && !ctx.input(|i| i.pointer.any_down())
+        && let Some((track, _)) = app.held_solo.take()
+    {
+        let _ = app.run("mix.solo", json!({"track": track.0, "value": false}));
+    }
+}
+
 /// A click on `track`'s Mute button, with the modifiers held.
 pub(crate) fn mute_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
     let _ = if mods.alt {

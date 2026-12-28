@@ -472,6 +472,13 @@ fn make_folder_in_place(dir: &Path) -> Result<()> {
     }
 }
 
+/// Whether there is anything in folder `dir`, which must be inside the automation write root when there is one: a folder
+/// this engine is about to fill. False when it isn't there.
+pub(crate) fn holds_files(dir: &Path) -> Result<bool> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    Ok(std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()))
+}
+
 /// An error unless files can be written to Media Folder `dir` now: inside the automation write root
 /// when there is one, and connected. It isn't made when it's missing: that would hide that its
 /// drive is away.
@@ -2158,6 +2165,8 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         .collect();
     for (id, name, muted) in stems {
         let mut solo = s.clone();
+        // (a solo is what makes the stem)
+        solo.edit.solo_mode = "sip".into();
         let behind = soundcraft_mix::returns_behind(s, id, r);
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
@@ -2779,6 +2788,9 @@ pub fn session_file(path: &str) -> PathBuf {
 pub fn written_file(command: &str, path: &str) -> PathBuf {
     match command {
         "file.export_clip_groups" => crate::clip_group_file::with_extension(path),
+        "file.export_aaf" if !Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("aaf") || x.eq_ignore_ascii_case("omf")) => {
+            PathBuf::from(format!("{path}.aaf"))
+        }
         "file.export_adm" if !Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) => PathBuf::from(format!("{path}.wav")),
         c if c.starts_with("session.") || c == "file.export_selected_tracks_as_session" => session_file(path),
         _ => PathBuf::from(path),
@@ -2797,6 +2809,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         "file.export_session_text"
         | "file.export_midi"
         | "file.export_adm"
+        | "file.export_aaf"
         | "file.export_sibelius"
         | "file.send_to_sibelius"
         | "file.print_score"
@@ -4580,7 +4593,7 @@ fn has_take_parts(names: &[String], first: &Path) -> bool {
 
 /// The end of the name of the folder an AAF's separate audio files are in, beside the AAF: `Song Audio Files` for
 /// `Song.aaf`.
-const AAF_AUDIO_FOLDER: &str = " Audio Files";
+pub(crate) const AAF_AUDIO_FOLDER: &str = " Audio Files";
 
 /// Whether the real path `folder` is an AAF's audio folder ([`AAF_AUDIO_FOLDER`]) directly inside the real path `dir`.
 fn is_aaf_audio_folder(folder: &Path, dir: &Path) -> bool {

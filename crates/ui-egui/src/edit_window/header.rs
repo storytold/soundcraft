@@ -335,10 +335,13 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
             }
+            let mods = ui.input(|i| i.modifiers);
+            if key == HeaderKey::Solo {
+                crate::solo_mute::solo_button(app, id, &resp, mods);
+            }
             if resp.clicked() {
-                let mods = ui.input(|i| i.modifiers);
                 match key {
-                    HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
+                    HeaderKey::Solo => {}
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
                     HeaderKey::Mix => {
                         let _ = app.run(cmd, json!({"track": id.0}));

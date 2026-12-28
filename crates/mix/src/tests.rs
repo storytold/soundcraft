@@ -7774,3 +7774,77 @@ fn a_monitored_input_leaves_its_aux_automation_with_the_played_tracks() {
         assert_eq!(falls_at(true), falls_at(false), "{way}, another aux returns onto the bus: {returned}");
     }
 }
+
+/// Two mono tracks at 0.5 and 0.25, panned hard left and right, the first muted and turned down 20 dB, a master at -6 dB.
+fn listened(mode: &str) -> Session {
+    let mut s = Session::default();
+    s.edit.solo_mode = mode.into();
+    for (level, pan) in [(0.5, -1.0), (0.25, 1.0)] {
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let source = SourceId(100 + id.0);
+        s.pool.insert(source, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 48_000]] })));
+        let clip = s.new_clip_id();
+        let t = s.track_mut(id).unwrap();
+        t.mixer.pan = vec![pan];
+        t.playlist_mut().unwrap().clips.push(Clip::audio(clip, "c", source, 0, 0, 48_000));
+    }
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.volume_db = -6.0;
+    s
+}
+
+fn heard_with(s: &Session, offline: bool) -> [f32; 2] {
+    let mut eng = MixEngine::new(48_000.0, 1024);
+    eng.set_offline(offline);
+    let mut out = vec![vec![0.0; 1024]; 2];
+    for block in 0..8 {
+        eng.render(s, block * 1024, 1024, &mut out);
+    }
+    [out[0][1000], out[1][1000]]
+}
+
+/// AFL plays the soloed track alone, as its fader and pan make it, past the master fader; PFL before its fader, pan and mute,
+/// in the middle. Neither mutes a track in the mix, so a bounce is the whole mix.
+#[test]
+fn listen_modes_play_the_soloed_tracks_alone_and_leave_the_mix_as_it_is() {
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 2e-3 && (a[1] - b[1]).abs() < 2e-3;
+    for mode in ["afl", "pfl+xor"] {
+        let mut s = listened(mode);
+        let mix = heard_with(&s, false);
+        s.tracks[0].mixer.volume_db = -20.0;
+        s.tracks[0].mixer.solo = true;
+        let alone = heard_with(&s, false);
+        let middle = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        let want = if mode == "afl" { [0.05, 0.0] } else { [middle, middle] };
+        assert!(near(alone, want), "{mode}: {alone:?} for {want:?}");
+        assert!(!solo_mutes(&s, &s.tracks[1]), "{mode}: the other track isn't muted");
+        let bounced = heard_with(&s, true);
+        assert!((bounced[1] - mix[1]).abs() < 1e-6 && bounced[0] > 0.0, "{mode}: the bounce is the mix: {bounced:?}, {mix:?}");
+        s.tracks[0].mixer.mute = true;
+        let muted = heard_with(&s, false);
+        assert!(near(muted, if mode == "afl" { [0.0, 0.0] } else { want }), "{mode}, muted: {muted:?}");
+        s.edit.values.insert(LISTEN_LEVEL.into(), -20.0);
+        s.tracks[0].mixer.mute = false;
+        assert!(near(heard_with(&s, false), want.map(|x| x * 0.1)), "{mode}: at the level set for listening");
+        s.edit.solo_mode = "sip".into();
+        assert!(near(heard_with(&s, false), [0.05 * 0.501, 0.0]), "in place: through the master, and the other muted");
+    }
+}
+
+/// Going over to a solo and back doesn't click: no sample is further from the one before than the fade makes it.
+#[test]
+fn listening_fades_in_and_out() {
+    let mut s = listened("pfl");
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    let (mut last, mut jump) = (None, 0.0f32);
+    for block in 0..12 {
+        s.tracks[0].mixer.solo = (4..8).contains(&block);
+        eng.render(&s, block * 512, 512, &mut out);
+        for x in &out[1] {
+            jump = jump.max((x - last.unwrap_or(*x)).abs());
+            last = Some(*x);
+        }
+    }
+    assert!(jump < 0.01, "{jump}");
+}

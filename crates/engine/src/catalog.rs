@@ -67,7 +67,6 @@ const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
     ("Options > QuickPunch", "options.quickpunch"),
     ("Options > Activate HEAT", "mix.console_color_all"),
     ("Options > TrackPunch", "options.trackpunch"),
-    ("View > Transport > Ableton Link", "view.transport_ableton_link"),
     ("Event > Beat Detective", "event.beat_detective"),
     ("File > Export > Sibelius...", "file.export_sibelius"),
     ("File > Send To... > Sibelius", "file.send_to_sibelius"),
@@ -78,7 +77,7 @@ const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
 /// disabled with a "Not available yet." hover until the behaviour exists, as Preferences does for
 /// settings without a backend. Naming the place does not claim the protocol, plug-in format or
 /// processor behind it.
-pub const PLACEHOLDERS: &[&str] = &["View > Transport > Ableton Link", "Track > ARA Plugins > Melodyne", "Clip > ARA Plugins > Melodyne"];
+pub const PLACEHOLDERS: &[&str] = &["Track > ARA Plugins > No ARA plug-ins", "Clip > ARA Plugins > No ARA plug-ins"];
 
 /// Whether `path` is a catalog leaf kept as a placeholder for a feature we do not have.
 pub fn is_placeholder(path: &str) -> bool {
@@ -96,13 +95,7 @@ pub fn is_placeholder(path: &str) -> bool {
 /// `extra`) don't count. An unmarked missing leaf is `unknown`. [`headless_errors`] rejects marks
 /// that match nothing or only hide a `yes`.
 pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
-    ("File > Open > Project...", "no", "os", "online project service"),
-    ("File > Open > Sketch...", "no", "engine-gap", "sketch files could be opened by a command"),
     ("File > Dashboard...", "no", "window", "the start dialog"),
-    ("File > Start Collaboration...", "no", "os", "online collaboration service"),
-    ("File > Import > ", "no", "engine-gap", "the import could be a command"),
-    ("File > Export > ", "no", "engine-gap", "the export could be a command"),
-    ("File > Sign In", "no", "os", "online account service"),
     ("Edit > Automation > ", "no", "engine-gap", "automation copies could be commands"),
     ("View > ", "no", "window", "shows or hides part of a desktop window"),
     ("Track > Change Track Width > Show / Hide...", "no", "window", "a desktop dialog"),
@@ -111,9 +104,6 @@ pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("AudioSuite > ", "no", "engine-gap", "offline processing over the crates/dsp plug-ins could be commands"),
     ("Setup > Machine Track Arming Profiles...", "no", "os", "external machine control hardware"),
     ("Window > ", "no", "window", "opens or arranges a desktop window"),
-    ("Window > Collaboration > ", "no", "os", "online collaboration service"),
-    ("Window > Splice", "no", "os", "online sample service"),
-    ("Window > SoundFlow", "no", "os", "third-party automation service"),
 ];
 
 /// Whether a `HEADLESS` mark path covers a catalog leaf.
@@ -313,12 +303,6 @@ mod tests {
         for path in PLACEHOLDERS {
             assert!(entries.contains(path), "placeholder for an unknown catalog entry: {path}");
             assert!(is_placeholder(path), "{path}");
-            let leaf = path.rsplit_once(" > ").map_or(*path, |(_, leaf)| leaf);
-            let label = crate::feature_names::display_label(leaf);
-            assert_ne!(label, leaf, "{path} still shows the incumbent's name");
-            for retired in ["ableton", "melodyne", "heat"] {
-                assert!(!label.to_lowercase().contains(retired), "{path}: {label}");
-            }
         }
         assert!(!is_placeholder("Options > Loop Record"), "an implemented item is not a placeholder");
         assert!(!is_placeholder("View > Transport > MIDI Controls"));
@@ -331,7 +315,6 @@ mod tests {
         for (path, id, label) in [
             ("Options > QuickPunch", "options.quickpunch", "Punch Recording"),
             ("Options > TrackPunch", "options.trackpunch", "TrackPunch"),
-            ("View > Transport > Ableton Link", "view.transport_ableton_link", "Tempo Sync"),
             ("Event > Beat Detective", "event.beat_detective", "Beat Analysis"),
             ("File > Export > Sibelius...", "file.export_sibelius", "MusicXML..."),
             ("File > Send To... > Sibelius", "file.send_to_sibelius", "MusicXML"),

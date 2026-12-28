@@ -393,12 +393,39 @@ fn soloed(s: &Session, t: &Track) -> bool {
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.
-fn solo_source(s: &Session, t: &Track) -> bool {
+pub(crate) fn solo_source(s: &Session, t: &Track) -> bool {
     !t.inactive && t.kind != TrackKind::Vca && soloed(s, t)
 }
 
-/// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.
+/// Where soloed tracks are heard, when that is not in the mix (Options › Solo Mode): they mute nothing then, and the main
+/// output plays them alone, past the master faders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listen {
+    /// After the fader and the pan.
+    Afl,
+    /// Before them, also while the track is muted.
+    Pfl,
+}
+
+/// The listen mode solos are in; none when they are heard in place.
+pub fn listen_mode(s: &Session) -> Option<Listen> {
+    match s.edit.solo_mode.split('+').next() {
+        Some("afl") => Some(Listen::Afl),
+        Some("pfl") => Some(Listen::Pfl),
+        _ => None,
+    }
+}
+
+/// The [`EditState`](soundcraft_model::EditState) value with the level tracks are listened to at, in dB.
+pub const LISTEN_LEVEL: &str = "solo.listen_db";
+
+/// The solo mutes others: a track makes it ([`solo_source`]) and is heard in place. A soloed VCA with no members solos nothing.
 pub(crate) fn any_solo(s: &Session) -> bool {
+    listen_mode(s).is_none() && any_source(s)
+}
+
+/// Whether a track is soloed that plays.
+pub(crate) fn any_source(s: &Session) -> bool {
     s.tracks.iter().any(|t| solo_source(s, t))
 }
 

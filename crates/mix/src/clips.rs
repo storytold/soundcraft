@@ -27,6 +27,11 @@ const MAX_LOOKAHEAD_SECONDS: f64 = 0.010;
 /// How much of the audio before a block the EQ hears again when it has heard past that block, in seconds.
 const EQ_SETTLE_SECONDS: f64 = 0.1;
 
+/// Whether `clip` plays as its recording is, but for its gain and fades: at its speed and without clip effects.
+pub fn plays_as_recorded(s: &Session, clip: &Clip) -> bool {
+    (clip.stretch - 1.0).abs() < 1e-9 && clip_fx_params(s, clip.id.0).is_none()
+}
+
 /// Clip-effect parameters of a clip, or None when it has none or they are bypassed.
 pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Item = (&str, f32)> + Clone> {
     if s.edit.values.is_empty() || Key::new(format_args!("clip_fx.bypass.{clip}")).is_none_or(|k| s.edit.flag(k.as_str())) {

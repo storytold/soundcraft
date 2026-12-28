@@ -15,9 +15,9 @@ const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferencesPage {
-    // A page that is no longer there was saved as `agents`.
+    // Pages that are no longer there were saved as `agents` and `collaboration`.
     #[default]
-    #[serde(alias = "agents")]
+    #[serde(alias = "agents", alias = "collaboration")]
     Display,
     Operation,
     Editing,
@@ -25,7 +25,6 @@ pub enum PreferencesPage {
     Metering,
     Processing,
     Midi,
-    Collaboration,
     Synchronization,
 }
 
@@ -120,17 +119,8 @@ impl SendsDefault {
 }
 
 impl PreferencesPage {
-    pub const ALL: [Self; 9] = [
-        Self::Display,
-        Self::Operation,
-        Self::Editing,
-        Self::Mixing,
-        Self::Metering,
-        Self::Processing,
-        Self::Midi,
-        Self::Collaboration,
-        Self::Synchronization,
-    ];
+    pub const ALL: [Self; 8] =
+        [Self::Display, Self::Operation, Self::Editing, Self::Mixing, Self::Metering, Self::Processing, Self::Midi, Self::Synchronization];
 
     /// Returns the page title shown in the tab strip.
     pub const fn label(self) -> &'static str {
@@ -142,7 +132,6 @@ impl PreferencesPage {
             Self::Metering => "Metering",
             Self::Processing => "Processing",
             Self::Midi => "MIDI",
-            Self::Collaboration => "Collaboration",
             Self::Synchronization => "Synchronization",
         }
     }
@@ -157,7 +146,6 @@ impl PreferencesPage {
             Self::Metering => METERING,
             Self::Processing => PROCESSING,
             Self::Midi => MIDI,
-            Self::Collaboration => COLLABORATION,
             Self::Synchronization => SYNCHRONIZATION,
         }
     }
@@ -452,10 +440,6 @@ const OPERATION: &[Section] = &[
         ],
     },
     Section {
-        title: "Data Collection and Personalization",
-        controls: &[Control::Check("Anonymous Usage Data"), Control::Check("Personalize the Experience")],
-    },
-    Section {
         title: "Logging",
         controls: &[Control::Button("Save Logs"), Control::Button("Reset Logging"), Control::Check("Advanced Video Logging")],
     },
@@ -690,10 +674,6 @@ const PROCESSING: &[Section] = &[
         ],
     },
     Section { title: "Commit", controls: &[Control::Radios("Rendered File Bit Depth", &["Always Use 32-bit", "Follow Session Settings"])] },
-    Section {
-        title: "DSP Management",
-        controls: &[Control::Check("Open Unresourced DSP Plugins as Native"), Control::Check("Enable Analog Console Processing in New Sessions")],
-    },
     Section { title: "ARA", controls: &[Control::Check("Automatic Analysis on Tick-Based Tracks")] },
     Section {
         title: "Miscellaneous",
@@ -729,27 +709,6 @@ const MIDI: &[Section] = &[
     Section { title: "MIDI / Score Editor Display", controls: &[Control::Value("Additional Empty Bars in the Score Editor", "8")] },
 ];
 
-const COLLABORATION: &[Section] = &[
-    Section {
-        title: "Track Collaboration",
-        controls: &[
-            Control::Check("New Tracks Are Shared"),
-            Control::Check("First Invite Shares All Tracks"),
-            Control::Check("Joining a Project Downloads All Shared Tracks"),
-            Control::Check("Enable Track Notes Dialog"),
-            Control::Check("Automatically Download New Shared Tracks"),
-        ],
-    },
-    Section {
-        title: "Cloud Storage Services",
-        controls: &[
-            Control::Check("Prevent Others from Overwriting an Open Session"),
-            Control::Choice("Lock File Extension", ".lock"),
-            Control::Check("Keep Unused Folders on Session Close"),
-        ],
-    },
-];
-
 const SYNCHRONIZATION: &[Section] = &[
     Section {
         title: "Machine Control",
@@ -780,17 +739,6 @@ const SYNCHRONIZATION: &[Section] = &[
             Control::Value("Minimum Sync Delay", "30 frames"),
             Control::Value("Delay before Locking to Longitudinal Timecode", "0 frames"),
             Control::Value("Delay before Locking to Serial Timecode", "0 frames"),
-        ],
-    },
-    Section {
-        title: "Linked Systems",
-        controls: &[
-            Control::Check("Transmit Solos"),
-            Control::Check("Receive Solos"),
-            Control::Check("Solo Independent of Linked State"),
-            Control::Check("Audio Engine Errors Stop All Linked Systems"),
-            Control::Check("Transmit Play Selections"),
-            Control::Check("Receive Play Selections"),
         ],
     },
 ];
@@ -1177,7 +1125,7 @@ pub fn takes_page_chord(app: &SoundApp, key: Key, modifiers: Modifiers, mac: boo
 }
 
 /// The keys that select a page: the digit at a page's place in [`PreferencesPage::ALL`].
-const PAGE_KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+const PAGE_KEYS: [Key; 8] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8];
 
 /// Reports whether modifiers represent the platform-specific page shortcut chord.
 fn page_modifiers(modifiers: Modifiers, mac: bool) -> bool {
@@ -1318,7 +1266,6 @@ mod tests {
         assert!(page_matches(PreferencesPage::Display, "function tool tips", true));
         assert!(page_matches(PreferencesPage::Editing, "zoom selection", true));
         assert!(page_matches(PreferencesPage::Metering, "K-20", true));
-        assert!(page_matches(PreferencesPage::Synchronization, "linked systems", true));
         assert!(!page_matches(PreferencesPage::Midi, "waveform cache", true));
     }
 
@@ -1821,7 +1768,7 @@ mod tests {
     fn page_order_matches_the_platform_shortcuts() {
         assert_eq!(PreferencesPage::ALL[0], PreferencesPage::Display);
         assert_eq!(PreferencesPage::ALL[4], PreferencesPage::Metering);
-        assert_eq!(PreferencesPage::ALL[8], PreferencesPage::Synchronization);
+        assert_eq!(PreferencesPage::ALL[7], PreferencesPage::Synchronization);
     }
 
     /// An empty query does not mark every page and section as a hit.

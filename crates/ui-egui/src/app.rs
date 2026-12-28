@@ -242,6 +242,9 @@ impl SoundApp {
             correction: None,
             video_drops: Default::default(),
             adm: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            aaf_export: Default::default(),
+            held_solo: None,
             sync: Default::default(),
             ara_notes: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -540,6 +543,7 @@ impl SoundApp {
             if !self.cancel_synthetic_pointer {
                 let _language = crate::localization::enter(self.ui.language);
                 crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
+                crate::solo_mute::release_held_solo(self, ui.ctx());
             }
         });
         self.release_agent_input();
@@ -690,6 +694,8 @@ impl SoundApp {
         palette::show(self, ui);
         dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::aaf_export::show(self, &ctx);
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);

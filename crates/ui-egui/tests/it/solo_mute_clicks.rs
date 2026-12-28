@@ -277,3 +277,36 @@ fn command_alt_clicks_on_record_protect_all_or_the_selected_tracks() {
     click(&mut h, "Record enable for Kick", CMD_ALT_SHIFT);
     assert_eq!(record_safe(&h), ["Kick", "Snare"]);
 }
+
+/// Options › Solo Mode › Momentary: a track is soloed while its button is held, wherever the pointer goes meanwhile.
+#[test]
+fn momentary_solos_last_while_the_button_is_held() {
+    for mix in [false, true] {
+        let mut h = harness_in(false, mix);
+        h.state_mut().run("options.solo_mode", json!({"mode": "afl", "momentary": true})).unwrap();
+        for _ in 0..3 {
+            step(&mut h);
+        }
+        let pos = h.get_by_label("Solo for Kick").rect().center();
+        let press = |pressed, pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.state_mut().synthetic.extend([Event::PointerMoved(pos), press(true, pos)]);
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        assert_eq!(soloed(&h), ["Kick"], "mix {mix}: held");
+        let away = pos + vec2(200.0, 60.0);
+        h.state_mut().synthetic.push(Event::PointerMoved(away));
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        assert_eq!(soloed(&h), ["Kick"], "mix {mix}: still held");
+        h.state_mut().synthetic.push(press(false, away));
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        assert!(soloed(&h).is_empty(), "mix {mix}: let go");
+        // A click with a modifier acts as in the other modes.
+        click(&mut h, "Solo for Kick", ALT);
+        assert!(soloed(&h).len() > 1, "mix {mix}: Alt solos all tracks");
+    }
+}
