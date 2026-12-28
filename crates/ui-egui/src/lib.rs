@@ -1083,6 +1083,9 @@ pub struct SoundApp {
     /// While the record pass that `transport.play {from}` starts in Record Ready is set up: where it
     /// starts, with no punch, pre-roll or loop.
     pass_at: Option<Samples>,
+    /// The selection a Record that only armed the transport (Wait for Note) was asked with, when
+    /// that is not the edit selection: a Return to Zero after it moved that. The pass records into it.
+    record_ready_asked: Option<Range>,
     /// Wait for Note: a pass that a MIDI event started, whose audio takes wait to be placed
     /// until the audio engine says how far past the start point it started the playhead.
     /// Holds the delay measured here, for a pass stopped before that.

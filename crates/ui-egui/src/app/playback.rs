@@ -398,6 +398,7 @@ impl SoundApp {
     /// caller, so an unexpected end can be traced.
     #[track_caller]
     pub(crate) fn leave_record_ready(&mut self) {
+        self.record_ready_asked = None;
         if !std::mem::take(&mut self.engine.transport.record_ready) {
             return;
         }
@@ -457,6 +458,7 @@ impl SoundApp {
     /// selection (punch, pre-roll, Loop Record).
     #[track_caller]
     pub(crate) fn start_recording(&mut self, asked: Option<Range>) {
+        let asked = asked.or(self.record_ready_asked.take());
         self.leave_record_ready();
         // The input cannot arm the next takes while it still takes in the last punch's tail.
         self.settle_take_tail();
@@ -1911,6 +1913,9 @@ impl SoundApp {
             self.disarm_record_ready("Record Ready off: Record was pressed again.");
         } else {
             self.enter_record_ready();
+            if self.record_ready() {
+                self.record_ready_asked = asked;
+            }
         }
     }
 

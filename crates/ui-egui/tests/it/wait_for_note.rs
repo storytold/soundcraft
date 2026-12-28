@@ -363,3 +363,24 @@ fn a_filter_that_keeps_everything_out_is_named_as_the_reason() {
     assert!(status.starts_with("Cannot wait for a note") && status.contains("MIDI Input Filter"), "{status}");
     assert!(!status.contains("Playback Engine"), "{status}");
 }
+
+/// Record and Return to Zero in one frame (a script, or two quick keys): the Record was asked with
+/// the selection before the Return to Zero moved it, and with Wait for Note on the pass that a note
+/// starts records there, as a pass started at once does.
+#[test]
+fn a_record_that_waits_keeps_the_selection_it_was_asked_with() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 3 * RATE, "end": 3 * RATE})).unwrap();
+    h.run_steps(2);
+    h.state_mut().run("transport.record", json!({})).unwrap();
+    h.state_mut().run("transport.rtz", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    let s = h.state_mut().run("transport.status", json!({})).unwrap();
+    assert_eq!(s["position"], 3 * RATE, "it waits at the selection it was asked with");
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, true));
+    let at = h.state().position();
+    assert!((3 * RATE..3 * RATE + RATE / 2).contains(&at), "{at}");
+}

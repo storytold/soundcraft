@@ -130,7 +130,7 @@ impl SoundApp {
         // The transport stands where the pass will start, and says so (`transport.status`): the
         // insertion point or the start of the selection, without a pre-roll. A selection
         // made without locating leaves the transport's own position elsewhere until then.
-        self.engine.transport.position = self.engine.session().edit.selection.start;
+        self.engine.transport.position = self.record_ready_asked.unwrap_or(self.engine.session().edit.selection).start;
         // Also when Record Ready's own message took its place: a Stop and a Record in one frame
         // arm the transport again while the wait goes on.
         if !was || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
