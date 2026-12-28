@@ -253,6 +253,47 @@ fn clip_gain_stays_off_the_volume_where_it_would_change_an_overlapping_bypassed_
         e.execute(command, &params).unwrap();
         assert_eq!(gain(&e, active).0, 0.0, "{command}: the gain went to the volume");
         assert_eq!(gain(&e, bypassed), gain_of(&before, bypassed), "{command}: the bypassed gain stays");
+        // The volume holds its first value before its first point, so the bypassed clip must not hear the moved gain.
+        let lane = e.session().track(track).unwrap().lane(&AutoParam::Volume).unwrap();
+        assert!((48_000..96_000).step_by(1_000).any(|at| lane.value_at(at, 0.0) < -5.0), "{command}: the gain went to the volume");
+        for at in (0..48_000).step_by(500) {
+            assert_eq!(lane.value_at(at, 0.0), 0.0, "{command}: the bypassed clip keeps its level at {at}");
+        }
+    }
+}
+
+#[test]
+fn a_clip_without_gain_over_a_bypassed_one_does_not_stop_the_conversion() {
+    for (command, params) in
+        [("automation.clip_gain_to_volume", json!({"start": 0, "end": 96_000})), ("edit.automation_coalesce_clip_gain_to_volume", json!({}))]
+    {
+        let (mut e, track, bypassed) = quiet();
+        let ClipContent::Audio { source, .. } = e.session().find_clip(bypassed).unwrap().1.content else { unreachable!() };
+        bypass(&mut e, bypassed);
+        let over = e.session_mut().new_clip_id();
+        let mut clip = Clip::audio(over, "Over", source, 0, 0, 48_000);
+        clip.start = 24_000;
+        e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        let mut params = params;
+        params["tracks"] = json!([track]);
+        e.execute(command, &params).unwrap_or_else(|err| panic!("{command}: nothing would move: {err:?}"));
+        let lane = e.session().track(track).unwrap().lane(&AutoParam::Volume);
+        assert!(lane.is_none_or(|l| l.points.iter().all(|p| p.value == 0.0)), "{command}: the level stays");
+    }
+}
+
+#[test]
+fn a_flat_volume_leaves_a_bypassed_gain_where_it_is() {
+    for command in ["automation.volume_to_clip_gain", "edit.automation_coalesce_volume_to_clip_gain"] {
+        let (mut e, track, clip) = quiet();
+        bypass(&mut e, clip);
+        let line = gain(&e, clip);
+        let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&AutoParam::Volume);
+        lane.set_point(0, 0.0);
+        lane.set_point(48_000, 0.0);
+        e.execute(command, &json!({"tracks": [track], "start": 0, "end": 48_000})).unwrap();
+        assert!(clip_gain_bypassed(e.session(), clip), "{command}: still bypassed");
+        assert_eq!(gain(&e, clip), line, "{command}: the bypassed gain stays");
     }
 }
 

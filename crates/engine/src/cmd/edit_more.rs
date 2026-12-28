@@ -849,7 +849,12 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         for c in pl.clips.iter_mut().filter(|c| c.is_audio()) {
             // The volume has to be heard, so a gain that wasn't makes way for it.
             if bypassed.contains(&c.id) {
-                if fader == 0.0 && lane.as_ref().is_none_or(|l| l.points.is_empty()) {
+                // Nothing to hear from the volume, so the gain keeps its place.
+                let level = |at: Samples| volume_at(lane.as_ref(), fader, at);
+                let flat = level(c.start) == 0.0
+                    && level(c.end() - 1) == 0.0
+                    && lane.as_ref().is_none_or(|l| l.points.iter().filter(|pt| c.range().contains(pt.at)).all(|pt| pt.value == 0.0));
+                if flat {
                     continue;
                 }
                 c.gain_db = 0.0;
@@ -899,6 +904,12 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
         let lane = tr.lane(&AutoParam::Volume).cloned();
         let fader = tr.mixer.volume_db;
         let mut times: Vec<Samples> = lane.as_ref().map(|l| l.points.iter().map(|pt| pt.at).collect()).unwrap_or_default();
+        // A bypassed clip keeps its level: its edges get a point at the level they have now, and the lane's own points
+        // inside it are kept, so the lane doesn't hold or slope the converted gain across it.
+        for b in tr.clips().iter().filter(|b| bypassed.contains(&b.id) && b.length > 0) {
+            times.push(b.start);
+            times.push(b.end() - 1);
+        }
         for c in &clips {
             times.push(c.start);
             times.push(c.end() - 1);

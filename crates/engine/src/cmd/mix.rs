@@ -2470,6 +2470,15 @@ fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
                 // The volume has to be heard, so a gain that wasn't makes way for it.
                 if bypassed.contains(&c.id) {
+                    // Nothing to hear from the volume over the selected part, so the gain keeps its place.
+                    let (sel0, sel1) = (r.start.max(c.start), r.end.min(c.end()));
+                    let flat = sel1 <= sel0
+                        || (lane.value_at(sel0, base) == base
+                            && lane.value_at(sel1 - 1, base) == base
+                            && lane.points.iter().filter(|pt| pt.at > sel0 && pt.at < sel1 - 1).all(|pt| pt.value == base));
+                    if flat {
+                        continue;
+                    }
                     c.gain_db = 0.0;
                     c.gain_env.clear();
                     heard.push(c.id);
@@ -2494,7 +2503,8 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
     // The volume reaches every clip on the track, so a clip that overlaps a bypassed one can't move to it.
     for t in &tracks {
         if let Some(tr) = s.track(*t) {
-            let moving = |c: &soundcraft_model::Clip| c.range().overlaps(&r) && !bypassed.contains(&c.id);
+            let moving =
+                |c: &soundcraft_model::Clip| c.range().overlaps(&r) && (c.gain_db != 0.0 || !c.gain_env.is_empty()) && !bypassed.contains(&c.id);
             crate::clip_effects::refuse_over_bypassed("automation.clip_gain_to_volume", tr, &bypassed, moving)?;
         }
     }
