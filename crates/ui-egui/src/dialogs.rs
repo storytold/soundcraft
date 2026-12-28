@@ -1664,6 +1664,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::RenameClip { .. }
                 | Dialog::AutoRename { .. } => {}
                 Dialog::Spot(d) => {
+                    d.refresh(app.engine.session(), app.engine.revision);
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
                         keep = false;
