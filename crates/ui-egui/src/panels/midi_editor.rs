@@ -240,8 +240,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         bold(11.5),
         t.header_text,
     );
-    // Set again by the Select… popup, which is drawn only with a clip to edit.
-    app.midi.select_open = false;
+    // Set again by the Select… popup, which is drawn only with a clip to edit. Last frame's value
+    // is kept for the toolbar: it draws To New Track before the popup is known to be open.
+    let select_was_open = std::mem::take(&mut app.midi.select_open);
     let Some(cid) = target_clip(app) else {
         empty_state(app, ui, full, header);
         return;
@@ -279,7 +280,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         t.text_dim,
     );
     let grid_ticks = grid_ticks_of(app);
-    let picked = midi_toolbar(app, ui, header, cid, grid_ticks);
+    let picked = midi_toolbar(app, ui, header, cid, grid_ticks, select_was_open);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -344,7 +345,7 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
 /// The header toolbar: whole-clip MIDI operations, picking notes by pitch, velocity or length,
 /// and moving the selected notes to a new track. Returns the Select… popup's live preview while
 /// it is open.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> Option<Vec<usize>> {
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64, select_was_open: bool) -> Option<Vec<usize>> {
     // Header toolbar: whole-clip MIDI operations.
     let bar = Rect::from_min_max(pos2(header.max.x - 480.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -362,11 +363,17 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
         op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
     }
-    let any = !app.midi.selected.is_empty();
+    // While the Select… popup previews, the roll shows its notes in place of the selection, so
+    // this would move notes the roll does not show as selected.
+    let any = !app.midi.selected.is_empty() && !select_was_open;
     if tb
         .add_enabled(any, egui::Button::new(crate::localization::text("To New Track")).small())
         .on_hover_text(crate::localization::text("Move the selected notes to a new instrument track"))
-        .on_disabled_hover_text(crate::localization::text("Select notes to move them to a new track"))
+        .on_disabled_hover_text(crate::localization::text(if select_was_open {
+            "Close the Select popup to move the selected notes"
+        } else {
+            "Select notes to move them to a new track"
+        }))
         .clicked()
     {
         let moved = app.run("midi.notes_to_new_track", json!({"clip": cid.0, "indices": app.midi.selected}));
@@ -557,6 +564,13 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
 fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, pencil: bool) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
+    // The roll shows the Select… popup's preview in place of the selection, so a drag or a band
+    // would act on notes it does not show as selected. A click closes the popup first.
+    if app.midi.select_open {
+        app.midi.drag = None;
+        app.midi.band = None;
+        return;
+    }
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
     // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have

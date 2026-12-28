@@ -430,10 +430,15 @@ fn duration_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
 }
 
 /// What a duration field reads: ticks or a note value ("1/16", "1/8t"), as
-/// `event.select_split_notes` does.
+/// `event.select_split_notes` does. The ` ticks (1/4)` the field shows after the number is
+/// dropped, and spaces are ignored as in `number_text`, so "1 / 16" and "1/8 t" read as typed.
 fn duration_text(t: &str) -> Option<f64> {
-    let first = t.split_whitespace().next()?;
-    first.parse().ok().or_else(|| soundcraft_engine::cmd::note_value_ticks(first).map(|t| t as f64))
+    let typed = t.split('(').next().unwrap_or(t);
+    let ticks = crate::localization::text("ticks").to_lowercase();
+    let joined: String = typed.split_whitespace().collect::<String>().to_lowercase();
+    let word = ticks.split_whitespace().collect::<String>();
+    let joined = [word.as_str(), "ticks", "tick"].into_iter().filter(|w| !w.is_empty()).find_map(|w| joined.strip_suffix(w)).unwrap_or(&joined);
+    joined.parse().ok().or_else(|| soundcraft_engine::cmd::note_value_ticks(joined).map(|t| t as f64))
 }
 
 /// The Select/Split Notes criteria, shared by the MIDI Operations window and the MIDI Editor's
@@ -721,6 +726,20 @@ mod tests {
         let (id, p) = tempo_ops_apply("linear", 100.0, 140.0);
         assert_eq!(id, "event.tempo_linear");
         assert_eq!(p["end_bpm"], 140.0);
+    }
+
+    /// Spaces in a typed duration don't change what it means, and the text the field shows reads
+    /// back as the number it shows.
+    #[test]
+    fn a_duration_typed_with_spaces_reads_as_without() {
+        let eighth_triplet = soundcraft_engine::cmd::note_value_ticks("1/8t").map(|t| t as f64);
+        assert_eq!(duration_text("1/8 t"), eighth_triplet);
+        assert_eq!(duration_text("1 / 16"), soundcraft_engine::cmd::note_value_ticks("1/16").map(|t| t as f64));
+        assert_eq!(duration_text("960 ticks (1/4)"), Some(960.0));
+        assert_eq!(duration_text("320 ticks (1/8t)"), Some(320.0));
+        assert_eq!(duration_text("1 000"), Some(1000.0));
+        assert_eq!(duration_text("soon"), None);
+        assert_eq!(duration_text(""), None);
     }
 
     /// One control moved: only its property is submitted, so the command cannot overwrite the

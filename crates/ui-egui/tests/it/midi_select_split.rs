@@ -326,3 +326,37 @@ fn to_new_track_never_sends_one_clips_notes_with_another() {
     assert_eq!(notes(&mut h, clip).len(), 4, "the first clip lost a note");
     assert_eq!(h.state().engine.session().tracks.len(), tracks, "a new track was made");
 }
+
+/// While the popup previews, the roll shows its notes in place of the selection: To New Track and
+/// a drag on the roll must not act on the selection the roll no longer shows.
+#[test]
+fn the_roll_and_to_new_track_leave_the_hidden_selection_alone_while_the_popup_previews() {
+    let (mut h, clip) = harness();
+    let before = notes(&mut h, clip);
+    h.state_mut().midi.selected = vec![0];
+    h.get_by_role_and_label(Role::Button, "Select…").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Matching notes: 2 of 4.").is_some(), "the popup is open");
+    let tracks = h.state().engine.session().tracks.len();
+    h.get_by_label("To New Track").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks.len(), tracks, "To New Track moved the hidden selection");
+    assert_eq!(notes(&mut h, clip), before);
+
+    // That click was outside the popup and closed it. A drag across the roll with it open neither
+    // moves the notes nor replaces the selection with a band.
+    h.get_by_role_and_label(Role::Button, "Select…").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Matching notes: 2 of 4.").is_some(), "the popup is open again");
+    let (from, to) = (egui::pos2(700.0, 700.0), egui::pos2(1000.0, 760.0));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(from));
+    h.event(button(from, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(to));
+    h.step();
+    h.event(button(to, false));
+    h.run_steps(3);
+    assert_eq!(h.state().midi.selected, vec![0], "the band replaced the selection");
+    assert_eq!(notes(&mut h, clip), before, "the drag moved notes");
+}
