@@ -539,8 +539,11 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"note": edited, "index": new_of.get(idx), "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
 }
 
-fn indices(p: &Value) -> Vec<usize> {
-    p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default()
+/// The note indices in `p`'s `indices`. One too large for this platform's `usize` (on wasm32, say)
+/// comes back as `usize::MAX`, out of range, rather than wrapped onto another note.
+pub(super) fn indices(p: &Value) -> Vec<usize> {
+    let index = |x: u64| usize::try_from(x).unwrap_or(usize::MAX);
+    p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(index).collect()).unwrap_or_default()
 }
 
 fn note_delete(e: &mut Engine, p: &Value) -> Result<Value> {
