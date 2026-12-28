@@ -2082,6 +2082,21 @@ impl SoundApp {
         }
     }
 
+    /// A selected pass ends capture at punch-out. Only playback runs through
+    /// post-roll. Loop recording has no play end, and a manual pass has no punch.
+    fn punch_out_for_post_roll(&mut self) {
+        if self.engine.transport.recording
+            && let (Some(punch), Some(end)) = (self.punch, self.play_end)
+            && end > punch.end
+            && self.engine.transport.position >= punch.end
+        {
+            // Keep the entire planned range and let the normal input tail cover latency.
+            self.pass_ended = true;
+            let midi_pass = self.end_capture();
+            self.finish_recording(midi_pass);
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -2301,6 +2316,7 @@ impl SoundApp {
                 self.stop_play();
             }
         }
+        self.punch_out_for_post_roll();
         if !self.meters_live() {
             for d in self.meters.values_mut() {
                 feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
@@ -4531,18 +4547,41 @@ mod tests {
     /// A MIDI pass recording into a selection from 192 000 to 384 000, half a second in, with a
     /// note played at 200 000.
     fn midi_punch_pass() -> SoundApp {
+        midi_punch_with_post_roll(0)
+    }
+
+    fn midi_punch_with_post_roll(post_roll: i64) -> SoundApp {
         use soundcraft_playback::midi::MidiInputs;
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
         app.run("mix.record_arm", json!({"value": true})).unwrap();
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("edit.select", json!({"start": 192_000, "end": 384_000})).unwrap();
+        let edit = &mut app.engine.session_mut().edit;
+        edit.pre_post_roll = post_roll > 0;
+        edit.pre_roll = 0;
+        edit.post_roll = post_roll;
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
         app.handle_transport(0.5);
         assert!(app.engine.transport.recording && app.punch.is_some() && app.engine.transport.position > 200_000);
         play_note(&mut app, 200_000);
         app
+    }
+
+    #[test]
+    fn jumping_during_post_roll_cannot_extend_or_repeat_the_midi_take() {
+        for jump in [TransportRequest::PlayFrom(192_000), TransportRequest::Locate(192_000)] {
+            let mut app = midi_punch_with_post_roll(96_000);
+            app.handle_transport(3.5);
+            assert!(app.is_playing() && !app.engine.transport.recording);
+            assert_eq!(takes(&app), [(192_000, 384_000, 1)]);
+            app.engine.transport_requests.push(jump);
+            app.handle_transport(0.5);
+            assert!(!app.engine.transport.recording);
+            app.stop_play();
+            assert_eq!(takes(&app), [(192_000, 384_000, 1)]);
+        }
     }
 
     /// A locate that ends a pass recording into a selection: the MIDI take ends at the press, not
@@ -5239,6 +5278,49 @@ mod tests {
             assert_eq!((takes.len(), problem), (1, None));
             let take = craft_audio::decode(&std::fs::read(&takes[0].1).unwrap(), None).unwrap().1;
             assert_eq!(take.channels, [vec![0.25; 4_800]], "selected {selected}, loop {loops}, pre-roll {pre_roll}");
+        }
+    }
+
+    #[test]
+    fn a_selected_take_ends_at_punch_out_while_the_post_roll_plays() {
+        for offset in [0, -142] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.path().to_path_buf());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.recorder = Some(soundcraft_playback::record::Recorder::without_device(48_000, 1));
+            app.ui.record_offset = offset;
+            app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+            app.run("edit.select", json!({"start": 4800, "end": 9600})).unwrap();
+            let edit = &mut app.engine.session_mut().edit;
+            edit.pre_post_roll = true;
+            edit.pre_roll = 1200;
+            edit.post_roll = 6000;
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            assert_eq!(app.position(), 3600);
+            let path = app.take_plan.as_ref().unwrap().takes[0].path.clone();
+            app.recorder.as_ref().unwrap().feed(&[0.25; 6000]);
+            app.handle_transport(0.0625);
+            assert!(app.engine.transport.recording);
+            app.handle_transport(0.0625);
+            assert_eq!(app.position(), 9600);
+            assert!(app.is_playing() && !app.engine.transport.recording);
+            if offset < 0 {
+                assert!(app.take_tail.is_some());
+                feed_packet(&app);
+                finish_tail(&mut app);
+            }
+            let bytes = path.metadata().unwrap().len();
+            feed_packet(&app);
+            app.handle_transport(0.125);
+            assert!(!app.is_playing());
+            assert_eq!(path.metadata().unwrap().len(), bytes);
+            let clips = app.engine.session().track(track).unwrap().clips();
+            assert_eq!(clips.len(), 1);
+            assert_eq!((clips[0].start, clips[0].end()), (4800, 9600));
         }
     }
 
