@@ -895,6 +895,10 @@ impl MixEngine {
                         let old = slot.take();
                         cx.retire(old);
                         *slot = cx.make(s, t, idx, i, ch);
+                        // The preamp's window finds it by its track.
+                        if let Some(made) = slot.as_mut().filter(|_| idx == soundcraft_model::PREAMP_SLOT) {
+                            made.plugin.set_track(t.id.0);
+                        }
                     }
                     None => {
                         let old = slot.take();

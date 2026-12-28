@@ -7,7 +7,7 @@ use super::{CommandSpec, bad, has_tracks, track_param};
 use crate::{Engine, Result};
 
 use serde_json::{Value, json};
-use soundcraft_model::{INSERT_SLOTS, b64};
+use soundcraft_model::{PLUGIN_SLOTS, b64};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
@@ -30,15 +30,15 @@ const CMD: &str = "mix.insert_state";
 fn slot_param(p: &Value) -> Result<Option<usize>> {
     let v = p.get("slot").ok_or_else(|| bad(CMD, "`slot` required"))?;
     if let Some(n) = v.as_u64() {
-        return usize::try_from(n).ok().filter(|&n| n < INSERT_SLOTS).map(Some).ok_or_else(|| bad(CMD, "slot out of range"));
+        return usize::try_from(n).ok().filter(|&n| n < PLUGIN_SLOTS).map(Some).ok_or_else(|| bad(CMD, "slot out of range"));
     }
     let s = v.as_str().map(|s| s.trim().to_ascii_lowercase()).ok_or_else(|| bad(CMD, "`slot` must be a number or a letter"))?;
     if s == "instrument" {
         return Ok(None);
     }
     match s.as_bytes() {
-        [c @ b'a'..=b'z'] if usize::from(c - b'a') < INSERT_SLOTS => Ok(Some(usize::from(c - b'a'))),
-        _ => s.parse::<usize>().ok().filter(|&n| n < INSERT_SLOTS).map(Some).ok_or_else(|| bad(CMD, "slot out of range")),
+        [c @ b'a'..=b'z'] if usize::from(c - b'a') < PLUGIN_SLOTS => Ok(Some(usize::from(c - b'a'))),
+        _ => s.parse::<usize>().ok().filter(|&n| n < PLUGIN_SLOTS).map(Some).ok_or_else(|| bad(CMD, "slot out of range")),
     }
 }
 

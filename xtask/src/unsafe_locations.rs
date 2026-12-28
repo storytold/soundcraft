@@ -12,14 +12,19 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{Attribute, Item, Meta, Token};
 
-const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] =
-    &[("crates/au-host/Cargo.toml", "deny"), ("crates/clap-host/Cargo.toml", "deny"), ("crates/vst3-host/Cargo.toml", "deny")];
+const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] = &[
+    ("crates/au-host/Cargo.toml", "deny"),
+    ("crates/clap-host/Cargo.toml", "deny"),
+    ("crates/valvra/Cargo.toml", "deny"),
+    ("crates/vst3-host/Cargo.toml", "deny"),
+];
 
 // Mirrors the crate exemptions in the current workspace policy and the per-location
 // exceptions in docs/decisions/0002-unsafe-code.md. Keep this table reviewable.
 const ALLOWED_ITEM_OVERRIDES: &[(&str, &str, &str)] = &[
     ("crates/au-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/src/lib.rs", "mod", "ffi"),
+    ("crates/valvra/src/lib.rs", "mod", "ffi"),
     ("crates/vst3-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/tests/editor_main_thread.rs", "fn", "hand_out_messages"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_activation_mode"),

@@ -1082,7 +1082,7 @@ pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos:
 /// latency changed. Allocates.
 pub(crate) fn settle_inserts(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, max_block: usize) -> bool {
     let mut changed = false;
-    for (i, ins) in t.mixer.inserts.iter().enumerate() {
+    for (i, ins) in in_order(t) {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed || !is_third_party(&slot.id) || !moves_knobs(t, ins, i, slot) {
             continue;
@@ -1109,6 +1109,12 @@ pub(crate) fn settle_inserts(s: &Session, t: &Track, strip: &mut Strip, pos: Sam
     changed
 }
 
+/// The plug-ins of `t` in the order the sound goes through them, each with its slot: the preamp, then the inserts.
+fn in_order(t: &Track) -> impl Iterator<Item = (usize, &Option<soundcraft_model::Insert>)> {
+    let all = || t.mixer.inserts.iter().enumerate();
+    all().skip(soundcraft_model::PREAMP_SLOT).chain(all().take(soundcraft_model::PREAMP_SLOT))
+}
+
 /// Whether the session moves a knob of insert `i` of `t`: a lane drives one, or the insert
 /// stores another value than the plugin came back with.
 fn moves_knobs(t: &Track, ins: &soundcraft_model::Insert, i: usize, slot: &PluginSlot) -> bool {
@@ -1131,7 +1137,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
     let mut latency = inst_latency;
     let mut send_age = input_age.delayed(inst_latency);
-    for (i, ins) in t.mixer.inserts.iter().enumerate() {
+    for (i, ins) in in_order(t) {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !slot.plays(ins) {
             continue;
@@ -1376,7 +1382,7 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
 /// `targets` tells how late each level is ([`crate::key::Plan`]), for a track that waits for its sidechain.
 pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age: SignalAge, targets: &[usize]) {
     let mut latency = 0usize;
-    for (i, ins) in t.mixer.inserts.iter().enumerate() {
+    for (i, ins) in in_order(t) {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;

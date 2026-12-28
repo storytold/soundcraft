@@ -34,7 +34,7 @@ impl SoundApp {
         self.stop_trying();
         let inserts = self.engine.session().track(track).map(|t| t.mixer.inserts.iter().map(Option::is_some).collect::<Vec<_>>());
         let inserts = inserts.unwrap_or_default();
-        let Some(slot) = inserts.iter().position(|used| !used) else {
+        let Some(slot) = inserts.iter().take(soundcraft_model::INSERT_SLOTS).position(|used| !used) else {
             return Err(text("All the inserts of this track are in use: free one first").to_string());
         };
         self.run("mix.insert", json!({"track": track.0, "slot": slot, "plugin": plugin}))?;

@@ -43,6 +43,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("ltc", 1),
     ("midi", 0),
     ("video", 0),
+    ("valvra", 0),
     ("dsp", 1),
     ("clap-host", 1),
     ("vst3-host", 1),
@@ -58,7 +59,9 @@ const LAYERS: &[(&str, u8)] = &[
     ("ui-egui", 6),
 ];
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).
-const STANDALONE: &[&str] = &["time", "midi", "video", "dsp"];
+const STANDALONE: &[&str] = &["time", "midi", "video", "dsp", "valvra"];
+/// Another author's models with their own licence, which a standalone crate may use.
+const FOREIGN: &[&str] = &["valvra"];
 const UI_CRATES: &[&str] = &["craft-ui", "egui", "eframe", "winit", "egui_kittest", "rfd", "egui-wgpu", "egui_glow"];
 const EXEMPT: &[&str] = &["soundcraft", "soundcraft-cli", "soundcraft-web", "xtask"];
 
@@ -84,7 +87,7 @@ fn layers() -> Result<(), String> {
                 problems.push(format!("{name} (L{layer}) depends on UI crate {dn}"));
             }
             if let Some(ds) = dn.strip_prefix("soundcraft-") {
-                if STANDALONE.contains(&short) && kind != "dev" {
+                if STANDALONE.contains(&short) && !FOREIGN.contains(&ds) && kind != "dev" {
                     problems.push(format!("{name} is standalone but depends on {dn}"));
                 }
                 if let Some(&(_, dl)) = LAYERS.iter().find(|(n, _)| *n == ds)
