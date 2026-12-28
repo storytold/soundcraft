@@ -170,7 +170,9 @@ pub fn audio_to_notes(audio: &[f32], sample_rate: f32) -> Vec<DetectedNote> {
         let Some(frame) = audio.get(pos..pos + win) else { break };
         let rms = (frame.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
         let pitch = if rms > 0.01 {
-            yin(frame, sr, 50.0, 1600.0, 0.15).map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
+            // The limits sit half a semitone beyond G1 (49.0 Hz) and G#6 (1661.2 Hz), so both notes
+            // are kept while a tone a semitone further out still gives no note.
+            yin(frame, sr, 47.6, 1710.0, 0.15).map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
         } else {
             None
         };
@@ -252,6 +254,10 @@ mod tests {
             for frame in samples.windows(368).step_by(92) {
                 assert_eq!(yin(frame, sr, 50.0, 1600.0, 0.15).is_some(), voiced, "{freq} Hz");
             }
+        }
+        // Audio as MIDI keeps every tone that rounds to G1 and writes nothing for F#1.
+        for (freq, voiced) in [(46.25, false), (49.0, true), (49.99, true), (50.0, true), (50.01, true)] {
+            let samples: Vec<_> = (0..1600).map(|i| (0.5 * (i as f64 * freq * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
             let notes = audio_to_notes(&samples, sr);
             assert_eq!(notes.len(), usize::from(voiced), "{freq} Hz: {notes:?}");
             if let Some(note) = notes.first() {
@@ -396,6 +402,17 @@ mod tests {
         let n = audio_to_notes(&a, sr);
         let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
         assert_eq!(pitches, vec![60, 67], "{n:?}");
+    }
+
+    #[test]
+    fn the_lowest_and_highest_notes_in_range_are_still_notes() {
+        for sr in [44_100.0, 48_000.0, 96_000.0] {
+            for (frequency, pitch) in [(48.9994, 31), (1661.22, 92)] {
+                let notes = audio_to_notes(&tone(frequency, 0.6, sr), sr);
+                let pitches: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
+                assert_eq!(pitches, vec![pitch], "{sr} Hz, {frequency} Hz: {notes:?}");
+            }
+        }
     }
 
     #[test]
