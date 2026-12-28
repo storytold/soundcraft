@@ -245,7 +245,10 @@ fn non_silent(
     stop: &AtomicBool,
 ) -> Result<Vec<(Samples, Samples)>> {
     let Some(tr) = s.track(t) else { return Ok(Vec::new()) };
-    let mut clips: Vec<Range> = tr.clips().iter().filter(|c| strippable(c) && !c.muted).filter_map(|c| c.range().intersect(&r)).collect();
+    // Muted clips are scanned too: the render leaves them out, so their region scans as silence
+    // and a muted stretch shorter than the minimum stays, as it did when one scan covered the
+    // whole selection (#4103).
+    let mut clips: Vec<Range> = tr.clips().iter().filter(|c| strippable(c)).filter_map(|c| c.range().intersect(&r)).collect();
     clips.sort_by_key(|x| x.start);
     let mut spans: Vec<Range> = Vec::new();
     for x in clips {
@@ -369,6 +372,40 @@ mod strip_tests {
             let kept: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
             assert_eq!(kept, expected, "minimum {min}");
         }
+    }
+
+    /// A muted clip shorter than the minimum, between two audible clips, is silence that stays:
+    /// its region is scanned with the clips around it rather than skipped as a gap (#4103).
+    #[test]
+    fn strip_keeps_a_short_muted_clip_between_audible_ones() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"format": "mono"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let s = e.session_mut();
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] };
+        let src = add_source(s, "tone", tone, None, FileFormat::Wav);
+        let (loud, muted) = (9_600, 4_800);
+        let starts = [0, loud, loud + muted];
+        let lens = [loud, muted, loud];
+        let ids: Vec<_> = starts
+            .iter()
+            .zip(lens)
+            .map(|(at, len)| {
+                let id = s.new_clip_id();
+                crate::edit::place_clip(s, t, Clip::audio(id, "tone", src, 0, *at, len));
+                id
+            })
+            .collect();
+        s.find_clip_mut(ids[1]).unwrap().muted = true;
+        let end = loud + muted + loud;
+        let p = json!({"track": t.0, "start": 0, "end": end, "min_length_ms": 200, "pad_before_ms": 0, "pad_after_ms": 0});
+        e.execute("edit.strip_silence", &p).unwrap();
+        let kept: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+        assert_eq!(
+            kept,
+            vec![(0, loud), (loud, loud + muted), (loud + muted, end)],
+            "the muted 100 ms is shorter than the 200 ms minimum, so all three clips stay"
+        );
     }
 
     #[test]
