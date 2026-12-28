@@ -16,6 +16,7 @@
 use craft_automation::protocol::REPLY_DEADLINE;
 use craft_automation::security::{self, AuthStep, ServerHandshake};
 use serde_json::{Value, json};
+use soundcraft_automation::control_token::IssueError;
 use soundcraft_ui_egui::ControlRequest;
 use soundcraft_ui_egui::control::{Dispatch, expired_error};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -139,17 +140,19 @@ fn discard_token() {
 /// How often the control thread tries to make its token: the owner-only helper (PowerShell on
 /// Windows, `whoami` on macOS) has its own time limit and can miss it on a loaded machine (#3801).
 /// The wait before the second try is [`TOKEN_RETRY_START`], then twice as long before each later one.
+/// A failure that can't recover (the folder or the old token file, see `IssueError`) isn't tried again.
 const TOKEN_ATTEMPTS: usize = 4;
 const TOKEN_RETRY_START: Duration = Duration::from_secs(1);
 
 /// Make this run's token with `issue`, trying again after a failure while attempts are left (`attempts`
-/// in all). The error of the last attempt is returned when every one failed, and no attempt starts
-/// once `stop` is true. `wait` is called before every later attempt.
+/// in all). The error of the last attempt is returned when every one failed; a failure that
+/// can't recover (`retry` false) ends it at once, without the waits. No attempt starts once `stop`
+/// is true. `wait` is called before every later attempt.
 fn make_token(
     attempts: usize,
     delay: Duration,
     stop: impl Fn() -> bool,
-    mut issue: impl FnMut() -> Result<(PathBuf, String), String>,
+    mut issue: impl FnMut() -> Result<(PathBuf, String), IssueError>,
     mut wait: impl FnMut(Duration),
 ) -> Result<(PathBuf, String), String> {
     let mut pause = delay;
@@ -160,7 +163,7 @@ fn make_token(
         }
         match issue() {
             Ok(issued) => return Ok(issued),
-            Err(e) if attempt >= attempts => return Err(e),
+            Err(e) if attempt >= attempts || !e.retry => return Err(e.message),
             Err(e) => {
                 log::warn!("control token attempt {attempt}/{attempts} failed, trying again in {pause:?}: {e}");
                 wait(pause);
@@ -491,7 +494,8 @@ mod tests {
     /// failing is given up on after the last attempt, with that attempt's error.
     #[test]
     fn a_failed_token_attempt_is_tried_again_and_a_lasting_failure_gives_its_last_error() {
-        let mut outcomes = [Err("timed out".to_string()), Ok((PathBuf::from("token"), "abc".to_string()))].into_iter();
+        let mut outcomes =
+            [Err(IssueError { message: "timed out".to_string(), retry: true }), Ok((PathBuf::from("token"), "abc".to_string()))].into_iter();
         let mut waits = Vec::new();
         let made = make_token(TOKEN_ATTEMPTS, Duration::from_millis(5), || false, || outcomes.next().unwrap(), |d| waits.push(d));
         assert_eq!(made, Ok((PathBuf::from("token"), "abc".to_string())));
@@ -505,13 +509,29 @@ mod tests {
             || false,
             || {
                 attempts.set(attempts.get() + 1);
-                Err(format!("attempt {}", attempts.get()))
+                Err(IssueError { message: format!("attempt {}", attempts.get()), retry: true })
             },
             |d| waits.push(d),
         );
         assert_eq!(failed, Err(format!("attempt {TOKEN_ATTEMPTS}")));
         assert_eq!(attempts.get(), TOKEN_ATTEMPTS);
         assert_eq!(waits, vec![Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20)]);
+
+        let attempts = std::cell::Cell::new(0);
+        let mut waits = Vec::new();
+        let lasting = make_token(
+            TOKEN_ATTEMPTS,
+            Duration::from_millis(5),
+            || false,
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(IssueError { message: "cannot make the folder".to_string(), retry: false })
+            },
+            |d| waits.push(d),
+        );
+        assert_eq!(lasting, Err("cannot make the folder".to_string()));
+        assert_eq!(attempts.get(), 1, "a failure that can't recover is not tried again");
+        assert!(waits.is_empty(), "and is not waited out");
     }
 
     /// A quit waits for a token step still running before it removes the token file, so a file the
@@ -549,7 +569,7 @@ mod tests {
             || {
                 tries.set(tries.get() + 1);
                 QUITTING.store(true, Ordering::SeqCst);
-                Err("timed out".to_string())
+                Err(IssueError { message: "timed out".to_string(), retry: true })
             },
             |_| {},
         );
