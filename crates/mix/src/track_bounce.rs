@@ -594,6 +594,13 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out[0][0] > 0.24 && out[1][0].abs() < 1e-6);
         assert!(out[1][160] > 0.24 && out[0][160].abs() < 1e-6);
+        // Check every segment of the ramp against the playback mixer, including the
+        // transition between blocks. Only Bounce cuts the source at the tail.
+        let playback = crate::render_range(&s, Range::new(0, 192), 64);
+        assert_eq!(playback.len(), out.len());
+        for (channel, reference) in out.iter().zip(playback) {
+            assert_eq!(&channel[..192], reference);
+        }
         assert!(out.iter().all(|c| c[192..].iter().all(|sample| *sample == 0.0)));
     }
 
