@@ -769,6 +769,58 @@ pub enum SpeedRampSelection {
     Extend,
 }
 
+/// Where [`speed_ramp`] reads its input, for whatever has to move with the audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeedRampMap {
+    change: SpeedRampChange,
+    total: f64,
+    first: f64,
+    played: f64,
+}
+
+impl SpeedRampMap {
+    /// The map for an input of `len` samples.
+    pub fn new(len: usize, change: SpeedRampChange, selection: SpeedRampSelection) -> Self {
+        let len = len as f64;
+        let (total, first, played) = match selection {
+            SpeedRampSelection::Extend => ((len * 1.5).round(), 0.0, len),
+            SpeedRampSelection::FitTo => {
+                let played = len * 2.0 / 3.0;
+                (len, if change == SpeedRampChange::SlowDown { 0.0 } else { len - played }, played)
+            }
+        };
+        SpeedRampMap { change, total, first, played }
+    }
+
+    /// The length of the result.
+    pub fn out_len(&self) -> usize {
+        (self.total as usize).min(MAX_OFFLINE_SAMPLES)
+    }
+
+    /// The input position read at output position `n`. It never goes back as `n` grows; at
+    /// [`out_len`](Self::out_len) it is the end of the played input.
+    pub fn source(&self, n: usize) -> f64 {
+        self.at(n).0
+    }
+
+    /// [`source`](Self::source), and the speed there (0 to 1).
+    fn at(&self, n: usize) -> (f64, f64) {
+        // An empty input is all at its start.
+        if self.total == 0.0 {
+            return (self.first, 0.0);
+        }
+        let u = n as f64 / self.total;
+        let (pos, speed) = match self.change {
+            SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
+            SpeedRampChange::SpeedUp => {
+                let r = 1.0 - u;
+                (1.0 - (3.0 * r - r * r * r) / 2.0, 1.0 - r * r)
+            }
+        };
+        (self.first + self.played * pos, speed)
+    }
+}
+
 /// Plays `ch` with the speed ramping between normal speed and a complete stop, so the pitch follows
 /// the speed. The speed is `1 - u²` for Slow Down and `1 - (1 - u)²` for Speed Up, where `u`
 /// runs from 0 to 1 over the result; both curves average 2/3 of normal speed. With `fades`, the
@@ -776,34 +828,17 @@ pub enum SpeedRampSelection {
 /// is read at the same positions, and a channel shorter than the others is silent past its end.
 pub fn speed_ramp(ch: &[Vec<f32>], change: SpeedRampChange, selection: SpeedRampSelection, fades: bool) -> Vec<Vec<f32>> {
     let len = max_len(ch) as f64;
-    let (total, first, played) = match selection {
-        SpeedRampSelection::Extend => ((len * 1.5).round(), 0.0, len),
-        SpeedRampSelection::FitTo => {
-            let played = len * 2.0 / 3.0;
-            (len, if change == SpeedRampChange::SlowDown { 0.0 } else { len - played }, played)
-        }
-    };
-    let out_len = (total as usize).min(MAX_OFFLINE_SAMPLES);
+    let map = SpeedRampMap::new(max_len(ch), change, selection);
+    let out_len = map.out_len();
     let table = SincTable::new(0.97);
     let hw = table.half_width;
-    // The fraction of the played input reached at `u`, and the speed there (0 to 1).
-    let at = |u: f64| -> (f64, f64) {
-        match change {
-            SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
-            SpeedRampChange::SpeedUp => {
-                let r = 1.0 - u;
-                (1.0 - (3.0 * r - r * r * r) / 2.0, 1.0 - r * r)
-            }
-        }
-    };
     // The interpolation reads the first or last sample of the input for taps before or after it.
     let last = (len as i64 - 1).max(0);
     ch.iter()
         .map(|x| {
             (0..out_len)
                 .map(|n| {
-                    let (pos, speed) = at(n as f64 / total);
-                    let t = first + played * pos;
+                    let (t, speed) = map.at(n);
                     let lo = (t - hw).ceil() as i64;
                     let hi = (t + hw).floor() as i64;
                     let mut acc = 0.0f32;

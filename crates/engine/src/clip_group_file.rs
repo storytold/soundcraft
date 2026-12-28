@@ -41,6 +41,9 @@ struct Beside {
     effects: BTreeMap<String, f64>,
     #[serde(default)]
     effects_bypassed: bool,
+    /// Whether its clip gain is bypassed.
+    #[serde(default)]
+    gain_bypassed: bool,
     /// The performance that Restore Performance goes back to.
     #[serde(default)]
     performance: Option<soundcraft_midi::Sequence>,
@@ -90,6 +93,7 @@ impl Beside {
         Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, c.id),
             performance: s.midi_originals.get(&c.id.0).cloned(),
             ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
         }
@@ -109,6 +113,9 @@ impl Beside {
         s.edit.values.extend(usable.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), capped(&setting, value))));
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
+        }
+        if self.gain_bypassed {
+            crate::clip_effects::bypass_gain(s, clip, true);
         }
         if let Some(sequence) = self.performance {
             // From a file, so it gets the same bounds as the notes of a clip.
