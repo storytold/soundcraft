@@ -362,6 +362,11 @@ impl FolderSolo {
         matches!(self.reach.get(i), Some(Reach::Known(true)))
     }
 
+    /// [`FolderSolo::holds`] for the track with `id`.
+    pub(crate) fn holds_id(&self, id: TrackId) -> bool {
+        self.place(id).is_some_and(|i| self.holds(i))
+    }
+
     /// Index of the track with `id`.
     fn place(&self, id: TrackId) -> Option<usize> {
         let at = self.places.partition_point(|&(other, _)| other < id);
@@ -417,10 +422,11 @@ fn solo_source(s: &Session, i: usize, t: &Track, folders: &FolderSolo) -> bool {
     !t.inactive && t.kind != TrackKind::Vca && soloed(s, i, t, folders)
 }
 
-/// `t` makes the solo by its own solo or its VCA's, whatever folder holds it: AFL/PFL listening
-/// follows the folders itself ([`super::listen`]). A VCA passes no audio, so it is no source.
-pub(crate) fn own_solo_source(s: &Session, t: &Track) -> bool {
-    !t.inactive && t.kind != TrackKind::Vca && own_or_vca_solo(s, t)
+/// `t` makes the solo for AFL/PFL listening ([`super::listen`]): by its own solo or its VCA's, or
+/// as a track a soloed folder holds, however deep ([`FolderSolo`], worked out for this session). A VCA
+/// passes no audio, so it is no source.
+pub(crate) fn own_solo_source(s: &Session, t: &Track, folders: &FolderSolo) -> bool {
+    !t.inactive && t.kind != TrackKind::Vca && (own_or_vca_solo(s, t) || folders.holds_id(t.id))
 }
 
 /// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.

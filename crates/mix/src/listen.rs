@@ -231,7 +231,9 @@ pub fn listened(s: &Session, t: &Track) -> bool {
         folder_on: |b: super::BusId| s.tracks.iter().find(|f| sums(f) && !f.inactive && f.mixer.input == super::Route::Bus(b)),
         _s: std::marker::PhantomData,
     };
-    heard_with(s, t, &find, &|x: &Track| super::routing::own_solo_source(s, x))
+    let mut folders = super::routing::FolderSolo::default();
+    folders.update(s);
+    heard_with(s, t, &find, &|x: &Track| super::routing::own_solo_source(s, x, &folders))
 }
 
 /// The device channels the main mix plays on in a stream of `channels`, as playback places it: from
@@ -397,7 +399,7 @@ impl Listen {
 
     /// Start a block of `frames` on a device of `device_channels` outputs: find the mode and the
     /// path, and empty the taps. Offline (no device channels) nothing is listened.
-    pub(crate) fn begin(&mut self, s: &Session, frames: usize, device_channels: usize, lfe_hz: f32) {
+    pub(crate) fn begin(&mut self, s: &Session, folders: &super::routing::FolderSolo, frames: usize, device_channels: usize, lfe_hz: f32) {
         self.lfe_hz = lfe_hz;
         for lfe in [&mut self.lfe_wait, &mut self.lfe_now] {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
@@ -421,7 +423,7 @@ impl Listen {
         self.path = mode.and_then(|_| afl_pfl_path_index(s));
         self.path_key = key;
         if self.path.is_some() {
-            self.find_heard(s);
+            self.find_heard(s, folders);
         }
         let Some(path) = self.path else { return };
         let fmt = if path == 0 { s.main_format() } else { s.outputs.get(path).map_or(ChannelFormat::Stereo, |p| p.format) };
@@ -443,7 +445,7 @@ impl Listen {
     /// Which tracks are heard in this block ([`heard_with`]), through tables made once for it, so a
     /// block costs about the session's size, however deep its folders. Allocates nothing once the
     /// session's strips are made.
-    fn find_heard(&mut self, s: &Session) {
+    fn find_heard(&mut self, s: &Session, solo_folders: &super::routing::FolderSolo) {
         let (by_id, folders, heard) = (&mut self.by_id, &mut self.folders, &mut self.heard);
         heard.clear();
         if !super::routing::any_solo(s) {
@@ -464,7 +466,7 @@ impl Listen {
             folder_on: |b: super::BusId| folders.binary_search_by_key(&b, |e| e.0).ok().and_then(|k| folders.get(k)).and_then(|e| s.tracks.get(e.1)),
             _s: std::marker::PhantomData,
         };
-        let solo = |x: &Track| super::routing::own_solo_source(s, x);
+        let solo = |x: &Track| super::routing::own_solo_source(s, x, solo_folders);
         heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, &solo)).map(|t| t.id));
         heard.sort_unstable();
     }

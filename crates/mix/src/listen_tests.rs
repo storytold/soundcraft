@@ -1011,3 +1011,27 @@ fn an_aux_line_forgets_what_it_held_while_in_sip() {
     let peak = physical[2].iter().fold(0.0f32, |m, x| m.max(x.abs()));
     assert!(peak < 1e-6, "the aux's line played out {peak} from before SIP");
 }
+
+/// A track many folders deep in a soloed folder is heard, however deep, as the solo lets it through
+/// in place.
+#[test]
+fn a_track_deep_in_a_soloed_folder_is_heard() {
+    for depth in [3usize, 20, 65] {
+        let mut s = phones_session("afl");
+        let mut outer = None;
+        let mut parent = None;
+        for _ in 0..depth {
+            let f = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+            s.track_mut(f).unwrap().folder = parent;
+            outer.get_or_insert(f);
+            parent = Some(f);
+        }
+        let t = dc_track(&mut s, 0.5, 0.0);
+        s.track_mut(t).unwrap().folder = parent;
+        s.track_mut(outer.unwrap()).unwrap().mixer.solo = true;
+        assert!(!solo_mutes(&s, s.track(t).unwrap()), "{depth}: let through in place");
+        assert!(listen::listened(&s, s.track(t).unwrap()), "{depth}: listened");
+        let (_, physical) = render(&mut device(4), &s, 0, 4);
+        assert!(settled(&physical[2]) > 0.3, "{depth}: heard on the path, {}", settled(&physical[2]));
+    }
+}

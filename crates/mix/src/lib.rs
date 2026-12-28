@@ -1093,7 +1093,7 @@ impl MixEngine {
         if listening.is_some() {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
-        self.listen.begin(s, frames, self.device_channels, self.lfe_lowpass_hz);
+        self.listen.begin(s, &self.folder_solo, frames, self.device_channels, self.lfe_lowpass_hz);
         // In AFL and PFL (and while what was listened fades out) the strips keep their pre-fader
         // signal lined up, so PFL, or a switch to it, finds it ready.
         let pre_tap = self.listen.wants_pre();
