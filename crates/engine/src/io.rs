@@ -45,7 +45,7 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, stamp_at_rate};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
@@ -57,8 +57,8 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span, place_recording,
-    record_folder, take_file_samples, take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, add_loop_playlists, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span,
+    place_recording, record_folder, take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{

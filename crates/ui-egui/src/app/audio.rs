@@ -897,7 +897,9 @@ impl SoundApp {
 /// `whole_take` names (exact zeros from the take's first frame to its last) unless a placed clip
 /// holds a signal from that input, and those whose every sample in the placed clips `ids` is
 /// exactly zero, though the take around them was not (a punch keeps its range, not the pre- and
-/// post-roll). An input with a clip that plays from its file is named only by `whole_take`, since
+/// post-roll). A loop recording keeps every pass, not just the clip on the playlist: a track with
+/// numbered takes in `takes` (`PlacedRecording::take_sources`) is judged by all of them instead of
+/// by its clips. An input with a clip that plays from its file is named only by `whole_take`, since
 /// the session holds none of that clip's samples. `inputs` are each track's take's device
 /// channels, file channel `k` being input `k` (see `Recorder::take_inputs`); channels past the
 /// device's `channels` (a track with no input) are left out, as they record silence by design, and so
@@ -905,6 +907,7 @@ impl SoundApp {
 pub(super) fn silent_where_kept(
     s: &soundcraft_model::Session,
     ids: &[soundcraft_model::ClipId],
+    takes: &[(soundcraft_model::TrackId, soundcraft_model::SourceId)],
     inputs: &[(soundcraft_model::TrackId, Vec<usize>)],
     channels: usize,
     whole_take: Vec<usize>,
@@ -917,11 +920,17 @@ pub(super) fn silent_where_kept(
     // passes on each armed track.
     let wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
     let found = s.tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|p| &p.clips).filter(|c| wanted.contains(&c.id)).map(move |c| (t.id, c)));
-    for (track, clip) in found {
-        let soundcraft_model::ClipContent::Audio { source, offset } = &clip.content else { continue };
-        let (Some(audio), Some((_, recorded))) = (s.pool.get(*source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
-        let from = usize::try_from(*offset).unwrap_or(0);
-        let to = from.saturating_add(usize::try_from(clip.length).unwrap_or(0));
+    let placed = found.filter(|(track, _)| !takes.iter().any(|(t, _)| t == track)).filter_map(|(track, clip)| match &clip.content {
+        soundcraft_model::ClipContent::Audio { source, offset } => {
+            let from = usize::try_from(*offset).unwrap_or(0);
+            Some((track, *source, from, from.saturating_add(usize::try_from(clip.length).unwrap_or(0))))
+        }
+        _ => None,
+    });
+    // A numbered take's file holds just what the take keeps.
+    let numbered = takes.iter().map(|&(track, source)| (track, source, 0, usize::MAX));
+    for (track, source, from, to) in placed.chain(numbered) {
+        let (Some(audio), Some((_, recorded))) = (s.pool.get(source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
         for (samples, &input) in audio.buffer.channels.iter().zip(recorded).filter(|(_, input)| **input < channels) {
             // A long take plays from its file and the pool holds none of its samples, so there may be a signal in it: only
             // `whole_take`, from the take writer, can name its input, not another clip of the same take that is silent.
@@ -1733,7 +1742,28 @@ mod signal_tests {
                 s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(take);
                 ids.push(clip);
             }
-            assert_eq!(super::silent_where_kept(&s, &ids, &[(track, vec![4])], 12, whole_take), named);
+            assert_eq!(super::silent_where_kept(&s, &ids, &[], &[(track, vec![4])], 12, whole_take), named);
+        }
+    }
+
+    /// A loop recording keeps every pass as a take, so a signal in an earlier one counts, though the
+    /// clip on the playlist, the last pass, is silent. An input silent in every take is named.
+    #[test]
+    fn a_loop_recording_judges_an_input_by_all_its_takes() {
+        for (first, named) in [(0.5, vec![]), (0.0, vec![4])] {
+            let mut s = soundcraft_model::Session::default();
+            let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+            let mut takes = Vec::new();
+            for (value, id) in [(first, 902), (0.0, 903)] {
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![value; 100]] };
+                let source = soundcraft_model::SourceId(id);
+                s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+                takes.push((track, source));
+            }
+            let clip = s.new_clip_id();
+            let last = soundcraft_model::Clip::audio(clip, "Take", soundcraft_model::SourceId(903), 0, 0, 100);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(last);
+            assert_eq!(super::silent_where_kept(&s, &[clip], &takes, &[(track, vec![4])], 12, Vec::new()), named);
         }
     }
 
