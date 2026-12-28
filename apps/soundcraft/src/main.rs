@@ -119,7 +119,7 @@ fn hand_over_monitors(app: &mut SoundApp, frame: &eframe::Frame) {
 
 impl eframe::App for App {
     /// Per-frame app logic: report audio-thread logs, run the shared app logic with the macOS menu driven around it,
-    /// then handle dropped paths, quit/close requests, window geometry, recent-list persistence and the window title.
+    /// then handle dropped paths, quit/close requests, recent-list persistence and the window title.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // What the realtime audio thread logged is written here, off that thread.
         if let Some(logger) = self.1 {
@@ -156,11 +156,6 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         soundcraft_ui_egui::fit_window_to_screen(ctx);
-        let (inner, maximized) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().maximized.unwrap_or(false)));
-        self.0.ui.window_maximized = maximized;
-        if let Some(r) = inner.filter(|_| !maximized) {
-            self.0.ui.window_size = (r.size() * ctx.zoom_factor()).round().into();
-        }
         self.0.ui.ui_scale = self.0.extra.ui_scale;
         // Saved now rather than at exit: the recent list matters most after a crash.
         if self.0.take_recent_changed() {
@@ -171,7 +166,8 @@ impl eframe::App for App {
         let app_name = os_window::name_for(os_window::identity());
         let document = (self.0.engine.session().name.as_str(), self.0.engine.is_dirty());
         let title = if self.0.native_menu_bar {
-            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit { "Edit" } else { "Mix" };
+            // With Mix in its own window, the main window shows Edit whatever `ui.window` holds.
+            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit || self.0.ui.mix_separate { "Edit" } else { "Mix" };
             soundcraft_ui_egui::os_title_with_section(app_name, Some(document), section)
         } else {
             soundcraft_ui_egui::os_title(app_name, Some(document.0))
@@ -193,6 +189,8 @@ impl eframe::App for App {
         }
         #[cfg(any(target_os = "macos", windows))]
         drag_pointer::feed(ctx, raw);
+        // egui-winit measured the window at this zoom. Capture it before a UI pass can change zoom.
+        remember_root_window(&mut self.0.ui, raw, ctx.zoom_factor());
         self.0.raw_input_hook(ctx, raw);
         self.0.before_input(ctx, raw);
     }
@@ -200,7 +198,15 @@ impl eframe::App for App {
         #[cfg(windows)]
         watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        #[cfg(target_os = "macos")]
+        let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
+        // The system menu bar syncs in `logic`, before this pass: ask for another pass when the
+        // Mix window was opened or closed here, so the menu's tick follows at once.
+        #[cfg(target_os = "macos")]
+        if self.0.ui.mix_separate != mix_separate {
+            ui.ctx().request_repaint();
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.4 {
             menu.after_ui(&mut self.0);
@@ -321,6 +327,7 @@ fn services() -> Services {
 fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])> {
     match purpose {
         "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
+        "file.export_midi" => Some(("MIDI", &["mid", "midi", "smf"])),
         "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
@@ -754,14 +761,101 @@ fn main() -> eframe::Result {
     result
 }
 
+/// Retain the most recent valid normal client size, in logical points at interface zoom 1.
+fn remember_root_window(ui: &mut UiState, raw: &egui::RawInput, zoom: f32) {
+    if raw.viewport_id != egui::ViewportId::ROOT {
+        return;
+    }
+    let Some(window) = raw.viewports.get(&egui::ViewportId::ROOT) else { return };
+    if window.minimized == Some(true) || window.fullscreen == Some(true) {
+        return;
+    }
+    if let Some(maximized) = window.maximized {
+        ui.window_maximized = maximized;
+    }
+    if ui.window_maximized || !zoom.is_finite() || zoom <= 0.0 {
+        return;
+    }
+    // Native Wayland reports no position, so egui has no inner rect. Its raw screen rect
+    // still measures the client area. A missing sample must not replace the saved size.
+    if let Some(rect) = window.inner_rect.or(raw.screen_rect).filter(|rect| rect.is_finite()) {
+        let size = (rect.size() * zoom).round().into();
+        if valid_window_size(size) {
+            ui.window_size = size;
+        }
+    }
+}
+
+fn valid_window_size([w, h]: [f32; 2]) -> bool {
+    w.is_finite() && h.is_finite() && w >= 960.0 && h >= 600.0
+}
+
 /// A saved window size, or the default when the prefs file holds nonsense (NaN, negative, tiny).
 fn sane_window_size([w, h]: [f32; 2]) -> [f32; 2] {
-    if w.is_finite() && h.is_finite() && w >= 960.0 && h >= 600.0 { [w.min(16_384.0), h.min(16_384.0)] } else { [1600.0, 1000.0] }
+    if valid_window_size([w, h]) { [w.min(16_384.0), h.min(16_384.0)] } else { [1600.0, 1000.0] }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::set_title;
+    use super::{UiState, config, remember_root_window, sane_window_size, set_title};
+    use crate::launch_profile::tests::TempDir;
+    use egui::{Pos2, RawInput, Rect, ViewportId, ViewportInfo, pos2, vec2};
+
+    fn window_input(window: ViewportInfo, screen_rect: Option<Rect>) -> RawInput {
+        RawInput { screen_rect, viewports: [(ViewportId::ROOT, window)].into_iter().collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn window_size_without_position_survives_preferences_reload() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new("soundcraft-window-size");
+        let path = directory.path().join("ui.json");
+        std::fs::write(&path, br#"{"window_size":[1700,950],"preferences_window_pos":[40,80]}"#)?;
+        let mut prefs = config::load_ui(&path).map_err(|error| error.to_string())?.ok_or("legacy preferences missing")?;
+        assert_eq!(prefs.window_size, [1700.0, 950.0]);
+
+        let window = ViewportInfo { native_pixels_per_point: Some(1.5), maximized: Some(false), ..Default::default() };
+        let client = Rect::from_min_size(Pos2::ZERO, vec2(1056.0, 656.0));
+        remember_root_window(&mut prefs, &window_input(window, Some(client)), 1.25);
+        config::save_ui(&path, &prefs)?;
+        let reopened = config::load_ui(&path).map_err(|error| error.to_string())?.ok_or("saved preferences missing")?;
+
+        assert_eq!(reopened.window_size, [1320.0, 820.0]);
+        assert_eq!(sane_window_size(reopened.window_size), [1320.0, 820.0]);
+        assert_eq!(reopened.preferences_window_pos, Some([40.0, 80.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn window_size_capture_prefers_the_inner_rect_and_keeps_the_last_normal_size() {
+        let mut prefs = UiState::default();
+        let inner = Rect::from_min_size(pos2(55.0, 35.0), vec2(1250.0, 760.0));
+        let client = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let normal = ViewportInfo { maximized: Some(false), ..Default::default() };
+        let positioned = ViewportInfo { inner_rect: Some(inner), ..normal.clone() };
+        remember_root_window(&mut prefs, &window_input(positioned, Some(client)), 1.0);
+        assert_eq!(prefs.window_size, [1250.0, 760.0]);
+
+        let maximized = ViewportInfo { maximized: Some(true), ..normal.clone() };
+        remember_root_window(&mut prefs, &window_input(maximized, Some(client)), 1.0);
+        assert!(prefs.window_maximized);
+        assert_eq!(prefs.window_size, [1250.0, 760.0]);
+
+        let minimized = ViewportInfo { minimized: Some(true), ..normal.clone() };
+        let fullscreen = ViewportInfo { fullscreen: Some(true), ..normal.clone() };
+        let too_small = Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0));
+        let invalid = Rect::NOTHING;
+        for (window, rect, zoom) in [
+            (minimized, Some(client), 1.0),
+            (fullscreen, Some(client), 1.0),
+            (normal.clone(), None, 1.0),
+            (normal.clone(), Some(too_small), 1.0),
+            (normal.clone(), Some(invalid), 1.0),
+            (normal, Some(client), f32::NAN),
+        ] {
+            remember_root_window(&mut prefs, &window_input(window, rect), zoom);
+            assert_eq!(prefs.window_size, [1250.0, 760.0]);
+        }
+    }
 
     #[test]
     fn linux_open_filters_show_uppercase_files_without_adding_formats() {

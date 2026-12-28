@@ -992,7 +992,7 @@ automation	trim	微调
 @plural	{n} hour ago|{n} hours ago	{n} 小时前
 @plural	{n} day ago|{n} days ago	{n} 天前
 	Version {version}	版本 {version}
-	The mix runs in 512-sample blocks; the buffer size sets the device's own latency.	混音以 512 个采样为一块运行；缓冲区大小决定设备自身的延迟。
+	Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks.	混音块按会话采样率跟随设备回调，每块最多 512 个采样。更大的回调会分成多个块处理。
 	Velocity	力度
 	MIDI in: all	MIDI 输入：全部
 	<ALL>	<全部>

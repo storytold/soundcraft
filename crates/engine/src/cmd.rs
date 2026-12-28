@@ -28,6 +28,8 @@ pub(crate) mod impulse;
 mod impulse_library;
 mod insert_sections;
 mod instrument;
+#[cfg(any(unix, windows))]
+mod media;
 mod merge_strip;
 mod midi;
 pub(crate) mod midi_clipboard;
@@ -100,7 +102,7 @@ pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick};
-pub use file::bounce_job;
+pub use file::{bounce_job, stems_job};
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
@@ -202,6 +204,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tab::specs());
         v.extend(query::specs());
         v.extend(health::specs());
+        #[cfg(any(unix, windows))]
+        v.extend(media::specs());
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());

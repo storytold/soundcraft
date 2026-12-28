@@ -8,6 +8,7 @@ use super::{
     Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
     level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
+use crate::mix_window::{ListPlace, insert_list};
 use crate::widgets::show_focus;
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
@@ -657,7 +658,10 @@ fn automation_ink(t: &Tokens, mode: soundcraft_model::AutomationMode, hovered: b
 /// The value of a header selector, centred beside its arrow.
 fn header_selector_text(ui: &Ui, r: Rect, text: &str, color: Color32, menu: bool) {
     let tr = if menu { r.with_max_x(r.max.x - 7.0) } else { r };
-    ui.painter().with_clip_rect(tr.shrink(1.0)).text(tr.center(), Align2::CENTER_CENTER, text, bold(10.0), color);
+    // Text wider than the key ends in an ellipsis, as in the Mix window's selectors, instead of
+    // being cut off at both edges.
+    let galley = crate::widgets::one_line(ui.painter(), text, bold(10.0), color, tr.width() - 4.0);
+    ui.painter().with_clip_rect(tr.shrink(1.0)).galley(tr.center() - galley.size() * 0.5, galley, color);
 }
 
 /// Register and draw the selector itself, so compact I/O can fit its own label.
@@ -799,7 +803,8 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
     }
 }
 
-/// The I/O column as Pro Tools draws it: input and output selectors, then volume and pan.
+/// The I/O column as Pro Tools draws it: input and output selectors (and the MIDI output of MIDI
+/// and instrument tracks), then volume and pan.
 fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
@@ -879,7 +884,25 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             crate::mix_window::toggle_output_window(app, id);
         }
     }
-    if let Some(vr) = stacked_readouts.or(compact_readouts).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
+    // MIDI and instrument tracks show their MIDI output below the audio output: under the
+    // stacked routes, with the readouts moved down, or under the compact readouts.
+    let midi = track.kind.is_midi();
+    let midi_row = if !midi {
+        None
+    } else if compact {
+        row(47.0, 15.0)
+    } else {
+        row(40.0, 15.0)
+    };
+    if let Some(mo) = midi_row {
+        let output = crate::mix_window::midi_output_selector(app, track);
+        let name = crate::localized_format!("MIDI output for {}", track.name);
+        let color = if output.missing { ui.visuals().warn_fg_color } else { t.text };
+        let resp = header_selector(&ui, mo, ui.scope_id().with(("midi_out", id.0)), &output.text, color, true, &name);
+        crate::mix_window::midi_output_popup(app, &resp.on_hover_text(&output.tooltip), id);
+    }
+    let readouts = if midi && !compact { row(57.0, 30.0) } else { stacked_readouts.or(compact_readouts) };
+    if let Some(vr) = readouts.map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
@@ -1088,12 +1111,44 @@ fn pan_sliders(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
+/// How many rows of slots fit in a column `height` tall.
+fn slot_rows(height: f32) -> usize {
+    if height < 16.0 { 0 } else { ((height - 16.0) / 18.0) as usize + 1 }
+}
+
+/// A track's inserts as one scrolling list over its `cols` insert columns, `r`: as many rows as the track is tall, but
+/// no more than the columns need together to show every slot, or on tracks too short for three rows, rows of five
+/// squares, again no more than the columns need.
+pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
+    let t = Tokens::current();
+    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    // What the height allows decides between cells and squares; the cap on the rows comes after.
+    let fit = slot_rows(r.height());
+    let short = fit < 3;
+    let per_row = if short { 5 } else { 1 };
+    let rows = fit.min(soundcraft_model::INSERT_SLOTS.div_ceil(cols.max(1) * per_row).max(1));
+    if rows == 0 {
+        return;
+    }
+    let w = r.width() / cols as f32;
+    let at = |col: isize, row: isize| r.min + vec2(4.0 + col as f32 * w, 1.0 + row as f32 * 18.0);
+    let squares = |col: isize, slot: isize| {
+        let min = at(col, slot.div_euclid(5)) + vec2(slot.rem_euclid(5) as f32 * 14.0, 0.0);
+        Rect::from_min_size(min, vec2(10.0, 15.0))
+    };
+    let cells = |col: isize, row: isize| Rect::from_min_size(at(col, row), vec2(w - 8.0, 15.0));
+    let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
+    let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
+    let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar };
+    insert_list(app, ui, track, &place);
+}
+
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
 fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     let t = Tokens::current();
     ui.painter().rect_filled(r, 0.0, t.slot_well);
-    let rows = if r.height() < 16.0 { 0 } else { ((r.height() - 16.0) / 18.0) as usize + 1 };
+    let rows = slot_rows(r.height());
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
     let mut ui = column_ui(ui, col, r);
@@ -1108,6 +1163,14 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
             let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
             compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, t.text);
             crate::mix_window::route_popup(app, &resp.on_hover_text(input), track.id, true);
+        }
+        // And under that, an instrument track's MIDI output; the I/O column keeps its own.
+        if rows > 2 && track.kind == TrackKind::Instrument {
+            let output = crate::mix_window::midi_output_selector(app, track);
+            let name = crate::localized_format!("MIDI output for {}", track.name);
+            let color = if output.missing { ui.visuals().warn_fg_color } else { t.text };
+            let resp = header_selector(&ui, cell(2), ui.scope_id().with(("inst_midi_out", track.id.0)), &output.text, color, true, &name);
+            crate::mix_window::midi_output_popup(app, &resp.on_hover_text(&output.tooltip), track.id);
         }
         return;
     }

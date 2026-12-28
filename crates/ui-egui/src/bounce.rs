@@ -4,6 +4,8 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
+use soundcraft_engine::file_access;
+use soundcraft_engine::io::{BOUNCE_STEMS_ID, Bounce, Bounced, StemBounce};
 
 /// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it. False when something
 /// else has to finish first, so the Bounce dialog can stay open with its settings.
@@ -39,6 +41,99 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     true
 }
 
+/// A stems bounce asked for over a control channel: [`step`] renders its stems one after another as [`SoundApp::bounce`].
+/// Each stem has plugins of its own to make and let go of, so the frames in between keep them from piling up.
+pub(crate) struct StemsExport {
+    stems: StemBounce,
+    /// Answered once every stem is written, or the bounce stopped.
+    reply: std::sync::mpsc::Sender<Value>,
+    /// The folders the request may use, in force again for every stem.
+    roots: Option<std::sync::Arc<file_access::AutomationRoots>>,
+}
+
+/// Starts the stems bounce `file.bounce_stems` runs for `params`. `reply` gets its answer when it ends; an error means it
+/// didn't start.
+pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::mpsc::Sender<Value>) -> Result<(), String> {
+    if app.bounce.is_some() {
+        app.ui.say(crate::localization::text("A bounce is already running").to_owned());
+        return Err(app.ui.status.clone());
+    }
+    // As in [`start`]: the session being read couldn't take over while the stems render. Nor could one that is read and
+    // waits for the answer about unsaved changes, and only a control request gets past that question.
+    if app.opening.pending() {
+        app.ui.say(crate::opening::wait_for_it().into());
+        return Err(app.ui.status.clone());
+    }
+    if app.engine.transport.recording {
+        app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
+        return Err(app.ui.status.clone());
+    }
+    // As in [`start`]: a control request comes here without `run`, too.
+    app.settle_take_tail();
+    app.take_editor_edits_for_export();
+    let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
+    match first {
+        Ok((Some(job), stems)) => {
+            app.bounce = Some(job.with_background_publication());
+            app.stems = Some(StemsExport { stems, reply, roots: file_access::current() });
+        }
+        // Every track is inactive, or muted and sends nothing the mix still plays.
+        Ok((None, stems)) => {
+            let done = stems.reply();
+            explain_what_is_missing(app, &done);
+            let _ = reply.send(crate::control::ok(done));
+        }
+        Err(error) => {
+            app.ui.say(crate::localization::error_text(&error.to_string()));
+            log::warn!("{BOUNCE_STEMS_ID}: {error}");
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Stops the running bounce and says why. Stems already written stay.
+fn stop(app: &mut SoundApp, why: &str) {
+    app.bounce = None;
+    // A close held back while a stem was published asks again only after a finished bounce, not after a later one.
+    app.bounce_close_pending = false;
+    app.bounce_close_decided = false;
+    app.ui.say(crate::localization::text(why).to_owned());
+    if let Some(export) = app.stems.take() {
+        let _ = export.reply.send(crate::control::err(why));
+    }
+}
+
+/// The stem at `path` is written: starts the next one, or answers the request after the last. True when they are all done.
+fn stem_done(app: &mut SoundApp, mut export: StemsExport, path: std::path::PathBuf, done: Bounced) -> Result<bool, String> {
+    // The finished stem's plugins go before the next one's are made.
+    app.bounce = None;
+    export.stems.finish_stem(path, done);
+    match file_access::confine(export.roots.as_ref(), || export.stems.next_stem()) {
+        Ok(Some(job)) => {
+            app.bounce = Some(job.with_background_publication());
+            app.stems = Some(export);
+            Ok(false)
+        }
+        Ok(None) => {
+            let reply = export.stems.reply();
+            explain_what_is_missing(app, &reply);
+            let _ = export.reply.send(crate::control::ok(reply));
+            Ok(true)
+        }
+        Err(error) => {
+            let _ = export.reply.send(crate::control::err(&error));
+            Err(error.to_string())
+        }
+    }
+}
+
+/// How far along the running bounce is, from 0 to 1, over all its stems.
+pub(crate) fn progress(app: &SoundApp) -> f32 {
+    let job = app.bounce.as_ref().map_or(0.0, Bounce::progress);
+    app.stems.as_ref().map_or(job, |export| export.stems.progress(job))
+}
+
 /// Renders the running bounce for a moment. Called from `logic`, which eframe keeps calling while
 /// the window is hidden as long as a repaint is requested, so a bounce doesn't pause then.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
@@ -49,8 +144,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     // and lets the host honor the accepted quit without changing its save disposition. The browser
     // page stays open after Quit and never clears the flag, so there it must not cancel bounces.
     if !cfg!(target_arch = "wasm32") && app.quit_requested && !publishing {
-        app.bounce = None;
-        app.ui.say(crate::localization::text("Bounce cancelled").to_owned());
+        stop(app, "Bounce cancelled");
         return;
     }
     // Control commands run before this slice, but their transport requests are applied later
@@ -63,19 +157,30 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             .iter()
             .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
     {
-        app.bounce = None;
-        app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
+        stop(app, "Finish or cancel the bounce before recording");
         return;
     }
     let mut succeeded = false;
     let status = match job.step_for_live_session(slice(), &app.engine) {
         Ok(None) => {
-            if !publishing && job.is_publishing() {
+            if !publishing && job.is_publishing() && app.stems.is_none() {
                 let name = job.path().file_name().unwrap_or_default().to_string_lossy();
                 app.ui.say(crate::localized_format!("Publishing {name}", name = name));
             }
             ctx.request_repaint();
             return;
+        }
+        Ok(Some(done)) if let Some(export) = app.stems.take() => {
+            ctx.request_repaint();
+            let path = job.path().to_path_buf();
+            match stem_done(app, export, path, done) {
+                Ok(false) => return,
+                Ok(true) => {
+                    succeeded = true;
+                    None
+                }
+                Err(error) => Some(crate::localization::error_text(&error)),
+            }
         }
         Ok(Some(done)) => {
             succeeded = true;
@@ -88,11 +193,19 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
             // First, so a narrow window doesn't cut it off.
-            [missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            Some([missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" "))
         }
-        Err(e) => crate::localization::error_text(&e.to_string()),
+        Err(e) => {
+            if let Some(export) = app.stems.take() {
+                ctx.request_repaint();
+                let _ = export.reply.send(crate::control::err(&e));
+            }
+            Some(crate::localization::error_text(&e.to_string()))
+        }
     };
-    app.ui.say(status);
+    if let Some(status) = status {
+        app.ui.say(status);
+    }
     app.bounce = None;
     // A held native close was canceled by the window host. Request it again only on success,
     // through the normal unsaved-changes path, unless Save Changes was answered already: that
@@ -118,8 +231,12 @@ pub(crate) fn refuse_during_publication(app: &mut SoundApp) -> bool {
     true
 }
 
+/// Holds a close back while a bounce is published, and for all of a stems bounce: whoever asked for it over a control
+/// channel waits for its files. Its window can cancel it.
 pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
-    if !refuse_during_publication(app) {
+    if app.stems.is_some() {
+        app.ui.say(crate::localization::text("Finish or cancel the bounce first").to_owned());
+    } else if !refuse_during_publication(app) {
         return false;
     }
     app.bounce_close_pending = true;
@@ -251,30 +368,32 @@ fn slice() -> impl FnMut() -> bool {
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &app.bounce else { return };
     let publishing = job.is_publishing();
+    // Publishing each stem would make the window change back and forth.
+    let one_file = app.stems.is_none();
+    let progress = progress(app);
     let mut cancel = !publishing && crate::framework::escape_pressed(ctx);
     egui::Modal::new(egui::Id::unique("bounce_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
         let name = job.path().file_name().unwrap_or_default().to_string_lossy();
-        let heading = if publishing {
+        let heading = if publishing && one_file {
             crate::localized_format!("Publishing {name}", name = name)
         } else {
             crate::localized_format!("Bouncing {name}", name = name)
         };
         ui.label(egui::RichText::new(heading).font(bold(13.0)));
-        if publishing {
+        if publishing && one_file {
             ui.spinner();
             ui.label(crate::localization::text("Writing the finished file"));
         } else {
-            ui.add(egui::ProgressBar::new(job.progress()));
+            ui.add(egui::ProgressBar::new(progress));
             ui.horizontal(|ui| {
-                cancel |= ui.button(crate::localization::text("Cancel")).clicked();
-                ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
+                cancel |= ui.add_enabled(!publishing, egui::Button::new(crate::localization::text("Cancel"))).clicked();
+                ui.label(egui::RichText::new(format!("{:.0}%", progress * 100.0)).color(Tokens::current().text_dim));
             });
         }
     });
     if cancel {
-        app.bounce = None;
-        app.ui.say(crate::localization::text("Bounce cancelled").into());
+        stop(app, "Bounce cancelled");
     }
 }
