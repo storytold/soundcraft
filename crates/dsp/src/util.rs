@@ -75,6 +75,10 @@ impl Smoother {
         self.cur
     }
 
+    pub(crate) fn target(&self) -> f32 {
+        self.target
+    }
+
     pub(crate) fn settling(&self) -> bool {
         self.cur != self.target
     }
@@ -100,6 +104,45 @@ impl Smoother {
             }
         }
         self.cur
+    }
+}
+
+/// Topology-preserving-transform state-variable filter, 12 dB per octave: its corner can move while
+/// it plays without a click. `g` is `tan(pi * corner / sample rate)`, `k` is 1 / Q.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Svf {
+    ic1: f32,
+    ic2: f32,
+}
+
+impl Svf {
+    #[inline]
+    pub(crate) fn lowpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
+        self.split(x, g, k).0
+    }
+
+    #[inline]
+    pub(crate) fn highpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
+        self.split(x, g, k).1
+    }
+
+    /// What is below the corner, and what is above it.
+    #[inline]
+    fn split(&mut self, x: f32, g: f32, k: f32) -> (f32, f32) {
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let v3 = x - self.ic2;
+        let v1 = a1 * self.ic1 + a2 * v3;
+        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
+        self.ic1 = flush(2.0 * v1 - self.ic1);
+        self.ic2 = flush(2.0 * v2 - self.ic2);
+        if v2.is_finite() {
+            (v2, x - k * v1 - v2)
+        } else {
+            *self = Svf::default();
+            (0.0, 0.0)
+        }
     }
 }
 
