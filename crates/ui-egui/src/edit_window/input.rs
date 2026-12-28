@@ -288,7 +288,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (track, lane, s, origin, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.origin, inp.at_origin, &inp.auto_view);
     let (point_hit, curve_handle, hit) = (&hits.point_hit, hits.curve_handle, &hits.hit);
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
+    // In Pencil mode a drag over a breakpoint starts a new stroke. Command
+    // retains the temporary breakpoint grab, and Alt-click deletion is unchanged.
+    let eff = if inp.tool == Tool::Pencil && auto_view.is_some() && !mods.command { Tool::Pencil } else { eff };
     if resp.drag_started()
+        && (eff != Tool::Pencil || mods.command)
         && let Some((param, at)) = &point_hit
         && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
@@ -339,7 +343,13 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
             Tool::Pencil if auto_view.is_none() && track.kind.is_midi() => {
                 hit.is_none().then_some(Gesture::MidiClip { track: track.id, from: at_origin, to: at_origin })
             }
-            Tool::Pencil => Some(Gesture::Pencil { track: track.id, points: Vec::new() }),
+            Tool::Pencil => shown_automation(track).map(|param| Gesture::Pencil {
+                track: track.id,
+                points: vec![(
+                    at_origin.clamp(0, soundcraft_time::MAX_POSITION - 1),
+                    super::automation::auto_value(lane, super::automation::lane_range(track, &param), origin.y),
+                )],
+            }),
             Tool::Zoom => Some(Gesture::ZoomBox { start: x_of(app.engine.session(), inp.tl, at_origin) }),
         };
     }
@@ -617,6 +627,18 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
+    } else if matches!(app.gesture, Some(Gesture::Pencil { track: id, .. }) if id == track.id)
+        || (resp.hovered()
+            && tool == Tool::Pencil
+            && !mods.command
+            && !mods.alt
+            && (eff == Tool::Pencil || cx.inp.auto_view.is_some())
+            && fade_corner.is_none()
+            && curve_handle.is_none()
+            && gain.is_none()
+            && gain_icon_at(p).is_none())
+    {
+        crate::icons::pencil_cursor(ui.ctx(), p);
     }
 }
 

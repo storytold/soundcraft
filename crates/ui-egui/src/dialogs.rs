@@ -43,6 +43,13 @@ use value_forms::HiddenWhen as _;
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    RelinkAudio {
+        source: soundcraft_model::SourceId,
+        name: String,
+        path: String,
+        confirmed: bool,
+        error: String,
+    },
     NewTracks(new_tracks::NewTracks),
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
     NewSession {
@@ -373,6 +380,7 @@ impl Dialogs {
     /// Returns the stable UI identifier of the currently open dialog.
     pub fn open_name(&self) -> Option<&'static str> {
         self.open.as_ref().map(|d| match d {
+            Dialog::RelinkAudio { .. } => "relink_audio",
             Dialog::NewTracks(_) => "new_tracks",
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
@@ -428,7 +436,8 @@ impl Dialogs {
         if matches!(
             self.open,
             Some(
-                Dialog::ClipGain { .. }
+                Dialog::RelinkAudio { .. }
+                    | Dialog::ClipGain { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
@@ -561,7 +570,8 @@ impl Dialogs {
         if matches!(
             self.open,
             Some(
-                Dialog::DeleteTracks { .. }
+                Dialog::RelinkAudio { .. }
+                    | Dialog::DeleteTracks { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::Group { .. }
@@ -1074,6 +1084,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             | "session.save_template"
             | "file.export_selected_tracks_as_session"
             | "file.export_session_text"
+            | "file.export_midi"
             | "file.export_sibelius"
             | "file.print_score"
             | "file.export_clip_groups"
@@ -1178,6 +1189,9 @@ fn strip_silence_form(
 
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
+    if cmd == "media.relink" {
+        app.ui.say(crate::localization::text("Audio relinked").to_owned());
+    }
     if cmd == "file.export_clips" {
         let dir = v["dir"].as_str().unwrap_or_default();
         app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
@@ -1335,6 +1349,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::RenamePath { bus: true, .. } => "Rename Bus",
         Dialog::RenamePath { bus: false, .. } => "Rename Output",
+        Dialog::RelinkAudio { .. } => "Relink Missing Audio",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
@@ -1360,6 +1375,14 @@ fn dialog_title(d: &Dialog) -> &str {
     }
 }
 
+/// Says in the question whether to save that a recording is lost without it, when there is one.
+fn warn_of_unsaved_recording(ui: &mut egui::Ui, e: &Engine) {
+    if e.has_unsaved_recording() {
+        let lost = crate::localization::text("The new recording isn't saved yet. If you don't save, it will be lost.");
+        ui.label(egui::RichText::new(lost).font(bold(13.0)));
+    }
+}
+
 fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<crate::batch_rename::BatchRename>, first_frame: bool) {
     if dialog.modal(app, ctx, first_frame) {
         app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
@@ -1373,6 +1396,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
+    crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
@@ -1461,6 +1485,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             match &mut d {
+                form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
                 Dialog::NewTracks(tracks) => {
                     if let Some(params) = tracks.show(ui, enter) {
                         action = Some(("track.new".into(), params));
@@ -1747,6 +1772,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        warn_of_unsaved_recording(ui, &app.engine);
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
@@ -1872,6 +1898,43 @@ fn run_after_save(app: &mut SoundApp) {
     }
 }
 
+fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services, enter: bool) -> Option<(String, Value)> {
+    let Dialog::RelinkAudio { source, name, path, confirmed, error } = form else { return None };
+    ui.label(name.as_str());
+    ui.label(crate::localization::text("Keep the selected file available. Matching missing references will share this link."));
+    ui.horizontal(|ui| {
+        let field = egui::TextEdit::singleline(path).desired_width(320.0).hint_text(crate::localization::text("Audio file"));
+        if ui.add(field).changed() {
+            *confirmed = false;
+            error.clear();
+        }
+        if let Some(pick) = &services.pick_open
+            && ui.button(crate::localization::text("Browse…")).clicked()
+            && let Some(selected) = pick("media.relink", &[])
+        {
+            *confirmed = false;
+            match selected.into_os_string().into_string() {
+                Ok(file) => {
+                    *path = file;
+                    error.clear();
+                }
+                Err(_) => {
+                    path.clear();
+                    *error = crate::localization::text("The selected path is not valid Unicode.").to_string();
+                }
+            }
+        }
+    });
+    ui.checkbox(confirmed, crate::localization::text("I have checked that this is the original audio"));
+    if !error.is_empty() {
+        ui.colored_label(Tokens::current().rec, error.as_str());
+    }
+    let ready = *confirmed && !path.trim().is_empty();
+
+    dialog_buttons(ui, "Relink Audio", enter, ready, false, true)
+        .then(|| ("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})))
+}
+
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
 fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Value) -> bool {
     if cmd == "file.import_audio" {
@@ -1888,6 +1951,10 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Valu
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
+            if let Dialog::RelinkAudio { error, .. } = d {
+                *error = app.ui.status.clone();
+                return true;
+            }
             // Elastic Properties stays open too, with the reason under its field: the clips can't be stretched that far.
             if let Dialog::Elastic { ratio: Some(ratio), refused, .. } = d {
                 let why = crate::mix_window::drop_notice::reason(&e);
@@ -2858,6 +2925,15 @@ mod tests {
     #[test]
     fn replacing_the_session_closes_dialogs_that_hold_its_ids() {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.dialogs.set(Dialog::RelinkAudio {
+            source: soundcraft_model::SourceId(1),
+            name: "Voice".into(),
+            path: "picked.wav".into(),
+            confirmed: true,
+            error: String::new(),
+        });
+        app.document_replaced();
+        assert!(app.dialogs.open.is_none());
         app.dialogs.set(Dialog::Unloop { clips: vec![ClipId(1)] });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Unloop must not act on clips of the new session");
@@ -2884,6 +2960,23 @@ mod tests {
         app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() });
         app.document_replaced();
         assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
+    }
+
+    #[test]
+    fn replacing_the_session_discards_a_change_meter_draft() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.ops.time_op = "change meter".into();
+        app.ops.meter_num = 7;
+        app.ops.meter_den = 8;
+        app.ui.show_time_ops = true;
+        app.document_replaced();
+        assert!(!app.ui.show_time_ops, "Apply must not write the old session's meter into the new one");
+        assert_eq!((app.ops.time_op.as_str(), app.ops.meter_num, app.ops.meter_den), ("insert", 4, 4));
+        app.ops.time_op = "cut".into();
+        app.ui.show_time_ops = true;
+        app.document_replaced();
+        assert!(app.ui.show_time_ops, "another Time Operations mode stays open");
+        assert_eq!(app.ops.time_op, "cut");
     }
 
     #[test]
