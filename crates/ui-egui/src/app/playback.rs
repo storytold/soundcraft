@@ -6644,6 +6644,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
+    /// Where a pass from stop plays and what it punches: an insertion point with pre-roll is a
+    /// punch from the insertion point with no end and no end of playback; without room for a
+    /// pre-roll (at 0) or without pre-roll there is no punch, as before. A selection, and a loop
+    /// with pre-roll, keep their own range, and the loop still starts one pre-roll early.
+    #[test]
+    fn a_pass_from_an_insertion_point_with_pre_roll_punches_in_there() {
+        let (mut app, ..) = app_with_pre_roll(144_000);
+        app.engine.session_mut().edit.post_roll = 24_000;
+        let pass = |app: &mut SoundApp, start: Samples, end: Samples| {
+            app.run("edit.select", json!({"start": start, "end": end})).unwrap();
+            let p = app.pass_from_stop(None);
+            (p.from, p.end, p.looped, p.punch)
+        };
+        assert_eq!(pass(&mut app, 144_000, 144_000), (96_000, None, None, Some(Range::new(144_000, Samples::MAX))), "insertion point");
+        assert_eq!(pass(&mut app, 20_000, 20_000), (0, None, None, Some(Range::new(20_000, Samples::MAX))), "a pre-roll cut short at 0");
+        assert_eq!(pass(&mut app, 0, 0), (0, None, None, None), "at 0 there is no pre-roll");
+        let sel = Range::new(144_000, 240_000);
+        assert_eq!(pass(&mut app, 144_000, 240_000), (96_000, Some(264_000), None, Some(sel)), "a selection");
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        assert_eq!(pass(&mut app, 144_000, 240_000), (96_000, None, Some(sel), Some(sel)), "a loop");
+        assert_eq!(pass(&mut app, 144_000, 144_000).3, Some(Range::new(144_000, Samples::MAX)), "loop record from an insertion point");
+        app.run("options.loop_record", json!({"value": false})).unwrap();
+        app.run("options.pre_post_roll", json!({"value": false})).unwrap();
+        assert_eq!(pass(&mut app, 144_000, 144_000), (144_000, None, None, None), "no pre-roll, no punch");
+    }
+
     /// Stopped inside the pre-roll before the insertion point: nothing is recorded and no take
     /// file is left. The audio input started a buffer before playback did, so the take file holds
     /// 1 024 frames more than was played; they place nothing and the file goes.
@@ -6680,5 +6706,115 @@ mod tests {
         assert!(clips[0].1.abs_diff(stop) <= 1, "and ends at the Stop: {}", clips[0].1);
         assert!(matches!(clips[0].2, soundcraft_model::ClipContent::Audio { offset: 48_000, .. }), "one pre-roll into the file");
         let _ = std::fs::remove_dir_all(take.parent().unwrap());
+    }
+
+    /// Return to Zero, a Locate or Play From during a pass from an insertion point with pre-roll
+    /// (and during a punch into a selection without pre-roll), then Stop before the punch-in:
+    /// the move ended the pass where it was pressed, so the take is placed from the punch-in to
+    /// there, its file stays, and the status doesn't say it stopped before the punch-in.
+    #[test]
+    fn a_move_during_a_punch_then_stop_before_the_punch_in_keeps_the_take() {
+        let moves = [
+            ("Return to Zero", TransportRequest::ReturnToZero),
+            ("Locate", TransportRequest::Locate(24_000)),
+            ("Play From", TransportRequest::PlayFrom(24_000)),
+        ];
+        for pre_roll in [true, false] {
+            for (what, request) in &moves {
+                let (insertion, pressed_at) = (144_000, 240_000);
+                let (mut app, mic, _) = app_with_pre_roll(insertion);
+                if !pre_roll {
+                    app.run("options.pre_post_roll", json!({"value": false})).unwrap();
+                    app.run("edit.select", json!({"start": insertion, "end": 336_000})).unwrap();
+                }
+                let take = recorded_take(&format!("moved-punch-{pre_roll}-{}", what.replace(' ', "-")), 480_000);
+                app.run("transport.record", json!({})).unwrap();
+                app.handle_transport(0.0);
+                assert!(app.engine.transport.recording && app.punch.is_some(), "{what}: a punch");
+                if let Some(plan) = &mut app.take_plan {
+                    plan.rate = 48_000;
+                    plan.takes.push(soundcraft_engine::io::Take { track: mic, path: take.clone(), channels: 1 });
+                }
+                let now = app.engine.transport.position;
+                app.handle_transport((pressed_at - now) as f32 / 48_000.0);
+                let pressed = app.engine.transport.position;
+                app.engine.transport_requests.push(request.clone());
+                app.handle_transport(1.0 / 60.0);
+                assert!(!app.engine.transport.recording, "{what}: the move ends the pass");
+                if app.is_playing() {
+                    // Stop well before the punch-in.
+                    assert!(app.engine.transport.position < insertion, "{what}: {}", app.engine.transport.position);
+                    app.run("transport.stop", json!({})).unwrap();
+                    app.handle_transport(0.0);
+                }
+                let kept = take.exists();
+                let _ = std::fs::remove_dir_all(take.parent().unwrap());
+                let clips: Vec<_> = clips_of(&app, mic).into_iter().map(|c| (c.0, c.1)).collect();
+                assert_eq!(clips, [(insertion, pressed)], "pre-roll {pre_roll}, {what}: the take from the punch-in to the press");
+                assert!(kept, "pre-roll {pre_roll}, {what}: its file stays");
+                assert!(!app.ui.status.contains("before the punch-in"), "pre-roll {pre_roll}, {what}: {}", app.ui.status);
+            }
+        }
+    }
+
+    /// A punch-out (Record pressed again) in the pre-roll of a pass from an insertion point keeps
+    /// nothing, also when playback runs on past the insertion point before the take is finished:
+    /// the pass ended where the Record was pressed, not where the transport is once the take's
+    /// tail is over.
+    #[test]
+    fn a_punch_out_in_the_pre_roll_of_an_insertion_point_keeps_nothing_while_playback_runs_on() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-insertion-punch-out-{}", std::process::id()));
+        let file = dir.join("take.wav");
+        write_wav(&file, 30_000);
+        let mut app = app_punching(-480);
+        app.punch = Some(Range::new(48_000, Samples::MAX));
+        if let Some(plan) = app.take_plan.as_mut() {
+            plan.punch = app.punch;
+            for take in &mut plan.takes {
+                take.path.clone_from(&file);
+            }
+        }
+        app.sim = Some((30_000, None, None));
+        app.engine.transport.position = 30_000;
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some() && app.is_playing(), "punched out, still playing");
+        app.sim = Some((60_000, None, None));
+        app.handle_transport(0.0);
+        assert!(app.position() > 48_000, "playback is past the insertion point now");
+        app.settle_take_tail();
+        let gone = !file.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(app.ui.status, "Stopped before the punch-in point: nothing was recorded");
+        assert!(gone, "the take file is removed");
+    }
+
+    /// Loop Record with pre-roll keeps its own range: the plan starts one pre-roll before the
+    /// loop, and a Stop early in the third round keeps both finished rounds whole, not cut at
+    /// the stop.
+    #[test]
+    fn a_loop_pass_with_pre_roll_keeps_its_rounds_whole() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-pre-roll-stop-{}", std::process::id()));
+        let file = dir.join("take.wav");
+        // The pre-roll, two rounds, and 480 frames into the third.
+        write_wav(&file, 24_000 + 2 * 48_000 + 480);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.pre_roll = 24_000;
+        app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1 }], None);
+        let plan = app.take_plan.as_ref().map(|p| (p.start, p.pass, p.punch));
+        assert_eq!(plan, Some((24_000, Some(48_000), Some(Range::new(48_000, 96_000)))), "the plan starts at the pre-roll");
+        app.engine.transport.position = 48_480;
+        app.stop_play();
+        let lists = &app.engine.session().track(track).unwrap().playlists;
+        let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
+        let kept = file.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clips, [(48_000, 48_000); 2], "both rounds whole");
+        assert!(kept);
     }
 }
