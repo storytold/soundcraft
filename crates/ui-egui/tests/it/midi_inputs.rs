@@ -187,7 +187,8 @@ fn recording_harness() -> (Harness<'static, SoundApp>, u64, u64) {
 fn record(h: &mut Harness<'_, SoundApp>) {
     h.get_by_label("transport.record_ready").click();
     h.run_steps(3);
-    h.get_by_label("transport.play").click();
+    // The Play buttons are named by what they do.
+    h.query_all_by_label("Play").next().expect("a Play button").click();
     h.run_steps(3);
 }
 
@@ -275,8 +276,7 @@ fn sysex_sent_after_a_pass_that_was_not_waited_for_is_not_kept() {
     arm(&mut h, synth, true);
     // This app has no audio engine: the pass starts, and at Stop nothing is waited for, so the
     // feed is not told the pass ended (`end_pass`).
-    h.get_by_label("transport.record").click();
-    h.run_steps(3);
+    record(&mut h);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
     h.state_mut().run("transport.stop", serde_json::json!({})).unwrap();
     h.run_steps(3);
