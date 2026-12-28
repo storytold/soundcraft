@@ -4137,7 +4137,16 @@ mod tests {
         let key = |at, status, pitch| MidiTakeEvent { at, device: 0, status, data1: pitch, data2: 100 };
         let pass =
             |punch| MidiRecording { start: 1_000, punch, looped: None, devices: vec!["Keys".into()], inputs: crate::io::midi_record_inputs(&e) };
-        let plan = Recording { start: 1_000, pass: None, punch: None, rate: 0, takes: Vec::new() };
+        let plan = Recording {
+            start: 1_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 0,
+            takes: Vec::new(),
+            new_playlists: false,
+        };
         let recovered = |root: &Path| {
             let left = leftovers(root);
             let mut r = Engine::default();
@@ -4205,7 +4214,20 @@ mod tests {
         let devices = vec!["Keys".to_string()];
 
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 0,
+                takes: Vec::new(),
+                new_playlists: false,
+            }),
+        );
         w.begin_midi(MidiRecording { start: 0, punch: None, looped: None, devices: devices.clone(), inputs: inputs.clone() });
         w.midi_played(events.to_vec(), 96_000);
         drop(w);
@@ -4281,7 +4303,8 @@ mod tests {
         let inputs = crate::io::midi_record_inputs(&e);
         let pass = |start| MidiRecording { start, punch: None, looped: None, devices: vec!["Keys".into()], inputs: inputs.clone() };
         let note = |at| vec![MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 }];
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() };
+        let plan =
+            Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 0, takes: Vec::new(), new_playlists: false };
         let folder = || std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
         let starts = || -> Vec<Samples> {
             let left = Leftover { dir: folder(), name: "Song".into(), origin: None, saved: SystemTime::now(), recording: true };
@@ -4337,7 +4360,20 @@ mod tests {
         std::fs::write(&root, "in the way").unwrap();
         let e = Engine::default();
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 0,
+                takes: Vec::new(),
+                new_playlists: false,
+            }),
+        );
         w.begin_midi(MidiRecording { start: 0, punch: None, looped: None, devices: Vec::new(), inputs: Vec::new() });
         w.midi_played(vec![MidiTakeEvent { at: 10, device: 0, status: 0x90, data1: 60, data2: 100 }], 20);
         assert!(w.flush().is_err());
@@ -4364,7 +4400,20 @@ mod tests {
         let root = dir.0.join("Autosave");
         let e = Engine::default();
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 0,
+                takes: Vec::new(),
+                new_playlists: false,
+            }),
+        );
         w.begin_midi(MidiRecording { start: 0, punch: None, looped: None, devices: Vec::new(), inputs: Vec::new() });
         w.flush().unwrap();
         let folder = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
@@ -4494,11 +4543,16 @@ mod tests {
         let mut e = Engine::default();
         let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() };
+        let plan =
+            Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 0, takes: Vec::new(), new_playlists: false };
         let mut w = Writer {
             root: root.clone(),
             failure: Arc::default(),
+            worked: Arc::default(),
+            received: 0,
+            saved: Arc::default(),
             folder: None,
+            previous: Vec::new(),
             pending: Some((e.session_arc(), None, Some(plan))),
             again: false,
             take_folders: Vec::new(),
@@ -4592,7 +4646,20 @@ mod tests {
         let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 0,
+                takes: Vec::new(),
+                new_playlists: false,
+            }),
+        );
         w.flush().unwrap();
         let inputs = crate::io::midi_record_inputs(&e);
         // (`leftovers` leaves out the folder `w` still holds)
@@ -4630,7 +4697,20 @@ mod tests {
         e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
         let inputs = crate::io::midi_record_inputs(&e);
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() }));
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 0,
+                takes: Vec::new(),
+                new_playlists: false,
+            }),
+        );
         w.flush().unwrap();
         drop(w);
         let left = leftovers(&root).remove(0);
@@ -4653,7 +4733,8 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap();
         let pass = |start| MidiRecording { start, punch: None, looped: None, devices: Vec::new(), inputs: Vec::new() };
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 0, takes: Vec::new() };
+        let plan =
+            Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 0, takes: Vec::new(), new_playlists: false };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         w.begin_midi(pass(1));
