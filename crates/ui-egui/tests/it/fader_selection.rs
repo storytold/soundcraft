@@ -15,13 +15,17 @@ fn harness() -> Harness<'static, SoundApp> {
         app.run("mix.volume", json!({"tracks": [name], "db": db})).unwrap();
     }
     app.ui.window = MainWindow::Mix;
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1200.0, 900.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = Harness::builder()
+        .with_step_dt(0.02)
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1200.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(4);
     h
 }
@@ -166,18 +170,20 @@ fn ctrl_click_anywhere_on_strips_makes_their_buttons_work_together() {
 
 #[test]
 fn double_clicking_a_track_header_goes_to_its_strip() {
-    let mut h = harness();
-    h.state_mut().ui.window = MainWindow::Edit;
-    h.run_steps(4);
-    // Beside the buttons, on none of them.
-    let pos = h.get_by_label("Record enable for C").rect().left_center() - vec2(2.0, 0.0);
-    h.event(Event::PointerMoved(pos));
-    for _ in 0..2 {
+    for menu in ["Track view for C", "Voice for C", "Automation mode for C"] {
+        let mut h = harness();
+        h.state_mut().ui.window = MainWindow::Edit;
+        h.run_steps(4);
+        let pos = h.get_by_label(menu).rect().center();
+        h.event(Event::PointerMoved(pos));
         press(&mut h, pos, true, Modifiers::NONE);
         press(&mut h, pos, false, Modifiers::NONE);
+        assert_eq!(h.state().ui.window, MainWindow::Edit, "one click opens the menu");
+        press(&mut h, pos, true, Modifiers::NONE);
+        press(&mut h, pos, false, Modifiers::NONE);
+        h.run_steps(3);
+        assert_eq!(h.state().ui.window, MainWindow::Mix, "{menu}");
+        let s = h.state().engine.session();
+        assert_eq!(s.edit.selected_tracks, [s.track_by_name("C").unwrap().id]);
     }
-    h.run_steps(3);
-    assert_eq!(h.state().ui.window, MainWindow::Mix);
-    let s = h.state().engine.session();
-    assert_eq!(s.edit.selected_tracks, [s.track_by_name("C").unwrap().id]);
 }
