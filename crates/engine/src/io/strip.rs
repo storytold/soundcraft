@@ -271,7 +271,7 @@ fn non_silent(
     let s = alone.as_ref().unwrap_or(s);
     let window = i64::try_from(STRIP_WINDOW_SAMPLES / tr.channels().max(1)).unwrap_or(i64::MAX);
     let len = |n: Samples| u64::try_from(n).unwrap_or(0);
-    let mut ranges = Vec::new();
+    let mut ranges: Vec<(Samples, Samples)> = Vec::new();
     for x in spans {
         // A gap with no clip has no audio to strip, and must not lengthen the quiet at
         // a clip's edge. Adjacent or overlapping clips are rendered together as before.
@@ -286,11 +286,19 @@ fn non_silent(
             scan.push(&super::render_track_checked(s, t, Range::new(at, end), &tr.name, soundcraft_mix::render_clips)?);
             at = end;
         }
-        ranges.extend(
-            scan.finish(len(pre), len(post)).into_iter().map(|(a, b)| (x.start.saturating_add_unsigned(a), x.start.saturating_add_unsigned(b))),
-        );
+        // Unpadded: the pad is added below, over the whole selection.
+        ranges.extend(scan.finish(0, 0).into_iter().map(|(a, b)| (x.start.saturating_add_unsigned(a), x.start.saturating_add_unsigned(b))));
     }
-    Ok(ranges)
+    // The pad reaches past a span's edge into the next clip, as when one scan covered the selection.
+    let mut out: Vec<(Samples, Samples)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        let (a, b) = (a.saturating_sub(pre.max(0)).max(r.start), b.saturating_add(post.max(0)).min(r.end));
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -406,6 +414,46 @@ mod strip_tests {
             vec![(0, loud), (loud, loud + muted), (loud + muted, end)],
             "the muted 100 ms is shorter than the 200 ms minimum, so all three clips stay"
         );
+    }
+
+    /// A mono track with a loud clip and a silent one, each 9 600 or 24 000 samples long, with `gap` empty
+    /// samples between them: the loud one first, or the silent one first.
+    fn loud_and_quiet(loud_first: bool, gap: Samples) -> (Engine, TrackId) {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"format": "mono"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let s = e.session_mut();
+        let loud = add_source(s, "loud", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] }, None, FileFormat::Wav);
+        let quiet = add_source(s, "quiet", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000]] }, None, FileFormat::Wav);
+        let (loud_len, quiet_len) = (9_600, 24_000);
+        let (loud_at, quiet_at) = if loud_first { (0, loud_len + gap) } else { (quiet_len + gap, 0) };
+        for (name, src, at, len) in [("loud", loud, loud_at, loud_len), ("quiet", quiet, quiet_at, quiet_len)] {
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, name, src, 0, at, len));
+        }
+        (e, t)
+    }
+
+    #[test]
+    fn padding_reaches_across_a_gap_into_the_next_clip() {
+        for gap in [1, 480] {
+            // 300 ms of padding after the loud clip's end (9 600) reaches into the quiet clip after the gap.
+            let (mut e, t) = loud_and_quiet(true, gap);
+            let end = 9_600 + gap + 24_000;
+            let p = json!({"track": t.0, "start": 0, "end": end, "min_length_ms": 200, "pad_before_ms": 0, "pad_after_ms": 300});
+            let preview = e.execute("edit.strip_silence_preview", &p).unwrap();
+            assert_eq!(preview["tracks"][0]["ranges"], json!([[0, 9_600 + 14_400]]), "end padding, gap {gap}");
+            e.execute("edit.strip_silence", &p).unwrap();
+            let kept: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+            assert_eq!(kept, [(0, 9_600), (9_600 + gap, 9_600 + 14_400)], "end padding, gap {gap}");
+
+            // 300 ms of padding before the loud clip's start reaches back into the quiet clip before the gap.
+            let (mut e, t) = loud_and_quiet(false, gap);
+            let loud_at = 24_000 + gap;
+            let p = json!({"track": t.0, "start": 0, "end": loud_at + 9_600, "min_length_ms": 200, "pad_before_ms": 300, "pad_after_ms": 0});
+            let preview = e.execute("edit.strip_silence_preview", &p).unwrap();
+            assert_eq!(preview["tracks"][0]["ranges"], json!([[loud_at - 14_400, loud_at + 9_600]]), "start padding, gap {gap}");
+        }
     }
 
     #[test]
