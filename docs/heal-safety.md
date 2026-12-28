@@ -1,6 +1,6 @@
 # Safe Heal Separation
 
-Last reviewed: 2026-12-17. Last updated: 2026-12-17.
+Last reviewed: 2026-12-17. Last updated: 2026-12-23.
 
 `edit.heal` joins compatible audio clips across selected separations or cut gaps. It plans the
 operation without changing the document, then applies accepted joins as one undoable command.
@@ -13,6 +13,7 @@ if the playlist is stored out of order), without overlap, and continue the same
 source across the intervening timeline span. Their gain must be finite and equal within 1e-6 dB (the f32 rounding left by nudging a
 clip's gain up and back down), mute states
 must agree, and positive finite stretch factors must match within the existing 1e-9 tolerance.
+Their Clip Effects must be the same, as those of the pieces of one clip are; the joined clip keeps them.
 The selected range must span the left end and right start; a point selection checks the seam
 around that position using saturating arithmetic.
 
@@ -44,7 +45,8 @@ Heal leaves incompatible material in place. It refuses non-audio content, nonpos
 negative positions or offsets, duplicate clip IDs, arithmetic overflow, noncontiguous source
 positions, different sources, gain/mute mismatches, invalid or mismatched stretch, a fade at the
 seam, malformed envelopes, locks,
-groups, loop identities and recognized per-clip processing or performance references.
+groups, loop identities, different Clip Effects and other recognized per-clip processing or
+performance references.
 
 A fade-out on the left clip or a fade-in on the right clip sits at the seam; joining would drop
 it and change the sound, so that pair is refused. The outer fades (the left clip's fade-in and
@@ -90,6 +92,7 @@ renderer, MIDI editing, file delivery or session formats.
 
 ## Revision history
 
+- 2026-12-23: Join pieces with the same Clip Effects: a split gives them to both pieces now.
 - 2026-12-17: Accept gain differences below 1e-6 dB, as before this change; note that a narrow selection can refuse a stretched seam a wider one joins.
 - 2026-12-14: Join a stretched chain only when one order of splits explains every piece in it; refuse a piece whose offset fits only a different split order.
 - 2026-12-11 (third round): Check stretched pieces exactly against the split rounding from any piece joined on the left, so splits that subdivide the left side of an earlier split heal too.

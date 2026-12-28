@@ -42,14 +42,22 @@ tempfile = "3"
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
 # Unix: inspect native publication errors; Linux also preserves access lists and security labels.
+# The account SoundCraft runs as decides which kept copies it trusts and which files it may replace.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3"
 cfb.workspace = true
 proptest.workspace = true
 zip.workspace = true
+
+# Peak memory, for the session benchmark and its test.
+[target.'cfg(windows)'.dev-dependencies]
+winsafe = { version = "0.0.29", features = ["psapi"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+nix = { version = "0.31", features = ["resource"] }
 
 [lints]
 workspace = true

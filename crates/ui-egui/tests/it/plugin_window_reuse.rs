@@ -96,13 +96,8 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
     // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
-    // tallest. CleanQ shows its own fixed-size editor instead of a list.
-    let big = soundcraft_dsp::plugins()
-        .iter()
-        .filter(|p| !p.is_instrument && !matches!(p.view(), Some(soundcraft_dsp::PluginView::CleanQ)))
-        .max_by_key(|p| p.params.len())
-        .unwrap()
-        .id;
+    // tallest. An equalizer shows its own wide view instead of a list.
+    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.view().is_none()).max_by_key(|p| p.params.len()).unwrap().id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
@@ -308,6 +303,34 @@ fn showing_a_plugin_window_opens_its_own_editor() {
     // A kept window opens its editor too.
     click(&mut h, "Insert A for Vox", Modifiers::SHIFT);
     assert!(is_open(0), "a kept window opened A's editor");
+}
+
+/// A plugin that can't read its stored settings runs with its defaults. Looking at it is no reason to save those over
+/// the settings, which another version of the plugin may read (#3034).
+#[test]
+fn showing_a_plugin_that_refused_its_settings_keeps_them_in_the_next_save() {
+    crate::track_preset_state::install_clap_fixture();
+    let mut h = harness();
+    let vox = track(&h, "Vox");
+    let unreadable = vec![0xff; 16];
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Vox", "slot": 0, "state": soundcraft_model::b64::encode(&unreadable)})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    player.set_editor(vox, 0, Box::new(Editor(opened.clone())));
+    h.state_mut().set_player(Some(player));
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(!opened.load(std::sync::atomic::Ordering::Relaxed), "its editor waits for the user");
+    click(&mut h, "Open Plugin Editor", Modifiers::NONE);
+    assert!(opened.load(std::sync::atomic::Ordering::Relaxed));
+    let dir = std::env::temp_dir().join(format!("soundcraft-refused-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    let kept = h.state().engine.session().track(vox).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
+    assert_eq!(kept, Some(unreadable));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A built-in instrument's slot opens its window on a click and closes it on the next, as an
@@ -594,4 +617,101 @@ fn hiding_all_windows_returns_focus_from_a_windows_popup() {
     h.run_steps(4);
     assert!(open(&h).is_empty());
     assert!(h.get_by_label("Insert A for Gtr").is_focused(), "focus went back to the insert");
+}
+
+/// What a plugin's own editor window was told, in order: `true` to step aside, `false` to come back.
+struct AsideEditor(Editor, std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
+
+impl soundcraft_dsp::PluginEditor for AsideEditor {
+    fn open(&mut self) -> Result<(), String> {
+        self.0.open()
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+    fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+    fn set_aside(&mut self, aside: bool) {
+        let mut told = self.1.lock().unwrap();
+        if told.last() != Some(&aside) {
+            told.push(aside);
+        }
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+}
+
+/// The system keeps a plugin's own window above SoundCraft's, where the questions are drawn: it
+/// steps aside while one waits for an answer. The windows that leave the rest usable, and menus, don't move it.
+#[test]
+fn a_plugins_own_editor_steps_aside_for_a_question() {
+    let mut h = harness();
+    let player = soundcraft_playback::Player::new(std::sync::Arc::new(h.state().engine.session().clone()));
+    let told: Vec<_> = ["Vox", "Gtr"]
+        .map(|name| {
+            let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            player.set_editor(track(&h, name), 0, Box::new(AsideEditor(Editor(Default::default()), told.clone())));
+            told
+        })
+        .into();
+    h.state_mut().set_player(Some(player));
+    for name in ["Vox", "Gtr"] {
+        let t = track(&h, name);
+        h.state().player().unwrap().open_editor(t, 0).unwrap();
+    }
+    h.run_steps(4);
+    let steps = |i: usize| told[i].lock().unwrap().clone();
+    let ask = |h: &mut Harness<SoundApp>| {
+        let vox = track(h, "Vox");
+        h.state_mut().run("edit.select", json!({"tracks": [vox.0]})).unwrap();
+        let app = h.state_mut();
+        assert!(app.dialogs.open_for_command(&app.engine, "track.delete"));
+        h.run_steps(4);
+    };
+    h.state_mut().run("window.memory_locations", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(steps(0), [false], "a tool window doesn't move it");
+    ask(&mut h);
+    assert_eq!((steps(0), steps(1)), (vec![false, true], vec![false, true]), "every editor steps aside");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert_eq!((steps(0), steps(1)), (vec![false, true, false], vec![false, true, false]), "and comes back after Cancel");
+    ask(&mut h);
+    h.get_by_label("Delete").click();
+    h.run_steps(4);
+    assert!(h.state().engine.session().track_by_name("Vox").is_none());
+    assert_eq!(steps(1).last(), Some(&false), "and comes back after a Yes");
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(4);
+    assert_eq!(steps(1).last(), Some(&true), "Preferences holds the rest back too");
+}
+
+/// Bounce in the dialog leads to the progress window: a plugin's own window stays aside from one to the other.
+#[test]
+fn a_plugins_own_editor_stays_aside_from_the_bounce_question_to_its_progress() {
+    let mut h = harness();
+    let (vox, told) = (track(&h, "Vox"), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let player = soundcraft_playback::Player::new(std::sync::Arc::new(h.state().engine.session().clone()));
+    player.set_editor(vox, 0, Box::new(AsideEditor(Editor(Default::default()), told.clone())));
+    h.state_mut().set_player(Some(player));
+    h.state().player().unwrap().open_editor(vox, 0).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 0, "end": 48_000 * 600})).unwrap();
+    h.run_steps(2);
+    told.lock().unwrap().clear();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    if let Some(soundcraft_ui_egui::dialogs::Dialog::Bounce { path, .. }) = &mut app.dialogs.open {
+        *path = std::env::temp_dir().join(format!("aside-{}.wav", std::process::id())).to_string_lossy().into_owned();
+    }
+    h.run_steps(4);
+    assert_eq!(*told.lock().unwrap(), [true], "aside for the Bounce dialog");
+    h.get_by_label("Bounce").click();
+    h.run_steps(4);
+    assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);
+    let steps = told.lock().unwrap().clone();
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert_eq!(steps, [true], "and still aside for its progress");
 }

@@ -211,7 +211,14 @@ fn a_text_pasted_into_the_comments_of_a_new_location_ends_where_a_comment_does()
     h.get_by_role_and_label(Role::MultilineTextInput, "Comments").focus();
     h.run_steps(1);
     h.event(Event::Paste("é\n".repeat(3_000)));
+    // The dialog reads the paste back in the second pass, after that pass has drawn the status line.
+    h.run_steps(3);
+    let full = "Comments can hold 4096 characters";
+    assert!(h.query_by_role_and_label(Role::Status, full).is_some(), "a screen reader hears it");
+    // The status line shows the same words, so clear it to leave only the dialog's own line.
+    h.state_mut().ui.status.clear();
     h.run_steps(1);
+    assert!(h.query_by_role_and_label(Role::Label, full).is_some(), "the dialog says the box is full");
     enter_on(&mut h, Role::Button, "OK");
     assert_eq!(h.state().dialogs.open_name(), None, "{}", h.state().ui.status);
     assert_eq!(named(&h, "Bridge").comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);

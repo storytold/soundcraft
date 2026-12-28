@@ -12,10 +12,11 @@ use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotKind, PlotN
 use craft_behavior::{CancelReason, EditEvent, Mixed};
 use craft_ui::contract::{Bind, Show as _, Validity};
 use serde_json::{Map, Value, json};
-use soundcraft_dsp::{EqBand, EqView, PluginInfo};
+use soundcraft_dsp::{EqBand, EqView, PluginInfo, Unit};
 use soundcraft_model::{Insert, TrackId};
 
-use super::{SoundApp, Ui};
+use super::eq_graph::{Graph, Rim};
+use super::{SoundApp, Tokens, Ui};
 
 /// The gain axis of the response, in dB: the bands' gain range.
 const GAIN_RANGE: f64 = 24.0;
@@ -40,47 +41,88 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
     let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let sample_rate = app.engine.session().sample_rate.as_f64() as f32;
     let value = |id: &str| params.iter().find(|(k, _)| *k == id).map(|(_, v)| *v).or_else(|| info.param(id).map(|p| p.default)).unwrap_or(0.0);
+    // Several bands are told apart by colour, on the graph as on their knobs, and by their short names.
+    let several = view.bands.len() > 1;
     let nodes = view
         .bands
         .iter()
-        .enumerate()
-        .map(|(n, band)| {
+        .map(|band| {
             let has_gain = band.has_gain(info, &params);
             let gain = band.gain.filter(|_| has_gain).map_or(0.0, |g| f64::from(value(g)));
             let at: NodeValue = [Mixed::Same(f64::from(value(band.freq))), Mixed::Same(gain)];
-            // The band's number leads its name, so a band is told apart by more than its colour or place,
-            // and a switched-off band says so, so its state is more than the ring's shade.
-            let label = crate::localization::text(band.label);
-            let label = if view.bands.len() > 1 { format!("{} {label}", n + 1) } else { label.to_string() };
+            let name = crate::localization::text(band.label);
             let on = band.is_on(info, &params);
-            let label = if on { label } else { format!("{label}, {}", crate::localization::text("Off")) };
+            let label = if on || several { name.to_string() } else { off(name) };
             let node =
                 PlotNode::new(band.freq, label, Bind::given(at).check_with(limits(info, band), keep_inside)).on(on).step(NODE_STEP[0], NODE_STEP[1]);
             if has_gain { node } else { node.fixed_y() }
         })
         .collect();
     let revision = revision(&params, sample_rate);
-    let table = curve_table(ui, (tid, slot), revision, || {
+    let respond = |params: &[(&str, f32)]| {
         let freqs: Vec<f32> = (0..CURVE_POINTS).map(|i| curve_hz(i as f32 / (CURVE_POINTS - 1) as f32)).collect();
-        (view.response)(&params, &freqs, sample_rate)
-    });
-    let curve = PlotCurve::new(move |f| curve_at(&table, f), revision);
-    let shown = ResponsePlot::new(crate::localization::text("Frequency response"), PlotAxis::LogFrequency, -GAIN_RANGE..=GAIN_RANGE)
+        (view.response)(params, &freqs, sample_rate)
+    };
+    let table = curve_table(ui, (tid, slot, None), revision, || respond(&params));
+    let plot = ResponsePlot::new(crate::localization::text("Frequency response"), PlotAxis::LogFrequency, -GAIN_RANGE..=GAIN_RANGE)
         .y_step(GAIN_STEP)
         .kind(PlotKind::Editor)
-        .curve(curve)
-        .nodes(nodes)
-        .show(ui);
+        .nodes(nodes);
+    // With its controls in panels below, the graph takes the height the window has left.
+    let mut by_rim = vec![false; view.bands.len()];
+    let shown = if several {
+        let size = egui::vec2(ui.available_width(), super::eq_panel::graph_height(ui, ui.available_height()));
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let rims: Vec<Rim> = view.bands.iter().map(|band| Rim::under(ui, egui::Id::unique(("eq_rim", tid.0, slot, band.freq)))).collect();
+        let mut shown = plot.show_at(ui, rect);
+        let colors = Tokens::current().eq_bands;
+        let painter = ui.painter_at(rect);
+        if let Some(graph) = Graph::new(rect, &shown.nodes, CURVE_HZ, GAIN_RANGE as f32) {
+            // What each band does by itself, under the curve of them all.
+            for (n, color) in colors.into_iter().enumerate().filter(|(n, _)| view.bands.get(*n).is_some_and(|band| band.is_on(info, &params))) {
+                let alone = alone(info, view, n, &params);
+                let table = curve_table(ui, (tid, slot, Some(n)), self::revision(&alone, sample_rate), || respond(&alone));
+                graph.band(&painter, color, |share| level_at(&table, share));
+            }
+            graph.curve(&painter, |share| level_at(&table, share));
+            for (n, (((band, node), rim), color)) in view.bands.iter().zip(&mut shown.nodes).zip(&rims).zip(colors).enumerate() {
+                let has_gain = band.has_gain(info, &params);
+                let now = [f64::from(value(band.freq)), band.gain.filter(|_| has_gain).map_or(0.0, |gain| f64::from(value(gain)))];
+                by_rim[n] = rim.hand_on(ui, &graph, node, now, |[freq, gain]| inside(&limits(info, band), [freq, if has_gain { gain } else { 0.0 }]));
+                let name = crate::localization::text(band.label);
+                let on = band.is_on(info, &params);
+                // Only where it shows: past the graph's edge it would lie over the buttons above.
+                rim.drawn(ui, graph.node(&painter, node, name, on.then_some(color)).intersect(rect));
+                // The disc has room for the short name alone; the hint and screen readers also say when the band is off.
+                let says = if on { name.to_string() } else { off(name) };
+                ui.ctx().accesskit_node_builder(node.edit.response.id, |node| node.set_label(says.as_str()));
+                node.edit.response.clone().on_hover_text(says);
+            }
+        }
+        shown
+    } else {
+        let curve = PlotCurve::new(move |f| curve_at(&table, f), revision);
+        plot.curve(curve).show(ui)
+    };
     let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
+    // Which insert is in the slot: a drag that began on another one, put in its place since, writes nothing to this one.
+    let instance = app.engine.state_generation(tid, slot);
     for (band, out) in view.bands.iter().zip(&shown.nodes) {
+        let id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
         if out.edit.events.began() {
-            let id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
+            ui.data_mut(|d| d.insert_temp(id, MoveState { instance: Some(instance), ..MoveState::default() }));
+        } else if out.edit.events.ended().is_some() && out.edit.events.landed().is_none() {
             ui.data_mut(|d| d.remove::<MoveState>(id));
         }
     }
-    let changes: Vec<(&EqBand, &NodeOutput, Change)> =
-        view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|change| (band, out, change))).collect();
-    for (band, out, change) in changes {
+    let changes: Vec<(&EqBand, &NodeOutput, bool, Change)> = view
+        .bands
+        .iter()
+        .zip(&shown.nodes)
+        .zip(&by_rim)
+        .filter_map(|((band, out), by_rim)| change(info, band, &params, out).map(|change| (band, out, *by_rim, change)))
+        .collect();
+    for (band, out, by_rim, change) in changes {
         // A change that sets nothing (a drag held at a band's end) is no edit: it only closes this node's
         // own step. A step held by something else (an automation pass) goes on.
         // Escape cancels only this node's move gesture, and so does letting go where the drag began.
@@ -90,9 +132,15 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let escaped = change.what == "move" && matches!(out.edit.events.ended(), Some(EditEvent::Cancel { reason: CancelReason::Escape, .. }));
         let move_id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
         let mut moving = ui.data(|d| d.get_temp::<MoveState>(move_id)).unwrap_or_default();
+        if change.what == "move" && moving.instance.is_some_and(|began_on| began_on != instance) {
+            if escaped || change.ends {
+                ui.data_mut(|d| d.remove::<MoveState>(move_id));
+            }
+            continue;
+        }
         moving.split |= change.what == "move" && moving.start.is_some() && app.engine.merge_key() != Some(merge.as_str());
-        let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, &value));
-        let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start));
+        let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, value));
+        let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start, by_rim));
         if (escaped || returned) && !moving.split {
             let selection = app.engine.session().edit.selection;
             let zoom = app.engine.session().edit.zoom;
@@ -120,7 +168,7 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         if change.what == "move" {
             if escaped || change.ends {
                 ui.data_mut(|d| d.remove::<MoveState>(move_id));
-            } else if moving.start.is_some() {
+            } else if moving.start.is_some() || moving.instance.is_some() {
                 ui.data_mut(|d| d.insert_temp(move_id, moving));
             }
         }
@@ -155,6 +203,8 @@ struct MoveState {
     start: Option<[f32; 2]>,
     /// Another edit came between the move's own, so it no longer owns one undo step.
     split: bool,
+    /// Which insert the move began on (`Engine::state_generation`); `None` for a key step, which is one edit.
+    instance: Option<u64>,
 }
 
 /// The parameters one node changes in one pass, and whether that ends its undo step.
@@ -166,15 +216,17 @@ struct Change {
 }
 
 impl Change {
-    /// Whether this change leaves `band`, whose frequency and gain are `stored`, at `start`.
-    fn lands_at(&self, band: &EqBand, stored: [f32; 2], start: [f32; 2]) -> bool {
+    /// Whether this change leaves `band`, whose frequency and gain are `stored`, at `start`. A rim's drag (`exact`) is
+    /// not on the node's grid, so a value it leaves a little off `start` is an edit, not the way back.
+    fn lands_at(&self, band: &EqBand, stored: [f32; 2], start: [f32; 2], exact: bool) -> bool {
         let set = |id: Option<&str>| id.and_then(|id| self.params.get(id)).and_then(Value::as_f64).map(|v| v as f32);
         let to = [set(Some(band.freq)).unwrap_or(stored[0]), set(band.gain).unwrap_or(stored[1])];
-        // A drag lands on the node's grid, so a start between two grid points comes back up to half a step off.
+        // A node's drag lands on its grid, so a start between two grid points comes back up to half a step off.
         // Reading a frequency back off the plot can round its last digit.
         to.into_iter().zip(start).zip(NODE_STEP).all(|((to, start), step)| {
             let rounding = (f64::from(start.abs()) * 1e-6).max(f64::from(f32::EPSILON));
-            (f64::from(to) - f64::from(start)).abs() <= step / 2.0 + rounding
+            let room = if exact { 0.0 } else { step / 2.0 };
+            (f64::from(to) - f64::from(start)).abs() <= room + rounding
         })
     }
 }
@@ -194,10 +246,12 @@ fn change(info: &PluginInfo, band: &EqBand, params: &[(&str, f32)], out: &NodeOu
         return Some(Change { params: set, what: "move", ends });
     }
     if out.wheel != 0
-        && let Some(q) = band.q
-        && let Some(now) = value(q)
+        && let Some(q) = band.width(info, params)
+        && let Some(now) = value(q.id)
     {
-        put(&mut set, info, q, now * Q_PER_NOTCH.powi(out.wheel), Some(now));
+        // From the width that counts: a shelf's is limited lower than the bell's it may still hold.
+        let to = q.clamp(q.clamp(now) * Q_PER_NOTCH.powi(out.wheel));
+        put(&mut set, info, q.id, to, Some(now));
         return (!set.is_empty()).then_some(Change { params: set, what: "q", ends: false });
     }
     if out.toggled
@@ -238,6 +292,30 @@ fn keep_inside(limits: &[f64; 4], value: &NodeValue) -> Validity<NodeValue> {
     if kept == *value { Validity::Ok } else { Validity::Fix(kept) }
 }
 
+/// A frequency and a gain kept inside `limits`.
+fn inside(limits: &[f64; 4], [freq, gain]: [f64; 2]) -> [f64; 2] {
+    [freq.clamp(limits[0], limits[1]), gain.clamp(limits[2], limits[3])]
+}
+
+/// What the band `name` is called while it is off.
+fn off(name: &str) -> String {
+    format!("{name}, {}", crate::localization::text("Off"))
+}
+
+/// The equalizer's values with every band but `n` doing nothing, and its levels in and out at 0 dB.
+fn alone<'a>(info: &'a PluginInfo, view: &EqView, n: usize, params: &[(&'a str, f32)]) -> Vec<(&'a str, f32)> {
+    let own = view.bands.get(n).map_or([None, None], |band| [band.gain, band.on]);
+    let switches: Vec<&str> = view.bands.iter().filter_map(|band| band.on).collect();
+    info.params
+        .iter()
+        .map(|p| {
+            let quiet = (p.unit == Unit::Db || switches.contains(&p.id)) && !own.contains(&Some(p.id));
+            let held = params.iter().find(|(id, _)| *id == p.id).map_or(p.default, |(_, v)| *v);
+            (p.id, if quiet { 0.0 } else { held })
+        })
+        .collect()
+}
+
 /// The frequency a share `t` (0 to 1) of the way along the curve's range, in octaves.
 fn curve_hz(t: f32) -> f32 {
     CURVE_HZ.0 * (CURVE_HZ.1 / CURVE_HZ.0).powf(t)
@@ -245,8 +323,8 @@ fn curve_hz(t: f32) -> f32 {
 
 /// The response sampled over the curve's range, kept while `revision` stays the same, so a plot
 /// drawn at every pixel column computes the equalizer once per change, not once per column.
-fn curve_table(ui: &Ui, key: (TrackId, usize), revision: u64, sample: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>> {
-    let id = egui::Id::unique(("eq_curve", key.0.0, key.1));
+fn curve_table(ui: &Ui, key: (TrackId, usize, Option<usize>), revision: u64, sample: impl FnOnce() -> Vec<f32>) -> Arc<Vec<f32>> {
+    let id = egui::Id::unique(("eq_curve", key.0.0, key.1, key.2));
     if let Some((kept, table)) = ui.data(|d| d.get_temp::<(u64, Arc<Vec<f32>>)>(id))
         && kept == revision
     {
@@ -257,17 +335,20 @@ fn curve_table(ui: &Ui, key: (TrackId, usize), revision: u64, sample: impl FnOnc
     table
 }
 
-/// The curve at `hz`, between the two samples around it (the plot asks only inside the sampled range;
-/// a frequency a rounding past an end takes that end's sample).
+/// The curve at `hz` (the plot asks only inside the sampled range; a frequency a rounding past an end takes that end's
+/// sample).
 fn curve_at(table: &[f32], hz: f64) -> Option<f64> {
     let (lo, hi) = (f64::from(CURVE_HZ.0), f64::from(CURVE_HZ.1));
-    if table.len() < 2 || !hz.is_finite() {
-        return None;
-    }
-    let at = ((hz.clamp(lo, hi) / lo).ln() / (hi / lo).ln() * (table.len() - 1) as f64).clamp(0.0, (table.len() - 1) as f64);
-    let i = (at.floor() as usize).min(table.len() - 2);
-    let t = at - i as f64;
-    Some(f64::from(table[i]) * (1.0 - t) + f64::from(table[i + 1]) * t)
+    (table.len() >= 2 && hz.is_finite()).then(|| f64::from(level_at(table, ((hz.clamp(lo, hi) / lo).ln() / (hi / lo).ln()) as f32)))
+}
+
+/// The curve at a share `t` (0 to 1) of the way along its range, between the two samples around it.
+fn level_at(table: &[f32], t: f32) -> f32 {
+    let at = t.clamp(0.0, 1.0) * table.len().saturating_sub(1) as f32;
+    let i = at as usize;
+    let from = table.get(i).copied().unwrap_or(0.0);
+    let to = table.get(i + 1).copied().unwrap_or(from);
+    from + (to - from) * at.fract()
 }
 
 /// The curve's revision: it changes whenever a value the curve is drawn from does.
