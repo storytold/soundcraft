@@ -225,6 +225,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "event.add_key_change",
     "setup.current_timecode",
     "setup.current_feet_frames",
     "setup.video_sync_offset",
@@ -694,6 +695,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     match id {
         Some("window.plugins") => app.ui.show_plugins,
         Some("window.plugin_browser") => app.ui.show_plugin_browser,
+        Some("clip.gain_bypass") => soundcraft_engine::cmd::selected_gain_is_bypassed(&app.engine),
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
@@ -1004,6 +1006,7 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "event.tempo_scale" => open_tempo_op(app, "scale"),
         "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        "track.freeze" => crate::freeze::start(app, json!({})),
         // Shows what the command returns in the Session Info window.
         "file.get_info" => app.ui.show_session_info = true,
         // Its dialog had no clip to show, and without one the command would reset the clips.

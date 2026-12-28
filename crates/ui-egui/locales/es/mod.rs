@@ -19,7 +19,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "1 sample" => "1 muestra",
         "1 subframe" => "1 subfotograma",
         "1 track" => "1 pista",
-        "1 {what}" => "1 {what}",
+        "1 clip" => "1 clip",
+        "1 file" => "1 archivo",
         "1 — Shortest" => "1 — Más corto",
         "1/2 frame" => "1/2 fotograma",
         "1/4 frame" => "1/4 fotograma",
@@ -362,6 +363,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI Input Monitoring Follows Selected Track" => "La monitorización de entrada MIDI sigue a la pista seleccionada",
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Se ha perdido entrada MIDI durante la toma: está incompleta y las notas sostenidas en ese momento terminan ahí"
+        }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Se descartaron mensajes SysEx durante la toma (demasiado grandes, dañados o sin terminar al detener la grabación): está incompleta"
         }
         "MIDI Merge Release Mode" => "Modo de liberación de la fusión MIDI",
         "MIDI Note 60" => "Nota MIDI 60",
@@ -1803,6 +1807,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espaciar clips…",
         "Spanish" => "Español",
         "Simplified Chinese" => "Chino simplificado",
+        "German" => "Alemán",
         "Finnish" => "Finlandés",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
@@ -2045,9 +2050,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{name} loaded into the sampler" => "{name} cargado en el sampler",
         "{n} clips on the timeline, which are removed too." => "{n} clips de la línea de tiempo, que también se quitan.",
         "{n} tracks" => "{n} pistas",
-        "{n} {unit} ago" => "hace {n} {unit}",
-        "{n} {unit}s ago" => "hace {n} {unit}s",
-        "{n} {what}s" => "{n} {what}s",
+        "{n} clips" => "{n} clips",
+        "{n} day ago" => "hace {n} día",
+        "{n} days ago" => "hace {n} días",
+        "{n} files" => "{n} archivos",
+        "{n} hour ago" => "hace {n} hora",
+        "{n} hours ago" => "hace {n} horas",
+        "{n} minute ago" => "hace {n} minuto",
+        "{n} minutes ago" => "hace {n} minutos",
         "{path}\nnot found" => "{path}\nno encontrado",
         "{question} Your changes will be lost." => "{question} Se perderán los cambios.",
         "{seconds:.2} s" => "{seconds:.2} s",

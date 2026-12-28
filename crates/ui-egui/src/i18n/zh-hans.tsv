@@ -1264,6 +1264,7 @@ automation	trim	微调
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
 	MIDI input was dropped during the take: it is incomplete, and notes held at that point end there	录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束
+	SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete	录音过程中有 SysEx 消息被丢弃（过大、损坏或停止录音时尚未结束）：该次录音不完整
 	Meter denominator	拍号分母
 	Meter numerator	拍号分子
 	No MIDI input device found	未找到 MIDI 输入设备
@@ -1336,13 +1337,13 @@ automation	trim	微调
 	 It is used by {users}	 它被{users}使用
 	 They are used by {users}	 它们被{users}使用
 	 {n} of the files are used by {users}	 {n} 个文件被{users}使用
-	1 {what}	1 {what}
+	1 clip	1 个片段
+	1 file	1 个文件
 	Close “{name}” without saving?	不保存就关闭“{name}”吗？
 	Exported {} clip(s) to {}	已将 {} 个片段导出至 {}
 	Revert “{name}” to its last saved version?	将“{name}”恢复到上次保存的版本吗？
 	Value in {suffix}	数值（{suffix}）
 	{b}-bit	{b} 位
-	{n} {what}s	{n} {what}
 	{question} Your changes will be lost.	{question} 你的更改将丢失。
 	“{}” already exists. Do you want to replace it?	“{}”已存在。要替换吗？
 	Opened {name}	已打开 {name}
@@ -1351,8 +1352,6 @@ automation	trim	微调
 	Could not open {path}: {e}	无法打开 {path}：{e}
 	{path}\nnot found	{path}\n未找到
 	{}  (missing)	{}  （缺失）
-	{n} {unit} ago	{n} {unit}前
-	{n} {unit}s ago	{n} {unit}前
 	First clip: {}	首个片段：{}
 	Panel layout could not be restored: {error}	无法恢复面板布局：{error}
 	Panel move was not applied: {error}	面板移动未生效：{error}
@@ -1428,6 +1427,7 @@ automation	trim	微调
 	File path	文件路径
 	Folder path	文件夹路径
 	French	法语
+	German	德语
 	Spanish	西班牙语
 	Finnish	芬兰语
 	Report a problem	报告问题

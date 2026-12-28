@@ -31,7 +31,7 @@ pub use color_palette::PaletteTarget;
 pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
-pub(crate) use midi_editor::fret_has_keyboard;
+pub(crate) use midi_editor::{fret_has_keyboard, roll_has_keyboard};
 pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
