@@ -247,23 +247,7 @@ impl Writer {
             // MIDI that couldn't be written is tried again, though nothing else may come after Stop.
             let midi = self.folder.as_ref().and_then(|_| self.midi.iter().filter_map(MidiLog::retry_in).min()).unwrap_or(Duration::MAX);
             match jobs.recv_timeout(session.min(midi)) {
-                Ok(Job::Write(session, origin, recording)) => {
-                    self.received += 1;
-                    // Noted for every change handed over, as only the newest of them is written.
-                    if recording.is_some() {
-                        let folder = take_folder(&self.root, &session.name, origin.as_deref());
-                        if !self.take_folders.contains(&folder) {
-                            self.take_folders.push(folder);
-                        }
-                    }
-                    self.pending = Some((session, origin, recording));
-                    self.written = Ok(());
-                    self.again = false;
-                    for m in self.midi.iter_mut().filter(|m| m.placed) {
-                        m.ended = true;
-                        self.midi_held = self.midi_held.max(m.number);
-                    }
-                }
+                Ok(Job::Write(session, origin, recording)) => self.queue_write(session, origin, recording),
                 Ok(Job::MidiPass(plan)) => {
                     // The clips of the pass before may still wait to be written. If that fails its
                     // file stays, beside the one of this pass: it is all a crash would leave of them.
@@ -293,30 +277,7 @@ impl Writer {
                     let midi = self.midi.iter().find_map(|m| m.failed.clone()).map_or(Ok(()), Err);
                     let _ = reply.send(self.written.clone().and(midi));
                 }
-                Ok(Job::Close(keep)) => {
-                    if keep {
-                        self.write_pending();
-                    }
-                    self.pending = None;
-                    self.take_folders.clear();
-                    for old in self.previous.drain(..) {
-                        if !keep {
-                            old.discard();
-                        }
-                    }
-                    // Never retry into the next session, but let Flush report a failed final write.
-                    if !keep {
-                        self.written = Ok(());
-                    }
-                    self.midi_stale.clear();
-                    self.midi.retain(|m| !m.placed);
-                    self.midi.iter_mut().for_each(MidiLog::left_folder);
-                    if let Some(a) = self.folder.take()
-                        && !keep
-                    {
-                        a.discard();
-                    }
-                }
+                Ok(Job::Close(keep)) => self.close_folder(keep),
                 Err(RecvTimeoutError::Timeout) if midi < session => self.write_midi(),
                 Err(RecvTimeoutError::Timeout) => self.write_pending(),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -324,6 +285,49 @@ impl Writer {
                     return;
                 }
             }
+        }
+    }
+
+    fn queue_write(&mut self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
+        self.received += 1;
+        // Noted for every change handed over, as only the newest of them is written.
+        if recording.is_some() {
+            let folder = take_folder(&self.root, &session.name, origin.as_deref());
+            if !self.take_folders.contains(&folder) {
+                self.take_folders.push(folder);
+            }
+        }
+        self.pending = Some((session, origin, recording));
+        self.written = Ok(());
+        self.again = false;
+        for m in self.midi.iter_mut().filter(|m| m.placed) {
+            m.ended = true;
+            self.midi_held = self.midi_held.max(m.number);
+        }
+    }
+
+    fn close_folder(&mut self, keep: bool) {
+        if keep {
+            self.write_pending();
+        }
+        self.pending = None;
+        self.take_folders.clear();
+        for old in self.previous.drain(..) {
+            if !keep {
+                old.discard();
+            }
+        }
+        // Never retry into the next session, but let Flush report a failed final write.
+        if !keep {
+            self.written = Ok(());
+        }
+        self.midi_stale.clear();
+        self.midi.retain(|m| !m.placed);
+        self.midi.iter_mut().for_each(MidiLog::left_folder);
+        if let Some(a) = self.folder.take()
+            && !keep
+        {
+            a.discard();
         }
     }
 
@@ -1086,30 +1090,50 @@ impl Autosave {
             remove(&stamps);
             return saved;
         }
-        let file = self.dir.join(SESSION);
-        if let Err(err) = write_atomically(&file, text.as_bytes()) {
-            // A drive can report a failure for what it did (a network share that answers too late). Unless
-            // the folder is seen to hold another snapshot, or none, the copies this one names stay. (A
-            // drive that went away has no file either: the one written just before tells it apart.)
-            let not_there = match std::fs::read(&file) {
-                Ok(found) => found != text.as_bytes(),
-                Err(read) => read.kind() == std::io::ErrorKind::NotFound && self.dir.join(ORIGIN).is_file(),
-            };
-            if not_there {
-                remove(&stamps);
-            } else {
-                self.next = next;
-                for (name, audio) in &fresh {
-                    if let Some(stamp) = stamps.remove(name) {
-                        self.stamps.insert(name.clone(), stamp);
-                    }
-                    self.unsure.push((Arc::downgrade(audio), name.clone()));
-                }
-            }
-            return Err(err);
-        }
+        self.write_snapshot(text.as_bytes(), &fresh, &mut stamps, next, &audio_dir)?;
         self.anchor = Some(anchor);
         self.next = next;
+        self.retire_copies(copies, stamps, &audio_dir);
+        self.write_recording_plan(recording)?;
+        Ok(())
+    }
+
+    fn write_snapshot(
+        &mut self,
+        text: &[u8],
+        fresh: &[(String, Arc<SourceAudio>)],
+        stamps: &mut BTreeMap<String, CopyStamp>,
+        next: u64,
+        audio_dir: &Path,
+    ) -> Result<()> {
+        let file = self.dir.join(SESSION);
+        let Err(err) = write_atomically(&file, text) else { return Ok(()) };
+        // A drive can report a failure for what it did (a network share that answers too late). Unless
+        // the folder is seen to hold another snapshot, or none, the copies this one names stay. (A
+        // drive that went away has no file either: the one written just before tells it apart.)
+        let not_there = match std::fs::read(&file) {
+            Ok(found) => found != text,
+            Err(read) => read.kind() == std::io::ErrorKind::NotFound && self.dir.join(ORIGIN).is_file(),
+        };
+        if not_there {
+            for (name, _) in fresh {
+                if let Some(stamp) = stamps.get(name) {
+                    stamp.remove_if_unchanged(&audio_dir.join(name));
+                }
+            }
+        } else {
+            self.next = next;
+            for (name, audio) in fresh {
+                if let Some(stamp) = stamps.remove(name) {
+                    self.stamps.insert(name.clone(), stamp);
+                }
+                self.unsure.push((Arc::downgrade(audio), name.clone()));
+            }
+        }
+        Err(err)
+    }
+
+    fn retire_copies(&mut self, copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>, mut stamps: BTreeMap<String, CopyStamp>, audio_dir: &Path) {
         let unsure = std::mem::take(&mut self.unsure);
         for (id, (audio, name)) in std::mem::replace(&mut self.copies, copies) {
             if self.copies.values().any(|(_, kept)| *kept == name) {
@@ -1135,6 +1159,9 @@ impl Autosave {
             }
         }
         self.stamps = stamps;
+    }
+
+    fn write_recording_plan(&mut self, recording: Option<&Recording>) -> Result<()> {
         if let Some(r) = recording {
             let plan = serde_json::to_string(r).map_err(|err| EngineError::Io(err.to_string()))?;
             write_atomically(&self.dir.join(RECORDING), plan.as_bytes())?;

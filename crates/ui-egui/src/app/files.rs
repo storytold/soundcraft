@@ -429,30 +429,7 @@ impl SoundApp {
                     ),
                 };
                 if let Some(why) = keep_plan {
-                    use soundcraft_engine::autosave::PlanKept;
-                    let kept = match why {
-                        PlanKept::CatalogOff => crate::localized_format!(
-                            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
-                            name = left.name
-                        ),
-                        PlanKept::NotListed => crate::localized_format!(
-                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Preferences, then recover “{name}” again to place it.",
-                            name = left.name
-                        ),
-                        PlanKept::Away => crate::localized_format!(
-                            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
-                            name = left.name
-                        ),
-                        PlanKept::MidiUnread => crate::localized_format!(
-                            "Recorded MIDI that couldn't be read stays on disk: save your work and restart SoundCraft, then recover “{name}” again to place it.",
-                            name = left.name
-                        ),
-                        PlanKept::Unreadable => crate::localized_format!(
-                            "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. SoundCraft offers “{name}” again at every start until you discard it.",
-                            folder = soundcraft_engine::autosave::takes_folder(left).display(),
-                            name = left.name
-                        ),
-                    };
+                    let kept = plan_kept_notice(left, why);
                     status = format!("{status} {kept}");
                 }
                 if !midi_unread.is_empty() && keep_plan != Some(soundcraft_engine::autosave::PlanKept::MidiUnread) {
@@ -515,6 +492,33 @@ impl SoundApp {
             }
         }
         best.map(|(_, p)| p)
+    }
+}
+
+fn plan_kept_notice(left: &soundcraft_engine::autosave::Leftover, why: soundcraft_engine::autosave::PlanKept) -> String {
+    use soundcraft_engine::autosave::PlanKept;
+    match why {
+        PlanKept::CatalogOff => crate::localized_format!(
+            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::NotListed => crate::localized_format!(
+            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Preferences, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::Away => crate::localized_format!(
+            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::MidiUnread => crate::localized_format!(
+            "Recorded MIDI that couldn't be read stays on disk: save your work and restart SoundCraft, then recover “{name}” again to place it.",
+            name = left.name
+        ),
+        PlanKept::Unreadable => crate::localized_format!(
+            "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. SoundCraft offers “{name}” again at every start until you discard it.",
+            folder = soundcraft_engine::autosave::takes_folder(left).display(),
+            name = left.name
+        ),
     }
 }
 
