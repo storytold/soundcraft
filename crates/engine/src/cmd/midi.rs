@@ -151,8 +151,13 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"note": edited, "index": seq.notes.iter().position(|x| *x == edited)}))
 }
 
+/// The note indices in `indices`. One too large for `usize` is dropped, so that a 32-bit build
+/// does not cut it down to another note's.
 fn indices(p: &Value) -> Vec<usize> {
-    p.get("indices").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect()).unwrap_or_default()
+    p.get("indices")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect())
+        .unwrap_or_default()
 }
 
 fn note_delete(e: &mut Engine, p: &Value) -> Result<Value> {

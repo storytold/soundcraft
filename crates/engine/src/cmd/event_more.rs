@@ -410,8 +410,10 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         matched += indices.len();
         found.push(json!({"clip": cid, "indices": indices}));
     }
+    // Every reply keeps `split` and `tracks`, which scripts read.
+    let split = action == SplitAction::Split;
     if action == SplitAction::Select {
-        return Ok(json!({"matched": matched, "action": "select", "clips": found}));
+        return Ok(json!({"matched": matched, "action": "select", "split": split, "clips": found, "tracks": []}));
     }
     let name = match action {
         SplitAction::Delete => "delete",
@@ -419,7 +421,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => "split",
     };
     if matched == 0 {
-        return Ok(json!({"matched": 0, "action": name, "clips": found, "tracks": []}));
+        return Ok(json!({"matched": 0, "action": name, "split": split, "clips": found, "tracks": []}));
     }
     let s = e.session_mut();
     let mut new_tracks: std::collections::BTreeMap<u64, TrackId> = Default::default();
@@ -449,7 +451,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         };
         super::midi::place_notes(s, nt, &c, hit);
     }
-    Ok(json!({"matched": matched, "action": name, "clips": found, "tracks": new_tracks.values().collect::<Vec<_>>()}))
+    Ok(json!({"matched": matched, "action": name, "split": split, "clips": found, "tracks": new_tracks.values().collect::<Vec<_>>()}))
 }
 
 fn input_quantize_state(s: &Session) -> Value {
@@ -1132,6 +1134,7 @@ mod tests {
         assert_eq!(picked.len(), 3, "{r}");
         assert!(picked.iter().all(|i| notes[*i].pitch == 72), "{r}");
         assert_eq!(notes.len(), 5);
+        assert_eq!((&r["split"], &r["tracks"]), (&json!(false), &json!([])), "{r}");
         assert_eq!(e.undo_history().len(), undo, "selecting is not an edit");
     }
 
@@ -1152,6 +1155,7 @@ mod tests {
         let (mut e, t, clip) = legato_and_staccato();
         e.session_mut().track_mut(t).unwrap().ticks_timebase = false;
         let r = e.execute("event.select_split_notes", &json!({"velocity_to": 50, "action": "split"})).unwrap();
+        assert_eq!(r["split"], true, "{r}");
         let nt = TrackId(r["tracks"][0].as_u64().unwrap());
         let s = e.session();
         let new = s.track(nt).unwrap();
