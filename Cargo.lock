@@ -6791,6 +6791,7 @@ dependencies = [
  "icu_normalizer",
  "log",
  "nix",
+ "objc2-foundation 0.3.2",
  "proptest",
  "rustix 1.1.6",
  "same-file",
