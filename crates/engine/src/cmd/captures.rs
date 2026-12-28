@@ -706,6 +706,9 @@ pub fn add_file(library: &Path, path: &Path) -> Result<Value> {
         return Err(EngineError::Io(format!("{}: not a .zip pack, a .nam file or an audio file", path.display())));
     }
     let name = path.file_name().ok_or_else(|| bad(ADD, "`path` names no file"))?;
+    if hidden(Path::new(name)) {
+        return Err(EngineError::Io(format!("{}: a hidden file, which the list leaves out: rename it first", path.display())));
+    }
     let to = library.join(name);
     let limit = most(path);
     let data = io::read_file_capped(path, limit)?;
@@ -755,7 +758,11 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
     // A pack that is all in one folder needs no folder in its folder.
     let top: BTreeSet<_> = wanted.iter().map(|(_, name)| (name.iter().count() > 1).then(|| name.iter().next().map(ToOwned::to_owned))).collect();
     let shared = usize::from(top.len() == 1 && !top.contains(&None));
-    let pack = library.join(pack_name(path));
+    let name = pack_name(path);
+    if name.eq_ignore_ascii_case(TYPES_FILE) {
+        return Err(refuse("has the name of the list of capture types: rename it first"));
+    }
+    let pack = library.join(name);
     let added = io::in_new_folder(&pack, |making| {
         let (mut added, mut left) = (Vec::new(), MAX_PACK_BYTES);
         for (i, name) in &wanted {
@@ -1006,6 +1013,10 @@ mod tests {
             assert!(!d.path().join(name).join("Read me.txt").exists());
             assert!(add().is_err(), "the same pack again");
         }
+        // A folder with the list's name would keep the types from being read.
+        let zip = from.path().join(format!("{TYPES_FILE}.zip"));
+        pack(&zip, zip::CompressionMethod::Stored, &[("One.nam", &nam("amp"))]);
+        assert!(run("mix.capture_add", json!({"folder": d.path(), "path": zip})).is_err());
     }
 
     #[test]
@@ -1017,7 +1028,18 @@ mod tests {
         put(from.path(), "One.nam", &nam("pedal"));
         assert!(add().unwrap_err().contains("there already"));
         assert_eq!(std::fs::read(d.path().join("One.nam")).unwrap(), nam("amp"));
-        run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join("One.nam"), "type": "Boost"})).unwrap();
+        put(from.path(), ".Two.nam", &nam("amp"));
+        assert!(run("mix.capture_add", json!({"folder": d.path(), "path": from.path().join(".Two.nam")})).is_err(), "never listed");
+        let set = |kind: &str| run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join("One.nam"), "type": kind})).unwrap();
+        set("Boost");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let types = d.path().join(TYPES_FILE);
+            std::fs::set_permissions(&types, std::fs::Permissions::from_mode(0o600)).unwrap();
+            set("Fuzz");
+            assert_eq!(std::fs::metadata(&types).unwrap().permissions().mode() & 0o777, 0o600, "a private list stays private");
+        }
         let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left.len(), 2, "the file and the list of types: {left:?}");
     }

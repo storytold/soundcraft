@@ -13,7 +13,7 @@ use serde_json::json;
 use soundcraft_engine::cmd::captures::{COLORS, Capture, Details, Library as Found, MAX_TYPE_CHARS, SPEAKERS, TYPES, add_file, details, library};
 use soundcraft_engine::file_access::{self, AutomationRoots};
 use soundcraft_model::TrackId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -41,9 +41,9 @@ pub(crate) struct Captures {
     search: HashMap<(TrackId, usize), String>,
     own_type: String,
     whole_pack: bool,
-    /// The files each amp came from and the slots they were loaded into, the last one last, by [`fingerprint`]: packs hold files with the same name, and Undo and linked
-    /// tracks bring an amp to a slot without its file.
-    loaded: HashMap<u64, Vec<((TrackId, usize), PathBuf)>>,
+    /// The files each amp came from, by [`fingerprint`]: packs hold files with the same name, and Undo and linked
+    /// tracks bring an amp to a slot without its file. Of two files that are alike, nothing tells which it is.
+    loaded: HashMap<u64, HashSet<PathBuf>>,
     /// The folders of the agent who used a window last; none for a person. What is known was read within them.
     reader: Roots,
     /// The pack or file that is being added.
@@ -303,11 +303,7 @@ fn playing<'a>(app: &SoundApp, tid: TrackId, slot: usize, all: &'a [Capture]) ->
         return of.clone().find(|c| c.path == file).or_else(|| only(of.filter(|c| !file.is_absolute() && c.name == source.name)));
     }
     match app.captures.loaded.get(&fingerprint(&insert.preset, insert.state.as_ref()?.as_ref())) {
-        // Packs may hold the same file: the one loaded here goes first.
-        Some(files) => match files.iter().find(|(at, _)| *at == (tid, slot)) {
-            Some((_, file)) => of.clone().find(|c| c.path == *file),
-            None => only(of.filter(|c| files.iter().any(|(_, file)| c.path == *file))),
-        },
+        Some(files) => only(of.filter(|c| files.contains(&c.path))),
         None => only(of.filter(|c| c.name == insert.preset)),
     }
 }
@@ -533,9 +529,7 @@ fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
 pub(super) fn note_loaded(app: &mut SoundApp, (tid, slot): (TrackId, usize), file: &str) {
     let insert = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
     if let Some(amp) = insert.and_then(|insert| Some(fingerprint(&insert.preset, insert.state.as_ref()?.as_ref()))) {
-        let files = app.captures.loaded.entry(amp).or_default();
-        files.retain(|(at, _)| *at != (tid, slot));
-        files.push(((tid, slot), file.into()));
+        app.captures.loaded.entry(amp).or_default().insert(file.into());
     }
 }
 

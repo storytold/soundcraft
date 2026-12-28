@@ -366,43 +366,40 @@ fn unfinished(path: &Path) -> PathBuf {
     }
 }
 
-/// Puts a complete file at `path`, where there was none: nobody finds half of it, not even after a crash.
-#[cfg(not(target_arch = "wasm32"))]
+/// Puts a complete file at `path`, where there was none, as a bounce is: nobody finds half of it.
+#[cfg(any(unix, windows))]
 pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
     let made = unfinished(path);
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     crate::file_access::check_write(&made).map_err(EngineError::Io)?;
-    let refuse = |e: std::io::Error| match e.kind() {
+    let publish = || {
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&made)?;
+        let mut file = tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(&made)?);
+        std::io::Write::write_all(&mut file, data)?;
+        file.as_file().sync_all()?;
+        publish_new_bounce(file, path, data.len() as u64)
+    };
+    publish().map_err(|e: std::io::Error| match e.kind() {
         std::io::ErrorKind::AlreadyExists => EngineError::Io(format!("{}: there already", path.display())),
         _ => EngineError::Io(format!("{}: {e}", path.display())),
-    };
-    // Unlike a rename, a link never takes the place of a file.
-    let done = write_synced(&made, data).map_err(refuse).and_then(|()| match std::fs::hard_link(&made, path) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            // Some external drives have no links. There an empty file takes the place first, and only that is replaced.
-            log::debug!("{}: {e}", path.display());
-            write_new_file(path, &[])?;
-            std::fs::rename(&made, path).map_err(|e| {
-                remove_written(path);
-                refuse(e)
-            })
-        }
-        linked => linked.map_err(refuse),
-    });
-    let _ = std::fs::remove_file(&made);
-    done
+    })
 }
 
 /// The browser has no folder to put a file in.
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
     write_new_file(path, data)
 }
 
 /// Writes `data` over `path`, a file of the program's own, in one step: it holds the old or the new contents, never a
-/// mix, and a link there is replaced, not followed.
+/// mix, and a link there is replaced, not followed. Who may read the old file may read the new one.
 pub(crate) fn replace_own_file(path: &Path, data: &[u8]) -> Result<()> {
-    replace_file(&unfinished(path), path, data)
+    let made = unfinished(path);
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+    let old = path.symlink_metadata().ok().filter(std::fs::Metadata::is_file);
+    let written = write_synced(&made, data).and_then(|()| old.map_or(Ok(()), |old| std::fs::set_permissions(&made, old.permissions())));
+    replace_with(&made, path, written)
 }
 
 /// Writes a file that isn't there yet, and makes the folders it is in. One that another program puts there meanwhile
@@ -1816,7 +1813,7 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
         }
         output.sync_all()
     })();
-    copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
+    copied.map_err(|err| std::io::Error::new(err.kind(), format!("copy failed; the new destination may be incomplete: {err}")))
 }
 
 #[cfg(all(test, unix))]
