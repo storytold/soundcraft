@@ -338,7 +338,10 @@ impl BatchRename {
         });
         let hidden = self.preview["rows"].as_array().map_or(0, Vec::len).saturating_sub(MAX_SHOWN);
         if hidden > 0 {
-            ui.small(crate::localized_format!("More clips not shown: {}", hidden));
+            ui.small(match self.target {
+                Target::Tracks => crate::localized_format!("More tracks not shown: {}", hidden),
+                Target::Clips => crate::localized_format!("More clips not shown: {}", hidden),
+            });
         }
     }
 }
