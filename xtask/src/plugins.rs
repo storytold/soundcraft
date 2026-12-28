@@ -591,11 +591,53 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let cli = cli(o.cli.clone())?;
     remove_stopped_runs(&dir);
     let (work, running) = work_folder(&dir)?;
+    if let Some(user) = user_settings_dir(|name| std::env::var_os(name)) {
+        match add_user_folders(&work.join(SETTINGS), &user) {
+            Ok(0) => {}
+            Ok(n) => println!("searching {n} plugin folder(s) added in SoundCraft"),
+            Err(e) => eprintln!("couldn't take the plugin folders added in SoundCraft: {e}"),
+        }
+    }
     let r = Runner { cli, dir: work, timeout: o.timeout };
     let done = check_all(&r, &o, &dir.join("results.md"));
     drop(running);
     remove_run(&r.dir);
     done
+}
+
+/// The folder the app and `soundcraft-cli` keep the user's settings in, where the folders added in
+/// the app are saved (`plugins.json`), found as the CLI finds it. `None` when the platform's
+/// variable is not set.
+fn user_settings_dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = env("SOUNDCRAFT_CONFIG_DIR") {
+        return (!dir.is_empty()).then(|| PathBuf::from(dir));
+    }
+    if cfg!(target_os = "macos") {
+        env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/SoundCraft"))
+    } else if cfg!(windows) {
+        env("APPDATA").map(|a| PathBuf::from(a).join("SoundCraft"))
+    } else {
+        env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("soundcraft"))
+    }
+}
+
+/// Gives the run the plugin folders the user added in the app: a `plugins.json` in its own settings
+/// folder `settings` holding the `folders` of the user's (`user/plugins.json`), which the scan's
+/// `soundcraft-cli` searches as the app does. The user's other marks (hidden plugins, formats
+/// switched off) stay out, so every plugin they added is still checked. Returns how many folders
+/// were taken.
+fn add_user_folders(settings: &Path, user: &Path) -> Result<usize, String> {
+    let source = user.join("plugins.json");
+    let text = match std::fs::read_to_string(&source) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", source.display())),
+    };
+    let marks: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", source.display()))?;
+    let Some(folders) = marks.get("folders").and_then(Value::as_array).filter(|f| !f.is_empty()) else { return Ok(0) };
+    let target = settings.join("plugins.json");
+    std::fs::write(&target, json!({"folders": folders}).to_string()).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(folders.len())
 }
 
 /// The file in a run's folder that the run keeps locked: the system lets go of it however the run ends.
@@ -963,6 +1005,34 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         let list = std::env::join_paths([Path::new("ours"), &dir]).unwrap();
         assert_eq!(std::env::split_paths(&whole_paths(&list).unwrap()).collect::<Vec<_>>(), [here.join("ours"), dir]);
+    }
+
+    /// The folders the user added in the app reach the run's scan, and their other marks don't.
+    #[test]
+    fn the_folders_a_user_added_in_the_app_are_searched_by_a_run() {
+        let root = std::env::temp_dir().join(format!("xtask-plugins-folders-{}", std::process::id()));
+        let (user, run) = (root.join("user"), root.join("run").join(SETTINGS));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        assert_eq!(add_user_folders(&run, &user), Ok(0), "nothing added: no file is made");
+        assert!(!run.join("plugins.json").exists());
+        let folders = json!(["clap:/opt/plugins/clap", "vst3:/opt/plugins/vst3"]);
+        std::fs::write(user.join("plugins.json"), json!({"folders": folders, "hidden": ["vst3:x"], "formats_off": ["au"]}).to_string()).unwrap();
+        assert_eq!(add_user_folders(&run, &user), Ok(2));
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(run.join("plugins.json")).unwrap()).unwrap();
+        assert_eq!(written["folders"], folders);
+        assert!(written.get("hidden").is_none() && written.get("formats_off").is_none(), "the user's marks stay out of the check: {written}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The folder the app keeps its settings in follows `SOUNDCRAFT_CONFIG_DIR`, else the
+    /// platform's own place; with neither there is no folder to read.
+    #[test]
+    fn the_user_settings_folder_is_found_as_the_cli_finds_it() {
+        let named = |value: &'static str| user_settings_dir(move |name| (name == "SOUNDCRAFT_CONFIG_DIR").then(|| OsString::from(value)));
+        assert_eq!(named("/tmp/soundcraft-settings").as_deref(), Some(Path::new("/tmp/soundcraft-settings")));
+        assert_eq!(user_settings_dir(|_| None), None);
     }
 
     #[test]

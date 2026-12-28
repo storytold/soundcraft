@@ -1,6 +1,6 @@
 # Architecture
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-03 · **Change:** minor (winmm-midi joins L1: MIDI input on Windows; previously trivial: recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-26 · **Change:** trivial (mix blocks follow the device callback, up to 512 samples; previously minor: winmm-midi joins L1: MIDI input on Windows; previously trivial: recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
 Nothing below the UI knows about egui, so the interface can be replaced.
@@ -59,10 +59,11 @@ bounces offline (`RangeRender`, streamed to the file block by block) and realtim
 (`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).
 
-Device I/O today is the system's *default* output and *default* input device, opened as two
-separate cpal streams; the mix renders 512-sample blocks and resamples to the device rate when
-they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
-(see [`hardware-parity.md`](hardware-parity.md)). Long PCM WAV and AIFF sources at the session's
+Device I/O is the input and output device chosen in the Playback Engine (the system's defaults until
+then), opened as two separate cpal streams. A mix block is as long as the device callback needs, 512
+samples at most (a longer callback takes several), and the mix resamples to the device rate when they
+differ. ASIO is an opt-in build feature (see [`hardware-parity.md`](hardware-parity.md)).
+Long PCM WAV and AIFF sources at the session's
 rate play from disk, a few blocks at a time in memory; other sources are decoded whole into the
 `SourcePool`. Recordings are written to disk as they record, a long take going on in a new file.
 

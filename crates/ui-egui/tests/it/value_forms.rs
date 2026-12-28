@@ -276,9 +276,7 @@ fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
             app.run("edit.select_all", serde_json::json!({})).unwrap();
             menus::invoke_menu(app, "edit.repeat", "Edit > Repeat...");
         });
-        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.event(Event::Text(typed.into()));
-        h.run_steps(2);
+        type_over(&mut h, typed);
         // Tab away so the field commits what was typed, then accept with OK.
         press(&mut h, Key::Tab);
         let shown = h.get_by_role_and_label(Role::SpinButton, "Value").accesskit_node().value().unwrap_or_default();
@@ -296,9 +294,7 @@ fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
 #[test]
 fn shift_keeps_a_typed_fraction_of_a_second() {
     let mut h = harness(|app| menus::invoke_menu(app, "edit.shift", "Edit > Shift..."));
-    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.event(Event::Text("0.25".into()));
-    h.run_steps(2);
+    type_over(&mut h, "0.25");
     press(&mut h, Key::Tab);
     assert!(matches!(h.state().dialogs.open, Some(Dialog::Number { value, .. }) if (value - 0.25).abs() < 1e-9), "Shift keeps 0.25 s");
 }
@@ -387,9 +383,12 @@ fn heard(h: &AppHarness, text: &str) -> bool {
         .any(|n| n.accesskit_node().live() == Live::Polite && n.accesskit_node().label().is_some_and(|l| l.contains(text)))
 }
 
+/// Types `text` over what the focused field holds. A decimal point in it is typed as the decimal mark of the
+/// computer's region, the only one the fields take.
 fn type_over(h: &mut AppHarness, text: &str) {
+    let mark = craft_ui::runtime::env::Env::of_root(&h.ctx).units().reader(None).decimal_separator();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.event(Event::Text(text.into()));
+    h.event(Event::Text(text.replace('.', &mark.to_string())));
     h.run_steps(2);
 }
 

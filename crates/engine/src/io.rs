@@ -4773,7 +4773,8 @@ fn name_beside(file: &Path, ending: &str) -> PathBuf {
             // The name stays whole in front of the number (the mark is "~" and 16 digits) only when it leaves room for it.
             let whole = name.len().saturating_add(1 + 16) <= room;
             let spelled = match name.to_str() {
-                Some(text) if whole => fold_case(text).into(),
+                // Not `fold_case`: a copy left by an older version is looked for by the name it gave.
+                Some(text) if whole => text.to_lowercase().into(),
                 _ => name.to_os_string(),
             };
             let mark = name_mark(spelled.as_encoded_bytes());
@@ -4977,10 +4978,11 @@ fn file_name(path: &str) -> Option<String> {
     path.rsplit(['/', '\\']).next().map(fold_case)
 }
 
-/// A file name as take names are compared: lowercased on every system, as the folder may be on a
-/// volume that ignores case whatever the system. Where case matters, that only skips a free name.
+/// A file name as take names are compared: lowercased and in its composed Unicode form (NFC) on every system, as the
+/// folder may be on a volume that ignores case, or, as on a Mac, finds a file by either form of its name (`한` as one
+/// character or as its three letters), whatever the system. Where they matter, that only skips a free name.
 fn fold_case(name: &str) -> String {
-    name.to_lowercase()
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&name.to_lowercase()).into_owned()
 }
 
 /// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,
