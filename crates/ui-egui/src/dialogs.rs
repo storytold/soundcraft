@@ -707,7 +707,7 @@ impl Dialogs {
     /// Clip › Elastic Properties for the audio clips among the selected ones, filled in with their ratio when they share
     /// one. False when there is no audio clip.
     fn open_elastic(&mut self, e: &Engine) -> bool {
-        let ids = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
+        let ids = e.target_clips();
         let (clips, ratios): (Vec<_>, Vec<_>) =
             ids.into_iter().filter_map(|id| Some((id, soundcraft_engine::cmd::elastic_ratio(e.session(), id)?))).unzip();
         let Some(&first) = ratios.first() else { return false };
@@ -746,7 +746,7 @@ impl Dialogs {
 
     fn open_command_dialog(&mut self, e: &Engine, id: &str) -> bool {
         // Unloop with no looped clip opens nothing.
-        let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
+        let unloop_clips = if id == "clip.unloop" { e.target_clips() } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
         }
@@ -856,12 +856,12 @@ impl Dialogs {
             "clip.auto_rename" => return self.open_auto_rename(e, e.session().edit.selected_clips.clone()),
             "clip.elastic_properties" => return self.open_elastic(e),
             "clip.rename" => {
-                let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
+                let target = e.target_clips().first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
                 Dialog::RenameClip { id: clip.id, name: clip.name.clone() }
             }
             "clip.loop" => {
-                let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
+                let target = e.target_clips().first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
                 let s = e.session();
                 let format = s.edit.main_counter;
@@ -1258,7 +1258,7 @@ pub(crate) fn audio_clip(session: &Session, id: ClipId) -> Option<&Clip> {
 
 /// Resolve the menu's one target using the same selection rule as the gain command.
 pub(crate) fn selected_audio_clip(engine: &Engine) -> Option<ClipId> {
-    let clips = soundcraft_engine::cmd::clip_ids_param(engine, &json!({}));
+    let clips = engine.target_clips();
     let [id] = clips.as_slice() else { return None };
     audio_clip(engine.session(), *id).map(|clip| clip.id)
 }

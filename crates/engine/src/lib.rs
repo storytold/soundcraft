@@ -2259,6 +2259,7 @@ impl Engine {
         let same_sound = self.same_sound.take();
         self.maybe_changed = None;
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        let params = &*cmd::without_null_targets(params);
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
         }
@@ -2707,6 +2708,22 @@ impl Engine {
         } else {
             s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).map(|t| t.id).collect()
         }
+    }
+
+    /// Clips targeted by an edit: the selected clips, or the ones the edit selection touches on the selected tracks if none.
+    pub fn target_clips(&self) -> Vec<ClipId> {
+        let s = self.session();
+        if !s.edit.selected_clips.is_empty() {
+            return s.edit.selected_clips.clone();
+        }
+        let r = s.edit.selection;
+        s.tracks
+            .iter()
+            .filter(|t| s.edit.selected_tracks.contains(&t.id))
+            .flat_map(|t| {
+                t.clips().iter().filter(move |c| if r.is_empty() { c.range().contains(r.start) } else { c.range().overlaps(&r) }).map(|c| c.id)
+            })
+            .collect()
     }
 }
 

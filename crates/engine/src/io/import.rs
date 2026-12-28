@@ -1234,7 +1234,7 @@ pub(crate) fn place_decoded(
 
 /// The format of a new audio track made for a file with `channels` channels. Up to 16 it has as many as the file,
 /// so all of them play. Where several formats have that many, it is the one with the widest bed below its heights:
-/// a file that names its speakers gets their own ([`file_track_format`]). Past 16 no track plays them all.
+/// a file that names its speakers gets their own ([`file_track_format`]). Past 16 only Ambisonics has as many.
 pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
     match channels {
         9 => ChannelFormat::Atmos702,
@@ -1245,6 +1245,10 @@ pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
         14 => ChannelFormat::Atmos914,
         15 => ChannelFormat::Atmos906,
         16 => ChannelFormat::Atmos916,
+        25 => ChannelFormat::Ambisonics(4),
+        36 => ChannelFormat::Ambisonics(5),
+        49 => ChannelFormat::Ambisonics(6),
+        64 => ChannelFormat::Ambisonics(7),
         _ => ChannelFormat::for_channels(channels),
     }
 }

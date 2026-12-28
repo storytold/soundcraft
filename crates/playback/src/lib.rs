@@ -95,7 +95,9 @@ pub use preview::{PreviewFile, PreviewStatus, Wanted};
 
 use queue::{Sender, channel};
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, PreparedPathPdc, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{
+    Auditions, Loudness, MAX_MAIN_CHANNELS, MixEngine, PreparedInstance, PreparedPathPdc, StripMeter, itu_stereo_fold, main_channels,
+};
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -238,6 +240,15 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
+
+/// Why a third-party plugin doesn't play as the session has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginTrouble {
+    /// It isn't installed, or didn't load or start.
+    NotLoaded,
+    /// It refused its stored settings and plays with its defaults.
+    SettingsRefused,
+}
 
 enum Cmd {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -941,6 +952,13 @@ impl Player {
             side.revision = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
         }
         side.publish_session(&self.tx, s, gens, auditions)
+    }
+
+    /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
+    /// last call. One that is inactive in `s`, or on an inactive track or one that plays its render, is among them once it
+    /// would play.
+    pub fn take_plugin_trouble(&self, s: &Session) -> Vec<((TrackId, usize), PluginTrouble)> {
+        self.side().take_trouble(s)
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio

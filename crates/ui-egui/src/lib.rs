@@ -135,6 +135,8 @@ pub struct UiState {
     pub window: MainWindow,
     pub show_tracks_list: bool,
     pub show_clip_list: bool,
+    pub clip_list_files: bool,
+    pub clip_list_clips: bool,
     pub show_transport: bool,
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
@@ -174,6 +176,10 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// The command whose error `status` was set to, with that error, so the command's next success
+    /// can take the error away. See [`SoundApp::show_command_error`].
+    #[serde(skip)]
+    pub status_error: Option<(String, String)>,
     /// A status message screen readers should hear: published as a live region while the status
     /// line still shows it (see `app::status_live_region`).
     #[serde(skip)]
@@ -344,6 +350,8 @@ impl Default for UiState {
             window: MainWindow::Edit,
             show_tracks_list: true,
             show_clip_list: true,
+            clip_list_files: true,
+            clip_list_clips: true,
             show_transport: false,
             show_memory_locations: false,
             show_big_counter: false,
@@ -367,6 +375,7 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            status_error: None,
             announcement: String::new(),
             announcements: 0,
             kept_announcements: Vec::new(),
@@ -455,15 +464,18 @@ pub fn fit_window_to_screen(ctx: &egui::Context) {
     }
 }
 
+/// The most bars a level meter has. The 25 to 64 of a 4th- to 7th-order Ambisonics strip would not fit a header.
+pub const METER_BARS: usize = 16;
+
 /// Ballistic meter display state per strip, one level and peak hold per channel. Channels 0 and 1
 /// are the stereo pair (a mono strip repeats channel 0 in 1); a surround or immersive strip fills
-/// as many as it has, up to [`soundcraft_mix::MAX_CHANNELS`].
+/// as many as it has, up to [`METER_BARS`], where the last one shows the loudest of the channels left.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeterDisplay {
-    pub level: [f32; soundcraft_mix::MAX_CHANNELS],
-    pub hold: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub level: [f32; METER_BARS],
+    pub hold: [f32; METER_BARS],
     /// Seconds since each channel's peak hold was last set.
-    pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub hold_age: [f32; METER_BARS],
     pub clip: bool,
     pub gr: f32,
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
@@ -841,10 +853,13 @@ pub struct SoundApp {
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
     pub ui: UiState,
-    /// The status text of the last invalid-parameter error from a document edit command, which
-    /// a session replacement should clear. A later command error, an explicit status or a
-    /// replacement resets it.
+    /// The status text of the last invalid-parameter error from a document edit command, or about
+    /// the session's plugins, or both, which a session replacement should clear. A later command
+    /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
+    /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
+    status_seen: (String, u64),
     /// The status text of the last Copy to Send that skipped tracks: a later copy that skips none clears the line only
     /// while it still shows this, so an unrelated message stays.
     copy_to_send_status: Option<String>,

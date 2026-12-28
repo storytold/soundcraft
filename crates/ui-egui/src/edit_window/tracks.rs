@@ -393,7 +393,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.
     app.edit_layout.marker_lines.draw(&painter, lane);
-    let auto_view = soundcraft_model::parse_auto_param(&track.view);
+    let auto_view = super::automation::lane_automation(track);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);
@@ -785,7 +785,7 @@ fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     let s = app.engine.session();
     let has_sound = |t: &Track| match t.kind {
         TrackKind::Midi => t.instrument.is_some(),
-        kind => !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video),
+        kind => !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video | TrackKind::BasicFolder),
     };
     if !s.tracks.iter().any(|t| selection.contains(&t.id.0) && has_sound(t)) {
         return;
