@@ -113,16 +113,23 @@ fn folder_rows(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize) {
 fn step(app: &mut SoundApp, tid: TrackId, slot: usize, by: i64) {
     let params = json!({"track": tid.0, "slot": slot, "folder": app.ui.impulse_folder, "by": by});
     let Ok(done) = app.run("mix.impulse_step", params) else { return };
-    if let Some([first, more @ ..]) = done["skipped"].as_array().map(Vec::as_slice) {
-        let first = crate::localization::error_text(first.as_str().unwrap_or_default());
-        app.ui.say(match more.len() {
-            0 => crate::localized_format!("Skipped {file}", file = first),
-            n => crate::localized_format!("Skipped {file}, and {n} more", file = first, n = n),
-        });
+    let skipped: Vec<&str> = done["skipped"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    if !skipped.is_empty() {
+        say_skipped(app, &skipped);
     } else if done["source"].is_null() {
         let end = if by > 0 { "This is the last impulse response in the folder" } else { "This is the first impulse response in the folder" };
         app.ui.say(crate::localization::text(end).to_string());
     }
+}
+
+/// Says which files were passed over, and why the first of them was.
+pub(super) fn say_skipped(app: &mut SoundApp, why: &[impl AsRef<str>]) {
+    let [first, more @ ..] = why else { return };
+    let first = crate::localization::error_text(first.as_ref());
+    app.ui.say(match more.len() {
+        0 => crate::localized_format!("Skipped {file}", file = first),
+        n => crate::localized_format!("Skipped {file}, and {n} more", file = first, n = n),
+    });
 }
 
 /// The share of the response that the Length parameter of `ins` lets through, 0 to 1.

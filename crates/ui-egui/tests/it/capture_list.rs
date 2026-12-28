@@ -1,6 +1,7 @@
-//! The list of captures in the Captured Amp's window: a folder chosen once, its files by type, a click that plays one,
+//! The list of captures in the windows of the Captured Amp and the IR Reverb: a folder chosen once, its files by type, a click that plays one,
 //! a type set by hand, and a pack that is dropped on the window.
 
+use craft_audio::{AudioBuffer, EncodeOptions};
 use egui::{DroppedFile, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
@@ -28,11 +29,19 @@ fn harness() -> (tempfile::TempDir, Harness<'static, SoundApp>, TrackId) {
     nam(&d.path().join("Combo/Clean.nam"), "amp", 0.5);
     nam(&d.path().join("Combo/Loud.nam"), "amp", 0.9);
     nam(&d.path().join("Screamer/Mild.nam"), "pedal", 0.7);
-    let picked = d.path().to_path_buf();
+    let (mut h, kick) = window("captured_amp", d.path());
+    h.get_by_label("Captures Folder…").click();
+    until(&mut h, |h| h.query_by_label("Clean").is_some());
+    (d, h, kick)
+}
+
+/// The window of `plugin` in the Kick's first insert slot. The folder chooser answers `folder`.
+fn window(plugin: &str, folder: &Path) -> (Harness<'static, SoundApp>, TrackId) {
+    let picked = folder.to_path_buf();
     let services = Services { pick_folder: Some(Box::new(move |_| Some(picked.clone()))), ..Services::default() };
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-    app.run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": "captured_amp"})).unwrap();
+    app.run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": plugin})).unwrap();
     app.ui.plugin_windows.push((kick, 0));
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
@@ -44,9 +53,7 @@ fn harness() -> (tempfile::TempDir, Harness<'static, SoundApp>, TrackId) {
             app,
         );
     h.run_steps(6);
-    h.get_by_label("Captures Folder…").click();
-    until(&mut h, |h| h.query_by_label("Clean").is_some());
-    (d, h, kick)
+    (h, kick)
 }
 
 /// Steps until `done`: folders are read on a thread of their own.
@@ -358,4 +365,129 @@ fn a_dropped_pack_is_added_to_the_folder_and_listed() {
     drop_file(&mut h, kick, pack);
     until(&mut h, |h| h.query_by_label("Crunch").is_some());
     assert!(d.path().join("New Pack/Crunch.nam").is_file());
+}
+
+/// Writes a generated click as an impulse response with `channels` channels.
+fn response(path: &Path, channels: usize) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut one = vec![0.0_f32; 480];
+    one[0] = 0.8;
+    let audio = AudioBuffer { sample_rate: 48_000, channels: vec![one; channels] };
+    std::fs::write(path, craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+}
+
+/// The IR Reverb's window with `folder` listed, once `row` is there.
+fn reverb(folder: &Path, row: &str) -> (Harness<'static, SoundApp>, TrackId) {
+    let (mut h, kick) = window("ir_reverb", folder);
+    h.state_mut().ui.impulse_folder = folder.to_str().unwrap().to_string();
+    until(&mut h, |h| h.query_all_by_label(row).next().is_some());
+    (h, kick)
+}
+
+fn response_name(h: &Harness<'_, SoundApp>, t: TrackId) -> String {
+    let s = h.state().engine.session();
+    let sample = s.track(t).unwrap().mixer.inserts[0].as_ref().unwrap().sample.unwrap();
+    s.source(sample).unwrap().name.clone()
+}
+
+/// The pack of the row that is marked as playing.
+fn marked_pack(h: &Harness<'_, SoundApp>, name: &str) -> Vec<String> {
+    let rows = h.query_all_by_label(name).filter(|row| row.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True));
+    rows.map(|row| row.accesskit_node().description().unwrap_or_default()).collect()
+}
+
+/// Going through responses in the list leaves one in the session, as Next Response does, and one Undo step.
+#[test]
+fn responses_tried_in_the_list_leave_one_and_a_save_keeps_the_place() {
+    let d = tempfile::tempdir().unwrap();
+    for file in ["Cellar/Close.wav", "Cellar/Far.wav", "Hall/Close.wav", "Hall/Far.wav"] {
+        response(&d.path().join(file), 2);
+    }
+    let (mut h, kick) = reverb(d.path(), "Close");
+    let (undo, sources) = (h.state().engine.undo_history().len(), h.state().engine.session().sources.len());
+    for _ in 0..3 {
+        press(&mut h, "Next Capture");
+    }
+    let now = (h.state().engine.undo_history().len(), h.state().engine.session().sources.len());
+    assert_eq!((response_name(&h, kick).as_str(), now), ("Hall/Close", (undo + 1, sources + 1)));
+    let saved = tempfile::tempdir().unwrap();
+    h.state_mut().run("session.save_as", json!({"path": saved.path().join("song.scraft")})).unwrap();
+    h.run_steps(4);
+    assert_eq!(marked_pack(&h, "Close"), ["Hall"]);
+    press(&mut h, "Next Capture");
+    assert_eq!(response_name(&h, kick), "Hall/Far");
+}
+
+/// Also on the Pedalboard, where the list replaces one capture with another.
+#[test]
+fn responses_tried_on_the_pedalboard_leave_one() {
+    let d = tempfile::tempdir().unwrap();
+    for file in ["Cellar/Close.wav", "Cellar/Far.wav", "Hall/Close.wav", "Hall/Far.wav"] {
+        response(&d.path().join(file), 2);
+    }
+    let (mut h, kick) = window("ir_reverb", d.path());
+    h.state_mut().ui.plugin_windows.clear();
+    h.state_mut().ui.capture_folder = d.path().to_str().unwrap().to_string();
+    h.state_mut().run("edit.select", json!({"tracks": [kick.0]})).unwrap();
+    h.state_mut().run("window.pedalboard", json!({})).unwrap();
+    h.run_steps(3);
+    press(&mut h, "Change: IR");
+    until(&mut h, |h| h.query_by_label("Far").is_some());
+    let (undo, sources) = (h.state().engine.undo_history().len(), h.state().engine.session().sources.len());
+    for _ in 0..3 {
+        press(&mut h, "Next Capture");
+    }
+    let now = (h.state().engine.undo_history().len(), h.state().engine.session().sources.len());
+    assert_eq!((response_name(&h, kick).as_str(), now), ("Hall/Close", (undo + 1, sources + 1)));
+}
+
+/// One is known not to load from its header, the other only once it is read.
+#[test]
+fn next_goes_past_a_response_that_does_not_load() {
+    let d = tempfile::tempdir().unwrap();
+    for (file, channels) in [("a.wav", 2), ("b.wav", 4), ("c.wav", 1), ("d.wav", 2)] {
+        response(&d.path().join(file), channels);
+    }
+    let (mut h, kick) = reverb(d.path(), "a");
+    // Gone since the folder was read.
+    std::fs::remove_file(d.path().join("c.wav")).unwrap();
+    press(&mut h, "Next Capture");
+    press(&mut h, "Next Capture");
+    assert_eq!(response_name(&h, kick), "d");
+    assert!(h.state().ui.status.starts_with("Skipped"), "{}", h.state().ui.status);
+}
+
+/// Also past the most rows that are drawn at once.
+#[test]
+fn the_response_that_plays_is_scrolled_to() {
+    let d = tempfile::tempdir().unwrap();
+    for i in 0..230 {
+        response(&d.path().join(format!("r{i:03}.wav")), 1);
+    }
+    let (mut h, kick) = reverb(d.path(), "r000");
+    for name in ["r060", "r220", "r003"] {
+        let path = d.path().join(format!("{name}.wav"));
+        h.state_mut().run("mix.impulse_step", json!({"track": kick.0, "slot": 0, "folder": d.path(), "path": path})).unwrap();
+        h.run_steps(30);
+        let row = h.query_all_by_label(name).find(|row| row.accesskit_node().toggled().is_some()).unwrap().rect();
+        let list = h.get_by_label("Next Capture").rect().bottom();
+        assert!(row.top() >= list && row.bottom() < list + 260.0, "{name}: {row:?}, below {list}");
+    }
+}
+
+/// A list of types that can't be read hides no capture, and a type that can't be set stays in its field.
+#[test]
+fn a_damaged_list_of_types_hides_no_capture_and_keeps_a_typed_one() {
+    let (d, mut h, _) = harness();
+    press(&mut h, "Mild");
+    std::fs::write(d.path().join("soundcraft-captures.json"), "{").unwrap();
+    press(&mut h, "Read Folder Again");
+    until(&mut h, |h| h.query_all_by_label_contains("the list of capture types can't be read").next().is_some());
+    assert!(h.query_by_label("Loud").is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Own type").focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Own type").type_text("Solo");
+    h.run_steps(2);
+    press(&mut h, "Set Type");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Own type").accesskit_node().value().as_deref(), Some("Solo"));
 }

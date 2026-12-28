@@ -634,19 +634,38 @@ fn chooser(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, inserts: &[(usize, Ins
         }
     });
     let replaced_slot = replaced.as_ref().map(|(slot, _)| *slot);
-    if let Some(capture) = captures::choose(app, ui, tid, replaced_slot) {
-        let mut params = json!({"track": tid.0, "path": capture.path.to_string_lossy(), "type": capture.kind});
-        if let Some(slot) = replaced_slot {
-            params["slot"] = json!(slot);
-        }
-        if let Ok(done) = app.run("mix.capture_insert", params) {
-            if let Some(slot) = done["slot"].as_u64() {
-                captures::note_loaded(app, (tid, slot as usize), &capture.path.to_string_lossy());
+    let ahead = captures::choose(app, ui, tid, replaced_slot);
+    let mut skipped = Vec::new();
+    for capture in &ahead {
+        // One response after another in the same reverb is only tried, as in the reverb's own window.
+        let same = replaced_slot.filter(|at| inserts.iter().any(|(slot, ins)| slot == at && ins.plugin == capture.plugin));
+        let done = match same {
+            Some(slot) => captures::swap(app, (tid, slot), capture),
+            None => put_in(app, tid, replaced_slot, capture),
+        };
+        match done {
+            Ok(()) => {
                 // What was put in is the one to replace next.
-                open_list(app, tid, replaced_slot.map_or(Choose::Add, Choose::Replace));
+                open_list(app, tid, choose);
+                app.ui.say(crate::localized_format!("Added {name}", name = capture.name));
+                super::impulse_window::say_skipped(app, &skipped);
+                // Adding goes on for a whole chain; a replacement can be tried against the next one.
+                break;
             }
-            app.ui.say(crate::localized_format!("Added {name}", name = capture.name));
-            // Adding goes on for a whole chain; a replacement can be tried against the next one.
+            Err(why) => skipped.push(why),
         }
     }
+}
+
+/// Puts in the plugin that plays `capture`, after the last effect or in place of the one in `slot`, or says why not.
+fn put_in(app: &mut SoundApp, tid: TrackId, slot: Option<usize>, capture: &soundcraft_engine::cmd::captures::Capture) -> Result<(), String> {
+    let mut params = json!({"track": tid.0, "path": capture.path.to_string_lossy(), "type": capture.kind});
+    if let Some(slot) = slot {
+        params["slot"] = json!(slot);
+    }
+    let done = app.run("mix.capture_insert", params)?;
+    if let Some(at) = done["slot"].as_u64() {
+        captures::note_loaded(app, (tid, at as usize), &capture.path.to_string_lossy());
+    }
+    Ok(())
 }
