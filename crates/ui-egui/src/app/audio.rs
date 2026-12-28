@@ -51,11 +51,13 @@ impl SoundApp {
                     if self.is_playing() {
                         self.stop_play();
                     }
+                    // An output that a reset reopened is rebuilt the same way.
+                    let after_reset = self.player.as_ref().is_some_and(Player::keeps_device_rate);
                     if let Some(player) = self.player.take() {
                         player.close_editors();
                         // The old ASIO callback must be dropped before reopening the device.
                     }
-                    let restored = Player::with_config(self.engine.session_arc(), &self.ui.audio);
+                    let restored = open_player(self.engine.session_arc(), &self.ui.audio, after_reset);
                     self.attach_midi(&restored);
                     restored.locate(at);
                     self.player = Some(restored);
@@ -253,8 +255,8 @@ impl SoundApp {
     /// Reopen the audio devices, keeping a take in progress: Reconnect, and the automatic reopen
     /// after a device reset.
     /// `after_reset` is the automatic reopen of a device that asked for it: it asks for the rate
-    /// the device runs at now (see [`Player::reopened_after_reset`]), so that another application's
-    /// rate change is not undone.
+    /// the device runs at now, for the output and for the input opened afterwards (see
+    /// [`Player::reopened_after_reset`]), so that another application's rate change is not undone.
     fn reopen_devices(&mut self, after_reset: bool) {
         // A reopen pending after a device reset is done now.
         self.reopen_pending = None;
@@ -293,12 +295,18 @@ impl SoundApp {
             old = None;
         }
         let session = self.engine.session_arc();
-        let player = if after_reset { Player::reopened_after_reset(session, &self.ui.audio) } else { Player::with_config(session, &self.ui.audio) };
+        let player = open_player(session, &self.ui.audio, after_reset);
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
         drop(old);
     }
+}
+
+/// A new player for `cfg`. `after_reset`: it replaces one that a device reset asked to be
+/// reopened (`Player::reopened_after_reset`).
+fn open_player(session: std::sync::Arc<soundcraft_model::Session>, cfg: &soundcraft_playback::AudioConfig, after_reset: bool) -> Player {
+    if after_reset { Player::reopened_after_reset(session, cfg) } else { Player::with_config(session, cfg) }
 }
 
 /// Whether `cfg` chooses the ASIO audio system (cpal's host name "ASIO").

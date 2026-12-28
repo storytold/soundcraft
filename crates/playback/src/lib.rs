@@ -213,6 +213,9 @@ pub struct Player {
     pub device_buffer: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+    /// Opened by [`Player::reopened_after_reset`]: the input does not ask for the chosen rate
+    /// either.
+    keeps_device_rate: bool,
 }
 
 #[cfg(any(test, all(windows, feature = "asio")))]
@@ -244,13 +247,15 @@ impl Player {
     /// the hardware rate with the stream (Core Audio), another application may have changed the
     /// device's rate, and opening at the session rate would set it back while that application
     /// uses it. The mix resamples when the rate differs from the session's. When the present rate
-    /// cannot be read, the open is as `with_config`'s.
+    /// cannot be read, the output opens as with `with_config`. The input this player opens later
+    /// ([`Player::open_input`]) does not ask for the chosen rate either, for the same reason.
     pub fn reopened_after_reset(session: Arc<Session>, cfg: &AudioConfig) -> Player {
         Player::start(session, cfg, true)
     }
 
     fn start(session: Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
-        let p = Player::open(Arc::clone(&session), cfg, keep_device_rate);
+        let mut p = Player::open(Arc::clone(&session), cfg, keep_device_rate);
+        p.keeps_device_rate = keep_device_rate;
         p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
         p.update_session(session);
@@ -267,9 +272,23 @@ impl Player {
         false
     }
 
+    /// Whether this player was opened by [`Player::reopened_after_reset`], so that an output
+    /// rebuilt in its place is opened the same way.
+    pub fn keeps_device_rate(&self) -> bool {
+        self.keeps_device_rate
+    }
+
+    /// What this player opens its input with. After a reset reopen the chosen rate is left out,
+    /// so the input opens at the rate its device runs at now.
+    fn input_config(&self, cfg: &AudioConfig) -> AudioConfig {
+        AudioConfig { sample_rate: cfg.sample_rate.filter(|_| !self.keeps_device_rate), ..cfg.clone() }
+    }
+
     /// Open recording and monitoring on the configured input. Reuse the active ASIO device
     /// when it is the selected input. Enumerating other drivers can fail with an active stream.
+    /// A player from [`Player::reopened_after_reset`] opens it at the device's present rate.
     pub fn open_input(&self, cfg: &AudioConfig) -> Result<record::Recorder, record::InputOpenError> {
+        let cfg = &self.input_config(cfg);
         #[cfg(all(windows, feature = "asio"))]
         if let Some(device) = &self.asio_device
             && reuses_output_device(cfg.input.as_deref(), &self.device_name)
@@ -419,6 +438,7 @@ impl Player {
                             buffer.map_or("default".to_string(), |n| n.to_string())
                         );
                         Player {
+                            keeps_device_rate: false,
                             shared,
                             fault,
                             #[cfg(not(target_arch = "wasm32"))]
@@ -506,6 +526,7 @@ impl Player {
             log::warn!("clock thread failed: {e}");
         }
         Player {
+            keeps_device_rate: false,
             shared,
             fault,
             watch: Mutex::new(None),
@@ -536,6 +557,7 @@ impl Player {
         _gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
         Player {
+            keeps_device_rate: false,
             shared,
             fault: Arc::default(),
             tx,

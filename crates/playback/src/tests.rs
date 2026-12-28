@@ -2087,3 +2087,18 @@ fn a_look_after_a_long_gap_starts_the_asio_clock_window_afresh() {
     let mut seen = slept;
     assert!(!slow(&mut seen, 2_048 + 96_000 + 1_000, s(65) + s(1) / 2, true), "a look 3.5 s after the last starts afresh");
 }
+
+#[test]
+fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
+    let cfg = AudioConfig { sample_rate: Some(96_000), buffer_size: Some(256), ..AudioConfig::default() };
+    let session = Arc::new(Session::default());
+    let reopened = Player::reopened_after_reset(Arc::clone(&session), &cfg);
+    let input = reopened.input_config(&cfg);
+    assert_eq!((input.sample_rate, input.buffer_size), (None, cfg.buffer_size), "only the rate is left out");
+    reopened.stop();
+    drop(reopened);
+    // A user's Apply or Reconnect asks for the chosen rate again.
+    let opened = Player::with_config(session, &cfg);
+    assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
+    opened.stop();
+}
