@@ -2619,6 +2619,9 @@ fn a_settled_pass_that_did_not_receive_the_batch_does_not_ack_it() {
 fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let ctx = egui::Context::default();
     let mut app = super::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+    // Freeze the app clock so only the time the test asks for passes, not how long a loaded
+    // machine spent between the calls.
+    app.advance_test_clock(std::time::Duration::ZERO);
     app.sim = Some((0, None, None));
     app.engine.transport.playing = true;
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };

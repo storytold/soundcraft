@@ -1700,6 +1700,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select All" => "Seleccionar todo",
         "Select an audio clip." => "Selecciona un clip de audio.",
         "Select an instrument track" => "Selecciona una pista de instrumento",
+        "Make the track active to use its instrument" => "Activa la pista para usar su instrumento",
         "Select Playlist" => "Seleccionar playlist",
         "Select Tracks in Group" => "Seleccionar las pistas del grupo",
         "Select/Split Notes..." => "Seleccionar/dividir notas...",
