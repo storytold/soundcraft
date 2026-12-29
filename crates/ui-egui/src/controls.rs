@@ -414,9 +414,15 @@ impl Picker {
         let keyed = button.response.enabled()
             && button.response.has_focus()
             && ui.input_mut(|input| {
-                input.events.iter().any(
-                |event| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed:true, repeat:false, modifiers, .. } if modifiers.is_none()),
-            ) && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                let activation = input.events.iter().find_map(|event| match event {
+                    egui::Event::Key { key: key @ (egui::Key::Enter | egui::Key::Space), pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.is_none() =>
+                    {
+                        Some(*key)
+                    }
+                    _ => None,
+                });
+                activation.is_some_and(|key| input.consume_key(egui::Modifiers::NONE, key))
             });
         let activated = button.clicked() || button.response.clicked() || keyed;
         let response = button.response;
@@ -443,6 +449,13 @@ impl Picker {
                         let scope = egui::UiStackInfo::default().with_tag_value("picker_rows", rows.clone());
                         let result = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(scope), contents).inner;
                         let rows = rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // The popup handles outside clicks. A keyboard choice has no pointer click
+                        // to dismiss it, and focus must leave the disappearing row on either exit.
+                        if rows.iter().any(|(row, _)| row.clicked()) || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                            ui.close();
+                            response.request_focus();
+                            return result;
+                        }
                         let target = if !rows.is_empty() && ui.data_mut(|d| d.remove_temp::<bool>(focus_pending)).unwrap_or(false) {
                             rows.iter().find(|(_, selected)| *selected).or_else(|| rows.first())
                         } else if let Some(i) = rows.iter().position(|(row, _)| row.has_focus()) {
@@ -487,6 +500,7 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
     let ctx = egui::Context::default();
     let mut current = 1;
     let mut rows = Vec::new();
+    let mut trigger = egui::Id::NULL;
     let mut frame = |key: Option<egui::Key>, focus: bool| {
         let events = key
             .into_iter()
@@ -499,13 +513,14 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
                     rows.push(ui.choose(&mut current, i, name).id);
                 }
             });
+            trigger = result.response.id;
             if focus {
                 result.response.request_focus();
             }
         });
         out.textures_delta.clear();
         let focused = ctx.memory(|m| m.focused());
-        (rows.iter().position(|id| Some(*id) == focused), current)
+        (rows.iter().position(|id| Some(*id) == focused), current, focused == Some(trigger), !rows.is_empty())
     };
     frame(None, true);
     frame(Some(egui::Key::Enter), false);
@@ -522,6 +537,16 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
     frame(Some(egui::Key::ArrowUp), false);
     let activated = frame(Some(egui::Key::Enter), false);
     assert_eq!(activated.1, 0, "{activated:?}");
+    let picked = frame(None, false);
+    assert!(!picked.3, "Enter dismisses the list: {picked:?}");
+    assert!(picked.2, "Enter returns focus to the picker: {picked:?}");
+    frame(Some(egui::Key::Space), false);
+    let reopened = frame(None, false);
+    assert_eq!(reopened.0, Some(0), "Space opens on the current row: {reopened:?}");
+    frame(Some(egui::Key::Escape), false);
+    let cancelled = frame(None, false);
+    assert!(!cancelled.3 && cancelled.2, "Escape closes the list and returns focus: {cancelled:?}");
+    assert_eq!(cancelled.1, 0, "Escape keeps the current choice");
 }
 
 mod number;

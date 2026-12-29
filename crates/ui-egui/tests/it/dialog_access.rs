@@ -122,4 +122,21 @@ fn a_list_in_a_dialog_can_be_used_from_the_keyboard() {
     h.run_steps(3);
     let Some(Dialog::Bounce { bit_depth, .. }) = &h.state().dialogs.open else { panic!("the dialog stays open") };
     assert_ne!(bit_depth, "24", "the item was chosen");
+    let chosen = bit_depth.clone();
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Bit Depth");
+    assert_eq!(picker.accesskit_node().data().is_expanded(), Some(false), "Enter closes the list");
+    assert!(picker.accesskit_node().is_focused(), "the picker gets the focus back");
+    h.key_press(Key::Space);
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Bit Depth").accesskit_node().data().is_expanded(), Some(true), "Space reopens it");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    let Some(Dialog::Bounce { bit_depth, .. }) = &h.state().dialogs.open else { panic!("Escape closes only the list") };
+    assert_eq!(bit_depth, &chosen);
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Bit Depth");
+    assert_eq!(picker.accesskit_node().data().is_expanded(), Some(false));
+    assert!(picker.accesskit_node().is_focused(), "Escape returns focus to the picker");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none(), "a second Escape closes the dialog");
 }
