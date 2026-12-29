@@ -1474,7 +1474,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
 fn note_op_hint(id: &str) -> Option<&'static str> {
     match id {
         "event.reverse_notes" => Some(crate::localization::text(
-            "Reverse the selected notes (or the whole clip). Controller data, such as the sustain pedal, is not affected.",
+            "Reverse the selected notes (or the whole clip). Polyphonic aftertouch moves with its note. The sustain pedal and other controllers stay where they are.",
         )),
         "event.invert_pitches" => {
             Some(crate::localization::text("Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap"))

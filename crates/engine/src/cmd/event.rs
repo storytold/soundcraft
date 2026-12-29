@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reverse Notes",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the notes play backwards within their own span (first start to last end); with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are, and a note held over that end counts up to it and is cut there if it moves. Aftertouch goes with its note; other controllers and SysEx stay put.",
+            "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the notes play backwards within their own span (first start to last end); with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are, and a note held over that end counts up to it and is cut there if it moves. Polyphonic aftertouch goes with its note. Other controllers and SysEx stay put.",
             has_selection,
             |e, p| note_op(e, p, "event.reverse_notes", reverse_up_to)
         ),
@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Invert Pitches",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the highest and lowest pitches swap and the rest mirror between them; with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are. Aftertouch goes with its note.",
+            "{clips?} | {clip, indices: [n]} → {notes, note_map, indices?} — the highest and lowest pitches swap and the rest mirror between them; with indices, only those notes of clip, and the result gives their new indices. Notes hidden past the clip's end stay as they are. Polyphonic aftertouch goes with its note.",
             has_selection,
             |e, p| note_op(e, p, "event.invert_pitches", |notes, _| soundcraft_midi::ops::invert(notes))
         ),
@@ -602,14 +602,23 @@ fn midi_op_in_clip(
             let before = (sequence.notes.clone(), sequence.ctrls.clone());
             f(sequence, place);
             let edited = (sequence.notes.clone(), sequence.ctrls.clone());
-            let new_of = if louder_last { super::midi::sort_moved(sequence, &was) } else { super::midi::sort_tracked(sequence) };
+            let new_of = if before == edited {
+                // A no-op keeps the existing order, even in a clip saved in a different order.
+                (0..sequence.notes.len()).collect()
+            } else if louder_last {
+                super::midi::sort_moved(sequence, &was)
+            } else {
+                super::midi::sort_tracked(sequence)
+            };
             (super::midi::note_map(id, new_of.into_iter().map(Some)), sequence.notes.len(), before, edited)
         });
         if let Some((map, count, (notes, ctrls), edited)) = edited {
             maps.push(map);
             n += count;
             // The notes Step Swing moved are known by what they are now: the operation may change that too.
-            crate::clip_effects::follow_swing(e.session_mut(), id, (&notes, &edited.0), (&ctrls, &edited.1));
+            if notes != edited.0 {
+                crate::clip_effects::follow_swing(e.session_mut(), id, (&notes, &edited.0), (&ctrls, &edited.1));
+            }
         }
     }
     Ok(json!({"notes": n, "note_map": maps}))
@@ -626,9 +635,9 @@ fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Runs `f` on the notes of the clips that play, or with `indices` on those of `clip` that are named and play; `f` also
-/// gets the tick where the clip ends. The notes a trim hid past that end stay as they are. Aftertouch goes with its
-/// note. With `indices` the result also gives the new index of every note named, as `midi.notes_move` does; an index
-/// past the last note is ignored, as there.
+/// gets the tick where the clip ends. The notes a trim hid past that end stay as they are. Polyphonic aftertouch goes
+/// with its note. The result gives a `note_map` for each MIDI clip and, with `indices`, the new index of every note
+/// named, as `midi.notes_move` does; an index past the last note is ignored, as there.
 fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_midi::Note], i64)) -> Result<Value> {
     let named = p.get("indices").map(|_| super::midi::note_set(p, cmd)).transpose()?;
     let clips = if named.is_some() { vec![clip_id(p, cmd)?] } else { clip_ids_param(e, cmd, p)? };
@@ -1940,7 +1949,9 @@ mod tests {
                 let (mut e, clip) = trimmed_clip(&[(60, 0, 960), (62, 960, 960), (64, 1920, 960), (65, 2880, 960)]);
                 let before = notes_of(&mut e, &clip);
                 let p = if select_all { json!({"clip": clip, "indices": [0, 1, 2, 3]}) } else { json!({"clips": [clip]}) };
-                e.execute(cmd, &p).unwrap();
+                let reply = e.execute(cmd, &p).unwrap();
+                let new_of = if cmd == "event.reverse_notes" { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
+                assert_eq!(reply["note_map"], json!([{"clip": clip, "new_of": new_of}]), "{cmd} {p}");
                 let after = notes_of(&mut e, &clip);
                 let played: Vec<_> = after.iter().filter(|n| n["start"].as_i64().unwrap() < 1920).map(|n| n["pitch"].as_u64().unwrap()).collect();
                 assert_eq!(played, [62, 60], "{cmd} {p}: {after:?}");
@@ -1966,7 +1977,7 @@ mod tests {
         assert_eq!((notes_of(&mut e, &clip), e.undo_history()), (before, history));
     }
 
-    /// Aftertouch belongs to a key: it goes with its note, as with Transpose and Quantize. The pedal stays.
+    /// Polyphonic aftertouch follows its note as with Transpose and Quantize. The pedal stays in place.
     #[test]
     fn reverse_and_invert_take_aftertouch_along_and_leave_the_pedal() {
         use soundcraft_midi::{CtrlEvent, CtrlKind};
@@ -1994,18 +2005,29 @@ mod tests {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 240})).unwrap();
         }
         assert!(e.undo(), "Redo now holds the second note");
-        let history = e.undo_history();
+        // A clip loaded with controllers out of order must also stay as it was.
+        let id = super::ClipId(clip.as_u64().unwrap());
+        let seq = crate::cmd::midi::seq_mut(&mut e, id, "test").unwrap();
+        let pedal = |tick, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(64), value };
+        seq.ctrls = vec![pedal(100, 0), pedal(0, 127)];
+        let (history, revision) = (e.undo_history(), e.revision);
         // With one note, the note alone, the whole clip or no notes at all stay as they are.
         for (cmd, p) in [
             ("event.invert_pitches", json!({"clip": clip, "indices": [0]})),
             ("event.reverse_notes", json!({"clip": clip, "indices": [0]})),
             ("event.reverse_notes", json!({"clip": clip, "indices": []})),
+            ("event.invert_pitches", json!({"clip": clip, "indices": [1]})),
             ("event.invert_pitches", json!({"clips": [clip]})),
             ("event.reverse_notes", json!({"clips": [clip]})),
             // The other MIDI operations share the path.
             ("event.transpose", json!({"clips": [clip], "semitones": 0})),
+            ("event.quantize", json!({"clips": [clip], "strength": 0})),
+            ("event.change_velocity", json!({"clips": [clip], "add": 0})),
+            ("event.change_duration", json!({"clips": [clip], "add": 0})),
         ] {
-            e.execute(cmd, &p).unwrap();
+            let reply = e.execute(cmd, &p).unwrap();
+            assert_eq!(reply["note_map"], json!([{"clip": clip, "new_of": [0]}]), "{cmd} {p}");
+            assert_eq!(e.revision, revision, "{cmd} {p} touched the session");
             assert_eq!(e.undo_history(), history, "{cmd} {p} added an undo step");
             assert!(e.can_redo(), "{cmd} {p} dropped Redo");
         }
