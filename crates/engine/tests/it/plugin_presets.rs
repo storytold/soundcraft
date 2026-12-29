@@ -64,8 +64,9 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     let before = peak(&e);
     let loaded = run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
     assert_eq!(loaded["preset"], "Quiet");
-    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"], 0.25, "the values shown are the preset's");
-    assert!(peak(&e) < before * 0.5, "before {before}, with the preset {}", peak(&e));
+    let stored = |e: &Engine| e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params.clone();
+    assert!(stored(&e).is_empty(), "the values stay in the plugin's state: {:?}", stored(&e));
+    assert!(peak(&e) < before * 0.75, "before {before}, with the preset {}", peak(&e));
     for bad in ["Other.vstpreset", "Broken.vstpreset", "Missing.vstpreset", "../../Refused.vstpreset"] {
         let revision = e.revision;
         assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": bank.join(bad)})).is_err(), "{bad}");
@@ -73,6 +74,12 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     }
     e.execute("edit.undo", &json!({})).unwrap();
     assert!((peak(&e) - before).abs() < 1e-6);
+
+    // A value the session stores is sent after the state, so it has to become the preset's.
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 1.0}})).unwrap();
+    run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
+    assert_eq!(stored(&e)["7"], 0.25, "the values shown are the preset's");
+    assert!(peak(&e) < before * 0.75, "before {before}, with the preset over a stored value {}", peak(&e));
 }
 
 #[test]
@@ -158,4 +165,140 @@ fn a_linked_folder_is_named_among_the_skipped() {
     std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
     let found = run(&mut e, "mix.plugin_presets", json!({"folder": dir.path()})).unwrap();
     assert_eq!(found["skipped"][0]["path"], json!(link), "{found}");
+}
+
+/// An engine that plays the live instance of the one hosted plugin in `e`, as the app does, its editor and its state.
+fn live(e: &Engine) -> (soundcraft_mix::MixEngine, Box<dyn soundcraft_dsp::PluginEditor>, Box<dyn soundcraft_dsp::PluginStateReader>) {
+    let spec = soundcraft_mix::instance_specs(e.session()).remove(0);
+    let mut plugin = soundcraft_mix::create_spec_instance(&spec, e.session(), 48_000.0, 512).unwrap().plugin;
+    let (editor, state) = (plugin.editor().unwrap(), plugin.state_reader().unwrap());
+    let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
+    mix.set_external_instances(true);
+    mix.adopt(vec![soundcraft_mix::PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin }]);
+    (mix, editor, state)
+}
+
+/// Play from the top: the peak heard.
+fn play(mix: &mut soundcraft_mix::MixEngine, e: &Engine) -> f32 {
+    mix.reset();
+    let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(e.session())];
+    (0..8).fold(0.0, |peak, b| {
+        mix.render(e.session(), b * 512, 512, &mut out);
+        if b < 4 { peak } else { out[0].iter().fold(peak, |m: f32, x| m.max(x.abs())) }
+    })
+}
+
+/// Undo of a knob turned in a VST3 insert's own window while stopped is heard at the next Play.
+#[test]
+fn undo_of_an_edit_in_a_stopped_vst3_inserts_own_window_is_heard() {
+    let mut e = engine_with(&format!("vst3:{}", class_of("Fixture Gain")), 200.0);
+    run(&mut e, "mix.insert_param", json!({"param": "7", "value": 1.0})).unwrap();
+    let (mut mix, mut editor, _) = live(&e);
+    let before = play(&mut mix, &e);
+    // The fixture's controller reports an edit of its gain to 1.8 when it is set up.
+    assert_eq!(editor.idle(), [("7".to_string(), 1.8)]);
+    run(&mut e, "mix.insert_param", json!({"param": "7", "value": 1.8})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    let after = play(&mut mix, &e);
+    assert!((after - before).abs() < 1e-3, "{before} before the edit, {after} after Undo");
+}
+
+/// A stopped instrument gets no block. A knob turned in its own window still has to be in the state that is saved.
+#[test]
+fn an_edit_in_a_stopped_vst3_instruments_own_window_is_in_its_state() {
+    let mut e = Engine::default();
+    let plugin = format!("vst3:{}", class_of("Fixture Gain"));
+    let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new(&plugin));
+    let (mut mix, mut editor, mut state) = live(&e);
+    play(&mut mix, &e);
+    mix.monitor_only = true;
+    assert_eq!(editor.idle(), [("7".to_string(), 1.8)]);
+    // The session doesn't store it, so the app passes it on.
+    editor.pass_on("7", 1.8);
+    mix.render(e.session(), 0, 512, &mut vec![vec![0.0; 512]; 2]);
+    let mut reopened = soundcraft_mix::create_instance(&plugin, state.save_state().as_deref(), 48_000.0, 512, 2).unwrap().plugin;
+    let mut io = vec![vec![0.25f32; 512]; 2];
+    reopened.process(&mut io, 512);
+    assert_eq!(io[0][400], 0.25 * 1.8);
+}
+
+/// A `.nam` file whose network only passes the signal on, at `gain`.
+fn amp_file(gain: f32) -> String {
+    let config = r#"{"receptive_field":1,"bias":false}"#;
+    format!(r#"{{"version":"0.5.4","architecture":"Linear","config":{config},"weights":[{gain}],"sample_rate":48000}}"#)
+}
+
+/// The Captured Amp plays a file at the levels it has, and the session holds the file.
+#[test]
+fn a_captured_amp_plays_its_file_until_undone_and_after_a_save() {
+    let mut e = engine_with("captured_amp", 200.0);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Loud.nam");
+    std::fs::write(&file, amp_file(2.0)).unwrap();
+    std::fs::write(dir.path().join("Broken.nam"), "{}").unwrap();
+    let before = peak(&e);
+    run(&mut e, "mix.insert_params", json!({"params": {"output": -12.0}})).unwrap();
+    assert_eq!(peak(&e), before, "without a file the track passes unchanged");
+
+    let loaded = run(&mut e, "mix.load_plugin_preset", json!({"path": file})).unwrap();
+    assert_eq!(loaded["preset"], "Loud");
+    let played = peak(&e);
+    assert!(played < 0.7 * before && played > 0.3 * before, "{before} before, {played} through the amp, turned down");
+
+    let why = run(&mut e, "mix.load_plugin_preset", json!({"path": dir.path().join("Broken.nam")})).unwrap_err();
+    assert!(why.contains("can't be played"), "{why}");
+    assert_eq!(peak(&e), played, "the amp plays on");
+
+    run(&mut e, "mix.insert_params", json!({"params": {"bass": 5.0}, "preset": "<factory default>"})).unwrap();
+    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, "Loud", "still what plays");
+
+    let saved = dir.path().join("song.scraft");
+    e.execute("session.save_as", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut again = Engine::default();
+    again.execute("session.open", &json!({"path": saved})).unwrap();
+    // The amp alone: the tone was never a file.
+    let insert = |e: &Engine| e.session().tracks[0].mixer.inserts[0].clone();
+    assert!(insert(&again).is_some_and(|i| i.state.is_some()) && insert(&again) == insert(&e));
+
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(peak(&e), before);
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(peak(&e), played);
+}
+
+/// An amp without its file would pass the clip unchanged and call it processed.
+#[test]
+fn audiosuite_refuses_a_plugin_that_plays_a_file() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let before = e.session().clone();
+    let clip = before.tracks.iter().find_map(|t| t.clips().first()).unwrap().id.0;
+    let why = e.execute("audiosuite.process", &json!({"process": "captured_amp", "clips": [clip]})).unwrap_err().to_string();
+    assert!(why.contains("insert"), "{why}");
+    assert!(e.session().tracks == before.tracks);
+}
+
+/// Of two linked amps where one plays a file, a preset of knob values names only the other, whichever of them it is
+/// loaded on.
+#[test]
+fn a_preset_of_knob_values_names_only_the_linked_amp_without_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Loud.nam");
+    std::fs::write(&file, amp_file(2.0)).unwrap();
+    for on in 0..2 {
+        let mut e = engine_with("captured_amp", 200.0);
+        let s = e.session_mut();
+        let ids = [s.tracks[0].id.0, s.add_track(TrackKind::Audio, ChannelFormat::Mono, None).0];
+        e.execute("mix.insert", &json!({"track": ids[1], "slot": 0, "plugin": "captured_amp"})).unwrap();
+        run(&mut e, "mix.load_plugin_preset", json!({"track": ids[0], "slot": 0, "path": file})).unwrap();
+        e.execute("track.group", &json!({"tracks": ids, "attributes": ["insert_a_controls"]})).unwrap();
+        // Not through `run`, which always names the first track.
+        e.execute("mix.insert_params", &json!({"track": ids[on], "slot": 0, "params": {"bass": 7.0}, "preset": "Warm"})).unwrap();
+        let named = ids.map(|id| {
+            let insert = e.session().tracks.iter().find(|t| t.id.0 == id).unwrap().mixer.inserts[0].clone().unwrap();
+            (insert.preset, insert.params["bass"])
+        });
+        assert_eq!(named, [("Loud".to_string(), 7.0), ("Warm".to_string(), 7.0)], "loaded on track {on}");
+    }
 }

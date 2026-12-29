@@ -42,6 +42,8 @@ mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
+mod load_error;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
@@ -51,9 +53,14 @@ pub use plugin::ClapPlugin;
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// Prefix of every hosted-CLAP plugin id.
 pub const ID_PREFIX: &str = "clap:";
+
+/// The format's name in plugin activity notes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FORMAT: &str = "CLAP";
 
 /// The CLAP plugin id inside a `clap:<id>` SoundCraft id (`None` for other ids or an empty id).
 pub fn parse_id(id: &str) -> Option<&str> {
@@ -87,6 +94,8 @@ pub enum ClapError {
     NotFound(String),
     #[error("cannot create CLAP plugin `{0}`: {1}")]
     Instantiate(String, String),
+    #[error("CLAP plugin `{0}` is still being tried in a separate process, before its first use")]
+    Trying(String),
     #[error("CLAP processing: {0}")]
     Process(String),
     #[error("CLAP plugins are not supported on this platform")]
@@ -95,7 +104,7 @@ pub enum ClapError {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, registry};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState, registry};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
@@ -136,6 +145,12 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
+    pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<ScanRead>> {
+        registry::scan_reporting_in_background(all)
+    }
+    pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+        registry::rescan_file_in_background(path)
+    }
     pub fn scan_running() -> bool {
         registry::scan_running()
     }
@@ -169,14 +184,30 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn failure_reason(id: &str) -> Option<String> {
+        registry::failure_reason(id)
+    }
+    pub fn trying(id: &str) -> bool {
+        crate::isolated::trying(id)
+    }
+    pub fn tries() -> (usize, u64) {
+        crate::isolated::tries()
+    }
+    pub fn set_waiting(on: bool) -> bool {
+        crate::isolated::set_waiting(on)
+    }
+    pub fn release_dropped() {
+        crate::ffi::release_dropped();
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
+        crate::ffi::release_dropped();
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
@@ -211,6 +242,12 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
+    pub fn scan_reporting_in_background(_all: bool) -> Option<Receiver<ScanRead>> {
+        None
+    }
+    pub fn rescan_file_in_background(_path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+        None
+    }
     pub fn scan_running() -> bool {
         false
     }
@@ -242,6 +279,19 @@ mod api {
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn failure_reason(_id: &str) -> Option<String> {
+        None
+    }
+    pub fn trying(_id: &str) -> bool {
+        false
+    }
+    pub fn tries() -> (usize, u64) {
+        (0, 0)
+    }
+    pub fn set_waiting(_on: bool) -> bool {
+        true
+    }
+    pub fn release_dropped() {}
     pub fn shutdown() {}
 }
 
@@ -332,6 +382,20 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
+/// Starts [`scan_reporting`] on the background thread [`scan_in_background`] uses, so a list that exists already takes
+/// in the new and changed files (or, with `all`, every file again) without the caller waiting; the old list stays in use
+/// until then. The receiver gets what the scan read once its list is published, or hangs up if the scan ended without
+/// one; [`scan_progress`] says how far it got. `None`, with nothing started, where [`scans_in_process`].
+pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<ScanRead>> {
+    api::scan_reporting_in_background(all)
+}
+
+/// Starts [`rescan_file`] on that same thread: the receiver gets its answer. `None`, with nothing started, where
+/// [`scans_in_process`].
+pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+    api::rescan_file_in_background(path)
+}
+
 /// A scan is running, or started on the background thread and not finished. False again once
 /// the scan stored its list, and also when it ended without one, so a caller waiting for the
 /// list can stop waiting.
@@ -403,6 +467,7 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     parse_id(id)?;
     match api::instantiate(id) {
         Ok(p) => Some(p),
+        Err(ClapError::Trying(_)) => None,
         Err(e) => {
             log::warn!("{e}");
             None
@@ -422,12 +487,41 @@ pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
 }
 
+/// Why [`plugin_info`] has nothing for `id`, a listed plugin that was tried and failed to start (or that crashed the
+/// helper process it was tried in). `None` when it wasn't tried or isn't known.
+pub fn failure_reason(id: &str) -> Option<String> {
+    api::failure_reason(id)
+}
+
+/// Whether plugin `id` is being tried in a separate process now, before its first use here.
+pub fn trying(id: &str) -> bool {
+    api::trying(id)
+}
+
+/// How many plugins are being tried now, and how many tries ended since the program started.
+pub fn tries() -> (usize, u64) {
+    api::tries()
+}
+
+/// Whether this thread waits for a plugin that is being tried (`true` until told otherwise); returns what it was. With
+/// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
+pub fn set_waiting(on: bool) -> bool {
+    api::set_waiting(on)
+}
+
 /// For the app's exit: stops the scan helper processes that are running and starts no more, so a
 /// plugin stuck while loading cannot outlive the app (the helpers' time limit runs only in the app
 /// that started them). The scans that were using them end with their files unread, which the
 /// next launch reads again. Call it once, when the app quits; there is no way back.
 pub fn shutdown() {
     api::shutdown();
+}
+
+/// Lets go of the plugins that were dropped on another thread than the main thread that made them:
+/// CLAP wants that done there, so they wait for this. Call it on the main thread now and then (a
+/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+pub fn release_dropped() {
+    api::release_dropped();
 }
 
 /// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is
@@ -524,6 +618,9 @@ mod tests {
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
         let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
         assert!(!reason.is_empty(), "no reason in: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains("is damaged"), "nothing on what is wrong: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
