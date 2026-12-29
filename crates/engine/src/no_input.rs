@@ -19,7 +19,7 @@ pub const NO_INPUT_MARKER: &str = "io.none_is_no_input";
 /// digital silence.
 pub const NO_INPUT_CHANNEL: usize = usize::MAX;
 
-/// The number of numbered inputs offered by the built-in input picker.
+/// The number of numbered inputs offered while the interface's own number isn't known ([`crate::Engine::device_inputs`]).
 pub const NUMBERED_INPUT_COUNT: usize = 8;
 
 /// The path of `width` hardware inputs from channel `first`: `In 3`, or `In 3-4`.
@@ -78,9 +78,10 @@ pub(crate) struct NewTrackInputs {
 }
 
 impl NewTrackInputs {
-    pub(crate) fn for_row(&mut self, session: &Session, format: ChannelFormat, count: usize) -> Vec<Route> {
+    /// `available`: the interface's inputs, `None` when not known.
+    pub(crate) fn for_row(&mut self, session: &Session, format: ChannelFormat, count: usize, available: Option<usize>) -> Vec<Route> {
         let width = format.channels().max(1);
-        let paths = self.by_width.entry(width).or_insert_with(|| InputPaths::new(session, width));
+        let paths = self.by_width.entry(width).or_insert_with(|| InputPaths::new(session, width, available.unwrap_or(NUMBERED_INPUT_COUNT)));
         (0..count).map(|_| Route::Hardware(input_name(paths.next() * width + 1, width))).collect()
     }
 }
@@ -92,9 +93,9 @@ struct InputPaths {
 }
 
 impl InputPaths {
-    fn new(session: &Session, width: usize) -> Self {
-        // Wider formats keep the first path. The picker list is independent of the live device.
-        let count = (NUMBERED_INPUT_COUNT / width).max(1);
+    fn new(session: &Session, width: usize, available: usize) -> Self {
+        // Wider formats keep the first path.
+        let count = (available / width).max(1);
         let mut used = vec![false; count];
         let mut next = 0;
         for track in &session.tracks {
@@ -159,6 +160,7 @@ pub fn upgrade_legacy_inputs(s: &mut Session) {
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::io::TakePlan;
     use serde_json::json;
     use soundcraft_model::TrackId;
 
@@ -211,6 +213,25 @@ mod tests {
         assert_eq!(input(&e, existing), Route::Hardware("In 2".into()));
     }
 
+    /// New tracks take the inputs the interface has, then start again at the first, so each records without its input
+    /// being picked by hand: a one-channel microphone on every one of them.
+    #[test]
+    fn new_tracks_take_only_the_inputs_the_interface_has() {
+        for (inputs, format, expected) in [
+            (1, "mono", ["In 1", "In 1", "In 1"]),
+            (1, "stereo", ["In 1-2", "In 1-2", "In 1-2"]),
+            (2, "mono", ["In 1", "In 2", "In 1"]),
+            (3, "stereo", ["In 1-2", "In 1-2", "In 1-2"]),
+            (18, "stereo", ["In 1-2", "In 3-4", "In 5-6"]),
+        ] {
+            let mut e = Engine { device_inputs: Some(inputs), ..Engine::default() };
+            let made = expected.map(|_| new_track(&mut e, format));
+            assert_eq!(made.map(|t| input(&e, t)), expected.map(|name| Route::Hardware(name.into())), "{format} on {inputs}");
+            e.execute("mix.record_arm", &json!({"tracks": made.map(|t| t.0), "value": true})).unwrap();
+            assert!(crate::io::plan_takes(&e, std::path::Path::new("."), inputs).is_ok(), "{format} on {inputs} records");
+        }
+    }
+
     #[test]
     fn track_new_reserves_a_picker_input_for_its_track_width() {
         let mut e = Engine::default();
@@ -226,7 +247,7 @@ mod tests {
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         assert_eq!(
             plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
-            vec![(existing, vec![0, 1]), (mono, vec![0]), (stereo, vec![2, 3])]
+            vec![(existing, TakePlan::Input(vec![0, 1])), (mono, TakePlan::Input(vec![0])), (stereo, TakePlan::Input(vec![2, 3]))]
         );
     }
 
@@ -242,7 +263,10 @@ mod tests {
 
         e.execute("mix.record_arm", &json!({"tracks": [existing.0, next.0], "value": true})).unwrap();
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
-        assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), vec![(existing, vec![1, 2]), (next, vec![4, 5])]);
+        assert_eq!(
+            plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
+            vec![(existing, TakePlan::Input(vec![1, 2])), (next, TakePlan::Input(vec![4, 5]))]
+        );
     }
 
     #[test]
@@ -265,7 +289,8 @@ mod tests {
         let mut ids = Vec::new();
         for name in saved_inputs {
             let track = new_track(&mut e, "stereo");
-            e.execute("track.input", &json!({"tracks": [track.0], "input": name, "create_bus": false})).unwrap();
+            // As an older session holds them: `track.input` refuses these spellings.
+            e.session_mut().track_mut(track).unwrap().mixer.input = Route::Hardware(name.into());
             ids.push(track);
         }
         let no_input = new_track(&mut e, "stereo");
@@ -283,6 +308,7 @@ mod tests {
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         let expected: Vec<_> =
             ids.into_iter().map(|id| (id, vec![0, 1])).chain([(no_input, vec![NO_INPUT_CHANNEL; 2]), (next, vec![6, 7])]).collect();
+        let expected: Vec<_> = expected.into_iter().map(|(id, inputs)| (id, TakePlan::Input(inputs))).collect();
         assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), expected);
     }
 
@@ -315,7 +341,7 @@ mod tests {
             mono["tracks"].as_array().unwrap().iter().chain(stereo["tracks"].as_array().unwrap()).map(|id| id.as_u64().unwrap()).collect();
         e.execute("mix.record_arm", &json!({"tracks": ids, "value": true})).unwrap();
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
-        let expected = [vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![2, 3]];
+        let expected = [vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![2, 3]].map(TakePlan::Input);
         assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id.0, inputs)).collect::<Vec<_>>(), ids.into_iter().zip(expected).collect::<Vec<_>>());
     }
 
@@ -330,7 +356,7 @@ mod tests {
         let plan = crate::io::plan_takes(&e, &dir, 30).unwrap();
         assert_eq!(
             plan.iter().map(|(t, inputs, _)| (*t, inputs.clone())).collect::<Vec<_>>(),
-            vec![(vox, vec![NO_INPUT_CHANNEL]), (gtr, vec![NO_INPUT_CHANNEL; 2])]
+            vec![(vox, TakePlan::Input(vec![NO_INPUT_CHANNEL])), (gtr, TakePlan::Input(vec![NO_INPUT_CHANNEL; 2]))]
         );
     }
 
@@ -359,5 +385,30 @@ mod tests {
         let mut reopened = Engine::default();
         reopened.replace_session(Session::from_json(&text).unwrap());
         assert_eq!(input(&reopened, vox), Route::None);
+    }
+
+    /// The picker's eight rows are a display limit, not a device limit: a track can record any
+    /// input the open interface has.
+    #[test]
+    fn an_input_above_eight_can_be_chosen_and_records() {
+        let mut e = Engine::default();
+        let vox = new_track(&mut e, "mono");
+        e.execute("track.input", &json!({"tracks": [vox.0], "input": "In 9"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": true})).unwrap();
+        // An interface with 18 inputs.
+        let plan = crate::io::plan_takes(&e, &std::env::temp_dir(), 18).unwrap();
+        assert_eq!(plan[0].1, TakePlan::Input(vec![8]));
+    }
+
+    /// A 7.1.4 track's assigned `In 1-12` is itself above the picker rows; once changed it can be
+    /// set back to the route the app gave it.
+    #[test]
+    fn a_tracks_own_first_input_can_be_chosen_again() {
+        let mut e = Engine::default();
+        let bed = new_track(&mut e, "7.1.4");
+        let Route::Hardware(own) = input(&e, bed) else { panic!("no hardware input") };
+        e.execute("track.input", &json!({"tracks": [bed.0], "input": "none"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [bed.0], "input": own})).unwrap();
+        assert_eq!(input(&e, bed), Route::Hardware("In 1-12".into()));
     }
 }

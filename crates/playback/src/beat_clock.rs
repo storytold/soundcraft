@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use {
     crate::{
         Cmd,
+        queue::channel,
         sync_clock::{Publisher, View},
     },
-    std::sync::{Arc, mpsc::channel},
+    std::sync::Arc,
 };
 
 mod recovery;
@@ -629,7 +630,7 @@ mod tests {
             cursor.follow(b, b.sample.floor() as i64, 0, false, &session, |m| bytes.push(m.to_vec()));
             bytes
         };
-        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         assert!(poll().is_empty());
         audio.fill(&mut out, 2);
         assert_eq!(poll(), [vec![START], vec![CLOCK]]);

@@ -1,6 +1,7 @@
 //! Recovery of a shared WASAPI output whose presentation timestamps went stale.
+use crate::extra::Feed;
 use crate::load::LoadMeter;
-use crate::stream::{Output, RenderGraph, ReturnedOnDrop, build_format, start_stream};
+use crate::stream::{Output, RenderGraph, ReturnedOnDrop, Source, build_format, start_stream};
 use crate::{AudioState, Fault, Held, Shared};
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -211,6 +212,9 @@ pub(crate) struct Recovery {
     format: cpal::SampleFormat,
     graph: Arc<Mutex<ReturnedOnDrop>>,
     load: Arc<LoadMeter>,
+    /// The mix's hardware outputs, and the further devices' feeds (see [`Output`]).
+    width: usize,
+    feeds: Vec<Arc<Feed>>,
     current: Arc<Route>,
     candidate: Option<Candidate>,
     retry: Retry,
@@ -230,13 +234,24 @@ pub(crate) fn open(
     let Some(endpoint) = recoverable_endpoint(device.id().ok()) else {
         // ASIO keeps the original single-owner callback; an exclusive driver cannot
         // safely probe a second stream alongside the first.
-        return build_format(device, config, format, state, out).map(|s| (s, None));
+        return build_format(device, config, format, Source::Own(state), out, |_| {}).map(|s| (s, None));
     };
     let graph = Arc::new(Mutex::new(state));
     let current = Route::new(true, Instant::now());
     let render = SharedGraph { graph: graph.clone(), route: current.clone() };
-    let stream = build_format(device, config, format, render, out)?;
-    let recovery = Recovery { endpoint, config, format, graph, load: Arc::clone(out.load), current, candidate: None, retry: Retry::default() };
+    let stream = build_format(device, config, format, render, out, |_| {})?;
+    let recovery = Recovery {
+        endpoint,
+        config,
+        format,
+        graph,
+        load: Arc::clone(out.load),
+        width: out.width,
+        feeds: out.feeds.clone(),
+        current,
+        candidate: None,
+        retry: Retry::default(),
+    };
     Ok((stream, Some(recovery)))
 }
 
@@ -270,8 +285,8 @@ impl Recovery {
         let render = SharedGraph { graph: self.graph.clone(), route: route.clone() };
         let fault = Arc::new(Fault::default());
         let (channels, rate) = (usize::from(self.config.channels), f64::from(self.config.sample_rate));
-        let out = Output { channels, rate, fault: &fault, shared, load: &self.load };
-        match build_format(&device, self.config, self.format, render, &out) {
+        let out = Output { channels, rate, fault: &fault, shared, load: &self.load, width: self.width, feeds: self.feeds.clone() };
+        match build_format(&device, self.config, self.format, render, &out, |_| {}) {
             Ok(stream) if start_stream(&stream) => self.candidate = Some(Candidate { stream, fault, route }),
             Err(error) => log::warn!("Cannot probe the original WASAPI output: {error}"),
             Ok(_) => {}

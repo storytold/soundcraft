@@ -1,5 +1,5 @@
 //! Step Sequencer, a view of the MIDI Editor: rows of pitches by 16 steps per page for the target MIDI clip. The grid's edits go through
-//! `midi.step_set`, the velocity lane's through `midi.notes_velocity`; the grid is read with `midi.step_grid` (again only when the
+//! `midi.step_set`, the Fill and Randomize menus' through `midi.step_fill` and `midi.step_randomize`, the velocity lane's through `midi.notes_velocity`; the grid is read with `midi.step_grid` (again only when the
 //! document changes).
 //! Keyboard follows the WAI-ARIA grid pattern with one tab stop: arrows, Home/End and
 //! PageUp/PageDown move focus, Enter toggles a step. Space stays Play/Stop (see [`has_keyboard`]).
@@ -11,6 +11,8 @@ use soundcraft_midi::Note;
 use soundcraft_model::{ClipContent, ClipId};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+mod tools;
 
 /// The length of a step in ticks: a sixteenth, the grid `midi.step_grid` and `midi.step_set` use by default.
 const STEP_TICKS: i64 = soundcraft_time::TICKS_PER_QUARTER / 4;
@@ -63,6 +65,8 @@ struct Grid {
     clip: u64,
     revision: u64,
     steps: i64,
+    /// In percent.
+    swing: i64,
     /// Where step 0 starts in ticks from the clip start: the steps follow the song's bars, not the clip (negative: before it).
     origin: i64,
     /// How far into a beat step 0 is, in steps.
@@ -105,6 +109,7 @@ fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
         clip,
         revision: app.engine.revision,
         steps: number("steps"),
+        swing: number("swing"),
         origin: number("origin_ticks"),
         beat_step: number("bar_step").rem_euclid(BEAT),
         on,
@@ -176,7 +181,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let mut velocity_delta = 0;
 
     let before = page;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        // Before the page buttons, so Tab goes from those straight into the grid.
+        tools::show(app, ui, clip.0, cursor.pitch, rows, g.swing);
         let previous = ui.add_enabled(page > 0, egui::Button::new(crate::localization::text("Previous steps")));
         if previous.clicked() {
             page -= 1;
