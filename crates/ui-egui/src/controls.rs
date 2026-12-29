@@ -597,3 +597,34 @@ pub(crate) fn hand_focus_to_next_menu_item(ctx: &egui::Context) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(next_menu_item_id(), pass));
 }
+
+#[test]
+fn rich_actions_and_the_new_badge_keep_their_ink_and_type() {
+    use crate::theme::{Tokens, bold, lock_test_palette};
+    let _palette = lock_test_palette();
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    crate::fonts::install(&ctx, false);
+    let t = Tokens::current();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.choice(false, egui::RichText::new("Matched").color(t.meter_yellow));
+        ui.action(egui::RichText::new("Column").font(bold(10.5)).color(t.text_dim));
+        ui.caption(egui::RichText::new("NEW").font(bold(9.5)).color(t.text_dark).background_color(t.meter_green));
+    });
+    let style = |name: &str| {
+        let mut drawn = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == name => Some(&t.galley.job.sections[0].format),
+            _ => None,
+        });
+        let face = drawn.next().unwrap_or_else(|| panic!("missing {name}"));
+        assert!(drawn.next().is_none(), "{name} was drawn twice");
+        face
+    };
+    assert_eq!(style("Matched").color, t.meter_yellow);
+    assert_eq!(style("Column").font_id, bold(10.5));
+    assert_eq!(style("Column").color, t.text_dim);
+    assert_eq!(style("NEW").font_id, bold(9.5));
+    assert_eq!(style("NEW").color, t.text_dark);
+    assert_eq!(style("NEW").background, t.meter_green);
+    output.textures_delta.clear();
+}
