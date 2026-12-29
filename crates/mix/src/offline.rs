@@ -431,7 +431,7 @@ fn commit_alignment(s: &Session, track: TrackId, range: Range) -> Alignment {
             })
         })
     };
-    if s.edit.delay_compensation && s.track(track).is_some_and(changes_delay) {
+    if s.edit.delay_compensation && s.track(track).is_some_and(|t| t.mixer.automation_mode.reads() && changes_delay(t)) {
         let mut others = s.clone();
         for t in &mut others.tracks {
             t.inactive |= t.id == track

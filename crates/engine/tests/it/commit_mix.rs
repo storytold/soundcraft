@@ -316,7 +316,9 @@ fn a_committed_track_stays_in_its_group() {
 
 #[test]
 fn a_slower_track_keeps_a_committed_lookahead_change_in_time() {
-    for (delay, left, right) in [(8.0, 0.0, 8.0), (10.0, 0.0, 8.0), (10.0, 8.0, 0.0)] {
+    for (delay, left, right, separate_return) in
+        [(8.0, 0.0, 8.0, false), (10.0, 0.0, 8.0, false), (10.0, 8.0, 0.0, false), (10.0, 0.0, 8.0, true), (10.0, 8.0, 0.0, true)]
+    {
         let mut before = session(ChannelFormat::Stereo);
         run(
             &mut before,
@@ -329,8 +331,21 @@ fn a_slower_track_keeps_a_committed_lookahead_change_in_time() {
                 ("automation.set_point", json!({"track": "Vox", "param": "plugin:b:lookahead", "at": 2048, "value": right})),
             ],
         );
+        if separate_return {
+            // An independent return must not shift the committed track on Main.
+            before.session_mut().tracks[0].mixer.sends[0] = None;
+            run(
+                &mut before,
+                &[
+                    ("mix.insert", json!({"track": "Return", "slot": 0, "plugin": "compressor"})),
+                    ("automation.set_point", json!({"track": "Return", "param": "plugin:a:lookahead", "at": 0, "value": 5.0})),
+                ],
+            );
+        }
         let mut after = Engine::new(before.session().clone());
         run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
-        assert!(!far_apart_in_blocks(&before, &after, 64), "Band delay {delay}");
+        for block in [64, 1024] {
+            assert!(!far_apart_in_blocks(&before, &after, block), "Band delay {delay}, separate return {separate_return}, block {block}");
+        }
     }
 }
