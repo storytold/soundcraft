@@ -108,6 +108,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Memória: SoundCraft {}; áudio da sessão na memória {:.1} MB; leitura antecipada do disco {:.1} MB"
+        }
+        "{:.0} MB" => "{:.0} MB",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disco: {} arquivos reproduzidos do disco; {} amostras lidas com atraso, {} leituras com falha"
+        }
+        "not reported" => "não informada",
         "Delete" => "Excluir",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",
@@ -158,6 +166,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Level" => "Nível",
         "Load and edit sounds in the plugin's own editor." => "Carregue e edite sons no editor próprio do plugin.",
         "Load Sample…" => "Carregar amostra…",
+        "Fit to Grid" => "Encaixar na grade",
+        "{n} clip(s) were not looped: {reason}" => "{n} clipe(s) não foram repetidos: {reason}",
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",
@@ -260,6 +270,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select a MIDI clip." => "Selecione um clipe MIDI.",
         "Select an audio clip." => "Selecione um clipe de áudio.",
         "Select an instrument track" => "Selecione uma faixa de instrumento",
+        "Make the track active to use its instrument" => "Ative a faixa para usar o instrumento",
         "Select Tracks in Group" => "Selecionar faixas do grupo",
         "Semitones" => "Semitons",
         "Sensitivity" => "Sensibilidade",
@@ -639,6 +650,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI Live Mode" => "Modo MIDI ao vivo",
         "MIDI Operations Window" => "Janela de operações MIDI",
         "MIDI Studio..." => "Estúdio MIDI...",
+        "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them." => {
+            "O Estúdio MIDI ainda não está disponível neste sistema: o SoundCraft lista os dispositivos MIDI pelos nomes que o sistema lhes dá."
+        }
+        "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports." => {
+            "{} aberto: dê nomes aos seus dispositivos MIDI na janela MIDI Studio (Window > Show MIDI Studio). O SoundCraft lista as portas MIDI pelos nomes que o sistema informa."
+        }
+        "Could not open the system's MIDI studio setup: {}" => "Não foi possível abrir a configuração de estúdio MIDI do sistema: {}",
         "MIDI Thru" => "MIDI Thru",
         "MIDI Track Offsets" => "Deslocamentos de faixa MIDI",
         "MIDI..." => "MIDI...",

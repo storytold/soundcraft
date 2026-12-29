@@ -11,6 +11,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let Some(left) = app.leftovers.first().cloned() else { return };
+    let newer = soundcraft_engine::autosave::origin_saved_after(&left);
     let mut open = true;
     let mut recover = None;
     // The question holds the keyboard while it is the only thing in the way. The mouse still reaches the session behind it,
@@ -42,6 +43,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let age = left.saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()));
             let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
             ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
+            // Said before Recover can be pressed: this copy is older than what was saved.
+            if newer {
+                ui.label(crate::localization::text(
+                    "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both.",
+                ));
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 let discard = ui.button(crate::localization::text("Discard"));

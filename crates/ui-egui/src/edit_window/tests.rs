@@ -3837,6 +3837,33 @@ fn letting_go_past_the_edge_scrolls_the_timeline_no_further() {
     }
 }
 
+/// The press of a finger, or a slow frame, brings the way from where the mouse was left.
+#[test]
+fn a_press_on_a_scroll_bar_scrolls_nothing_wherever_the_mouse_was_left() {
+    use egui::TouchPhase::{Move, Start};
+    let mut h = harness(20);
+    h.state_mut().run("view.scroll", json!({"to": 480_000})).unwrap();
+    h.state_mut().edit_layout.scroll_y = 300.0;
+    h.run_steps(2);
+    let scroll = |h: &Harness<SoundApp>| (h.state().engine.session().edit.zoom.scroll, h.state().edit_layout.scroll_y);
+    for bar in ["Scroll the timeline", "Scroll the tracks"] {
+        let at = h.get_by_label(bar).rect().center();
+        feed(&mut h, vec![vec![egui::Event::PointerMoved(at - vec2(90.0, 90.0))]]);
+        let before = scroll(&h);
+        feed(&mut h, finger(false, 1, Start, at));
+        assert_eq!(scroll(&h), before, "{bar}: the press");
+        feed(&mut h, finger(false, 1, Move, at + vec2(9.0, 9.0)));
+        let dragged = scroll(&h);
+        assert!(dragged > before, "{bar}: the drag");
+        let further = at + vec2(18.0, 18.0);
+        let middle =
+            |pressed| egui::Event::PointerButton { pos: further, button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+        feed(&mut h, vec![vec![egui::Event::PointerMoved(further), middle(true)], vec![middle(false)]]);
+        assert!(scroll(&h) > dragged, "{bar}: another button pressed meanwhile");
+        feed(&mut h, finger(false, 1, egui::TouchPhase::End, further));
+    }
+}
+
 /// A pass redrawn by egui must still contribute one frame-time sample, measured from the host clock rather than
 /// UI input time.
 #[test]
@@ -6674,6 +6701,37 @@ fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     assert!((long_center_x - plate.center().x).abs() <= 1.0, "shortened name should be centered (center was at {long_center_x})");
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
+}
+
+/// On macOS a drag on the status bar moves the window, as the title bar does; a drag that starts on
+/// the dock tabs just above it does not.
+#[cfg(target_os = "macos")]
+#[test]
+fn dragging_the_status_bar_moves_the_window() {
+    use egui::PointerButton;
+    let drag_sends_start_drag = |at: Pos2, button| {
+        let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+        let mut sent = false;
+        // kittest runs one frame per queued event and keeps only the last frame's output.
+        for step in 0..4 {
+            if step == 0 {
+                h.event(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: egui::Modifiers::NONE });
+            } else {
+                h.hover_at(at + vec2(10.0 * step as f32, 0.0));
+            }
+            h.step();
+            sent |= h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::StartDrag));
+        }
+        sent
+    };
+    // The harness window is 900 high; the status bar is the bottom 22 points, the dock tabs the 22 above it.
+    let midi_tab = pos2(40.0, 900.0 - 22.0 - 11.0);
+    let below_tabs = pos2(400.0, 900.0 - 11.0);
+    assert!(drag_sends_start_drag(below_tabs, PointerButton::Primary), "the status bar should move the window");
+    assert!(!drag_sends_start_drag(midi_tab, PointerButton::Primary), "a dock tab keeps its own press");
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        assert!(!drag_sends_start_drag(below_tabs, button), "{button:?} should leave the window in place");
+    }
 }
 
 /// The clip menu offers split and join only where they would act on the edit selection (storytold/soundcraft#1678).
@@ -10835,6 +10893,263 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// AppKit may keep the mouse-up of a press that became a window move. The framework, installed as the app installs it,
+/// asks the system which buttons are down and ends the press in the next frame. `install_headless` asks nobody.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_press_on_the_status_bar_ends_without_a_mouse_up() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let setup = |ctx: &egui::Context| crate::framework::install(ctx, false).unwrap();
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(setup).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let bar = pos2(400.0, 900.0 - 11.0);
+    let press = egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut held = Vec::new();
+    // The pointer comes, presses and moves on: no release is ever sent.
+    for event in [egui::Event::PointerMoved(bar), press, egui::Event::PointerMoved(bar + vec2(1.0, 0.0))] {
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        raw.events.push(event);
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
+        *h.input_mut() = raw;
+        h.step();
+        held.push(ctx.input(|i| i.pointer.primary_down()));
+    }
+    assert_eq!(held, [false, true, false], "the button is down for the frame of the press only");
+}
+
+/// A demo clip cut in two where both halves have audio past the cut, and the foot of the boundary between them.
+fn cut_clip() -> (Harness<'static, SoundApp>, TrackId, Clip, Clip, Pos2) {
+    let mut h = smart_demo();
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 160.0);
+    let track = h.state().engine.session().find_clip(clip.id).unwrap().0;
+    let cut = clip.start + clip.length / 2;
+    h.state_mut().engine.execute("edit.separate", &json!({"tracks": [track.0], "at": cut})).unwrap();
+    h.step();
+    let s = h.state().engine.session();
+    let clips = s.track(track).unwrap().clips();
+    let a = clips.iter().find(|c| c.end() == cut).unwrap().clone();
+    let b = clips.iter().find(|c| c.start == cut).unwrap().clone();
+    let foot = pos2(x_of(s, tl, cut), lane.max.y - 3.0);
+    (h, track, a, b, foot)
+}
+
+fn crossfade_pointer(h: &Harness<SoundApp>) -> bool {
+    let crossing = |at: Pos2, points: &[Pos2; 2]| points[0].lerp(points[1], 0.5).distance(at) < 0.01;
+    let at = h.input().events.iter().rev().find_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None });
+    let at = at.or_else(|| h.ctx.input(|i| i.pointer.hover_pos())).unwrap();
+    h.output().platform_output.cursor_icon == egui::CursorIcon::None
+        && h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { points, .. } if crossing(at, points)))
+}
+
+#[test]
+fn the_smart_tool_pulls_a_crossfade_out_of_the_foot_of_a_boundary() {
+    // From either side of the boundary, and pulled either way.
+    for (press, pull) in [(0.0, 30.0), (-3.0, -30.0), (3.0, 30.0)] {
+        let (mut h, track, a, b, foot) = cut_clip();
+        let before = h.state().engine.session().clone();
+        let undo = h.state().engine.undo_history().len();
+        let from = foot + vec2(press, 0.0);
+        h.hover_at(from);
+        h.step();
+        assert!(crossfade_pointer(&h), "the pointer shows the crossfade");
+        let to = foot + vec2(pull, 0.0);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(Gesture::Crossfade { .. })), "{:?}", h.state().gesture);
+        assert_eq!(h.state().engine.session(), &before, "nothing changes before the release");
+        let at = sample_at(&before, timeline(&h), to.x);
+        let shown = super::drag::crossfade_drag_span(&before, track, (a.id, b.id), at).unwrap();
+        fade_shot(&mut h, &format!("crossfade{pull}-preview"));
+        h.drop_at(to);
+        h.step();
+        fade_shot(&mut h, &format!("crossfade{pull}-released"));
+        let s = h.state().engine.session();
+        let (a2, b2) = (s.find_clip(a.id).unwrap().1, s.find_clip(b.id).unwrap().1);
+        assert_eq!(Range::new(b2.start, a2.end()), shown, "the release makes what the drag showed");
+        assert_eq!((shown.start, shown.end), (2 * a.end() - shown.end, shown.end), "as far on both sides");
+        let len = shown.end - shown.start;
+        assert!(len > 0);
+        assert_eq!((a2.fade_out.len, b2.fade_in.len), (len, len));
+        assert_eq!((a2.start, b2.end(), a2.fade_in, b2.fade_out), (a.start, b.end(), a.fade_in, b.fade_out));
+        assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+        assert!(h.state_mut().engine.undo());
+        assert_eq!(h.state().engine.session().track(track), before.track(track));
+    }
+}
+
+#[test]
+fn only_the_foot_of_a_boundary_crossfades() {
+    let (mut h, track, a, b, foot) = cut_clip();
+    let lane = h.state().engine.session().track(track).unwrap().clone();
+    let row = h.state().edit_layout.rows.iter().find(|(i, _)| *i == track.0).map(|(_, r)| rect(*r)).unwrap();
+    let lane = lane_rect(h.state().engine.session(), &lane, row, timeline(&h));
+    // Higher up the edge still trims, and so does the foot of an edge with no clip beside it.
+    let outer = x_of(h.state().engine.session(), timeline(&h), b.end()) - 2.0;
+    let mut places = vec![pos2(foot.x + 2.0, lane.center().y), pos2(foot.x + 2.0, lane.min.y + lane.height() * 0.75)];
+    if !h.state().engine.session().track(track).unwrap().clips().iter().any(|c| c.start == b.end()) {
+        places.push(pos2(outer, foot.y));
+    }
+    for at in places {
+        h.hover_at(at);
+        h.step();
+        assert!(!crossfade_pointer(&h));
+        h.drag_at(at);
+        h.hover_at(at - vec2(20.0, 0.0));
+        h.step();
+        assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })), "{:?}", h.state().gesture);
+        h.key_press(egui::Key::Escape);
+        h.drop_at(at);
+        h.step();
+    }
+    assert_eq!(h.state().engine.session().find_clip(a.id).unwrap().1.length, a.length);
+    // The Trim tool trims there too.
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    h.hover_at(foot);
+    h.step();
+    assert!(!crossfade_pointer(&h));
+}
+
+/// As the trim edges there: an edit-locked clip stays as it is, a time-locked one can be trimmed, so crossfaded too.
+#[test]
+fn an_edit_locked_clip_is_not_crossfaded() {
+    for (first, edit, offered) in [(true, true, false), (false, true, false), (true, false, true), (false, false, true)] {
+        // Locked before the press, or while the drag is held.
+        for held in [false, true] {
+            let (mut h, _, a, b, foot) = cut_clip();
+            let id = if first { a.id } else { b.id };
+            let lock = |h: &mut Harness<'static, SoundApp>| {
+                let c = h.state_mut().engine.session_mut().find_clip_mut(id).unwrap();
+                if edit { c.edit_locked = true } else { c.time_locked = true }
+            };
+            if !held {
+                lock(&mut h);
+            }
+            h.hover_at(foot);
+            h.step();
+            assert_eq!(crossfade_pointer(&h), offered || held);
+            h.drag_at(foot);
+            h.hover_at(foot + vec2(30.0, 0.0));
+            h.run_steps(2);
+            if held {
+                lock(&mut h);
+                h.step();
+            }
+            let locked = h.state().engine.session().find_clip(id).unwrap().1.clone();
+            h.drop_at(foot + vec2(30.0, 0.0));
+            h.step();
+            // The clip beside a locked one still trims from there: it is the locked one that stays, and no fades come.
+            let s = h.state().engine.session();
+            let fades = s.find_clip(a.id).unwrap().1.fade_out.len + s.find_clip(b.id).unwrap().1.fade_in.len;
+            assert_eq!(fades > 0, offered, "first {first}, edit lock {edit}, held {held}");
+            assert_eq!(*s.find_clip(id).unwrap().1 != locked, offered, "first {first}, edit lock {edit}, held {held}");
+        }
+    }
+}
+
+/// Spot mode asks for the exact place of an edge first, also at the foot of a boundary.
+#[test]
+fn spot_mode_keeps_its_dialog_at_the_foot_of_a_boundary() {
+    let (mut h, track, _, _, foot) = cut_clip();
+    h.state_mut().engine.execute("edit.mode", &json!({"mode": "spot"})).unwrap();
+    let before = h.state().engine.session().track(track).cloned();
+    h.hover_at(foot);
+    h.step();
+    assert!(!crossfade_pointer(&h));
+    h.drag_at(foot);
+    h.hover_at(foot + vec2(30.0, 0.0));
+    h.run_steps(2);
+    assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })), "{:?}", h.state().gesture);
+    h.drop_at(foot + vec2(30.0, 0.0));
+    h.step();
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::Spot(_))));
+    assert_eq!(h.state().engine.session().track(track).cloned(), before);
+}
+
+/// Where neither file goes on past the boundary, the pointer says so already before the drag.
+#[test]
+fn a_boundary_without_audio_past_it_says_it_cannot_be_crossfaded() {
+    let (mut h, track, a, b, foot) = cut_clip();
+    let source = soundcraft_model::SourceId(9_999);
+    let rate = a.length as usize;
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; rate]] };
+    let s = h.state_mut().engine.session_mut();
+    s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+    let mut whole = s.sources.iter().find(|x| Some(x.id) == a.source()).unwrap().clone();
+    (whole.id, whole.frames) = (source, rate as _);
+    s.sources.push(whole);
+    for (id, start) in [(a.id, a.start), (b.id, b.start)] {
+        let length = if id == a.id { a.length } else { b.length.min(a.length) };
+        *s.find_clip_mut(id).unwrap() = Clip::audio(id, "Whole", source, 0, start, length);
+    }
+    h.hover_at(foot);
+    h.step();
+    assert!(!crossfade_pointer(&h));
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::NotAllowed);
+    let before = h.state().engine.session().track(track).cloned();
+    drag(&mut h, foot, foot + vec2(30.0, 0.0));
+    assert_eq!(h.state().engine.session().track(track).cloned(), before);
+}
+
+#[test]
+fn a_pulled_crossfade_keeps_clear_of_other_fades_and_clips() {
+    let (h, track, a, b, _) = cut_clip();
+    let mut t = h.state().engine.session().track(track).unwrap().clone();
+    let cut = a.end();
+    let far = cut + a.length + b.length;
+    let fade = |len| soundcraft_model::Fade { len, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    let clips = &mut t.playlist_mut().unwrap().clips;
+    clips.retain(|c| c.id == a.id || c.id == b.id);
+    clips.iter_mut().find(|c| c.id == a.id).unwrap().fade_in = fade(1000);
+    clips.iter_mut().find(|c| c.id == b.id).unwrap().fade_out = fade(2000);
+    let ids = (a.id, b.id);
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, far), Some(Range::new(a.start + 1000, b.end() - 2000)));
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, cut), None, "not pulled");
+    // A clip crossfaded into the first one reaches further in than its fade.
+    let mut z = a.clone();
+    z.id = ClipId(9_999_999);
+    z.start = a.start - a.length + 3000;
+    t.playlist_mut().unwrap().clips.insert(0, z);
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, far), Some(Range::new(a.start + 3000, b.end() - 2000)));
+    // One inside the first comes between the two, and Create Fades would not see them as neighbours.
+    let mut inside = a.clone();
+    (inside.id, inside.start, inside.length) = (ClipId(9_999_998), a.start + 10, a.length / 2);
+    t.playlist_mut().unwrap().clips.insert(1, inside);
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, far), None);
+}
+
+/// A fade over a whole clip leaves a crossfade no room: the edge trims there, and the pointer says so.
+#[test]
+fn a_boundary_with_no_room_for_a_crossfade_trims() {
+    for first in [true, false] {
+        let (mut h, _, a, b, foot) = cut_clip();
+        let c = h.state_mut().engine.session_mut().find_clip_mut(if first { a.id } else { b.id }).unwrap();
+        let whole = soundcraft_model::Fade { len: c.length, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+        if first {
+            c.fade_in = whole
+        } else {
+            c.fade_out = whole
+        }
+        h.hover_at(foot);
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeEast);
+        h.drag_at(foot);
+        h.hover_at(foot + vec2(30.0, 0.0));
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })), "{:?}", h.state().gesture);
+        h.drop_at(foot);
+        h.step();
+    }
 }
 
 /// A key ruler with an F# minor change 200 px and a D major change 400 px into the view.
