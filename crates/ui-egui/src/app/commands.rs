@@ -161,6 +161,13 @@ impl SoundApp {
         }
     }
 
+    /// Say which record-enabled tracks can't be recorded.
+    fn explain_refused_takes(&mut self, result: &Value) {
+        if let Some(why) = result["warnings"].as_array() {
+            self.ui.say(why.iter().filter_map(Value::as_str).map(crate::localization::error_text).collect::<Vec<_>>().join(". "));
+        }
+    }
+
     /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
     /// it; `sent` stays true only when it is in the player's queue.
     fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
@@ -288,12 +295,14 @@ impl SoundApp {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
             self.editor_states_unread.clear();
+            if !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
+                self.recovery_retention = crate::RecoveryRetention::PendingSave;
+            }
         }
         if replacing {
-            self.recovered_by_command = false;
             self.release_autosave(keep);
-        } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
-            self.recovered_by_command = false;
+        } else if id.starts_with("session.save") && !self.engine.is_dirty() && !self.engine.needs_recovery_copy() && self.take_plan.is_none() {
+            self.recovery_retention = crate::RecoveryRetention::Normal;
             // (an import Redo can bring back may have its autosave's copy as all that is left of it)
             if !self.engine.plays_unsaved_original() {
                 self.release_autosave(false);
@@ -305,8 +314,20 @@ impl SoundApp {
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
             matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
-        if let Some(why) = result["warning"].as_str().filter(|_| says) {
-            self.ui.say(crate::localization::error_text(why));
+        let mut warning = result["warning"].as_str().filter(|_| says).map(crate::localization::error_text);
+        if let Some(folder) = result["recovery_folder"].as_str() {
+            let notice = if result["recovery_acknowledged"] == true {
+                crate::localized_format!("Saved with missing audio. Recovery files are still in {folder}.", folder = folder)
+            } else {
+                crate::localized_format!("Saved with missing audio. Recovery may appear again. Check {folder}.", folder = folder)
+            };
+            warning = Some(match warning {
+                Some(why) => format!("{why}\n{notice}"),
+                None => notice,
+            });
+        }
+        if let Some(why) = warning {
+            self.ui.say(why);
         }
     }
 
@@ -768,7 +789,10 @@ impl SoundApp {
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
                     "track.merge_to_stereo" => self.report_merge(&v),
-                    "mix.record_arm" => self.report_record_safe(&v),
+                    "mix.record_arm" => {
+                        self.report_record_safe(&v);
+                        self.explain_refused_takes(&v);
+                    }
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "event.move_song_start" => self.report_song_start(&v),
                     "edit.undo" | "edit.redo" => self.forget_song_start_warning(),

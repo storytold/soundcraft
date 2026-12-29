@@ -44,6 +44,8 @@ pub mod midi_sync;
 pub mod mix_window;
 mod name_fit;
 pub mod opening;
+mod os_dialog;
+pub use os_dialog::{main_window_blocked, text_focused as dialog_text_focused};
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -769,6 +771,15 @@ struct TakeEnd {
     stopped_at: Samples,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryRetention {
+    Normal,
+    /// Keep work opened by `session.recovery.open` until the first save, even on a scripted discard.
+    UnsavedCommand,
+    /// A scoped save succeeded, but the writer still holds the only confirmed recovery copy.
+    PendingSave,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -801,6 +812,8 @@ pub struct SoundApp {
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    /// The takes of busses in the record pass under way.
+    bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
     /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,
@@ -863,6 +876,11 @@ pub struct SoundApp {
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
     stall: Option<app::Stall>,
+    /// The audio output was lost, and none has run since (see `panels::lost_output` and
+    /// `SoundApp::watch_output`).
+    lost_output: bool,
+    /// What the status line was told when the output was lost, to be taken away once one runs again.
+    loss_said: Option<String>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
@@ -958,8 +976,7 @@ pub struct SoundApp {
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
-    /// The open session is work `session.recovery.open` brought back, not saved since.
-    pub(crate) recovered_by_command: bool,
+    recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.

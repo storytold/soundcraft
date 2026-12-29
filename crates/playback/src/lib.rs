@@ -282,6 +282,8 @@ enum Cmd {
     Recording(bool, u64),
     /// The range a recording punches into ([`Player::set_punch`]).
     Punch(Option<Range>, bool),
+    /// The takes of busses a record pass fills ([`Player::record_busses`]).
+    Busses(Arc<[record::BusTap]>),
     Play {
         /// The number of this Play ([`Player::play`]), handed on to Retrospective Record.
         id: u64,
@@ -1689,7 +1691,8 @@ impl Player {
     /// The range the recording under way punches into (after [`Player::set_recording`], which
     /// clears it, and before Play): record-armed tracks play their clips through the pre- and
     /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
-    /// Tracks on, or nothing with it off. The whole pass is still captured.
+    /// Tracks on, or nothing with it off. A selected bus take keeps the pre-roll and ends
+    /// at punch-out. An open-ended pass or a loop keeps recording.
     pub fn set_punch(&self, punch: Option<Range>) {
         self.set_recording_punch(punch, false);
     }
@@ -1699,6 +1702,16 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Punch(punch, midi));
+    }
+
+    /// The takes of busses ([`record::Recorder::of_bus`]) that the next record pass fills, armed; none
+    /// lets go of the last pass's. Call it before [`Player::set_recording`]. They start at `start` on the
+    /// timeline, or without one where the next Play does. Each lines up with the tracks its bus was made
+    /// from, however late delay compensation makes the bus; a pass that ends by itself plays on for
+    /// that long, so that a take reaches the end too.
+    pub fn record_busses(&self, takes: &[record::Recorder], start: Option<Samples>) {
+        let taps = takes.iter().filter_map(|take| take.tap(start)).collect();
+        self.side().give_busses(&self.tx, taps);
     }
 
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio
@@ -2142,3 +2155,6 @@ impl Drop for Player {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bus_take_tests;
