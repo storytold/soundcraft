@@ -448,11 +448,7 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
             n = n.min(until_capture);
         }
         if pos == p.capture_end {
-            if let Some(inst) = strip.instrument.as_mut() {
-                for pitch in strip.held.drain(..) {
-                    inst.plugin.note_off(0, pitch);
-                }
-            }
+            // The strip releases held notes by channel and clears sustain on the first tail block.
             strip.bounce_skip_source = true;
         }
 
@@ -660,6 +656,27 @@ mod tests {
         let out = render(&s, &preview(&s).unwrap()).unwrap();
         assert!(out[0][..64].iter().all(|x| x.abs() < 1e-5));
         assert!(out[0][64..].iter().any(|x| x.abs() > 0.1));
+    }
+
+    #[test]
+    fn the_tail_releases_a_note_that_outlasts_the_capture() {
+        use soundcraft_midi::{Note, Sequence};
+        let mut s = Session::default();
+        let id = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let note = Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 12_000 };
+        let clip = Clip::midi(s.new_clip_id(), "held", 0, 240_000, Sequence { notes: vec![note], ..Default::default() });
+        let t = s.track_mut(id).unwrap();
+        t.instrument = Some(Insert::new("subtractive_synth"));
+        t.playlist_mut().unwrap().clips.push(clip);
+        let bounce = |end| {
+            let p = plan(&s, id, Range::new(0, 96_000), end, Options { volume: true, pan: false }).unwrap();
+            render(&s, &p).unwrap()
+        };
+        let tail = bounce(8_003);
+        let sustained = bounce(96_000);
+        assert!(tail[0][..8_003].iter().any(|x| x.abs() > 0.001));
+        assert!(sustained[0][90_000..].iter().any(|x| x.abs() > 0.001));
+        assert!(tail[0][90_000..].iter().all(|x| x.abs() < 0.0001));
     }
 
     #[test]
