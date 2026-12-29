@@ -62,13 +62,14 @@ impl SoundApp {
         std::mem::take(&mut self.export_edits).into_iter().filter(|e| e.current(self)).map(|e| e.edit).collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn export_engine(&self) -> Engine {
         self.export_engine_checked().0
     }
 
     /// The engine an export runs on, and the slots whose live state it doesn't hold: their instance failed to give it,
     /// or it couldn't be stored.
-    fn export_engine_checked(&self) -> (Engine, Vec<(TrackId, usize)>) {
+    pub(crate) fn export_engine_checked(&self) -> (Engine, Vec<(TrackId, usize)>) {
         let (states, mut unread) = self.export_states();
         // The copy knows nothing of the live plugins, so it is told whose sound is still the frozen one.
         let same_sound = |t, slot, state: &[u8]| self.engine.plugin_state_keeps_freeze(t, slot, state, !self.untouched(t, slot));

@@ -40,8 +40,12 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     // without `run`, which does the same for the command).
     app.settle_take_tail();
     app.take_editor_edits_for_export();
-    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
-        Ok(job) => app.bounce = Some(job.with_background_publication()),
+    let (engine, unread) = app.export_engine_checked();
+    match soundcraft_engine::cmd::bounce_job(&engine, params) {
+        Ok(job) => {
+            app.bounce_settings_warning = app.bounce_settings_warning(&unread);
+            app.bounce = Some(job.with_background_publication());
+        }
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
     true
@@ -51,6 +55,7 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
 /// Each stem has plugins of its own to make and let go of, so the frames in between keep them from piling up.
 pub(crate) struct StemsExport {
     stems: StemBounce,
+    unread: Vec<(soundcraft_model::TrackId, usize)>,
     /// Answered once every stem is written, or the bounce stopped.
     reply: std::sync::mpsc::Sender<Value>,
     /// The folders the request may use, in force again for every stem.
@@ -77,16 +82,18 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     // As in [`start`]: a control request comes here without `run`, too.
     app.settle_take_tail();
     app.take_editor_edits_for_export();
-    let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
+    let (engine, unread) = app.export_engine_checked();
+    let first = soundcraft_engine::cmd::stems_job(&engine, params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {
         Ok((Some(job), stems)) => {
             app.bounce = Some(job.with_background_publication());
-            app.stems = Some(StemsExport { stems, reply, roots: file_access::current() });
+            app.stems = Some(StemsExport { stems, unread, reply, roots: file_access::current() });
         }
         // Every track is inactive, or muted and sends nothing the mix still plays.
         Ok((None, stems)) => {
-            let done = stems.reply();
+            let mut done = stems.reply();
             explain_what_is_missing(app, &done);
+            app.report_settings_not_saved(BOUNCE_STEMS_ID, &unread, &mut done);
             let _ = reply.send(crate::control::ok(done));
         }
         Err(error) => {
@@ -100,6 +107,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
 
 /// Stops the running bounce and says why. Stems already written stay.
 fn stop(app: &mut SoundApp, why: &str) {
+    app.bounce_settings_warning = None;
     app.bounce = None;
     // A close held back while a stem was published asks again only after a finished bounce, not after a later one.
     app.bounce_close_pending = false;
@@ -122,8 +130,9 @@ fn stem_done(app: &mut SoundApp, mut export: StemsExport, path: std::path::PathB
             Ok(false)
         }
         Ok(None) => {
-            let reply = export.stems.reply();
+            let mut reply = export.stems.reply();
             explain_what_is_missing(app, &reply);
+            app.report_settings_not_saved(BOUNCE_STEMS_ID, &export.unread, &mut reply);
             let _ = export.reply.send(crate::control::ok(reply));
             Ok(true)
         }
@@ -200,7 +209,13 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
             // First, so a narrow window doesn't cut it off.
-            Some([missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" "))
+            Some(
+                [missing_audio(&missing), failed_plugins(&failed), app.bounce_settings_warning.take(), Some(bounced)]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
         }
         Err(e) => {
             if let Some(export) = app.stems.take() {
@@ -214,6 +229,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.say(status);
     }
     app.bounce = None;
+    app.bounce_settings_warning = None;
     // A held native close was canceled by the window host. Request it again only on success,
     // through the normal unsaved-changes path, unless Save Changes was answered already: that
     // answer quits. On failure keep the window open to show the error.

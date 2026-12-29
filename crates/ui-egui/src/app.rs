@@ -263,6 +263,7 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            bounce_settings_warning: None,
             freeze: None,
             freeze_storing: false,
             stems: None,

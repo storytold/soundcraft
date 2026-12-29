@@ -3,7 +3,7 @@ use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_targe
 use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the plugins are set to.
-fn stores_plugin_settings(id: &str) -> bool {
+pub(super) fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")

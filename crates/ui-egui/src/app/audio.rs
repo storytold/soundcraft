@@ -762,7 +762,7 @@ impl SoundApp {
     /// could not be read: on the status line, where screen readers hear it, and in the command's `reply`
     /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands.
     pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(soundcraft_model::TrackId, usize)], reply: &mut serde_json::Value) {
-        if !id.starts_with("session.save") {
+        if !super::commands::stores_plugin_settings(id) {
             return;
         }
         // The note of a save before this one is out of date once the session file has the settings.
@@ -782,8 +782,15 @@ impl SoundApp {
             unread_settings_status(session, unread)
         };
         reply["warning"] = before.into_iter().chain(english).collect::<Vec<_>>().join("\n").into();
-        self.save_note = Some(said.clone());
+        if id.starts_with("session.save") {
+            self.save_note = Some(said.clone());
+        }
         self.ui.say(said);
+    }
+
+    /// Resolve names while the session being bounced is still current.
+    pub(crate) fn bounce_settings_warning(&self, unread: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
+        unread_settings_status(self.engine.session(), unread)
     }
 
     /// The state each plugin slot of the session holds now.
@@ -1540,6 +1547,23 @@ mod tests {
         app.report_settings_not_saved("session.save", &[(vox, 0)], &mut reply);
         for said in [&app.ui.status, reply["warning"].as_str().unwrap()] {
             assert!(said.starts_with("take.wav is gone") && said.contains("on Vox"), "{said}");
+        }
+    }
+
+    #[test]
+    fn unread_settings_are_reported_for_renders_and_presets() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"name": "Vox"})).unwrap();
+        let vox = app.engine.session().tracks.last().unwrap().id;
+        app.run("mix.insert", serde_json::json!({"track": vox.0, "slot": 0, "plugin": "compressor"})).unwrap();
+        let slots = [(vox, 0)];
+        let warning = app.bounce_settings_warning(&slots).unwrap();
+        for id in ["track.commit", "track.save_preset", "track.bounce", "file.bounce_mix", soundcraft_engine::io::BOUNCE_STEMS_ID] {
+            let mut reply = serde_json::json!({});
+            app.report_settings_not_saved(id, &slots, &mut reply);
+            assert_eq!(reply["unread_plugins"][0]["track"], "Vox", "{id}");
+            assert_eq!(app.ui.status, warning);
+            assert!(app.save_note.is_none());
         }
     }
 

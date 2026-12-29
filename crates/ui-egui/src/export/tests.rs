@@ -622,3 +622,31 @@ fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
         assert_eq!(played, levels, "copied: {copied}, saved first: {saved_first}");
     }
 }
+
+#[test]
+fn a_refused_capture_is_reported_after_background_bounces() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let before = Before::new(&app);
+    app.captured_states_for_test = Some(vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])]);
+    let ctx = egui::Context::default();
+    let finish = |app: &mut SoundApp| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.bounce.is_some() {
+            assert!(std::time::Instant::now() < until);
+            crate::bounce::step(app, &ctx);
+            std::thread::yield_now();
+        }
+        assert!(app.ui.status.contains("as last saved"), "{}", app.ui.status);
+        before.check(app);
+    };
+    let path = dir.path("mix.wav");
+    assert!(crate::bounce::start(&mut app, &json!({"path":path,"start":0,"end":32})));
+    finish(&mut app);
+    assert!(path.is_file());
+    let (reply, answer) = std::sync::mpsc::channel();
+    crate::bounce::start_stems(&mut app, &json!({"dir":dir.path("stems"),"start":0,"end":32}), reply).unwrap();
+    finish(&mut app);
+    let reply = answer.try_recv().unwrap();
+    assert_eq!(reply["result"]["unread_plugins"][0]["plugin"], "clap:owned.export-state", "{reply}");
+}
