@@ -4449,13 +4449,19 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
+    // The callback takes each in a microsecond after it arrived.
+    feed.set_clock(2);
     feed.receive(0, &[0x90, 64, 90]);
+    feed.set_clock(3);
     st.fill(&mut out, 2);
+    feed.set_clock(4);
     feed.receive(0, &[0x80, 64, 0]);
+    feed.set_clock(5);
     st.fill(&mut out, 2);
     st.fill(&mut out, 2);
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 64), (0x80, 64)]);
+    assert_eq!((rec[0].arrived, rec[1].arrived), (2, 4), "when each arrived, not when it was written down");
     // One callback is 1024 frames; each event arrived as its callback started, when the player
     // had heard the frame before it.
     assert_eq!((rec[0].at, rec[1].at), (48_000 + 1023, 48_000 + 2047));
