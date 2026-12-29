@@ -1988,3 +1988,141 @@ fn monitoring_only_a_monitored_input_waits_on_the_main_path_as_its_copy() {
         assert_eq!(impulses_at(&main), [3 * BLOCK + 100 + 240], "soloed: {solo}");
     }
 }
+
+/// An audio track "Rec" monitoring bus "Mix", which an impulse track plays into (the bus reaches the
+/// main mix only through Rec), Rec's fader at -6 dB, beside an aux whose look-ahead (240 frames)
+/// the other returns line up with. On `path`, in `mode`; "Mono R" on the main mix's right channel
+/// keeps the path plan off when `legacy`, else "Phones" is on channels 3-4.
+fn bus_input_session(mode: &str, path: &str, legacy: bool) -> (Session, TrackId) {
+    let mut s = phones_session(mode);
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}={path}"));
+    s.edit.delay_compensation = true;
+    if legacy {
+        s.outputs.push(OutputPath { name: "Mono R".into(), first_channel: 1, format: ChannelFormat::Mono });
+    }
+    let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(slow).unwrap().mixer.inserts[0] = Some(lookahead());
+    let mix = s.add_bus("Mix", ChannelFormat::Stereo);
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Rec"));
+    let m = &mut s.track_mut(rec).unwrap().mixer;
+    (m.input, m.input_monitor, m.volume_db) = (Route::Bus(mix), true, -6.0);
+    let src = impulse_track(&mut s, 3000);
+    s.track_mut(src).unwrap().mixer.output = Route::Bus(mix);
+    (s, rec)
+}
+
+/// AFL and PFL of an audio track monitoring a bus, with and without the path plan, on the main path
+/// and on a path of its own: the track is already lined up with the aux returns, as an aux is, so
+/// the bus hears it once, on the main mix's frame (not later by the aux returns' wait), after its
+/// fader in AFL and before it in PFL. Its first solo takes no memory. (Without the plan a track
+/// taken as one before its bus would wait twice; under the plan each strip waits on its own lines,
+/// which were right already.)
+#[test]
+fn an_audio_track_monitoring_a_bus_is_heard_on_the_main_mix_frame() {
+    for legacy in [true, false] {
+        for path in ["out 1-2", "Phones"] {
+            for mode in ["afl", "pfl"] {
+                let case = format!("{mode} on {path}, legacy: {legacy}");
+                let (mut s, rec) = bus_input_session("sip", path, legacy);
+                let mut eng = device(4);
+                let (main, _) = render(&mut eng, &s, 0, 16);
+                let on_main = peak_at(&main[0]);
+                let level = main[0][on_main];
+                assert!(level.abs() > 0.1, "{case}: {level}");
+                let before = (super::tests::places(&eng), eng.listen.places());
+                s.edit.solo_mode = mode.into();
+                s.track_mut(rec).unwrap().mixer.solo = true;
+                let (main, physical) = render(&mut eng, &s, 0, 16);
+                assert_eq!(eng.path_pdc_active, !legacy, "{case}: the delay compensation it is about");
+                assert_eq!((super::tests::places(&eng), eng.listen.places()), before, "{case}: the first solo grew a buffer");
+                let bus = if path == "Phones" { &physical[2] } else { &main[0] };
+                assert_eq!(peak_at(bus), on_main, "{case}: on the main mix's frame");
+                // AFL after the fader (as the main mix), PFL before it (6 dB louder).
+                let want = if mode == "afl" { level } else { level * db_to_gain(6.0) };
+                assert!((bus[on_main] - want).abs() < 1e-3, "{case}: {} against {want}", bus[on_main]);
+                let second = bus.iter().enumerate().filter(|(i, _)| *i != on_main).fold(0.0f32, |m, (_, x)| m.max(x.abs()));
+                assert!(second < 1e-3, "{case}: heard once, {second}");
+            }
+        }
+    }
+}
+
+/// A track playing into the bus an audio track monitors, both soloed, the monitoring track into a
+/// soloed routing folder: as through an aux, the first is heard there, in the folder, not again.
+#[test]
+fn a_track_reaching_a_soloed_folder_through_a_bus_monitoring_track_is_heard_once() {
+    let mut s = phones_session("afl");
+    let mix = s.add_bus("Mix", ChannelFormat::Stereo);
+    let rf = s.add_bus("Rf", ChannelFormat::Stereo);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+    s.track_mut(folder).unwrap().mixer.input = Route::Bus(rf);
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Rec"));
+    let m = &mut s.track_mut(rec).unwrap().mixer;
+    (m.input, m.input_monitor, m.output) = (Route::Bus(mix), true, Route::Bus(rf));
+    let src = dc_track(&mut s, 0.5, 0.0);
+    s.track_mut(src).unwrap().mixer.output = Route::Bus(mix);
+    for t in [folder, src] {
+        s.track_mut(t).unwrap().mixer.solo = true;
+    }
+    assert!(!listened(&s, s.track(src).unwrap()), "heard in the folder");
+    let (main, physical) = render(&mut device(4), &s, 0, 8);
+    // The folder alone: as loud as the main mix's copy of it.
+    assert!(close(settled(&physical[2]), settled(&main[0])), "{} against {}", settled(&physical[2]), settled(&main[0]));
+}
+
+/// As [`a_track_reaching_a_soloed_folder_through_a_bus_monitoring_track_is_heard_once`], with the
+/// track hearing its bus because it is record-armed while recording: the first track is heard in
+/// the folder only, not again.
+#[test]
+fn a_track_reaching_a_soloed_folder_through_a_recording_bus_track_is_heard_once() {
+    let mut s = phones_session("afl");
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mix = s.add_bus("Mix", ChannelFormat::Stereo);
+    let rf = s.add_bus("Rf", ChannelFormat::Stereo);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+    s.track_mut(folder).unwrap().mixer.input = Route::Bus(rf);
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Rec"));
+    let m = &mut s.track_mut(rec).unwrap().mixer;
+    (m.input, m.record_arm, m.output) = (Route::Bus(mix), true, Route::Bus(rf));
+    let src = dc_track(&mut s, 0.5, 0.0);
+    s.track_mut(src).unwrap().mixer.output = Route::Bus(mix);
+    for t in [folder, src] {
+        s.track_mut(t).unwrap().mixer.solo = true;
+    }
+    let mut eng = device(4);
+    eng.recording = true;
+    let (main, physical) = render(&mut eng, &s, 0, 8);
+    assert!(settled(&main[0]).abs() > 0.1, "the folder plays the track: {}", settled(&main[0]));
+    assert!(close(settled(&physical[2]), settled(&main[0])), "{} against {}", settled(&physical[2]), settled(&main[0]));
+}
+
+/// PFL of an audio track that hears its bus while recording (record-armed), without the path plan:
+/// punched out, recording stopped and started again while playing. In between it plays its clips
+/// (none) and its line for the bus's pre-fader signal isn't fed, so once it records again it starts
+/// from silence, not with the end of the first pass.
+#[test]
+fn a_bus_track_recording_again_replays_nothing_of_the_first_pass() {
+    let (mut s, rec) = bus_input_session("pfl", "out 1-2", true);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    // A monitored input elsewhere keeps the path plan off while Rec plays its clips.
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let m = &mut s.track_mut(other).unwrap().mixer;
+    (m.input, m.input_monitor, m.mute) = (Route::Hardware("In 1".into()), true, true);
+    let m = &mut s.track_mut(rec).unwrap().mixer;
+    (m.input_monitor, m.record_arm, m.solo) = (false, true, true);
+    let mut eng = device(4);
+    // Punched in over the impulse track's impulse at 3000 and out just after it, recording stopped
+    // at the next block: the bus's line still holds the impulse, and while the track plays its clips
+    // (none) it isn't fed.
+    eng.punch = Some(Range { start: BLOCK as Samples, end: 3050 });
+    let mut out = vec![vec![0.0f32; BLOCK]; 2];
+    let mut heard = Vec::new();
+    for b in 0..16 {
+        eng.recording = !(6..10).contains(&b);
+        eng.render(&s, (b * BLOCK) as i64, BLOCK, &mut out);
+        heard.extend_from_slice(&out[0][..BLOCK]);
+        assert!(!eng.path_pdc_active);
+    }
+    assert!(impulses_at(&heard[10 * BLOCK..]).is_empty(), "{:?}", impulses_at(&heard));
+}

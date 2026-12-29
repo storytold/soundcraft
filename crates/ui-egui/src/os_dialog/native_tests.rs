@@ -297,3 +297,20 @@ fn event_velocity_across_an_idle_frame_undoes_in_one_step() {
     app.engine.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(velocity(&app), 100);
 }
+
+/// The AFL/PFL path prompt in its own OS window: Return opens I/O Setup with the path row to take the
+/// focus, and ⌘W closes it as Cancel does, leaving I/O Setup shut. Either way the prompt is gone.
+#[test]
+fn the_afl_pfl_path_prompt_in_its_own_window_opens_io_setup_or_cancels() {
+    for (event, opens) in [(key(Key::Enter, Modifiers::NONE), true), (key(Key::W, Modifiers::COMMAND), false)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.dialogs.set(crate::dialogs::Dialog::AflPflPathPrompt);
+        let ctx = prepare(&mut app, "AFL/PFL Path");
+        assert!(super::native(&ctx));
+        assert_eq!(app.dialogs.open_name(), Some("afl_pfl_path_prompt"));
+        frame(&ctx, &mut app, "AFL/PFL Path", vec![event]);
+        // (A next frame would show I/O Setup in its own window.)
+        assert_eq!(app.dialogs.open_name(), None, "opens: {opens}");
+        assert_eq!((app.ui.show_io_setup, app.focus_afl_pfl_path), (opens, opens), "opens: {opens}");
+    }
+}

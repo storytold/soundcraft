@@ -414,6 +414,8 @@ pub(crate) struct Strip {
     /// signal in `listen_kept` and the pre-fader one in `listen_kept_pre`, each already at its tap's fade.
     pub(crate) listen_kept: AheadLine,
     pub(crate) listen_kept_pre: AheadLine,
+    /// The listen bus took it as an aux in the last block ([`crate::listen`]'s `tap`): it played a bus.
+    pub(crate) listen_as_aux: bool,
     /// When its input would reach the main mix's sum, silenced or not (`listen_on_main`), as of the
     /// last block without the path plan.
     pub(crate) listen_on_main: Option<usize>,
@@ -1048,6 +1050,7 @@ impl Strip {
             listen_wait: None,
             listen_kept: AheadLine::default(),
             listen_kept_pre: AheadLine::default(),
+            listen_as_aux: false,
             listen_on_main: None,
             listen_mode: None,
             listen_old: None,

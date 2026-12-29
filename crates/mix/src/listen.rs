@@ -185,16 +185,19 @@ fn feeds_nothing(s: &Session, t: &Track) -> bool {
     nowhere && t.mixer.sends.iter().all(Option::is_none)
 }
 
-/// How [`heard_with`] finds tracks: by id, and what reads each bus (routing folders and auxes, by
-/// index in the session's tracks, sorted by bus).
+/// How [`heard_with`] finds tracks: by id, and what plays each bus (routing folders, auxes and audio
+/// tracks that monitor a bus, by index in the session's tracks, sorted by bus).
 struct Find<'a, T> {
     track: T,
     readers: &'a [(super::BusId, usize)],
 }
 
-/// The active tracks that read a bus (routing folders and auxes), as [`Find::readers`] keeps them.
-fn bus_readers(s: &Session) -> impl Iterator<Item = (super::BusId, usize)> + '_ {
-    s.tracks.iter().enumerate().filter(|(_, t)| super::routing::reads_bus(t) && !t.inactive).filter_map(|(i, t)| match t.mixer.input {
+/// The active tracks that play a bus: routing folders, auxes, and audio tracks that hear a bus
+/// ([`super::strip::listens`]; `armed`: record-armed ones too, as while recording or only monitoring
+/// with Monitor Input on Record-Enabled Tracks on), as [`Find::readers`] keeps them.
+fn bus_readers(s: &Session, armed: bool) -> impl Iterator<Item = (super::BusId, usize)> + '_ {
+    let plays = move |t: &Track| super::routing::reads_bus(t) || (super::routing::can_play_bus(t) && super::strip::listens(s, t, armed));
+    s.tracks.iter().enumerate().filter(move |(_, t)| plays(t) && !t.inactive).filter_map(|(i, t)| match t.mixer.input {
         super::Route::Bus(b) => Some((b, i)),
         _ => None,
     })
@@ -208,10 +211,10 @@ pub(crate) struct Walk {
     pub(crate) stack: Vec<usize>,
 }
 
-/// Whether `x`'s output reaches a track `hit` takes, through the busses it goes on and the routing
-/// folders and auxes that read them, one behind the other. Each reader is followed once, so a walk
-/// costs at most the number of readers, loops between busses included. Allocates nothing once `walk`
-/// has room for the session's tracks.
+/// Whether `x`'s output reaches a track `hit` takes, through the busses it goes on and the tracks
+/// that play them (routing folders, auxes, audio tracks monitoring a bus), one behind the other. Each
+/// reader is followed once, so a walk costs at most the number of readers, loops between busses
+/// included. Allocates nothing once `walk` has room for the session's tracks.
 fn goes_into<'a>(s: &'a Session, x: &'a Track, readers: &[(super::BusId, usize)], walk: &mut Walk, hit: &impl Fn(&'a Track) -> bool) -> bool {
     walk.seen.clear();
     walk.seen.resize(s.tracks.len(), false);
@@ -275,9 +278,10 @@ where
 }
 
 /// [`heard_with`] for one track, looking the others up in the session (for commands; the mixer
-/// looks them up in tables it makes once a block).
+/// looks them up in tables it makes once a block). As during playback: a record-armed track that
+/// hears a bus only while recording doesn't play it here.
 pub fn listened(s: &Session, t: &Track) -> bool {
-    let mut readers: Vec<_> = bus_readers(s).collect();
+    let mut readers: Vec<_> = bus_readers(s, false).collect();
     readers.sort_unstable();
     let find = Find { track: |id: TrackId| s.track(id), readers: &readers };
     let mut folders = super::routing::FolderSolo::default();
@@ -369,6 +373,9 @@ pub(crate) struct Listen {
     shares_main: bool,
     /// The hardware outputs no device can play now ([`super::MixEngine::set_unplayable_outputs`]).
     pub(crate) unplayable: super::OutputMask,
+    /// This block a record-armed track hears its input (recording, or only monitoring), as
+    /// [`super::strip::listens`] takes it: one that hears a bus plays it.
+    pub(crate) armed_hear: bool,
     /// The muting of the main mix for each kind of tap as the last block left it (0: heard, 1: muted).
     mute: f32,
     mute_now: f32,
@@ -566,7 +573,7 @@ impl Listen {
         by_id.extend(s.tracks.iter().enumerate().map(|(i, t)| (t.id, i)));
         by_id.sort_unstable();
         folders.clear();
-        folders.extend(bus_readers(s));
+        folders.extend(bus_readers(s, self.armed_hear));
         folders.sort_unstable();
         let (by_id, folders) = (&*by_id, &*folders);
         let find = Find {
@@ -591,8 +598,10 @@ impl Listen {
 
     /// Adds `t`'s strip to the bus when it is listened (or still fading out), after the strip's
     /// alignment. `law` is the session's pan law; `planned` how long the strip waits for the main mix
-    /// under the path plan, and `kept` how long its input frames wait without it.
-    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, (planned, kept): (Option<usize>, usize)) {
+    /// under the path plan, and `kept` how long its input frames wait without it. `plays_bus`: the
+    /// strip plays a bus in this block (an aux or folder, or an audio track that hears a bus), so it
+    /// renders after the tracks that fill it and is lined up with the aux returns already.
+    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, (planned, kept): (Option<usize>, usize), plays_bus: bool) {
         let Some(mode) = self.mode() else {
             strip.listen_gain = 0.0;
             strip.listen_old = None;
@@ -630,7 +639,16 @@ impl Listen {
         }
         let start = strip.listen_gain;
         strip.listen_gain = ramp_end(start, target, frames);
-        let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+        // Tapped as an aux: it waits for no aux return, and its pre-fader signal (which its alignment
+        // left as it was) waits in its own line.
+        let aux = plays_bus;
+        if strip.listen_as_aux != aux {
+            // Into a bus or out of one (a punch edge, monitoring on or off): what its pre-fader lines
+            // hold is no longer the audio just before.
+            strip.listen_align.clear();
+            strip.listen_pre.clear();
+        }
+        strip.listen_as_aux = aux;
         // Without the path plan a track's input frames wait `kept` in its own lines, at their tap's fade,
         // on a path that shares the main mix's channels; on one apart from it they need not.
         let ch = strip.buf.len();
@@ -699,7 +717,7 @@ impl Listen {
     #[allow(clippy::too_many_arguments)]
     fn add_tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, mode: ListenMode, (start, target): (f32, f32), part: Part) {
         let frames = blk.frames;
-        let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+        let aux = strip.listen_as_aux;
         let planned = strip.listen_wait;
         let src: &[Vec<f32>] = match mode {
             // What its line plays of the input, faded already ([`feed_kept`]).

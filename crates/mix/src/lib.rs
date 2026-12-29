@@ -519,11 +519,13 @@ fn reserve_listen(strip: &mut Strip, t: &Track, ch: usize, mb: usize) -> bool {
     strip.listen_post.reserve(ch);
     strip.listen_pre.reserve(ch);
     strip.listen_buf.resize_with(ch, || Vec::with_capacity(mb));
-    if is_aux(t) {
+    // An audio track that may hear a bus is tapped as an aux while it does.
+    if is_aux(t) || can_play_bus(t) {
         made |= !strip.listen_align.has_room(ch);
         strip.listen_align.reserve(ch);
         strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
-    } else {
+    }
+    if !is_aux(t) {
         // A track's input waiting on the bus without the path plan ([`Strip::listen_kept`]).
         made |= !(strip.listen_kept.has_room(ch) && strip.listen_kept_pre.has_room(ch));
         strip.listen_kept.reserve(ch);
@@ -1410,6 +1412,7 @@ impl MixEngine {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
         let main_device = self.main_device_outputs(self.device_channels);
+        self.listen.armed_hear = self.monitor_only || self.recording;
         self.listen.begin(s, &self.folder_solo, frames, (self.device_channels, main_device), self.lfe_lowpass_hz);
         // In AFL and PFL (and while what was listened fades out) the strips keep their pre-fader
         // signal lined up, so PFL, or a switch to it, finds it ready.
@@ -1779,15 +1782,7 @@ impl MixEngine {
         if pdc && !self.main_outputs.is_empty() && may_hear {
             self.find_on_main(s);
         }
-        // The listen bus plays where the main mix does whatever paths share its channels: in AFL
-        // and PFL, when each input would reach the main mix, else nothing waits there.
-        let mut at = std::mem::take(&mut self.listen_on_main);
-        if pdc && may_hear && listen::listen_mode(s).is_some() {
-            self.times_on_main(s, false, &mut at);
-        } else {
-            at.iter_mut().for_each(|x| *x = None);
-        }
-        self.listen_on_main = at;
+        self.find_listen_on_main(s, pdc && may_hear);
         // A monitored input is heard as soon as its own inserts let it, not lined up with the
         // slowest track: delay compensation is suspended on record-enabled, TrackInput and
         // punched-in tracks automatically, with no option, so a latent plugin elsewhere does not
@@ -2190,6 +2185,19 @@ impl MixEngine {
         self.on_main = at;
     }
 
+    /// Fill `listen_on_main`. The listen bus plays where the main mix does whatever paths share its
+    /// channels: in AFL and PFL, when each input would reach the main mix (`waits`: delay
+    /// compensation is on and a track may hear its input), else nothing waits there.
+    fn find_listen_on_main(&mut self, s: &Session, waits: bool) {
+        let mut at = std::mem::take(&mut self.listen_on_main);
+        if waits && listen::listen_mode(s).is_some() {
+            self.times_on_main(s, false, &mut at);
+        } else {
+            at.iter_mut().for_each(|x| *x = None);
+        }
+        self.listen_on_main = at;
+    }
+
     /// [`MixEngine::find_on_main`] into `at`; with `heed_silence` false, as if nothing silenced a
     /// track (see `listen_on_main`).
     fn times_on_main(&self, s: &Session, heed_silence: bool, at: &mut [Option<usize>]) {
@@ -2306,7 +2314,8 @@ impl MixEngine {
         // Without it, a track's input heard at once waits on the bus as its copy on the main mix does
         // (`kept_wait`; the bus plays where the main mix does), never longer than the other tracks there.
         let kept = if plan.is_none() && !is_aux(t) { strip.listen_on_main.map_or(0, |at| at.min(self.aux_latency)) } else { 0 };
-        self.listen.tap(t, strip, blk, self.pan_law, (wait, kept));
+        let plays_bus = self.plays_bus(s, t);
+        self.listen.tap(t, strip, blk, self.pan_law, (wait, kept), plays_bus);
         self.route_strip_feeds(s, t, strip, blk, plan, validity);
         strip.lfe.settle(blk.frames);
     }
