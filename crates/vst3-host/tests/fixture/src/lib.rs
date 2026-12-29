@@ -22,6 +22,9 @@
 //!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too.
 //! - "Fixture Synth Channel 1" (`Instrument|Synth`): the same instrument, but `IMidiMapping`
 //!   answers for channel 1 only, as many plug-ins do.
+//! - "Fixture Kit Synth" (`Instrument|Synth`): "Fixture Synth", but silent until it has loaded its
+//!   sounds. On Windows a thread reads them from a file piece by piece, and posts each piece to the
+//!   hidden window of the thread that made the plugin; it reads the next one once that arrived.
 //! - "Fixture CC Synth" (`Instrument|Synth`): a single-component instrument that hosts MIDI
 //!   controllers the way JUCE does: 16 × 130 visible stand-in parameters (`IMidiMapping` on every
 //!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
@@ -77,6 +80,7 @@ const ANY_LAYOUT_CID: TUID = uid(0x5C0A1D09, 0x11112222, 0x33334444, 0x55556666)
 const CC_SYNTH_CID: TUID = uid(0x5C0A1D0A, 0x11112222, 0x33334444, 0x55556666);
 const SYNTH_CH1_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
 const CC_CID: TUID = uid(0x5C0A1D0C, 0x11112222, 0x33334444, 0x55556666);
+const KIT_SYNTH_CID: TUID = uid(0x5C0A1D0D, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -827,6 +831,8 @@ struct Synth {
     first_channel_only: bool,
     /// The thread that created the instance; edit-controller methods are only legal there.
     thread: AtomicUsize,
+    /// The sounds it needs before it plays ("Fixture Kit Synth").
+    kit: Option<messages::Kit>,
     _live: Live,
 }
 
@@ -994,7 +1000,7 @@ impl IAudioProcessorTrait for Synth {
             for &(_, v) in volume.iter().filter(|(at, _)| *at == i) {
                 level = v;
             }
-            *o = level;
+            *o = if self.kit.as_ref().is_none_or(messages::Kit::loaded) { level } else { 0.0 };
         }
         self.level.store(level.to_bits(), Ordering::Relaxed);
         self.active_note.store(active_note, Ordering::Relaxed);
@@ -1729,7 +1735,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 13] = [
+const CLASSES: [(TUID, &str, &str, &str); 14] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -1743,6 +1749,7 @@ const CLASSES: [(TUID, &str, &str, &str); 13] = [
     (CC_SYNTH_CID, "Audio Module Class", "Fixture CC Synth", "Instrument|Synth"),
     (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
     (CC_CID, "Audio Module Class", "Fixture CC", "Fx"),
+    (KIT_SYNTH_CID, "Audio Module Class", "Fixture Kit Synth", "Instrument|Synth"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -1798,12 +1805,14 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID {
+        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID || cid == KIT_SYNTH_CID {
+            let kit = (cid == KIT_SYNTH_CID).then(messages::Kit::load);
             ComWrapper::new(Synth {
                 level: AtomicU32::new(0),
                 active_note: AtomicU32::new(u32::MAX),
                 first_channel_only: cid == SYNTH_CH1_CID,
                 thread: AtomicUsize::new(0),
+                kit,
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
@@ -2038,6 +2047,7 @@ extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
 /// thread, as many plugins do on Windows. Off until a test turns it on for its thread.
 mod messages {
     use std::cell::Cell;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     thread_local! {
@@ -2077,13 +2087,36 @@ mod messages {
         window::gone(_object);
     }
 
+    /// Sounds that load in pieces, each finished by a message. Elsewhere than on Windows they are there at once.
+    pub struct Kit(Arc<AtomicU32>);
+
+    /// How many pieces there are, and how long a thread is busy with each: more in all than a host that
+    /// doesn't see it reading waits for (250 ms).
+    const PIECES: u32 = 6;
+    #[cfg(windows)]
+    const PIECE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    impl Kit {
+        pub fn load() -> Kit {
+            let arrived = Arc::new(AtomicU32::new(if cfg!(windows) { 0 } else { PIECES }));
+            #[cfg(windows)]
+            window::load(&arrived);
+            Kit(arrived)
+        }
+
+        pub fn loaded(&self) -> bool {
+            self.0.load(Ordering::SeqCst) >= PIECES
+        }
+    }
+
     #[cfg(windows)]
     mod window {
-        use super::{HANDLED, LATE};
+        use super::{HANDLED, LATE, PIECE, PIECES};
         use std::collections::HashSet;
         use std::ffi::c_void;
-        use std::sync::atomic::Ordering;
-        use std::sync::{LazyLock, Mutex};
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, LazyLock, Mutex, Weak};
 
         type Handle = *mut c_void;
         type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -2115,6 +2148,9 @@ mod messages {
         }
 
         const WM_APP: u32 = 0x8000;
+        /// A piece of a kit has been read: `l` is a `Weak` of the count, which the message owns. It doesn't
+        /// keep the kit, so one that is never handed out doesn't keep the thread that reads it either.
+        const PIECE_READ: u32 = WM_APP + 1;
         const GWLP_WNDPROC: i32 = -4;
 
         static ALIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
@@ -2137,7 +2173,41 @@ mod messages {
                 }
                 return 0;
             }
+            if message == PIECE_READ {
+                // SAFETY: `l` is from `Weak::into_raw` in `load`, and each message is handled once.
+                if let Some(count) = unsafe { Weak::from_raw(l as *const AtomicU32) }.upgrade() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                return 0;
+            }
             unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
+        }
+
+        /// Reads some file (the program's own) over and over, on a thread that ends early once the kit is gone.
+        pub fn load(arrived: &Arc<AtomicU32>) {
+            // The window belongs to the thread that makes it.
+            let window = WINDOW.0;
+            let arrived = Arc::downgrade(arrived);
+            std::thread::spawn(move || {
+                for piece in 0..PIECES {
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < PIECE {
+                        let mut some = [0u8; 4096];
+                        let exe = std::env::current_exe().and_then(std::fs::File::open);
+                        exe.and_then(|mut f| f.read(&mut some)).expect("a file to read");
+                        std::thread::sleep(PIECE / 20);
+                    }
+                    if arrived.strong_count() == 0 {
+                        return;
+                    }
+                    // SAFETY: accepts any handle. The message owns this `Weak`, and `procedure` takes it back.
+                    unsafe { PostMessageW(window as Handle, PIECE_READ, 0, Weak::into_raw(arrived.clone()) as isize) };
+                    // The next piece waits for this one, without holding on to the kit.
+                    while arrived.upgrade().is_some_and(|count| count.load(Ordering::SeqCst) <= piece) {
+                        std::thread::sleep(PIECE / 20);
+                    }
+                }
+            });
         }
 
         pub fn post(object: usize) {
