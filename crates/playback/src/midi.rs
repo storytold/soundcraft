@@ -28,16 +28,11 @@
 //!   thread when a connection is dropped.
 //! - While recording, that point goes into the take as a [`RecordedMidi::LOST`] entry: the notes
 //!   the port held end there. Recorded events that do not fit the queue to the UI thread are
-<<<<<<< HEAD
-//!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports.
+//!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports
+//!   (a SysEx placeholder is counted as a dropped SysEx message instead: no note was lost).
 //!   The UI reports a take with either as incomplete, except for the mark of the MIDI Keyboard
 //!   window's port, which loses its input when the user closes the window
 //!   ([`MidiFeed::set_keyboard_open`]): its notes end there, but nothing was dropped.
-=======
-//!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports
-//!   (a SysEx placeholder is counted as a dropped SysEx message instead: no note was lost).
-//!   The UI reports a take with either as incomplete.
->>>>>>> origin/main
 //!
 //! # A MIDI system that does not answer
 //!
