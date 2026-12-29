@@ -12,12 +12,31 @@ use soundcraft_ui_egui::{Services, SoundApp};
 const SHOW_TRANSPORT_SECTIONS: &str = "Show: Transport sections";
 const VIEWS: [&str; 4] = ["Counters", "MIDI Controls", "Output Meters", "Expanded"];
 
-fn click(h: &mut Harness<'_, SoundApp>, pos: Pos2, button: PointerButton) {
-    h.hover_at(pos);
-    for pressed in [true, false] {
-        h.event(Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+/// One frame in the host's order (`apps/soundcraft/src/main.rs`): the raw-input hook, then `before_input`
+/// (where the runtime hands over the rows picked in the global menu last frame).
+fn step(h: &mut Harness<'_, SoundApp>) {
+    let mut raw = std::mem::take(h.input_mut());
+    let ctx = h.ctx.clone();
+    h.state_mut().raw_input_hook(&ctx, &mut raw);
+    h.state_mut().before_input(&ctx, &raw);
+    *h.input_mut() = raw;
+    h.step();
+}
+
+fn run(h: &mut Harness<'_, SoundApp>, frames: usize) {
+    for _ in 0..frames {
+        step(h);
     }
-    h.run_steps(4);
+}
+
+fn click(h: &mut Harness<'_, SoundApp>, pos: Pos2, button: PointerButton) {
+    h.input_mut().events.push(Event::PointerMoved(pos));
+    step(h);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+        step(h);
+    }
+    run(h, 4);
 }
 
 fn named_menu_control(h: &Harness<'_, SoundApp>, label: &str, role: Role) -> (Rect, bool) {
@@ -113,14 +132,14 @@ fn transport_view_menus_and_global_view_share_checked_actions() {
     choose(&mut h, "Output Meters", Role::CheckBox);
     assert_sections(&h, true, true);
 
-    choose(&mut h, "View", Role::Button);
-    choose(&mut h, "Transport", Role::Button);
-    for label in VIEWS {
-        let checked_label = format!("✔ {label}");
-        let (_, disabled) = named_menu_control(&h, &checked_label, Role::Button);
-        assert_eq!(disabled, matches!(label, "Counters" | "MIDI Controls"));
+    choose(&mut h, "View", Role::MenuItem);
+    choose(&mut h, "Transport", Role::MenuItem);
+    for (label, on) in VIEWS.into_iter().zip([true, true, true, true]) {
+        let item = h.get_by_role_and_label(Role::MenuItemCheckBox, label).accesskit_node();
+        assert_eq!(item.toggled(), Some(if on { Toggled::True } else { Toggled::False }), "{label} global menu state");
+        assert_eq!(item.is_disabled(), matches!(label, "Counters" | "MIDI Controls"), "{label} global menu availability");
     }
-    choose(&mut h, "✔ Expanded", Role::Button);
+    choose(&mut h, "Expanded", Role::MenuItemCheckBox);
     assert_sections(&h, false, false);
 
     show_menu(&mut h);
@@ -159,12 +178,23 @@ fn a_right_click_on_a_transport_button_does_not_open_the_section_menu() {
         );
     h.run_steps(5);
 
-    for button in ["transport.play", "transport.record"] {
-        let at = h.get_by_label(button).rect().center();
+    // The main toolbar has a Play button too: take the one inside the Transport window.
+    let window = h.get_by_role_and_label(Role::Window, "Transport").rect();
+    let play = h
+        .query_all_by_role_and_label(Role::Button, "Play")
+        .map(|node| node.rect())
+        .find(|rect| window.contains_rect(*rect))
+        .expect("the Transport window has a Play button");
+    let record = h.get_by_label("transport.record").rect();
+    for (button, at) in [("Play", play.center()), ("Record", record.center())] {
         click(&mut h, at, PointerButton::Secondary);
         assert!(h.query_by_role_and_label(Role::CheckBox, "Counters").is_none(), "right-click on {button}");
-        h.key_press(Key::Escape);
-        h.run_steps(3);
+        if button == "Play" {
+            assert!(h.query_by_label("Half-Speed Playback").is_some(), "Play's own menu opens");
+            // Escape closes the menu; with no menu open it would close the window.
+            h.key_press(Key::Escape);
+            h.run_steps(3);
+        }
     }
 
     // The same window still offers the menu from its background.

@@ -1,5 +1,5 @@
 //! Real Edit/Mix panel workflows, persistence, and command ownership without OS windows.
-use egui::{Rect, pos2, vec2};
+use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp, UiState, docking::Panel};
@@ -70,6 +70,104 @@ fn move_float_close_reopen_reload_retains_transport_and_mixer_commands() {
     reloaded.run_steps(3);
     assert!(reloaded.state().engine.session().tracks[0].mixer.record_arm);
     assert!(!reloaded.state().engine.transport.recording);
+}
+
+/// A floating panel is shown where its saved place says, counted from the window's corner, below either window's
+/// toolbars, and a drag of it saves the place it was dropped at.
+#[test]
+fn a_floating_panel_shows_at_its_saved_place_and_a_drag_saves_the_new_one() {
+    let near = |a: Rect, b: Rect| a.min.distance(b.min) < 1.0 && a.max.distance(b.max) < 1.0;
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        let mut h = harness(None, 1400.0, 1.0);
+        h.state_mut().ui.window = window;
+        h.run_steps(3);
+        let placed = Rect::from_min_size(pos2(500.0, 300.0), vec2(300.0, 320.0));
+        h.state_mut().run("ui.dock", json!({"operation":"float","panel":"history","rect":[500,300,300,320]})).unwrap();
+        h.run_steps(5);
+        let saved = |h: &Harness<'_, SoundApp>| {
+            let ui = &h.state().ui;
+            let workspace = if window == MainWindow::Edit { &ui.docking } else { &ui.mix_docking };
+            workspace.layout().floating.iter().find(|g| g.contains(&Panel::History)).unwrap().rect
+        };
+        let shown = |h: &Harness<'_, SoundApp>, at: Rect| h.ctx.memory(|m| m.layer_ids().filter_map(|l| m.area_rect(l.id)).any(|r| near(r, at)));
+        assert_eq!(saved(&h), placed);
+        assert!(shown(&h, placed), "the panel is on screen at its saved place");
+
+        // Drag it by the empty part of its header.
+        let (from, by) = (pos2(placed.center().x + 40.0, placed.min.y + 10.0), vec2(60.0, 40.0));
+        h.event(Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        for k in 1..=6 {
+            h.event(Event::PointerMoved(from + by * (k as f32 / 6.0)));
+            h.run_steps(1);
+        }
+        h.event(Event::PointerButton { pos: from + by, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(5);
+        assert!(near(saved(&h), placed.translate(by)), "the drag saved {:?}", saved(&h));
+        assert!(shown(&h, placed.translate(by)), "and the panel stays where it was dropped");
+    }
+}
+
+/// A floating panel at the far end of the places a layout may hold doesn't blank the window.
+#[test]
+fn a_floating_panel_far_outside_the_window_keeps_the_other_panels_on_screen() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().run("ui.dock", json!({"operation":"float","panel":"history","rect":[-1000000,-1000000,300,320]})).unwrap();
+    h.run_steps(5);
+    assert!(h.query_by_label_contains("Record enable").is_some(), "the track is still shown");
+}
+
+/// The Step Sequencer is the MIDI Editor's view, and that editor is in the Edit layout only.
+#[test]
+fn the_step_sequencer_opens_the_edit_layout_from_mix_but_not_over_a_separate_mix_window() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.window, MainWindow::Edit, "the editor is on screen");
+    assert!(h.state().ui.docking.layout().contains(&Panel::Midi));
+
+    h.state_mut().run("window.step_grid", json!({"value": false})).unwrap();
+    h.state_mut().run("window.mix", json!({})).unwrap();
+    h.state_mut().run("window.mix_separate", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.window, MainWindow::Mix, "the Mix window stays where it is");
+}
+
+/// Bring to Front from the Mix window shows the MIDI Editor, which lives in the Edit layout.
+#[test]
+fn bring_to_front_from_mix_opens_the_edit_layout() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    h.state_mut().run("window.midi_front", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.window, MainWindow::Edit, "the editor is on screen");
+    assert!(h.state().ui.docking.layout().contains(&Panel::Midi));
+}
+
+/// A MIDI Editor that is a tab behind another panel comes to the front when the Step Sequencer or Bring to Front asks for it.
+#[test]
+fn the_step_sequencer_and_bring_to_front_show_a_midi_editor_that_is_a_tab_behind_another_panel() {
+    for command in ["window.step_grid", "window.midi_front"] {
+        let mut h = harness(None, 1400.0, 1.0);
+        h.state_mut().run("window.midi_editor", json!({"value": true})).unwrap();
+        h.run_steps(4);
+        h.state_mut().run("ui.dock", json!({"operation":"move","panel":"midi","target":"tracks","zone":"tab"})).unwrap();
+        h.run_steps(3);
+        h.state_mut().run("ui.dock", json!({"operation":"activate","panel":"tracks"})).unwrap();
+        h.run_steps(3);
+        let state = |h: &Harness<'_, SoundApp>| h.state().ui.docking.layout().panel_state(&Panel::Midi);
+        assert_ne!(state(&h), craft_behavior::dock::PanelState::Front, "set up behind Tracks");
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(4);
+        assert_eq!(state(&h), craft_behavior::dock::PanelState::Front, "{command}");
+    }
 }
 
 #[test]
