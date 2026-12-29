@@ -1175,7 +1175,7 @@ mod tests {
     #[test]
     fn unique_folders_are_new_and_owner_only() {
         let parent = std::env::temp_dir().join(format!("soundcraft-unique-{}", std::process::id()));
-        remove_dir_logged(&parent);
+        let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir_all(&parent).unwrap();
         let (a, b) = (create_unique_folder(&parent, "T").unwrap(), create_unique_folder(&parent, "T").unwrap());
         assert_ne!(a, b);
@@ -1187,7 +1187,7 @@ mod tests {
         for bad in ["../outside", "a/b", "a\\b", "..", ".", "", "/abs"] {
             assert!(create_unique_folder(&parent, bad).is_err(), "{bad:?} is not a single name");
         }
-        remove_dir_logged(&parent);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     use serde_json::json;
@@ -1239,7 +1239,7 @@ mod tests {
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
         dir
     }
 
@@ -1290,7 +1290,7 @@ mod tests {
         let paths: Vec<_> = r.session().sources.iter().map(|s| (s.path.starts_with("Audio Files/"), s.unsaved)).collect();
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Undo past a Save As goes back to a session whose paths mean the folder saved in before. A file
@@ -1698,7 +1698,7 @@ mod tests {
         let mut a = Autosave::create(&dir.join("Autosave"), "Song").unwrap();
         a.write(e.session(), None, None).unwrap();
         assert_eq!(std::fs::read_dir(a.dir.join("Audio Files")).unwrap().count(), 1, "one file for the ten ids");
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1715,7 +1715,7 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&dir)[0]).unwrap();
         assert_eq!(levels(&r), [-0.25]);
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Windows can't make a folder with a device's name; elsewhere a song may be in one.
@@ -1908,7 +1908,7 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         assert_eq!(r.session().sources.len(), 6);
-        remove_dir_logged(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2002,7 +2002,7 @@ mod tests {
         assert_eq!((mode(&earlier), mode(&earlier.join("Audio Files"))), (0o755, 0o700));
         w.close(false);
         w.flush().unwrap();
-        remove_dir_logged(&base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn take_header(channels: u16, rate: u32, frames: u64) -> std::io::Result<Vec<u8>> {
@@ -2088,7 +2088,7 @@ mod tests {
         let mut again = Engine::default();
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A crash in a version that recorded a session named AUX into a folder called AUX. Windows can't
@@ -2319,7 +2319,7 @@ mod tests {
         assert_eq!(clips, [("Vox_01".into(), 48_000, 300), ("Vox_01-2".into(), 48_300, 300), ("Vox_01-3".into(), 48_600, 250)]);
         let stamps: Vec<_> = r.session().sources.iter().map(|src| src.time_reference).collect();
         assert_eq!(stamps, [148_000, 148_300, 148_600], "counted from the start of the recovered session");
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Stop on a punch that starts in a take's second file, then an interruption before the
@@ -2677,7 +2677,7 @@ mod tests {
             recover(&mut r, &leftovers(&root)[0]).unwrap();
             let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| c.name.clone()).collect();
             assert_eq!(clips, ["Vox_01"], "part 2 {case}: part 3 isn't placed");
-            remove_dir_logged(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2732,7 +2732,7 @@ mod tests {
         for (path, bytes) in &files {
             assert_eq!(&std::fs::read(path).unwrap(), bytes, "{} untouched", path.display());
         }
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A test folder, removed when the test ends, passed or not.
@@ -2740,7 +2740,7 @@ mod tests {
 
     impl Drop for Gone {
         fn drop(&mut self) {
-            remove_dir_logged(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -2841,7 +2841,7 @@ mod tests {
         dirs.dedup();
         assert_eq!(dirs.len(), made.len());
         drop(made);
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Windows can't make a folder whose name up to its first dot is a device's, whatever follows.
@@ -2883,7 +2883,7 @@ mod tests {
         assert_eq!(levels(&reopened), [0.5]);
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        remove_dir_logged(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A take recorded after that Undo is a file in the new folder, and one of the same name is in the old one.
