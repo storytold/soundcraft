@@ -207,6 +207,47 @@ fn space_toggle_pauses_instead_of_stopping_to_the_selection() {
     assert!(app.position() > paused_at, "resume must continue from the pause, not the selection start");
 }
 
+/// Record, then Space: the take is finished at the pause, as Stop finished it before Pause
+/// existed. Resuming and stopping afterwards neither extends it nor makes a second one.
+#[test]
+fn space_during_a_take_finishes_it_and_resume_then_stop_leaves_it_alone() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+    let synth = app.run("track.new", json!({"name": "Synth", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("mix.record_arm", json!({"tracks": [synth], "value": true})).unwrap();
+    let clips = |app: &SoundApp| app.engine.session().track(TrackId(synth)).unwrap().clips().iter().map(|c| c.range()).collect::<Vec<_>>();
+
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.transport.recording && app.is_playing(), "{}", app.ui.status);
+    let started = app.position();
+    // A key pressed early in the pass and held: what the audio engine hands over while recording.
+    app.midi_take.push(RecordedMidi { at: started + 1_000, port: 0, status: 0x90, data1: 60, data2: 100 });
+    app.handle_transport(0.5);
+    let paused_at = app.position();
+    assert!(paused_at > started + 1_000);
+
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(!app.is_playing() && app.engine.transport.paused);
+    assert!(!app.engine.transport.recording, "Space ends the take");
+    assert!(app.take_plan.is_none() && app.midi_take_inputs.is_empty(), "no unfinished take is left behind");
+    let take = soundcraft_time::Range::new(started, paused_at);
+    assert_eq!(clips(&app), [take], "one take, as long as the time recorded");
+
+    // Played after the pause: not part of any take.
+    app.midi_take.push(RecordedMidi { at: paused_at + 1_000, port: 0, status: 0x90, data1: 62, data2: 100 });
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing() && !app.engine.transport.recording, "resume plays without recording");
+    assert!(app.position() > paused_at);
+    app.run("transport.stop", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(!app.is_playing() && !app.engine.transport.recording && !app.engine.transport.paused);
+    assert_eq!(clips(&app), [take], "resume and Stop neither extend the take nor add one");
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
