@@ -6736,6 +6736,7 @@ dependencies = [
  "craft-update",
  "eframe",
  "egui",
+ "fmv-macos-events",
  "image",
  "log",
  "muda 0.22.3",

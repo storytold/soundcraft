@@ -22,7 +22,7 @@ mod strip_silence;
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
 pub(crate) use files::ask_before_replacing;
-pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
+pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
 pub(crate) use files::{default_dir, opened};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
@@ -334,6 +334,9 @@ pub struct Dialogs {
     import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
+    /// How many Save Changes decisions ended without their action done: canceled, a Save that
+    /// left the session unsaved, or the action itself failing.
+    save_declined: u64,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
     pub strip_names: StripNames,
     /// The values Strip Silence last had, which it opens with next time.
@@ -431,6 +434,19 @@ impl Dialogs {
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
         })
+    }
+
+    /// Whether a Save Changes question waits for its answer: the question itself, or the Save As
+    /// its Save opened for an untitled session. The action it carries on with hasn't run yet.
+    pub fn deciding_save(&self) -> bool {
+        matches!(self.open, Some(Dialog::SaveChanges { .. })) || (self.after_save.is_some() && self.open.is_some())
+    }
+
+    /// How many Save Changes decisions ended without the action they carried done (Cancel,
+    /// Escape, a Save that failed, or the action failing). A caller that queued work behind a question compares it
+    /// with the value it saw when the question was asked.
+    pub fn save_declined(&self) -> u64 {
+        self.save_declined
     }
 
     /// Whether a worker thread is finding Strip Silence rectangles.
@@ -1872,6 +1888,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         action = None;
         bounce_params = None;
         save_first = None;
+        if confirmed || app.dialogs.after_save.is_some() {
+            app.dialogs.save_declined += 1;
+        }
         app.dialogs.after_save = None;
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
@@ -1920,6 +1939,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
+        app.dialogs.save_declined += 1;
         app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
     }
     if saving {
@@ -1957,14 +1977,18 @@ fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
 
 /// Carries on with what waited on a save, once the save worked.
 fn run_after_save(app: &mut SoundApp) {
-    if let Some((then, params)) = app.dialogs.after_save.take()
-        && !app.engine.is_dirty()
-    {
+    if let Some((then, params)) = app.dialogs.after_save.take() {
+        if app.engine.is_dirty() {
+            // The save did not finish: what it was to carry on with does not run.
+            app.dialogs.save_declined += 1;
+            return;
+        }
         if then == "app.quit" {
             crate::opening::cancel(app);
         }
         if let Err(e) = run_then(app, &then, params, true) {
             app.ui.status = crate::localization::error_text(&e);
+            app.dialogs.save_declined += 1;
         }
     }
 }
@@ -2029,6 +2053,8 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Valu
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
+            // Don't Save (or Revert) carried on with an action that failed.
+            app.dialogs.save_declined += u64::from(matches!(d, Dialog::SaveChanges { .. }));
             if let Dialog::RelinkAudio { error, .. } = d {
                 *error = app.ui.status.clone();
                 return true;
@@ -2777,6 +2803,32 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.dialogs.after_save.is_none());
         assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    /// The save decision lasts through the Save As that Save opens for an untitled session, and
+    /// ends when that is canceled.
+    #[test]
+    fn deciding_save_lasts_through_the_save_as_it_opens() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert!(!app.dialogs.deciding_save());
+        app.dialogs.open = Some(Dialog::SaveChanges { then: ("session.close".into(), json!({})) });
+        assert!(app.dialogs.deciding_save());
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(matches!(&app.dialogs.open, Some(Dialog::PathPrompt { cmd, .. }) if cmd == "session.save_as"));
+        assert!(app.dialogs.deciding_save());
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.dialogs.save_declined(), 0);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none());
+        assert!(!app.dialogs.deciding_save());
+        assert_eq!(app.dialogs.save_declined(), 1);
     }
 
     /// Don't Save, answered while the mix is being written, quits once it is written: the question is not asked again.
@@ -3952,7 +4004,9 @@ mod tests {
                 match way {
                     "quit" => assert!(run_or_ask(&mut app, "app.quit", json!({})).is_err()),
                     "close" => assert!(close_window(&mut app), "the window stays open"),
-                    "drop" => open_path(&mut app, std::path::Path::new("Other.scraft")),
+                    "drop" => {
+                        open_path(&mut app, std::path::Path::new("Other.scraft"));
+                    }
                     _ => open_session_bytes(&mut app, "Other.scraft".into(), bytes.clone()),
                 }
                 assert!(app.engine.transport.recording, "{way}: the take goes on");

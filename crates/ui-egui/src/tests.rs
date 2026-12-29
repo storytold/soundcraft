@@ -374,6 +374,21 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// Quit and opening another session ask first while a plugin editor gesture still holds a state
+/// the session hasn't taken: closing without the question would drop the edit with its autosave.
+#[test]
+fn quit_and_open_ask_during_a_plugin_editor_gesture() {
+    for (gesture, id) in [(false, "app.quit"), (true, "app.quit"), (false, "session.open"), (true, "session.open")] {
+        let (mut app, dir) = app_with_editor_gesture("gesture-ask", gesture);
+        let gone = dir.join("Other.scraft");
+        let params = if id == "session.open" { json!({"path": gone}) } else { json!({}) };
+        let _ = crate::dialogs::run_or_ask(&mut app, id, params);
+        assert_eq!(app.dialogs.open_name() == Some("save_changes"), gesture, "{id}");
+        assert_eq!(app.quit_requested, !gesture && id == "app.quit", "{id}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The recovery copy kept at the end has what was changed in a plugin's editor since the last poll.
 #[test]
 fn the_final_autosave_includes_an_edit_waiting_in_the_editor() {
