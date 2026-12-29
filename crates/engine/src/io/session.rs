@@ -76,6 +76,8 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
         }
         e.saved = Arc::new(saved);
         e.file_replaced = false;
+        // The file holds this document's tracks now, as after any save.
+        e.id_floor = u64::MAX;
     }
     let why: Vec<String> = left_out.why.into_iter().chain(stuck).collect();
     why.iter().for_each(|w| e.message(w.clone()));
@@ -327,16 +329,114 @@ pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
     write_session(e.session(), path, true, &mut NewFiles::new(), None).map(|(_, n, _)| n)
 }
 
+/// Report what can be packaged from the open document, without reading or writing a destination.
+/// Streamed audio is checked against its opened metadata here and decoded by the writer on Save.
+pub fn session_copy_preview(e: &Engine) -> serde_json::Value {
+    use std::collections::BTreeSet;
+    fn note(issues: &mut Vec<String>, detail: impl FnOnce() -> String) {
+        if issues.len() < 24 {
+            issues.push(detail());
+        }
+    }
+    let s = e.session();
+    let mut declared = BTreeSet::new();
+    let mut linked_count = 0usize;
+    let mut missing = 0usize;
+    let mut invalid = 0usize;
+    let mut issues = Vec::new();
+    for src in &s.sources {
+        linked_count += usize::from(linked(src));
+        if !declared.insert(src.id) {
+            invalid += 1;
+            note(&mut issues, || format!("Duplicate audio source {}", src.id.0));
+            continue;
+        }
+        let Some(audio) = s.pool.get(src.id) else {
+            missing += 1;
+            note(&mut issues, || {
+                // The source path would need to be made absolute in another folder.
+                if Path::new(&src.path).is_relative() && s.folder.as_ref().is_some_and(|base| base.to_str().is_none()) {
+                    format!("Missing audio source {}: its file path is not valid Unicode", src.id.0)
+                } else {
+                    format!("Missing audio source {}", src.id.0)
+                }
+            });
+            continue;
+        };
+        let buffer = &audio.buffer;
+        let stream = soundcraft_mix::streamed(audio).is_some();
+        let frames = soundcraft_mix::source_frames(audio);
+        let channels = buffer.channels.len();
+        let (expected, rounding) = expected_frames(src, audio);
+        if channels == 0
+            || frames == 0
+            || channels != usize::from(src.channels)
+            || (frames as u64).abs_diff(expected) > rounding
+            || buffer.sample_rate != s.sample_rate.hz()
+            || src.sample_rate == 0
+            || frames.checked_mul(channels).is_none_or(|samples| !stream && samples > MAX_IMPORT_SAMPLES)
+            || (!stream && buffer.channels.iter().any(|channel| channel.len() != frames))
+        {
+            invalid += 1;
+            note(&mut issues, || format!("Invalid audio shape or rate for source {}", src.id.0));
+        }
+    }
+    let referenced: BTreeSet<_> = s
+        .tracks
+        .iter()
+        .flat_map(|track| {
+            track
+                .playlists
+                .iter()
+                .flat_map(|playlist| playlist.clips.iter().filter_map(|clip| clip.source()))
+                .chain(track.mixer.inserts.iter().flatten().filter_map(|insert| insert.sample))
+                .chain(track.instrument.iter().filter_map(|insert| insert.sample))
+        })
+        .collect();
+    for id in referenced.difference(&declared) {
+        invalid += 1;
+        note(&mut issues, || format!("A clip or sampler references undeclared audio {}", id.0));
+    }
+    serde_json::json!({
+        "ready": missing == 0 && invalid == 0,
+        "audio_source_count": s.sources.len(),
+        "missing_audio": missing,
+        "linked_audio": linked_count,
+        "invalid_audio": invalid,
+        "external_video_count": s.videos.len(),
+        "full_session_portability": "not_assessed",
+        "issues": issues
+    })
+}
+
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open. Returns how many audio files were written, and what could
 /// not be copied because its original can't be read any more: the copy links to it, as a save does.
 pub fn save_session_copy(e: &mut Engine, path: &str) -> Result<(usize, Vec<String>)> {
-    save_session_copy_to(e, super::session_file(path))
+    save_session_copy_to(e, super::session_file(path)).map(|(_, count, _, warnings)| (count, warnings))
 }
 
 /// Save to the same resolved name checked by the command, including an extensionless file that
 /// may disappear between the replace confirmation and the write.
-pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(usize, Vec<String>)> {
+pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(PathBuf, usize, usize, Vec<String>)> {
+    let preview = session_copy_preview(e);
+    if preview["ready"] != true {
+        return Err(EngineError::BadParams(
+            "session.save_copy".into(),
+            format!("Restore the missing or invalid audio before copying: {}", preview["issues"]),
+        ));
+    }
+    if cfg!(target_arch = "wasm32") {
+        // Generate the bundle without renaming or cleaning the working document.
+        let mut session = e.session().clone();
+        if let Some(stem) = file.file_stem().and_then(OsStr::to_str).filter(|s| !s.is_empty()) {
+            session.name = stem.into();
+        }
+        let (bytes, bundled) = super::bundle::session_bundle(&session)?;
+        let file = format!("{}.{}", super::sanitize_name(&session.name), super::bundle::BUNDLE_EXTENSION);
+        super::write_file(&file, &bytes)?;
+        return Ok((PathBuf::from(file), bundled.sources.iter().filter(|x| bundled.pool.contains(x.id)).count(), 0, Vec::new()));
+    }
     let bad = |message: &str| EngineError::BadParams("session.save_copy".into(), message.into());
     crate::file_access::check_write(&file).map_err(EngineError::Io)?;
     // Traversal under a missing folder may acquire a different meaning when the writer creates
@@ -353,13 +453,13 @@ pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(usi
     }
     let mut given = NewFiles::new();
     let mut left_out = LeftOut::default();
-    let saved = write_session_at(e.session(), file.clone(), false, &mut given, Some(&mut left_out));
+    let saved = write_session_at(e.session(), file.clone(), false, &mut given, Some(&mut left_out), true);
     // Beside the open session, whose own files can be gone from there, the copy can take their names.
     write_again_where_taken(e, &file, &given);
     if let Some(kept) = &mut e.saved_copy {
         *kept = super::SavedCopy { file, given };
     }
-    saved.map(|(_, n, _)| (n, left_out.why))
+    saved.map(|(saved, n, path)| (path, n, saved.sources.iter().filter(|src| linked(src)).count(), left_out.why))
 }
 
 /// Tells `open` which files `exporter`, an engine made from its session, wrote for the copy it saved:
@@ -766,6 +866,107 @@ mod save_tests {
         save_session(&mut e, &path).unwrap();
         assert_eq!(open_session(&mut r, &path).unwrap(), Vec::<String>::new());
         assert_eq!(r.session().tracks, e.session().tracks);
+    }
+
+    /// Revert to Saved reloads the same session: a copied track marker whose track the saved file has can still be
+    /// merged, and one whose track was made since the save is reported as skipped.
+    #[test]
+    fn revert_keeps_the_copied_track_markers_whose_tracks_are_saved() {
+        let dir = Scratch::new("revert-markers");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut s = Session::default();
+        let saved = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        save_session(&mut e, &path).unwrap();
+        open_session(&mut e, &path).unwrap();
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let added = e.session().tracks.iter().map(|t| t.id).find(|id| *id != saved).unwrap();
+        e.execute("markers.add", &json!({"name": "Saved", "at": 10, "track": saved.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Added", "at": 10, "track": added.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [saved.0, added.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(1)));
+        assert!(e.session().markers.iter().any(|m| m.name == "Saved" && m.start == 110 && m.track == Some(saved)));
+    }
+
+    /// Revert to Saved keeps a copied track marker only for the saved file's own track: an ID that Undo made free and
+    /// a later track took is another track, and so is any track once the file was written over by another session.
+    #[test]
+    fn revert_drops_copied_track_markers_whose_track_id_went_to_another_track() {
+        let dir = Scratch::new("revert-reused-id");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let guitar = e.session().tracks[0].id;
+        e.execute("session.save", &json!({"path": path})).unwrap();
+        while e.session().track(guitar).is_some() {
+            assert!(e.undo());
+        }
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        assert_eq!(e.session().tracks[0].id, guitar, "the new track takes the undone track's ID");
+        e.execute("markers.add", &json!({"name": "Vox", "at": 10, "track": guitar.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [guitar.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        assert!(e.session().track(guitar).is_some(), "the saved file has a track of that ID");
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+        assert!(e.session().markers.is_empty());
+
+        // The file written over by something else is no longer the session the markers were copied in.
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        e.execute("session.save", &json!({"path": path, "replace": true})).unwrap();
+        let track = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": track.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [track.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        let own = e.path.clone().unwrap();
+        e.wrote_other_session(std::path::Path::new(&own));
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+    }
+
+    /// Undo and Redo alone make no track take another's ID: the track is the saved file's again.
+    #[test]
+    fn revert_keeps_copied_track_markers_after_an_undo_and_redo_of_the_saved_track() {
+        let dir = Scratch::new("revert-undo-redo");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let guitar = e.session().tracks[0].id;
+        e.execute("session.save", &json!({"path": path})).unwrap();
+        assert!(e.undo());
+        assert!(e.session().track(guitar).is_none());
+        assert!(e.redo());
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": guitar.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [guitar.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
+    }
+
+    /// An Undo of what came after the save frees no ID the saved file uses.
+    #[test]
+    fn revert_keeps_copied_track_markers_after_an_undo_of_a_later_edit() {
+        let dir = Scratch::new("revert-later-undo");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let saved = e.session().tracks[0].id;
+        e.execute("session.save", &json!({"path": path})).unwrap();
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        assert!(e.undo());
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": saved.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [saved.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
     }
 
     /// #2920: a file that was cut off behind its header opens with the audio it still holds, and is named.

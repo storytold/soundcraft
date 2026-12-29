@@ -1,9 +1,9 @@
-use super::drag::ghost_landings;
+use super::clips::fade_curve_points;
+use super::drag::{crossfade_drag_span, ghost_landings};
 use super::input::midi_clip_span;
-use super::layout::x_of;
+use super::layout::{lane_rect, x_of};
 use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
-use super::scroll::{FollowFrame, follow_update};
-use super::{Color32, EditMode, Gesture, Rect, Samples, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
+use super::{Color32, EditMode, Gesture, Rect, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, pos2, rgb};
 use soundcraft_model::MemoryLocation;
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
@@ -65,15 +65,8 @@ impl MarkerLines {
 
 /// Selection overlay, insertion point and playhead across rulers and tracks.
 /// The insertion point stays drawn while playing, beside the moving playhead.
-/// While playing, auto-scroll keeps the playhead in view for the follow
-/// modes (`page`/`continuous`/`center`) — but any outside view move (a manual
-/// pan, scrollbar, universe jump, or programmatic scroll) pauses it, so the
-/// timeline can be inspected anywhere during playback. Scrolling back to the
-/// playhead, stopping/starting, or re-selecting a scrolling mode resumes the
-/// follow. `none` and `after_playback` never scroll during playback.
 pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let t = Tokens::current();
-    let mut scroll_to: Option<Samples> = None;
     let s = app.engine.session();
     let painter = ui.painter().with_clip_rect(area);
     marker_notches(&painter.with_clip_rect(tl), s, tl, &app.edit_layout.rows);
@@ -105,29 +98,6 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     if app.is_playing() {
         let x = x_of(s, tl, app.position());
         painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5, playhead_colour(&t, app.engine.transport.recording)));
-        // Session reads first (owned copies), then the layout mutation: the
-        // two borrow disjoint fields.
-        let pos = app.position();
-        let cur = s.edit.zoom.scroll;
-        let mode_follow = matches!(s.edit.scrolling.as_str(), "page" | "continuous" | "center");
-        let visible = x >= tl.min.x && x <= tl.max.x;
-        let layout = &mut app.edit_layout;
-        let (hold, follow_to) = follow_update(FollowFrame {
-            playing: true,
-            mode_follow,
-            playhead_visible: visible,
-            cur,
-            last_scroll: layout.last_scroll,
-            last_follow_to: layout.last_follow_to,
-            hold: layout.follow_hold,
-            pos,
-        });
-        // Not under a held button: what it drags would land a page further on.
-        let follow_to = follow_to.filter(|_| layout.press_view.is_none());
-        layout.follow_hold = hold;
-        layout.last_scroll = cur;
-        layout.last_follow_to = follow_to;
-        scroll_to = follow_to;
     }
     // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
     // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.
@@ -169,8 +139,24 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         let x = x_of(s, tl, to);
         painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
     }
-    if let Some(at) = scroll_to {
-        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
+    if let Some(Gesture::Crossfade { track, clips, to }) = &app.gesture
+        && let Some((_, row)) = app.edit_layout.rows.iter().find(|(i, _)| *i == track.0)
+        && let Some(lane) = s.track(*track).map(|t| lane_rect(s, t, super::rect(*row), tl))
+    {
+        // A track partly scrolled out at the top begins above the timeline, where the rulers are.
+        let painter = painter.with_clip_rect(tl);
+        if let Some(r) = crossfade_drag_span(s, *track, *clips, *to) {
+            let zone = Rect::from_min_max(pos2(x_of(s, tl, r.start), lane.min.y + 1.0), pos2(x_of(s, tl, r.end), lane.max.y - 1.0));
+            painter.rect(zone, 0.0, Color32::from_black_alpha(110), Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+            let fade = soundcraft_model::Fade { len: r.end - r.start, shape: soundcraft_model::FadeShape::EqualPower, curvature: 0.0 };
+            for fade_in in [true, false] {
+                let points = fade_curve_points(fade, fade_in, zone.min.x, zone.max.x, zone, ui.ctx().pixels_per_point());
+                painter.add(Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        }
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);

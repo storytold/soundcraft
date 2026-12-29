@@ -61,10 +61,10 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 {"command": "track.input", "params": {"tracks": [3], "input": "MIDI:10:Drum Pad"}}
 ```
 
-The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
-hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
-track's input monitor on.
+The device name is the one shown in Setup › Playback Engine. The channel must be 1-16 or `*`;
+a malformed MIDI input is refused and leaves the track unchanged. An audio input or a bus is
+refused on these tracks, and they keep the input they had. To hear a hardware synth, put the audio
+input it is plugged into on an audio track and switch that track's input monitor on.
 
 ## 3. Play
 
@@ -104,7 +104,9 @@ what comes out of the speakers by the output latency the audio driver reports wi
 buffer plus the device's own output delay), and that is taken off, so a take played in time with
 the click lands on the beat at any buffer size. A key played before the first sound of a pass from
 stop goes to the start of the pass, also when it is pressed after **Record** while the audio engine is
-still starting or the audio input is still being opened; in loop recording, a key heard just before the loop went round
+still starting or the audio input is still being opened. When SoundCraft first has to read the session's
+files from a slow disk for more than a tenth of a second, what is played up to the end of that read stays
+out of the take, as it does for audio. In loop recording, a key heard just before the loop went round
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over

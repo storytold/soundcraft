@@ -82,7 +82,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             return generate(e, p, &name, &params, r);
         }
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "audiosuite.process", p)?;
     if ids.is_empty() {
         return Err(bad("audiosuite.process", "select audio clips first"));
     }
@@ -208,8 +208,13 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         // A ramp runs between normal speed and a stop, so its length says nothing about the tempo: Extend and Fit To
         // average the same speed. Only the stretch already in the audio comes out of the recorded tempo.
         let new_len = if name == "speed_ramp" { clip.length } else { nc.length };
+        let same_time = nc.length == clip.length && !soundcraft_dsp::is_generator(&name) && name != "reverse";
         super::more_util::replace_clip(s, track, id, nc);
         super::more_util::audio_rendered(s, &clip, new_len);
+        // A warped clip's points stay on its sound, which is now in the new file, as long as the process keeps its time.
+        if same_time {
+            super::clip::rendered_anew(s, &clip, 1.0);
+        }
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
