@@ -1,4 +1,4 @@
-//! IR Reverb: the track convolved with an impulse response loaded from an audio file (the
+//! Convolution Reverb: the track convolved with an impulse response loaded from an audio file (the
 //! recorded sound of a room, a plate, a spring).
 //!
 //! The response's first [`BLOCK`] samples are convolved directly, sample by sample, so the reverb
@@ -57,8 +57,8 @@ static PARAMS: [ParamInfo; 4] = [
 
 pub static INFO: PluginInfo = PluginInfo {
     id: "ir_reverb",
-    name: "IR Reverb",
-    short_name: "IR",
+    name: "Convolution Reverb",
+    short_name: "Conv",
     category: Category::Reverb,
     params: &PARAMS,
     is_instrument: false,

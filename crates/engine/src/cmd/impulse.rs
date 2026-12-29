@@ -1,4 +1,4 @@
-//! The built-in IR Reverb's impulse response: `mix.impulse_load` decodes an audio file
+//! The built-in Convolution Reverb's impulse response: `mix.impulse_load` decodes an audio file
 //! (anything `file.import_audio` reads) into a session source at the session rate and makes it the
 //! response the reverb in an insert slot plays; `mix.impulse_clear` takes it away. The source is
 //! saved in `Audio Files/` with the session like any other audio, so a session reopens with its
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Impulse Response",
             [],
             None,
-            "{track?, slot, path}: the IR Reverb in that insert slot plays the audio file as its impulse response (mono or stereo; its first 30 s) → {track, slot, source, name, frames, channels, sample_rate}",
+            "{track?, slot, path}: the Convolution Reverb in that insert slot plays the audio file as its impulse response (mono or stereo; its first 30 s) → {track, slot, source, name, frames, channels, sample_rate}",
             has_selection,
             load
         ),
@@ -36,21 +36,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Impulse Response",
             [],
             None,
-            "{track?, slot}: the IR Reverb in that insert slot plays no response",
+            "{track?, slot}: the Convolution Reverb in that insert slot plays no response",
             has_selection,
             clear
         ),
     ]
 }
 
-/// The track and slot a command names, which must hold the IR Reverb.
+/// The track and slot a command names, which must hold the Convolution Reverb.
 pub(super) fn reverb_slot(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, usize)> {
     let (t, slot) = super::mix::track_slot(e, p, cmd, INSERT_SLOTS)?;
     let held = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).map(|i| i.plugin.as_str());
     match held {
         Some(REVERB) => Ok((t, slot)),
-        Some(other) => Err(bad(cmd, format!("the slot holds `{other}`, not the IR Reverb"))),
-        None => Err(bad(cmd, "empty slot: insert the IR Reverb first (mix.insert, plugin `ir_reverb`)")),
+        Some(other) => Err(bad(cmd, format!("the slot holds `{other}`, not the Convolution Reverb"))),
+        None => Err(bad(cmd, "empty slot: insert the Convolution Reverb first (mix.insert, plugin `ir_reverb`)")),
     }
 }
 
@@ -64,7 +64,7 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     load_file(e, at, &path, None)
 }
 
-/// Makes the audio file at `path` the response of the IR Reverb in this track and slot, called
+/// Makes the audio file at `path` the response of the Convolution Reverb in this track and slot, called
 /// `called` in the session (the file's own name without one).
 pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, called: Option<&str>) -> Result<Value> {
     let bytes = crate::io::read_file(path)?;
@@ -103,7 +103,7 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
 /// Refuses a file with more channels than the reverb plays.
 pub(super) fn check_channels(name: &str, channels: u16) -> Result<()> {
     if channels > 2 {
-        return Err(EngineError::Io(format!("{name}: {channels} channels; the IR Reverb plays a mono or a stereo impulse response")));
+        return Err(EngineError::Io(format!("{name}: {channels} channels; the Convolution Reverb plays a mono or a stereo impulse response")));
     }
     Ok(())
 }
@@ -307,7 +307,7 @@ mod tests {
         assert!(load(&mut e, json!({"track": t, "slot": 0})).contains("`path` required"));
         assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("empty slot"));
         e.execute("mix.insert", &json!({"track": t, "plugin": "gain", "slot": 1})).unwrap();
-        assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("not the IR Reverb"));
+        assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("not the Convolution Reverb"));
         assert!(e.execute("mix.impulse_clear", &json!({"track": t, "slot": 1})).is_err());
         assert_eq!(e.session().sources.len(), sources, "no source was added by a refused load");
         std::fs::remove_dir_all(&d).unwrap();
