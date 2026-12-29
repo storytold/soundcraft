@@ -1,6 +1,6 @@
 use soundcraft_model::SourceAudio;
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const STREAM_BLOCK: usize = 1 << 15;
@@ -52,6 +52,26 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn cached_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn overview_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub fn misses(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn read_failures(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn background_failures(&self) -> u64 {
+        match self.0 {}
+    }
+
     pub fn decode_span(&self, _: u64, _: usize) -> Result<Vec<Vec<f32>>, String> {
         match self.0 {}
     }
@@ -60,6 +80,24 @@ impl StreamedAudio {
         match self.0 {}
     }
 }
+
+pub struct RecordedOverview(Infallible);
+
+impl RecordedOverview {
+    pub fn new(_: usize) -> Option<RecordedOverview> {
+        None
+    }
+
+    pub fn push(self, _: &[f32]) -> Option<RecordedOverview> {
+        match self.0 {}
+    }
+
+    pub fn keep(self, _: &Path, _: u32) {
+        match self.0 {}
+    }
+}
+
+pub fn forget_recorded(_: &[PathBuf]) {}
 
 pub fn streamed(_: &SourceAudio) -> Option<Arc<StreamedAudio>> {
     None
@@ -95,6 +133,8 @@ pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usi
 
 pub(crate) fn hint_upcoming(_: &soundcraft_model::Session, _: &soundcraft_model::Clip) {}
 
+pub(crate) fn hint_audio(_: &std::sync::Arc<SourceAudio>, _: i64) {}
+
 pub(crate) fn next_render_round() {}
 
 pub fn read_failures(_: &soundcraft_model::Session) -> u64 {
@@ -119,6 +159,10 @@ pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Ra
 
 pub fn registry_misses() -> u64 {
     0
+}
+
+pub fn disk_trouble() -> crate::DiskTrouble {
+    crate::DiskTrouble::default()
 }
 
 pub fn playback_reading() -> bool {

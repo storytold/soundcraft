@@ -314,9 +314,9 @@ pub(super) fn live_take_span(app: &SoundApp, len: Samples) -> Option<(Samples, R
 
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
-    let Some(rec) = &app.recorder else { return };
-    let Some(take) = rec.live_take(track.id) else { return };
-    let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
+    let recording = app.recorder.iter().chain(&app.bus_recorders).find_map(|rec| Some((rec.take_rate(), rec.live_take(track.id)?)));
+    let Some((rate, take)) = recording else { return };
+    let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rate.max(1));
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
     let Some((origin, span)) = live_take_span(app, len) else { return };
     let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
@@ -479,6 +479,73 @@ pub(super) const GAIN_LINE_ALPHA: u8 = 170;
 fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (u8, u8) {
     let (lo, hi) = notes.fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
     if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
+}
+
+/// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
+pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui::Id, list_name: Option<&str>, clip: &Clip) {
+    let lane = cl.painter.clip_rect();
+    let bounds = clip_rect(cl.s, cl.tl, cl.lane, clip).intersect(lane);
+    if !ui.is_visible() || !bounds.is_positive() {
+        return;
+    }
+    use crate::localization::text;
+    use egui::accesskit::{Rect as AccessRect, Role};
+    let kind = match &clip.content {
+        ClipContent::Audio { .. } => text("Audio"),
+        ClipContent::Midi { .. } => text("MIDI"),
+        ClipContent::Video { .. } => text("Video"),
+    };
+    let access_bounds = |r: Rect| AccessRect::new(f64::from(r.min.x), f64::from(r.min.y), f64::from(r.max.x), f64::from(r.max.y));
+    let ctx = ui.ctx();
+    if !ctx.has_accesskit_node(list) {
+        ctx.register_accesskit_parent(list, ui.unique_id());
+        if ctx
+            .accesskit_node_builder(list, |node| {
+                node.set_role(Role::List);
+                if let Some(name) = list_name.filter(|name| !name.trim().is_empty()) {
+                    node.set_label(name);
+                }
+                node.set_bounds(access_bounds(lane));
+            })
+            .is_none()
+        {
+            return;
+        }
+    }
+    let id = ui.scope_id().with(("timeline_clip", clip.id.0));
+    ctx.register_accesskit_parent(id, list);
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        let s = cl.s;
+        let format = s.edit.main_counter;
+        let start = s.format_position(clip.start, format);
+        let length = soundcraft_time::format_length(clip.start, clip.length, format, s.sample_rate, &s.tempo, s.frame_rate);
+        let name = if clip.name.trim().is_empty() { text("Clip") } else { &clip.name };
+        node.set_role(Role::ListItem);
+        node.set_label(format!("{name}, {kind}, {}: {start}, {}: {length}", text("Start"), text("Length")));
+        let mut states =
+            [clip.muted.then(|| text("Mute")), clip.edit_locked.then(|| text("Edit locked")), clip.time_locked.then(|| text("Time locked"))]
+                .into_iter()
+                .flatten();
+        if let Some(state) = states.next() {
+            let mut description = state.to_owned();
+            for state in states {
+                description.push_str(", ");
+                description.push_str(state);
+            }
+            node.set_description(description);
+        }
+        node.set_read_only();
+        node.set_selected(clip_selected(s, cl.track, clip));
+        node.set_bounds(access_bounds(bounds));
+    });
+}
+
+fn clip_selected(s: &Session, track: &Track, clip: &Clip) -> bool {
+    s.edit.selected_clips.contains(&clip.id)
+        || (s.edit.selected_tracks.contains(&track.id)
+            && !s.edit.selection.is_empty()
+            && s.edit.selection.start <= clip.start
+            && s.edit.selection.end >= clip.end())
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
@@ -701,6 +768,58 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
     }
 }
 
+/// A bypassed clip gain line: dashed, its breakpoints hollow.
+fn draw_bypassed_gain_line(painter: &egui::Painter, pts: &[Pos2], g: &ClipGeom<'_>) {
+    for (from, to, selected) in g.spans().into_iter().filter(|(from, to, _)| to > from) {
+        let p = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_x_y_ranges(from..=to, g.r.y_range())));
+        let mut strokes = vec![Stroke::new(1.0, if selected { MARK_CORE } else { mark_ink(GAIN_LINE_ALPHA) })];
+        if selected {
+            strokes.insert(0, Stroke::new(3.0, MARK_HALO));
+        }
+        for stroke in strokes {
+            p.extend(dashes(pts, p.clip_rect().x_range(), stroke));
+            for at in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
+                p.circle_stroke(*at, 2.5, stroke);
+            }
+        }
+    }
+}
+
+/// The dashes of the line through `pts` that show within `shown`. A long clip zoomed in is millions of points wide, so
+/// those off screen are never made, and an empty or inverted `shown` makes none. Each segment's dashes count from its own
+/// start, so they stay put on the clip while the view scrolls.
+fn dashes(pts: &[Pos2], shown: egui::Rangef, stroke: Stroke) -> Vec<Shape> {
+    const DASH: f32 = 5.0;
+    const GAP: f32 = 4.0;
+    let mut shapes = Vec::new();
+    // A span entirely off screen clips to an inverted range, which would pass for the whole stretch up to it.
+    if shown.min > shown.max {
+        return shapes;
+    }
+    for w in pts.windows(2) {
+        let [a, b] = *w else { continue };
+        if a.x.max(b.x) < shown.min || a.x.min(b.x) > shown.max {
+            continue;
+        }
+        // In f64: an f32 is off by several points at the far end of a long clip.
+        let (ax, ay) = (f64::from(a.x), f64::from(a.y));
+        let (dx, dy) = (f64::from(b.x) - ax, f64::from(b.y) - ay);
+        let length = dx.hypot(dy);
+        let along = |x: f32| if dx == 0.0 { None } else { Some(((f64::from(x) - ax) / dx * length).clamp(0.0, length)) };
+        let (from, to) = match (along(shown.min), along(shown.max)) {
+            (Some(p), Some(q)) => (p.min(q), p.max(q)),
+            _ => (0.0, length),
+        };
+        let period = f64::from(DASH + GAP);
+        let from = (from / period).floor() * period;
+        if length > 0.0 {
+            let at = |d: f64| pos2((ax + dx * (d / length)) as f32, (ay + dy * (d / length)) as f32);
+            shapes.extend(Shape::dashed_line(&[at(from), at(to)], stroke, DASH, GAP));
+        }
+    }
+    shapes
+}
+
 /// The clip gain line and its icon.
 fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { painter, s, track, tl, lane, .. } = *cl;
@@ -711,16 +830,20 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
         // A breakpoint near an edge draws no dot past it.
         let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
-        // Each part of the clip takes the ink that reads on its body.
-        for p in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
-            if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
-                painter.circle_filled(*p, 3.5, MARK_HALO);
-                painter.circle_filled(*p, 2.5, MARK_CORE);
-            } else {
-                painter.circle_filled(*p, 2.5, mark_ink(GAIN_LINE_ALPHA));
+        if soundcraft_mix::clip_gain_bypassed(s, clip.id) {
+            draw_bypassed_gain_line(&painter, &pts, g);
+        } else {
+            // Each part of the clip takes the ink that reads on its body.
+            for p in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
+                if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
+                    painter.circle_filled(*p, 3.5, MARK_HALO);
+                    painter.circle_filled(*p, 2.5, MARK_CORE);
+                } else {
+                    painter.circle_filled(*p, 2.5, mark_ink(GAIN_LINE_ALPHA));
+                }
             }
+            g.mark_line(&painter, pts, 1.0, GAIN_LINE_ALPHA);
         }
-        g.mark_line(&painter, pts, 1.0, GAIN_LINE_ALPHA);
     }
     if !dim && let Some((icon, galley, pill)) = gain_pill(painter, s, tl, lane, clip) {
         // The icon and its value sit on a pill like the name's, so they read on any body.
@@ -737,7 +860,8 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 /// The clip gain icon's rect, its value's text and the pill they sit on, when the icon shows.
 fn gain_pill(painter: &egui::Painter, s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<(Rect, Arc<egui::Galley>, Rect)> {
     let icon = clip_gain_icon(s, tl, lane, clip)?;
-    let galley = painter.layout_no_wrap(format!("{:+.1} dB", clip.gain_db), regular(9.5), Color32::WHITE);
+    let off = if soundcraft_mix::clip_gain_bypassed(s, clip.id) { format!(", {}", crate::localization::text("off")) } else { String::new() };
+    let galley = painter.layout_no_wrap(format!("{:+.1} dB{off}", clip.gain_db), regular(9.5), Color32::WHITE);
     let pill = Rect::from_min_max(pos2(icon.min.x - 2.0, icon.min.y - 1.0), pos2(icon.max.x + 3.0 + galley.size().x + PILL_PAD, icon.max.y + 1.0));
     Some((icon, galley, pill))
 }
@@ -760,8 +884,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && soundcraft_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint)
-        {
+        if !dim && s.edit.tool == Tool::Smart && super::automation::lane_automation(track).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
             // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
             // ring brightens; the dark ring on a selected body grows and thickens instead.
             let covered = in_covered(midpoint.x);
@@ -787,7 +910,7 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipGeom { r, cut, dim, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
-    if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 {
+    if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 && clip.sync_point <= clip.length {
         let x = x_of(s, tl, clip.start + clip.sync_point);
         painter.add(Shape::convex_polygon(
             vec![pos2(x - 4.0, r.max.y - 1.0), pos2(x + 4.0, r.max.y - 1.0), pos2(x, r.max.y - 7.0)],

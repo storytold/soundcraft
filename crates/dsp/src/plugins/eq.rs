@@ -2,7 +2,7 @@
 
 use crate::biquad::{Biquad, Coeffs, FilterType, butterworth_qs};
 use crate::params::{Params, choice, lin, log, toggle};
-use crate::util::{Smoother, frames_in, sane_channels, sane_sr};
+use crate::util::{Smoother, frames_in, is_silent, sane_channels, sane_sr};
 use crate::view::{ChoiceIs, EqBand, EqView};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
@@ -371,6 +371,64 @@ impl<const S: usize> Eq<S> {
         }
     }
 
+    /// Whether nothing rings and no setting is on its way, so silence leaves the EQ as it is.
+    fn at_rest(&self) -> bool {
+        self.fade == 0
+            && !self.waiting
+            && self.gain.is_still()
+            && self.sm.iter().all(|s| s.is_still_for(CHUNK))
+            && self.filt.iter().flatten().all(Biquad::at_rest)
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let frames = frames_in(io, frames, self.filt.len());
+        let mut pos = 0;
+        while pos < frames {
+            let n = CHUNK.min(frames - pos);
+            if self.sm.iter().any(Smoother::settling) {
+                // One that rounding keeps just short of its setting stops moving: the filters are right already.
+                let mut moved = false;
+                for s in &mut self.sm {
+                    let before = s.value();
+                    moved |= s.advance(n) != before;
+                }
+                if moved {
+                    self.redesign();
+                }
+            }
+            let mut gains = [0.0f32; CHUNK];
+            for g in gains.iter_mut().take(n) {
+                *g = self.gain.next();
+            }
+            let (fade, len) = (self.fade, self.fade_len().max(1) as f32);
+            for ((buf, f), before) in io.iter_mut().zip(self.filt.iter_mut()).zip(self.before.iter_mut()) {
+                let Some(seg) = buf.get_mut(pos..pos + n) else { continue };
+                if fade == 0 {
+                    run_sections(f, seg);
+                    seg.iter_mut().zip(&gains).for_each(|(x, g)| *x *= g);
+                    continue;
+                }
+                for (i, (x, g)) in seg.iter_mut().zip(&gains).enumerate() {
+                    let mut y = *x;
+                    for b in f.iter_mut() {
+                        y = b.process_sample(y);
+                    }
+                    let left = fade.saturating_sub(i);
+                    if left > 0 {
+                        let old = before.iter_mut().fold(*x, |y, b| b.process_sample(y));
+                        y += (old - y) * (left as f32 / len);
+                    }
+                    *x = y * g;
+                }
+            }
+            self.fade = self.fade.saturating_sub(n);
+            if self.waiting && self.fade == 0 {
+                self.update();
+            }
+            pos += n;
+        }
+    }
+
     /// Magnitude response (dB, including input/output gain) of the current settings.
     pub fn response_db(&self, freqs: &[f32], sample_rate: f32) -> Vec<f32> {
         let coeffs = (self.design)(&(0..self.info.params.len()).map(|i| self.p.v(i)).collect::<Vec<_>>(), sample_rate);
@@ -426,52 +484,12 @@ impl<const S: usize> Plugin for Eq<S> {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let frames = frames_in(io, frames, self.filt.len());
-        let mut pos = 0;
-        while pos < frames {
-            let n = CHUNK.min(frames - pos);
-            if self.sm.iter().any(Smoother::settling) {
-                // One that rounding keeps just short of its setting stops moving: the filters are right already.
-                let mut moved = false;
-                for s in &mut self.sm {
-                    let before = s.value();
-                    moved |= s.advance(n) != before;
-                }
-                if moved {
-                    self.redesign();
-                }
-            }
-            let mut gains = [0.0f32; CHUNK];
-            for g in gains.iter_mut().take(n) {
-                *g = self.gain.next();
-            }
-            let (fade, len) = (self.fade, self.fade_len().max(1) as f32);
-            for ((buf, f), before) in io.iter_mut().zip(self.filt.iter_mut()).zip(self.before.iter_mut()) {
-                let Some(seg) = buf.get_mut(pos..pos + n) else { continue };
-                if fade == 0 {
-                    run_sections(f, seg);
-                    seg.iter_mut().zip(&gains).for_each(|(x, g)| *x *= g);
-                    continue;
-                }
-                for (i, (x, g)) in seg.iter_mut().zip(&gains).enumerate() {
-                    let mut y = *x;
-                    for b in f.iter_mut() {
-                        y = b.process_sample(y);
-                    }
-                    let left = fade.saturating_sub(i);
-                    if left > 0 {
-                        let old = before.iter_mut().fold(*x, |y, b| b.process_sample(y));
-                        y += (old - y) * (left as f32 / len);
-                    }
-                    *x = y * g;
-                }
-            }
-            self.fade = self.fade.saturating_sub(n);
-            if self.waiting && self.fade == 0 {
-                self.update();
-            }
-            pos += n;
+        // Silence in, nothing left to ring: the buffers hold what it would play.
+        if is_silent(io, frames, self.filt.len()) && self.at_rest() {
+            self.filt.iter_mut().flatten().for_each(Biquad::reset);
+            return;
         }
+        self.render(io, frames);
     }
 }
 
@@ -507,6 +525,7 @@ pub fn eq1_response(params: &[(&str, f32)], freqs: &[f32], sr: f32) -> Vec<f32> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::rest_tests::rests_like_the_full_render;
     use crate::util::Rng;
 
     /// The render as first written: every section for every sample.
@@ -581,5 +600,11 @@ mod tests {
     fn flat_sections_are_passed_by_without_changing_a_sample() {
         passing_flat_sections_by_does_not_change_a_sample(Eq7::new);
         passing_flat_sections_by_does_not_change_a_sample(Eq1::new);
+    }
+
+    #[test]
+    fn resting_on_silence_does_not_change_the_sound() {
+        rests_like_the_full_render(Eq7::new, Eq::render, Eq::at_rest);
+        rests_like_the_full_render(Eq1::new, Eq::render, Eq::at_rest);
     }
 }

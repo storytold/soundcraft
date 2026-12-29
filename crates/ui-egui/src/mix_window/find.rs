@@ -177,7 +177,11 @@ pub(super) fn shown(s: &Session, find: &MixFind) -> Vec<TrackId> {
         words.is_empty() || words.iter().any(|w| name.contains(w))
     };
     let spilled = |t: &Track| inside.as_ref().is_none_or(|ids| ids.contains(&t.id) || t.kind == TrackKind::Master);
-    s.tracks.iter().filter(|t| t.kind != TrackKind::Video && !t.hidden && named(t) && spilled(t)).map(|t| t.id).collect()
+    s.tracks
+        .iter()
+        .filter(|t| !matches!(t.kind, TrackKind::Video | TrackKind::BasicFolder) && !t.hidden && named(t) && spilled(t))
+        .map(|t| t.id)
+        .collect()
 }
 
 /// Those of `tracks` that a strip's name menu acts on along with it: with strips left out, only the ones

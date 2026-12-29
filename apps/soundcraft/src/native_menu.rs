@@ -66,9 +66,9 @@ impl Leaf {
     }
 }
 
-/// The key equivalent of the shortcut `command` has in `shortcuts`, where it can be one.
+/// The key equivalent of the shortcut `command` has in `shortcuts` on the Mac (⌘, is Preferences'), where it can be one.
 fn key_equivalent(shortcuts: &keymap::Rebinds, command: Option<&str>) -> Option<((egui::Modifiers, egui::Key), Accelerator)> {
-    let shortcut = shortcuts.shortcut_of(command?)?;
+    let shortcut = shortcuts.shortcut_on(command?, true)?;
     Some((shortcuts::menu_key_equivalent(&shortcut)?, shortcut.parse().ok()?))
 }
 
@@ -166,10 +166,11 @@ impl Default for OtherViewports {
 pub(crate) const KEY_WAIT: Duration = Duration::from_millis(500);
 
 impl eframe::ViewportHooks for OtherViewports {
-    fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id == egui::ViewportId::ROOT {
             return;
         }
+        soundcraft_ui_egui::mix_window::separate_raw_input(ctx, raw);
         if acts(raw) {
             self.acted.store(true, Ordering::Relaxed);
         }
@@ -222,7 +223,8 @@ fn pasteboard_text() -> Option<String> {
 }
 
 /// `sync` walks every menu leaf (~500), so it runs a few times a second rather than every frame,
-/// and right after a key press, a click or a change of keyboard focus.
+/// and right after a key press, a click or a change of keyboard focus, or when a check row
+/// (`menus::WINDOW_TOGGLES`) shows a stale tick.
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The Edit commands a focused text field handles itself: undo and redo of its text, the clipboard
@@ -254,7 +256,7 @@ impl NativeMenu {
         };
         let app_menu = Submenu::new("SoundCraft", true);
         native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
-        native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
+        native.add_item(app, &app_menu, menus::SETTINGS_MENU_LABEL, "", Some("setup.preferences".into()))?;
         native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
         native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
@@ -268,13 +270,20 @@ impl NativeMenu {
         native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
         native.menu.append(&app_menu)?;
         let aliases = menus::ui_aliases();
-        for root in menus::tree() {
+        for root in menus::menu_tree(true) {
             let submenu = native.add_branch(app, &root, &aliases)?;
+            if root.path == "Window" {
+                // The check rows the in-window menu bar draws by hand below the tree's entries.
+                submenu.append(&PredefinedMenuItem::separator())?;
+                for (command, label) in menus::WINDOW_TOGGLES {
+                    native.add_item(app, &submenu, app.ui.language.text(label), "", Some((*command).into()))?;
+                }
+            }
             native.menu.append(&submenu)?;
         }
         native.menu.init_for_nsapp();
         let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             // AppKit calls this on the main thread from the event that chose the item: a key
             // equivalent is a key-down, a click a mouse-up (or Return inside the open menu).
             let current = MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent());
@@ -294,7 +303,7 @@ impl NativeMenu {
             if tx.send(Chosen { id: event.id, key_down }).is_ok() {
                 ctx.request_repaint();
             }
-        }));
+        })));
         Ok(native)
     }
 
@@ -309,7 +318,7 @@ impl NativeMenu {
             // After its entry, leaf or submenu (`File > Open` is a submenu), as the egui menu bar
             // places it. Filled on the first `sync`.
             for (index, d) in dynamic::SUBMENUS.iter().enumerate().filter(|(_, d)| d.after == child.path) {
-                let dynamic = Submenu::new(soundcraft_ui_egui::localization::text(d.label), false);
+                let dynamic = Submenu::new(app.ui.language.text(d.label), false);
                 submenu.append(&dynamic)?;
                 self.dynamic.push(Dynamic { index, submenu: dynamic, shown: None, actions: Vec::new() });
             }
@@ -321,6 +330,7 @@ impl NativeMenu {
         let (enabled, checked) = menus::item_state(app, path, command.as_deref());
         // The shortcut the in-window menus show, where it can be a key equivalent.
         let (chord, accelerator) = key_equivalent(&self.shortcuts, command.as_deref()).unzip();
+        let label = if command.as_deref() == Some("setup.preferences") { app.ui.language.text(label) } else { label };
         let item = CheckMenuItem::new(label, enabled, checked, accelerator);
         parent.append(&item)?;
         let field_key = chord.is_some_and(field_key);
@@ -392,7 +402,10 @@ impl NativeMenu {
                 && let Some(command) = &entry.command
                 && menus::item_state(app, &entry.path, Some(command)).0
             {
-                if entry.path.is_empty() && (command.starts_with("window.") || command == "setup.preferences") {
+                if menus::WINDOW_TOGGLES.iter().any(|(toggle, _)| toggle == command) {
+                    // A check row: a click flips it, and the next `sync` shows the new state.
+                    let _ = app.run(command, serde_json::json!({}));
+                } else if entry.path.is_empty() && (command.starts_with("window.") || command == "setup.preferences") {
                     // Application-menu window entries open their window rather than toggling it.
                     let _ = app.run(command, serde_json::json!({"value": true}));
                 } else {
@@ -418,13 +431,20 @@ impl NativeMenu {
     /// Refresh after engine/control changes; avoid touching Cocoa items with unchanged state.
     pub fn sync(&mut self, app: &mut SoundApp) {
         let now = std::time::Instant::now();
+        // The UI pass runs after this one, so a window closed by its own button changes a check
+        // row's state only after the sync of that update: the next sync must not wait for the throttle.
+        let stale_toggle = self.entries.iter().any(|e| {
+            e.command.as_deref().is_some_and(|c| menus::WINDOW_TOGGLES.iter().any(|(toggle, _)| *toggle == c))
+                && menus::item_state(app, &e.path, e.command.as_deref()).1 != e.checked
+        });
         // A text field in the window that has the keyboard: the main window's, or another one's
         // (egui keeps focus per window, and a field keeps it while its window is in the back).
-        let elsewhere = app.ui.mix_separate && app.text_focused_in_other_window;
+        let elsewhere = (app.ui.mix_separate && app.text_focused_in_other_window) || soundcraft_ui_egui::dialog_text_focused(&self.ctx);
         self.others.text_focused.store(elsewhere, Ordering::Relaxed);
         let text_focused = (self.ctx.input(|i| i.focused) && self.ctx.text_edit_focused()) || elsewhere;
         let label_selected = self.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
-        if (text_focused, label_selected) == (self.text_focused, self.label_selected)
+        if !stale_toggle
+            && (text_focused, label_selected) == (self.text_focused, self.label_selected)
             && self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY)
         {
             return;
@@ -473,6 +493,13 @@ impl NativeMenu {
                 && entry.item.text() != label
             {
                 entry.item.set_text(label);
+            }
+            // A check row's label follows the interface language, which can change while the app runs.
+            if let Some((_, source)) = menus::WINDOW_TOGGLES.iter().find(|(toggle, _)| Some(*toggle) == entry.command.as_deref()) {
+                let label = app.ui.language.text(source);
+                if entry.item.text() != label {
+                    entry.item.set_text(label);
+                }
             }
             if enabled != entry.enabled {
                 entry.item.set_enabled(enabled);
@@ -539,6 +566,6 @@ fn append(parent: &Submenu, entries: &[Entry], actions: &mut Vec<(MenuId, Action
 impl Drop for NativeMenu {
     fn drop(&mut self) {
         self.menu.remove_for_nsapp();
-        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        MenuEvent::set_event_handler(None);
     }
 }

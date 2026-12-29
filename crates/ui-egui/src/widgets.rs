@@ -279,6 +279,12 @@ pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
 }
 
+/// Lay out a track name with an italic face when its signal path is inactive.
+pub(crate) fn track_name_galley(painter: &egui::Painter, name: &str, size: f32, color: Color32, inactive: bool) -> std::sync::Arc<egui::Galley> {
+    let format = egui::TextFormat { font_id: bold(size), color, italics: inactive, ..Default::default() };
+    painter.layout_job(egui::text::LayoutJob::single_section(name.to_owned(), format))
+}
+
 /// Square text toggle used for S / M / I / record etc.
 pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color: Color32, tip: &str) -> Response {
     let t = Tokens::current();
@@ -344,6 +350,15 @@ pub(crate) struct SelectorLabels<'a> {
     pub tooltip: &'a str,
 }
 
+/// `text` laid out on one line at most `width` wide, ending in "…" where it does not fit.
+pub(crate) fn one_line(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
 /// A selector whose accessible name is unique (for example per track), with its current value
 /// published separately in the accessibility tree.
 pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32, labels: SelectorLabels<'_>) -> Response {
@@ -369,11 +384,7 @@ pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: 
     let tr = Rect::from_min_max(pos2(r.max.x - height * 0.8, r.min.y), r.max);
     icons::draw(ui.painter(), tr.shrink(height * 0.15), "triangle_down", t.text_dim);
     let text_rect = Rect::from_min_max(r.min + vec2(3.0, 1.0), pos2(tr.left() - 2.0, r.bottom() - 1.0));
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), regular((height * 0.62).clamp(8.0, 12.0)), color, text_rect.width().max(1.0));
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let galley = ui.painter().layout_job(job);
+    let galley = one_line(ui.painter(), text, regular((height * 0.62).clamp(8.0, 12.0)), color, text_rect.width());
     let pos = text_rect.center() - galley.size() * 0.5;
     ui.painter().with_clip_rect(r.shrink(1.0)).galley(pos, galley, color);
     resp.on_hover_text(tooltip)
@@ -1252,6 +1263,23 @@ mod tests {
         kittest::{NodeT, Queryable},
     };
 
+    /// A selector's text that does not fit ends in an ellipsis within the key, not cut off at both edges.
+    #[test]
+    fn one_line_text_ends_in_an_ellipsis_within_its_width() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let long = "IAC Driver Bus 1 with a very long name ch 2 (unavailable)";
+            let galley = super::one_line(painter, long, crate::theme::bold(10.0), egui::Color32::WHITE, 80.0);
+            assert!(galley.size().x <= 80.0, "{} wide", galley.size().x);
+            assert_eq!(galley.rows.len(), 1);
+            assert!(galley.elided && galley.rows[0].glyphs.last().is_some_and(|g| g.chr == '…'), "no ellipsis");
+            let short = super::one_line(painter, "UM-ONE ch 1", crate::theme::bold(10.0), egui::Color32::WHITE, 80.0);
+            assert!(!short.elided);
+        });
+        output.textures_delta.clear();
+    }
+
     fn press<S>(h: &mut Harness<'_, S>, pos: Pos2, pressed: bool) {
         h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
         h.run_steps(2);
@@ -1814,8 +1842,8 @@ pub fn focus_first_item(menu: &Response, pending: egui::Id) {
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
-/// choosing an item, the focus goes back to `resp` unless something else has taken it, or `give_back` is
-/// false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
+/// choosing an item with the keyboard, the focus goes back to `resp` unless something else has taken it, the pointer
+/// was used in the menu, or `give_back` is false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
 /// dialog gives the focus back when it closes.
 pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = &resp.ctx;
@@ -1839,11 +1867,12 @@ pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(
 
 /// The menu a press of the button `resp` opens, by the pointer or by Enter or Space, with the
 /// keyboard and focus rules of [`context_menu`]. Opened by the pointer it leaves the focus alone until an
-/// arrow key is pressed, so Space still plays after a choice made with the pointer.
-pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+/// arrow key is pressed, so Space still plays after a choice made with the pointer. `close` says whether a choice
+/// closes the menu.
+pub fn button_menu(resp: &Response, give_back: bool, close: egui::PopupCloseBehavior, add_contents: impl FnOnce(&mut Ui)) {
     let by_key = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
     let popup_id = egui::Popup::default_response_id(resp);
-    show_menu(resp, egui::Popup::menu(resp), popup_id, by_key, give_back, add_contents);
+    show_menu(resp, egui::Popup::menu(resp).close_behavior(close), popup_id, by_key, give_back, add_contents);
     let ctx = &resp.ctx;
     let arrow = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp));
     if arrow && egui::Popup::is_id_open(ctx, popup_id) && !crate::framework::widget_has_keyboard(ctx) {
@@ -1860,13 +1889,15 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if by_key {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
+    // Used, or closed, by the pointer: then the focus does not go back to `resp`, so Space still plays.
+    let pointer = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
     let Some(shown) = popup.show(add_contents) else {
         ctx.data_mut(|d| d.remove::<bool>(pending));
         // Escape clears the focus as it closes the menu, and a chosen item's focus dies with the menu:
         // give it back to the control the menu belongs to.
-        if let Some(item) = ctx.data(|d| d.get_temp::<egui::Id>(focus_inside)) {
-            ctx.data_mut(|d| d.remove::<egui::Id>(focus_inside));
-            if give_back && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
+        if let Some((item, by_keys)) = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside)) {
+            ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
+            if give_back && by_keys && !pointer && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
                 ctx.memory_mut(|m| m.request_focus(resp.id));
             }
         }
@@ -1877,7 +1908,12 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if let Some(f) = ctx.memory(|m| m.focused())
         && in_menu(ctx, menu, f)
     {
-        ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+        // Whether the keyboard or a click, on a number field say, brought the focus there.
+        let before = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside));
+        let by_keys = !pointer && before.is_none_or(|(was, by_keys)| was != f || by_keys);
+        ctx.data_mut(|d| d.insert_temp(focus_inside, (f, by_keys)));
+    } else if pointer || ctx.memory(|m| m.focused()).is_some_and(|f| f != resp.id) {
+        ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
     }
 }
 
