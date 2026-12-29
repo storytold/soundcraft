@@ -9,8 +9,8 @@ use craft_ui::primitives::textures::{
     CachedTexture, LoadFailure, LoaderOptions, Priority, Revision, TextureBudget, TextureLoader, TextureState, TextureStoreOptions,
 };
 use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2};
-use image::imageops::{FilterType, resize};
-use image::{ImageFormat, RgbImage};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat, RgbImage};
 
 use crate::theme::{Tokens, bold, is_light, mono};
 use crate::widgets::rounded_vgradient;
@@ -118,22 +118,22 @@ impl Picture {
         }
     }
 
-    /// Reads the picture at the size the display needs. Slow: for a background job.
+    /// Reads the picture at the size the display needs. Slow: for a background job. It scales with `DynamicImage`, which
+    /// the image crate compiles itself: `imageops::resize` would be built here, without optimisation in a dev build.
     fn read(self) -> Option<ColorImage> {
         let sheet = image::load_from_memory_with_format(self.file(), ImageFormat::Jpeg)
             .inspect_err(|e| log::warn!("skin picture {:?}: {e}", self.art))
-            .ok()?
-            .into_rgb8();
+            .ok()?;
         // The files hold two pixels a point.
         let fit = |side: u32| if self.scale < 200 { (side * self.scale).div_ceil(200) } else { side };
         match self.art {
             Art::Plate => {
-                let all = resize(&sheet, fit(sheet.width()), fit(sheet.height()), FilterType::Triangle);
+                let all = sheet.resize_exact(fit(sheet.width()), fit(sheet.height()), FilterType::Triangle).into_rgb8();
                 Some(ColorImage::from_rgb([all.width() as usize, all.height() as usize], all.as_raw()))
             }
             Art::Knob { side, cap } => Some(knob_sheet(&sheet, side, cap)),
             _ => {
-                let half = resize(&sheet, fit(sheet.width()), 2 * fit(sheet.height() / 2), FilterType::Triangle);
+                let half = sheet.resize_exact(fit(sheet.width()), 2 * fit(sheet.height() / 2), FilterType::Triangle).into_rgb8();
                 let height = half.height() / 2;
                 let mut out = ColorImage::filled([half.width() as usize, height as usize], Color32::TRANSPARENT);
                 layer(&half, height, &mut out);
@@ -164,10 +164,10 @@ fn cap_square(side: u32) -> ([u32; 2], u32) {
     (CAP_MIDDLE.map(at), (2.0 * CAP_HALF * side as f32).round() as u32)
 }
 
-fn knob_sheet(sheet: &RgbImage, side: u32, cap: bool) -> ColorImage {
+fn knob_sheet(sheet: &DynamicImage, side: u32, cap: bool) -> ColorImage {
     let (width, height) = (COLUMNS * side, ROWS * side);
     let parts = if cap { 3 } else { 2 };
-    let sheet = resize(sheet, width, parts * height, FilterType::Lanczos3);
+    let sheet = sheet.resize_exact(width, parts * height, FilterType::Lanczos3).into_rgb8();
     let (from, small) = cap_square(side);
     let below = if cap { ROWS * small } else { 0 };
     let mut out = ColorImage::filled([width as usize, (height + below) as usize], Color32::TRANSPARENT);

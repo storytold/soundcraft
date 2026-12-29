@@ -293,7 +293,7 @@ fn the_top_row_keeps_its_widths_in_every_look_and_language() {
     let (mut h, track) = harness(Look::Stock);
     let window = |h: &Harness<'_, SoundApp>| h.ctx.memory(|m| m.area_rect(soundcraft_ui_egui::plugin_windows::window_id((track, SLOT)))).unwrap();
     let first = window(&h).width().round();
-    for language in ["pt-BR", "zh-Hans", "en"] {
+    for language in ["pt-BR", "fi", "en"] {
         h.state_mut().run("ui.language", json!({"language": language})).unwrap();
         h.run_steps(12);
         assert_eq!(window(&h).width().round(), first, "{language}");
