@@ -11,6 +11,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let Some(left) = app.leftovers.first().cloned() else { return };
+    let newer = soundcraft_engine::autosave::origin_saved_after(&left);
     let mut open = true;
     let mut recover = None;
     // The question holds the keyboard while it is the only thing in the way. The mouse still reaches the session behind it,
@@ -42,6 +43,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let age = left.saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()));
             let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
             ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
+            // Said before Recover can be pressed: this copy is older than what was saved.
+            if newer {
+                ui.label(crate::localization::text(
+                    "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both.",
+                ));
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 let discard = ui.button(crate::localization::text("Discard"));
@@ -132,16 +139,12 @@ fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
 }
 
 fn ago(secs: u64) -> String {
-    let (n, unit) = match secs {
+    // Whole phrases per unit and number: a language cannot make its plurals by appending a suffix.
+    let (n, one, many) = match secs {
         0..60 => return crate::localization::text("less than a minute ago").to_owned(),
-        60..3_600 => (secs / 60, "minute"),
-        3_600..86_400 => (secs / 3_600, "hour"),
-        _ => (secs / 86_400, "day"),
+        60..3_600 => (secs / 60, "{n} minute ago", "{n} minutes ago"),
+        3_600..86_400 => (secs / 3_600, "{n} hour ago", "{n} hours ago"),
+        _ => (secs / 86_400, "{n} day ago", "{n} days ago"),
     };
-    let unit = crate::localization::text(unit);
-    if n == 1 {
-        crate::localized_format!("{n} {unit} ago", n = n, unit = unit)
-    } else {
-        crate::localized_format!("{n} {unit}s ago", n = n, unit = unit)
-    }
+    crate::localization::format_named(if n == 1 { one } else { many }, &[("n", crate::localization::Arg::new(&n))])
 }

@@ -1,4 +1,5 @@
 use super::callback::{AudioState, Fault, guarded_block};
+use super::extra::Feed;
 use super::load::{LoadMeter, LoadWindow};
 use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread, mpsc};
 
@@ -65,17 +66,18 @@ impl Drop for ReturnedOnDrop {
 pub(crate) const RATE_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Let a device that runs at another rate switch to `target` before the stream that plays is
-/// built, on Core Audio only (`os` is a `std::env::consts::OS` value; see the #1749 review). cpal
-/// switches the rate while it builds a Core Audio stream, and the device can report the switch only
-/// once that stream listens for rate changes; the stream then ends ("Device sample rate changed")
-/// right after it opened. So `build` opens a throwaway stream at `target` whose error callback
-/// signals on the sender it is given, and this waits for that late report (or `wait`) before
-/// dropping it. WASAPI shared mode and ALSA send no such report, so on any `os` but `"macos"` this
-/// returns at once without reading the device's rate (`current`) or building anything: a settle
-/// there would only wait out `wait` on the UI thread. `build(device_buffer, report)` builds the
-/// throwaway with the chosen buffer size, or the device's own when `device_buffer`: cpal sets the
-/// rate before the buffer size, so a throwaway refused for the chosen buffer can still have
-/// switched the device, and one at the device's buffer then takes the report (#1749 review).
+/// built, on Core Audio only (`os` is a `std::env::consts::OS` value). cpal switches the rate while
+/// it builds a Core Audio stream, and the device can report the switch only once that stream
+/// listens for rate changes; the stream then ends ("Device sample rate changed") right after it
+/// opened. So `build` opens a throwaway stream at `target` whose error callback signals on the
+/// sender it is given, and this waits for that late report (or `wait`) before dropping it. WASAPI
+/// shared mode and ALSA send no such report, so on any `os` but `"macos"` this returns at once
+/// without reading the device's rate (`current`) or building anything: a settle there would only
+/// wait out `wait` for nothing. `build(device_buffer, report)` builds the throwaway at the
+/// device's own buffer size first (`device_buffer` true): such a stream sets no buffer size on the
+/// device, so the size the device ran at can still be read afterwards (`devices::default_buffer`).
+/// Only if that is refused is one with the chosen buffer size built; cpal sets the rate before the
+/// buffer size, so either can have switched the device, and the one that built takes the report.
 /// Returns whether a throwaway switched the device. Nothing is built when the device already runs
 /// at `target` or its rate cannot be read.
 pub(crate) fn settle_rate_switch<S>(
@@ -89,7 +91,7 @@ pub(crate) fn settle_rate_switch<S>(
         return false;
     }
     let (report, reported) = std::sync::mpsc::channel();
-    let Some(stream) = build(false, report.clone()).or_else(|| build(true, report)) else { return false };
+    let Some(stream) = build(true, report.clone()).or_else(|| build(false, report)) else { return false };
     let _ = reported.recv_timeout(wait);
     drop(stream);
     true
@@ -135,6 +137,15 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// The buffer size `device` runs its output at now, read from a stream that is built at cpal's
+/// default buffer and dropped without starting. `None` when it cannot be read.
+pub(crate) fn buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let config = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config };
+    let stream = device.build_output_stream_raw(config, format, |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None).ok()?;
+    stream.buffer_size().ok()
+}
+
 /// What an output stream's callback shares with the player.
 pub(crate) struct Output<'a> {
     pub(crate) channels: usize,
@@ -143,6 +154,9 @@ pub(crate) struct Output<'a> {
     pub(crate) fault: &'a Arc<Fault>,
     pub(crate) shared: &'a Arc<Shared>,
     pub(crate) load: &'a Arc<LoadMeter>,
+    /// The mix's hardware outputs: the device's own, and those of the further devices.
+    pub(crate) width: usize,
+    pub(crate) feeds: Vec<Arc<Feed>>,
 }
 
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
@@ -160,11 +174,14 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
+    let (width, feeds) = (out.width.max(frame), out.feeds.clone());
     if let Some(state) = state.state() {
-        state.set_hardware_channels(frame);
+        state.set_outputs(width, frame);
     }
-    let mut scratch = vec![0.0f32; 8192 * frame];
-    let chunk = scratch.len();
+    let mut scratch = vec![0.0f32; 8192 * width];
+    let chunk = 8192 * frame;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
     let xruns = Arc::clone(out.load);
@@ -184,10 +201,17 @@ where
             mark_audio_thread();
             #[cfg(not(target_arch = "wasm32"))]
             priority.ask(data.len() / frame, hz);
-            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
+            let report = crate::latency::output_report(info);
+            guard.output_latency.observe(crate::latency::report_of(host, report), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
+            // When this buffer is heard, for the external MIDI outputs' presentation timeline.
+            // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
+            // would go out uncompensated (`compensation` in the UI's `midi_sync`).
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let mut timing = stream_lead.observe(std::time::Instant::now(), report);
+            let frames = data.len() / frame;
             // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
             // callback is not timed, so no heard moment is stamped and takes are placed by the
             // record offset alone.
@@ -198,12 +222,16 @@ where
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
             state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
             for (index, out) in data.chunks_mut(chunk).enumerate() {
-                state.chunk_offset = index * (chunk / frame);
-                let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
-                for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                {
+                    timing.frame_offset = index * (chunk / frame);
+                    state.device_timing = Some(timing);
+                    state.device_buffer_frames = frames;
                 }
+                state.chunk_offset = index * (chunk / frame);
+                let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
+                guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
+                share(s, width, out, frame, &feeds);
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -242,6 +270,19 @@ where
     )
 }
 
+/// Hands out the rendered `mix`, frames of `width` hardware outputs: the first ones to the device's
+/// own `out`, frames of `frame` channels, the others to the further devices.
+pub(crate) fn share<T: cpal::SizedSample + cpal::FromSample<f32>>(mix: &[f32], width: usize, out: &mut [T], frame: usize, feeds: &[Arc<Feed>]) {
+    for (out, mix) in out.chunks_exact_mut(frame).zip(mix.chunks_exact(width)) {
+        for (o, x) in out.iter_mut().zip(mix) {
+            *o = T::from_sample(*x);
+        }
+    }
+    for feed in feeds {
+        feed.write(mix, width);
+    }
+}
+
 /// The output went on with another device: it is no longer known to be the one the input is on.
 pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
     if e.kind() == cpal::ErrorKind::DeviceChanged {
@@ -250,31 +291,43 @@ pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
 }
 
 /// One way to open the output: a stream configuration, the sample format it carries, whether it
-/// is the device's default configuration rather than one picked for the chosen rate, and the
-/// buffer range the driver reports for that configuration, when it reports one.
+/// is the device's default configuration rather than one picked for the chosen rate, the buffer
+/// size that configuration was picked with (`asked`; an attempt at another size is reported as
+/// the device's default buffer), and the buffer range the driver reports for it, when it reports one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct OutputAttempt {
     pub(crate) config: cpal::StreamConfig,
     pub(crate) format: cpal::SampleFormat,
     pub(crate) default: bool,
+    pub(crate) asked: cpal::BufferSize,
     pub(crate) buffer_range: Option<(u32, u32)>,
+}
+
+impl OutputAttempt {
+    /// The configuration as reported: an attempt at another buffer size than the one asked for
+    /// opened the device's default buffer (by size or by cpal's default), and says so.
+    pub(crate) fn reported(&self) -> cpal::StreamConfig {
+        if self.config.buffer_size == self.asked { self.config } else { cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..self.config } }
+    }
 }
 
 /// A stream configuration, its sample format and the driver's buffer range for it.
 pub(crate) type OutputConfig = (cpal::StreamConfig, cpal::SampleFormat, Option<(u32, u32)>);
 
-/// The configurations to try, in order: the one picked for the chosen rate, with the chosen
-/// buffer size and then the device's buffer size; then the device's default configuration the
-/// same two ways. The default comes last so a device that refuses the picked rate (or does not
-/// settle at it in time) still plays, resampled, instead of leaving the player on its silent
-/// clock. A configuration already in the list is not tried twice.
-pub(crate) fn output_attempts(picked: Option<OutputConfig>, default: Option<OutputConfig>) -> Vec<OutputAttempt> {
+/// The configurations to try, in order: the one picked for the chosen rate, then the device's
+/// default configuration, each at the buffer sizes of [`devices::buffer_attempts`] (the chosen
+/// fixed size, the device's own size by number when it is known, `device_buffer`, then cpal's
+/// default). The default comes last so a device that refuses the picked rate (or does not settle
+/// at it in time) still plays, resampled, instead of leaving the player on its silent clock. A
+/// configuration already in the list is not tried twice.
+pub(crate) fn output_attempts(picked: Option<OutputConfig>, default: Option<OutputConfig>, device_buffer: Option<u32>) -> Vec<OutputAttempt> {
     let mut attempts: Vec<OutputAttempt> = Vec::new();
     let candidates = picked.map(|p| (p, false)).into_iter().chain(default.map(|d| (d, true)));
-    for ((config, format, buffer_range), default) in candidates {
-        for config in [config, cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config }] {
+    for ((asked, format, buffer_range), default) in candidates {
+        for buffer_size in devices::buffer_attempts(asked.buffer_size, device_buffer) {
+            let config = cpal::StreamConfig { buffer_size, ..asked };
             if !attempts.iter().any(|a| a.config == config && a.format == format) {
-                attempts.push(OutputAttempt { config, format, default, buffer_range });
+                attempts.push(OutputAttempt { config, format, default, asked: asked.buffer_size, buffer_range });
             }
         }
     }
@@ -355,14 +408,21 @@ pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
     if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
 }
 
-/// Configure `device` for output: its name and the configurations to try ([`output_attempts`]).
-/// The first is at the chosen rate (else the session rate) if the device offers it, in the best
-/// sample format it offers (f32, else 32- or 16-bit integers), with as many channels as it offers
-/// up to [`output_width`] (at least stereo), or else the fewest channels above it (the extra channels
-/// stay silent), and the chosen buffer size when the device allows it. The device's default
-/// configuration (the mix resamples to it) follows, and is the only one when the device offers
-/// none of the requested rates. Each carries the buffer range the driver reports for it.
-pub(crate) fn output_config(device: &cpal::Device, want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Result<(Vec<OutputAttempt>, String), String> {
+/// Configure `device` for output: the configuration picked for the chosen rate, the device's
+/// default configuration, and the device's name; [`output_attempts`] turns them into the list to
+/// try. The picked one is at the chosen rate (else the session rate) if the device offers it, in
+/// the best sample format it offers (f32, else 32- or 16-bit integers), with as many channels as
+/// it offers up to [`output_width`] (at least stereo), or else the fewest channels above it (the
+/// extra channels stay silent), and the chosen buffer size when the device allows it; `None` when
+/// the device offers none of the requested rates. The device's default configuration (the mix
+/// resamples to it) is `None` only when there is a picked one to open. Each carries the buffer
+/// range the driver reports for it.
+pub(crate) fn output_config(
+    device: &cpal::Device,
+    want_rate: u32,
+    want_ch: u16,
+    cfg: &AudioConfig,
+) -> Result<(Option<OutputConfig>, Option<OutputConfig>, String), String> {
     use cpal::traits::DeviceTrait;
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate: up to the width to open, else wider; then
@@ -384,7 +444,7 @@ pub(crate) fn output_config(device: &cpal::Device, want_rate: u32, want_ch: u16,
             None
         }
     };
-    Ok((output_attempts(picked, default), name))
+    Ok((picked, default, name))
 }
 
 /// The device's default output configuration with the chosen buffer size, in a sample format the

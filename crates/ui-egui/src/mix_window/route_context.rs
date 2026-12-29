@@ -198,7 +198,7 @@ mod tests {
         let mut new =
             |name: &str, kind: &str| TrackId(app.run("track.new", json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
         let ids = [new("Kick", "audio"), new("Snare", "audio"), new("Verb", "aux"), new("Vox", "audio")];
-        app.run("track.output", json!({"tracks": [ids[0].0, ids[1].0], "output": "Drums"})).unwrap();
+        app.run("track.output", json!({"tracks": [ids[0].0, ids[1].0], "output": "Drums", "create_bus": true})).unwrap();
         app.run("track.input", json!({"tracks": [ids[2].0], "input": "Drums"})).unwrap();
         app.run("edit.select", json!({"tracks": [ids[3].0], "exact": true})).unwrap();
         app.ui.window = window;
@@ -552,7 +552,7 @@ mod tests {
         // session can hold one, so the names are set on the session directly.
         for (track, bus) in [(to_main, "Main"), (to_master, "Master"), (to_out, "Out 1-2")] {
             let temp = format!("Temp {bus}");
-            app.run("track.output", json!({"tracks": [track.0], "output": temp})).unwrap();
+            app.run("track.output", json!({"tracks": [track.0], "output": temp, "create_bus": true})).unwrap();
             let b = app.engine.session_mut().busses.iter_mut().find(|b| b.name == temp).expect("the temporary bus");
             b.name = bus.into();
         }

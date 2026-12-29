@@ -5,9 +5,12 @@ impl SoundApp {
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
+        self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
+        // The marker a command went to was the old session's.
+        self.marker_shown = None;
         self.replaced_states.clear();
         self.watched_plugins.clear();
         self.export_edits.clear();
@@ -18,16 +21,20 @@ impl SoundApp {
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
         self.ops.identify_meter_sel = None;
-        (self.edit_layout.press_view, self.edit_layout.stopped) = (None, None);
+        self.edit_layout.forget_presses();
         self.stopped_volume_overrides.clear();
         self.stopped_send_overrides.clear();
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
+        // What was played belongs to the old session: its tracks and tempo, not the new one's.
+        self.collect_retro();
+        self.retro.clear();
         self.mix_find = crate::mix_window::MixFind::default();
         // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
+        self.extra.insert_reveals.forget();
         self.pending_open = None;
         // Another session was opened while files waited for a crash notice: that later choice stands.
         self.open_after_crash_notice.clear();
@@ -55,9 +62,14 @@ impl SoundApp {
             self.media.search_after_load();
             self.imports.cancel_links();
         }
-        // A newer status, including a device warning, may have replaced the old command error.
-        if self.document_command_status.take().is_some_and(|status| status == self.ui.status) {
-            self.ui.status.clear();
+        // A newer status, including a device warning, may have replaced what was said about the old session, or stand in
+        // front of it, and Low Latency Monitoring's own note behind it.
+        if let Some(old) = self.document_command_status.take()
+            && let (said, note) = self.before_note()
+            && let Some(newer) = said.strip_suffix(old.as_str())
+        {
+            self.ui.status = format!("{} {note}", newer.trim_end()).trim().to_owned();
+            self.status_seen.0.clone_from(&self.ui.status);
         }
         // So is what the last save said about the old session's plugins.
         if self.save_note.take().is_some_and(|note| note == self.ui.status) {
@@ -77,7 +89,10 @@ impl SoundApp {
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
         let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || self.engine.transport.recording {
+        // A freeze under way renders the settings read when it began, and is refused when they change: they
+        // are read once it is over. What else changes is still saved within a second ([`Self::autosave_changes`]).
+        let busy = self.engine.transport.recording || self.freeze.is_some();
+        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || busy {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());
@@ -117,7 +132,10 @@ impl SoundApp {
         self.autosaved_rev = self.engine.revision;
         // (a plan kept from a Stop that couldn't read a take is autosaved even with nothing else)
         if !self.engine.is_dirty() && self.take_plan.is_none() {
-            self.release_autosave(false);
+            // (an import Redo can bring back may have its autosave's copy as all that is left of it)
+            if !self.engine.plays_unsaved_original() {
+                self.release_autosave(false);
+            }
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
@@ -534,8 +552,16 @@ mod tests {
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = edited(&blocked);
         let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
-        app.take_plan =
-            Some(io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+            new_playlists: false,
+        });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);
         assert_eq!(app.leftovers, left);

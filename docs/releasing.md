@@ -69,7 +69,8 @@ macOS, WASAPI on Windows, ALSA on Linux, PulseAudio on FreeBSD, and WebAudio in 
 
 - **Linux** builds need the ALSA headers (`libasound2-dev` and `pkg-config` on Ubuntu). The binary
   links `libasound.so.2`, so the `.deb` depends on `libasound2 | libasound2t64` and the `.rpm` on
-  `alsa-lib`; the AppImage and tarball expect it on the host (every desktop distro has it).
+  the library itself (`libasound.so.2()(64bit)`), which Fedora and openSUSE package under different
+  names; the AppImage and tarball expect it on the host (every desktop distro has it).
 - **FreeBSD** playback and recording need a running PulseAudio-compatible server. If the
   output device cannot open, the transport continues using its silent clock.
 - **Flatpak**: alsa-lib and its PulseAudio plugin come with the freedesktop runtime; the

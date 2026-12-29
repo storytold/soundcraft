@@ -306,12 +306,16 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // Space, Shift+Space and Cmd+Space play, stop and record from a control in a plugin window as from the session
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
-    // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
+    // Sequencer cell, a fret and a note in the piano roll do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
     // surround panner, where they take back what its arrow keys did.
     // A click on a file in the Workspace window gives its list the keyboard: the same goes for it.
-    let note_grid = wants_keys
-        && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx) || crate::panels::workspace_list_has_keyboard(ctx));
+    let roll = wants_keys && crate::panels::roll_has_keyboard(ctx);
+    let note_grid = roll
+        || (wants_keys
+            && (crate::panels::step_grid_has_keyboard(ctx)
+                || crate::panels::fret_has_keyboard(ctx)
+                || crate::panels::workspace_list_has_keyboard(ctx)));
     let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
     let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
@@ -346,6 +350,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let popup_open = egui::Popup::is_any_open(ctx);
     // Read here, not while the input is changed below, which holds the context.
     let text = text_has_keyboard(ctx);
     if transport {
@@ -407,7 +412,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let history = (note_grid || panner) && undoes;
         let chord = passes_focus(key, mods);
         // A focused marker runs Undo and Redo itself: in turn with its nudges, and keeping itself in view.
-        let own = undoes && crate::edit_window::marker_has_keyboard(ctx);
+        // Cmd+A in the piano roll selects its notes, not the session's clips, and the note edits act on them.
+        let press = Press { key, physical, mods };
+        let own = undoes && crate::edit_window::marker_has_keyboard(ctx)
+            || roll
+                && (key == Key::A && mods.command && crate::keymap::keeps_default("edit.select_all") && rebound_for(named, mods, mac).is_none()
+                    || focused_roll_edits(app, press, mac, windows));
         let starts_edit = !chord && !(note_grid && note_grid_key(key));
         let passes = chord && chords && !own && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
         // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.
@@ -426,7 +436,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             kept.push((key, mods));
             continue;
         }
-        let press = Press { key, physical, mods };
+        // An open popup (the MIDI editor's Humanize, say) holds Delete and Backspace even once its widget has lost the
+        // focus: Clear must not remove the clip or its notes behind it.
+        if popup_open && matches!(key, Key::Delete | Key::Backspace) {
+            kept.push((key, mods));
+            continue;
+        }
         if root && !repeat && !focused && roll_pointer_decides(app, press, mac, windows) {
             app.presses_after_panels.push(press);
             continue;
@@ -704,7 +719,7 @@ fn run_shortcut(app: &mut SoundApp, id: &str) {
     }
 }
 
-/// Select All, Clear and Cut with the pointer over a MIDI editor, or a Step Sequencer cell or fret focused, stay inside the clip it has open,
+/// Select All, Clear and Cut with the pointer over a MIDI editor, or a note, Step Sequencer cell or fret focused, stay inside the clip it has open,
 /// whatever else is selected: the other clips are out of sight there. With no clip open, Clear and Cut take
 /// nothing and say so. False when `id` is another command, or no editor is under the pointer.
 fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
@@ -715,7 +730,10 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     // (the MIDI Event List can float over the docked editor)
     let listed = event_list_has_pointer(app);
     let on_screen = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
-    let grid = app.docking_context.as_ref().is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c));
+    let grid = app
+        .docking_context
+        .as_ref()
+        .is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c) || crate::panels::roll_has_keyboard(c));
     let docked = !listed && on_screen && midi_dock_drawn(app) && (grid || midi_dock_has_pointer(app));
     if !docked && !listed {
         return false;
@@ -1267,7 +1285,7 @@ pub(crate) fn tab_clip(app: &mut SoundApp, back: bool) {
     edges.sort_unstable();
     let next = if back { edges.iter().rev().find(|e| **e < at).copied() } else { edges.iter().find(|e| **e > at).copied() };
     if let Some(n) = next {
-        let _ = app.run("transport.locate", json!({"at": n, "cue": true}));
+        app.move_insertion(n);
     }
 }
 
@@ -1394,6 +1412,17 @@ pub fn midi_editor_takes_chord(app: &SoundApp, key: Key, mods: Modifiers, mac: b
             Some(NoteKey::Split) => !app.midi.selected.is_empty(),
             None => false,
         }
+}
+
+/// Whether a chord edits notes while the piano roll has the keyboard. Copy, Cut, Duplicate and Join need no selection
+/// there: they take the focused note. Split and Paste go by the pointer, so without it on the roll they are the session's.
+fn focused_roll_edits(app: &SoundApp, press: Press, mac: bool, windows: bool) -> bool {
+    match note_key(press, mac, windows) {
+        Some(NoteKey::Cut | NoteKey::Copy | NoteKey::Duplicate | NoteKey::Join) => true,
+        Some(NoteKey::Paste) => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
+        Some(NoteKey::Split) => roll_has_pointer(app),
+        None => false,
+    }
 }
 
 /// Whether the pointer is on the piano roll itself, not the keys, header or velocity lane.
