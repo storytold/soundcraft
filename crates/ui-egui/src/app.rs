@@ -126,7 +126,7 @@ impl SoundApp {
             fallback_take_dir: None,
             autosaver: None,
             autosaved_rev: 0,
-            recovered_by_command: false,
+            recovery_retention: crate::RecoveryRetention::Normal,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
             open_after_crash_notice: Vec::new(),
