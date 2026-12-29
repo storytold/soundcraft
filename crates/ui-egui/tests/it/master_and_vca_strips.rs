@@ -73,13 +73,20 @@ fn faders_are_level_on_every_strip_however_the_sections_are_sized() {
 }
 
 #[test]
-fn a_master_switches_the_output_to_mono_and_mutes_the_mix() {
+fn a_master_switches_the_metronome_and_mono_and_mutes_the_mix() {
     let mut h = harness(MainWindow::Mix);
     let mono = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.flag("options.mono_output");
     for on in [true, false] {
         h.get_by_label_contains("Mono output:").click();
         h.run_steps(3);
         assert_eq!(mono(&h), on);
+    }
+    let click = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.click;
+    let was = click(&h);
+    for on in [!was, was] {
+        h.get_by_label_contains("Metronome:").click();
+        h.run_steps(3);
+        assert_eq!(click(&h), on);
     }
     h.get_by_label("Mute for Main").click();
     h.run_steps(3);

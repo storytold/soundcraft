@@ -1374,12 +1374,19 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f3
     y + cx.pan_h
 }
 
-/// A master's keys, in the rows where the other strips have theirs: the output in mono or stereo, and Mute.
+/// A master's keys: the metronome, in the room of the pan it doesn't have, and in the rows where the other strips have
+/// theirs, the output in mono or stereo, and Mute.
 fn master_keys(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
     let StripCtx { track, id, x0, inner_w, narrow, .. } = *cx;
     let t = Tokens::current();
     let key = |ui: &mut Ui, y: f32| ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 18.0))));
     let size = vec2(inner_w, 18.0);
+    let click = app.engine.session().edit.click;
+    let tip = crate::localization::text("Metronome: on or off. It is never in a bounce");
+    let shown = crate::localization::text(if narrow { "METRO" } else { "METRONOME" });
+    if text_toggle(&mut key(ui, y - 22.0), size, shown, click, t.input, tip).clicked() {
+        let _ = app.run("options.click", json!({"value": !click}));
+    }
     let mono = app.engine.session().edit.flag(soundcraft_mix::mono::MONO_OUTPUT);
     let shown = match (mono, narrow) {
         (true, _) => crate::localization::text("MONO"),
@@ -1464,6 +1471,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     y + 26.0
 }
 
+/// The room of the meter's numbers and marks.
+const METER_SCALE_W: f32 = 16.0;
+
 /// The fader and its meter.
 fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
@@ -1471,7 +1481,10 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     // Fader + meter.
     let fh = (r.max.y - cx.foot_h() - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
-    let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
+    // The meter's numbers stand between the fader's plate and the meter, on neither.
+    let scale_w = if narrow || wide_meter { 0.0 } else { METER_SCALE_W };
+    let plate = if wide_meter { 0.45 } else { 0.6 };
+    let fr = Rect::from_min_size(pos2(x0, y), vec2(if scale_w > 0.0 { inner_w * 0.55 } else { inner_w * plate }, fh));
     let display_db = mixer_display_volume_db(app, track, id);
     let fader_id = ui.scope_id().with(("fader", id.0));
     let moved = fader(ui, fr, display_db, fader_id, &format!("{} level", track.name));
@@ -1481,15 +1494,16 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     // As tall as the fader's plate.
-    let mr = Rect::from_min_max(pos2(fr.max.x + 4.0, fr.min.y), pos2(x0 + inner_w - 2.0, fr.max.y));
+    let gap = if scale_w > 0.0 { scale_w } else { 4.0 };
+    let mr = Rect::from_min_max(pos2(fr.max.x + gap, fr.min.y), pos2(x0 + inner_w - 2.0, fr.max.y));
     if fader_select::contains(app, id) {
         fader_select::highlight(ui, fr.union(mr), fader_id);
     }
     if app.mix_highlight == Some(id) {
         ui.painter().rect_stroke(fr.union(mr).expand(2.0), 3.0, Stroke::new(2.5, t.accent), StrokeKind::Outside);
     }
-    if !narrow && !wide_meter {
-        meter_scale(ui.painter(), mr, mr.min.x - 1.0, crate::console_skin::ON_PLATE);
+    if scale_w > 0.0 {
+        meter_scale(ui.painter(), mr, mr.min.x - 1.0, ink_on(cx.fill));
     }
     let strip_fmt = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
     let all_chans = strip_fmt.channels().min(soundcraft_mix::MAX_CHANNELS);

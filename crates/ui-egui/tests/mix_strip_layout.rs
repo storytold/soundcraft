@@ -1,5 +1,7 @@
+use egui::accesskit::Role;
 use egui::{Color32, FullOutput, Shape, epaint::TextShape, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, theme::ThemeMode};
 
@@ -50,7 +52,7 @@ fn contrast(a: Color32, b: Color32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The faders' plate inside its frame where it is lightest, but for one pixel in twenty: the numbers are on it in every theme.
+/// The faders' plate inside its frame where it is lightest, but for one pixel in twenty: the fader's numbers are on it in every theme.
 fn light_metal() -> Color32 {
     let plate = image::load_from_memory(include_bytes!("../../../assets/console/fader-plate.png")).unwrap().to_luma8();
     let frame = plate.width() / 10;
@@ -67,14 +69,23 @@ fn fader_scale_numbers_are_readable_and_clear_of_their_ticks() {
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         let harness = mix(mode);
         let output = harness.output();
+        let faders: Vec<egui::Rect> = harness
+            .query_all_by_role(Role::Slider)
+            .filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(" level")))
+            .map(|n| n.rect())
+            .collect();
+        assert!(faders.len() >= 2, "{mode:?}: found {} faders", faders.len());
         let numbers: Vec<_> =
             texts(output, |t| t.galley.job.sections[0].format.font_id.size == 8.0 && SCALE.contains(&t.galley.job.text.as_str())).collect();
         assert!(numbers.len() >= SCALE.len() * 2, "{mode:?}: found {} scale numbers", numbers.len());
         for number in numbers {
             let color = number.override_text_color.unwrap_or(number.galley.job.sections[0].format.color);
-            let ratio = contrast(color, plate);
-            assert!(ratio >= 4.5, "{mode:?}: scale number {:?} contrast {ratio:.2}:1", number.galley.job.text);
             let glyphs = number.visual_bounding_rect();
+            // The fader's numbers are on its plate, and the meter's beside it, on the strip: none stands across the edge.
+            let on_plate = faders.iter().any(|f| f.contains_rect(glyphs));
+            assert!(on_plate || !faders.iter().any(|f| f.intersects(glyphs)), "{mode:?}: {:?} straddles a fader's edge", number.galley.job.text);
+            let ratio = contrast(color, if on_plate { plate } else { soundcraft_ui_egui::theme::Tokens::current().strip_bg });
+            assert!(ratio >= 4.5, "{mode:?}: scale number {:?} contrast {ratio:.2}:1", number.galley.job.text);
             for shape in &output.shapes {
                 if let Shape::LineSegment { points: [a, b], .. } = &shape.shape {
                     let crosses = a.y == b.y && glyphs.y_range().contains(a.y) && a.x.min(b.x) < glyphs.max.x && a.x.max(b.x) > glyphs.min.x;
