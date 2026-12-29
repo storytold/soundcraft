@@ -2180,7 +2180,7 @@ mod save_tests {
             }
             let path = dir.0.join(format!("Song {rate} {copy}/Song.scraft")).to_string_lossy().into_owned();
             if copy {
-                save_session_copy(&e, &path).unwrap();
+                save_session_copy(&mut e, &path).unwrap();
                 assert!(linked(&e.session().sources[0]), "the open session keeps its link");
             } else {
                 save_session(&mut e, &path).unwrap();
