@@ -154,6 +154,7 @@ mod strip_silence_rename;
 mod strip_silence_sliders;
 mod sub_counter;
 mod surround_panner;
+mod system_usage;
 mod toolbar_fit;
 mod toolbar_scroll;
 mod toolbar_tap_tempo;
