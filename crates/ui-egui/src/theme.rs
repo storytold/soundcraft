@@ -256,9 +256,40 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// The MIDI Editor's piano roll.
+    pub midi: MidiRollTokens,
     /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
     /// gives the text on them.
     pub eq_bands: [Color32; 7],
+}
+
+/// Colours of the MIDI Editor's piano roll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiRollTokens {
+    /// Rows of white and black keys when no scale is highlighted.
+    pub row_white: Color32,
+    pub row_black: Color32,
+    /// Rows of pitches in the highlighted scale, and outside it: neutral greys, so any track colour
+    /// reads on them, a mild difference that is not the only signal.
+    pub row_in_scale: Color32,
+    pub row_out_scale: Color32,
+    /// The strip marking each in-scale row and the line under the root's rows (at least 3:1
+    /// against the rows they are drawn on).
+    pub scale_mark: Color32,
+    pub key_white: Color32,
+    pub key_black: Color32,
+    /// Note names on white and black keys.
+    pub key_label: Color32,
+    pub key_label_on_black: Color32,
+    /// The line under each C, and the grid's beat and bar lines.
+    pub octave_line: Color32,
+    pub grid_line: Color32,
+    pub bar_line: Color32,
+    /// The velocity lane's background.
+    pub lane_bg: Color32,
+    /// Selected notes and velocity stems, and every note's outline.
+    pub note_selected: Color32,
+    pub note_outline: Color32,
 }
 
 /// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
@@ -536,6 +567,23 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(40, 40, 42),
+            row_black: Color32::from_rgb(30, 30, 32),
+            row_in_scale: Color32::from_rgb(44, 44, 48),
+            row_out_scale: Color32::from_rgb(27, 27, 30),
+            scale_mark: Color32::from_rgb(150, 150, 158),
+            key_white: Color32::from_rgb(225, 225, 225),
+            key_black: Color32::from_rgb(20, 20, 20),
+            key_label: Color32::from_rgb(40, 40, 40),
+            key_label_on_black: Color32::from_rgb(232, 232, 232),
+            octave_line: Color32::from_rgb(64, 64, 68),
+            grid_line: Color32::from_rgb(50, 50, 54),
+            bar_line: Color32::from_rgb(80, 80, 86),
+            lane_bg: Color32::from_rgb(28, 28, 30),
+            note_selected: Color32::WHITE,
+            note_outline: Color32::BLACK,
+        },
         eq_bands: [
             Color32::from_rgb(163, 174, 189),
             Color32::from_rgb(169, 150, 245),
@@ -652,6 +700,23 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        midi: MidiRollTokens {
+            row_white: Color32::from_rgb(236, 236, 238),
+            row_black: Color32::from_rgb(222, 222, 226),
+            row_in_scale: Color32::from_rgb(220, 220, 224),
+            row_out_scale: Color32::from_rgb(242, 242, 243),
+            scale_mark: Color32::from_rgb(112, 112, 120),
+            key_white: Color32::from_rgb(250, 250, 250),
+            key_black: Color32::from_rgb(60, 60, 64),
+            key_label: Color32::from_rgb(60, 60, 60),
+            key_label_on_black: Color32::from_rgb(240, 240, 240),
+            octave_line: Color32::from_rgb(168, 168, 176),
+            grid_line: Color32::from_rgb(200, 200, 208),
+            bar_line: Color32::from_rgb(160, 160, 170),
+            lane_bg: Color32::from_rgb(226, 226, 230),
+            note_selected: Color32::from_rgb(36, 36, 44),
+            note_outline: Color32::from_rgb(40, 40, 48),
+        },
         eq_bands: [
             Color32::from_rgb(86, 98, 115),
             Color32::from_rgb(101, 70, 184),
@@ -665,7 +730,7 @@ impl Tokens {
 
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
-        active().resolved[usize::from(is_light())]
+        OWN.get().unwrap_or_else(|| active().resolved[usize::from(is_light())])
     }
 
     /// Fill of the edit-mode key while `mode` is the active one.
@@ -874,7 +939,42 @@ fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
 
 /// Whether the Light palette is the active one.
 pub fn is_light() -> bool {
-    LIGHT_THEME.load(Ordering::Relaxed)
+    LIGHT_THEME.load(Ordering::Relaxed) && !IN_DARK.get()
+}
+
+thread_local! {
+    /// Set while a dark display draws itself in a light window.
+    static IN_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The colours of a window that has its own, while it draws itself.
+    static OWN: std::cell::Cell<Option<Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with `t` in place of the theme's colours, in `ui`'s own controls too.
+pub(crate) fn in_colors<R>(ui: &mut egui::Ui, t: Tokens, draw: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    struct Before(Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            OWN.set(self.0);
+        }
+    }
+    let own = visuals(&t, is_light());
+    let v = ui.visuals_mut();
+    (v.widgets, v.extreme_bg_color, v.window_fill, v.panel_fill) = (own.widgets, own.extreme_bg_color, own.window_fill, own.panel_fill);
+    let _before = Before(OWN.replace(Some(t)));
+    draw(ui)
+}
+
+/// Runs `draw` with SoundCraft's own Dark palette whatever the theme.
+pub(crate) fn in_dark<R>(draw: impl FnOnce() -> R) -> R {
+    struct Before(bool, Option<Tokens>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_DARK.set(self.0);
+            OWN.set(self.1);
+        }
+    }
+    let _before = Before(IN_DARK.replace(true), OWN.replace(Some(builtin_tokens(Mode::Dark))));
+    draw()
 }
 
 /// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the
@@ -1659,6 +1759,34 @@ mod tests {
     fn contrast(a: Color32, b: Color32) -> f64 {
         let (a, b) = (lum(a), lum(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn midi_scale_rows_are_marked_by_more_than_their_tint() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            assert_ne!(m.row_in_scale, m.row_out_scale, "{name}");
+            // The in-scale strip and the root line are drawn on in-scale rows.
+            let mark = ratio(m.scale_mark, m.row_in_scale);
+            assert!(mark >= 3.0, "{name}: scale mark against in-scale rows {mark:.2} is below 3:1");
+            let label = ratio(m.key_label_on_black, m.key_black);
+            assert!(label >= 4.5, "{name}: a root's name on a black key {label:.2} is below 4.5:1");
+        }
+    }
+
+    #[test]
+    fn the_midi_roll_is_readable_in_both_themes() {
+        let ratio = contrast_ratio;
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let m = t.midi;
+            let label = ratio(m.key_label, m.key_white);
+            assert!(label >= 4.5, "{name}: note names on the keys {label:.2} is below 4.5:1");
+            for (row, bg) in [("white", m.row_white), ("black", m.row_black)] {
+                let selected = ratio(m.note_selected, bg);
+                assert!(selected >= 3.0, "{name}: a selected note on a {row}-key row {selected:.2} is below 3:1");
+            }
+        }
     }
 
     #[test]

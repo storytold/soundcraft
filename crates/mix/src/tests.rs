@@ -2173,6 +2173,61 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (all.to_vec(), vec![]));
 }
 
+/// A render names the plugins that could not be made, but only those it would have been heard with.
+#[test]
+fn a_render_names_the_plugins_missing_from_it() {
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.gone"));
+    let missing = |s: &Session, bus| {
+        let mut render = RangeRender::new(s, bus, Range::new(0, 64), 64);
+        render.next_block(s);
+        render.missing_plugins(s)
+    };
+    let the_synth = [(synth, INSTRUMENT_SLOT)];
+    assert_eq!(missing(&s, None), the_synth);
+
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.inserts[1] = Some(Insert::new("vst3:gone"));
+    assert_eq!(missing(&s, Some(bus)), [], "nothing plays into the bus");
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().level_db = 0.0;
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = true;
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    assert_eq!(missing(&s, Some(bus)), the_synth);
+    assert_eq!(missing(&s, None), [(synth, INSTRUMENT_SLOT), (aux, 1)], "a muted synth is heard through its pre-fader send");
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(aux).unwrap().mixer.mute = false;
+    s.track_mut(aux).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = true;
+    assert_eq!(missing(&s, None), the_synth, "a bypassed plugin isn't missed");
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).set_point(0, 0.0);
+    assert_eq!(missing(&s, None), the_synth, "automation opens the send");
+    // Mute automation silences it like the mute itself, unless it opens somewhere in the range.
+    s.track_mut(synth).unwrap().mixer.mute = false;
+    s.track_mut(synth).unwrap().mixer.sends[0] = None;
+    assert_eq!(missing(&s, None), the_synth);
+    for (at, value) in [(0, 1.0), (32, 0.0)] {
+        s.track_mut(synth).unwrap().lane_mut(&AutoParam::Mute).set_point(at, value);
+    }
+    assert_eq!(missing(&s, None), the_synth, "it is heard from halfway on");
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::Mute).set_point(32, 1.0);
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(missing(&s, None), the_synth, "the lane isn't read");
+    // So does that of its VCA Master.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, None);
+    s.track_mut(synth).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().lane_mut(&AutoParam::Mute).set_point(0, 1.0);
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(vca).unwrap().lane_mut(&AutoParam::Mute).set_point(32, 0.0);
+    assert_eq!(missing(&s, None), the_synth, "the VCA Master opens it halfway");
+}
+
 #[test]
 fn failed_inserts_stop_contributing_latency_until_reset() {
     for kind in [TrackKind::Audio, TrackKind::Aux, TrackKind::Folder, TrackKind::Master] {
@@ -5591,6 +5646,321 @@ fn a_latency_reported_during_the_warm_up_keeps_a_note_in_its_place() {
     }
 }
 
+/// What a [`Reloads`] shows the test from outside.
+#[derive(Default)]
+struct Reloading {
+    /// How many times it was prepared.
+    prepares: std::sync::atomic::AtomicUsize,
+    loading: std::sync::atomic::AtomicBool,
+    /// Whether it got to process or to idle at all.
+    ran: std::sync::atomic::AtomicBool,
+    dropped: std::sync::atomic::AtomicBool,
+}
+
+/// Plays 1.0 while a note is held. A note makes it report another latency at the next `idle`, `changes`
+/// times at most, which it delays by once prepared again. That also makes it load its sounds
+/// anew, for `loads` of real time: it swallows notes until then, and reads a file at once and
+/// each `idle` for the first `reads` of it.
+struct Reloads {
+    inner: Box<dyn Plugin>,
+    seen: Arc<Reloading>,
+    changes: usize,
+    loads: std::time::Duration,
+    reads: std::time::Duration,
+    prepared: Option<std::time::Instant>,
+    reported: usize,
+    /// A note came, so there is another latency to report.
+    found: bool,
+    line: std::collections::VecDeque<f32>,
+    /// Frames in the next block where a note starts and ends.
+    on: Option<usize>,
+    off: Option<usize>,
+    held: bool,
+}
+
+impl Reloads {
+    /// Longer than a render waits for an instrument that reads no file, where it can tell (Windows).
+    const LOADS: std::time::Duration = std::time::Duration::from_millis(if cfg!(windows) { 400 } else { 100 });
+
+    fn new(changes: usize, loads: std::time::Duration) -> Self {
+        Reloads {
+            inner: soundcraft_dsp::create("gain").unwrap(),
+            seen: Arc::default(),
+            changes,
+            loads,
+            reads: loads,
+            prepared: None,
+            reported: 0,
+            found: false,
+            line: Default::default(),
+            on: None,
+            off: None,
+            held: false,
+        }
+    }
+
+    fn loading(&self) -> bool {
+        self.prepared.is_some_and(|t| t.elapsed() < self.loads)
+    }
+
+    fn read_a_file() {
+        use std::io::Read as _;
+        let file = std::env::current_exe().and_then(std::fs::File::open);
+        file.and_then(|mut f| f.read(&mut [0u8; 4096])).expect("a file to read");
+    }
+}
+
+impl Drop for Reloads {
+    fn drop(&mut self) {
+        self.seen.dropped.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Plugin for Reloads {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {
+        self.line = std::iter::repeat_n(0.0, self.reported).collect();
+        self.prepared = Some(std::time::Instant::now());
+        if !self.loads.is_zero() {
+            Self::read_a_file();
+        }
+        self.seen.prepares.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.seen.loading.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn reset(&mut self) {
+        self.line.iter_mut().for_each(|x| *x = 0.0);
+        (self.on, self.off, self.held) = (None, None, false);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn note_on(&mut self, at: usize, _: u8, _: u8) {
+        self.found = true;
+        self.on = (!self.loading()).then_some(at);
+    }
+    fn note_off(&mut self, at: usize, _: u8) {
+        self.off = Some(at);
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.seen.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+        for i in 0..frames {
+            self.held = (self.held && self.off != Some(i)) || self.on == Some(i);
+            self.line.push_back(if self.held { 1.0 } else { 0.0 });
+            let x = self.line.pop_front().unwrap();
+            io.iter_mut().for_each(|c| c[i] = x);
+        }
+        (self.on, self.off) = (None, None);
+    }
+    fn latency(&self) -> usize {
+        self.reported
+    }
+    fn idle(&mut self) {
+        self.seen.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+        let loading = self.loading();
+        if self.prepared.is_some_and(|t| t.elapsed() < self.reads) {
+            Self::read_a_file();
+        }
+        self.seen.loading.store(loading, std::sync::atomic::Ordering::Relaxed);
+        if std::mem::take(&mut self.found) && self.changes > 0 {
+            self.changes -= 1;
+            self.reported += 64;
+        }
+    }
+}
+
+/// A session with a note at 100 on an instrument track, held to the end of its clip at 96100.
+fn session_that_reloads() -> (Session, TrackId) {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.reloads"));
+    let cid = s.new_clip_id();
+    let mut notes = soundcraft_midi::Sequence::default();
+    notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+    s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 100, 96_000, notes));
+    (s, inst)
+}
+
+/// A render of it on `plugin`, and what the plugin shows of itself.
+fn render_of(plugin: Reloads) -> (Session, RangeRender, Arc<Reloading>) {
+    let (s, inst) = session_that_reloads();
+    let seen = plugin.seen.clone();
+    let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: inst, slot: INSTRUMENT_SLOT, id: "clap:test.reloads".into(), ch: 2, plugin: Box::new(plugin) }]);
+    (s, r, seen)
+}
+
+/// An instrument that finds a latency on the first block, and loads its sounds again when it is prepared
+/// for it, is waited for a moment at a time, as at the start of a render: the window can draw and drop
+/// the render in between. One that goes on has the note in its place.
+#[test]
+fn a_render_that_starts_over_returns_while_the_instrument_loads_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for cancel in [true, false] {
+        let (s, mut r, seen) = render_of(Reloads::new(1, Reloads::LOADS));
+        let mut out = Vec::new();
+        let mut returned = 0;
+        while let Some((chunk, k)) = r.next_block(&s) {
+            out.extend_from_slice(&chunk[0][..k]);
+            if seen.prepares.load(Relaxed) > 0 && seen.loading.load(Relaxed) {
+                assert_eq!(k, 0, "samples delivered while the instrument loads");
+                returned += 1;
+                if cancel {
+                    break;
+                }
+            }
+        }
+        assert!(returned > 0, "the render kept the thread while the instrument loaded again");
+        if cancel {
+            drop(r);
+            assert!(seen.dropped.load(Relaxed), "the instrument goes with the render");
+            assert!(out.is_empty());
+            continue;
+        }
+        assert_eq!(out.len(), 4096);
+        assert_eq!(out.iter().position(|x| x.abs() > 0.1), Some(100), "where the note starts");
+        assert_eq!(out[100..].iter().position(|x| x.abs() < 0.1), None, "where it stops");
+    }
+}
+
+/// An instrument that never stops loading, and reports another latency each time the render starts over,
+/// doesn't get the longest wait each time: that is for all of them together.
+#[test]
+fn a_latency_that_never_settles_does_not_wait_the_longest_time_again_and_again() {
+    let limit = std::time::Duration::from_secs(2);
+    let (s, mut r, seen) = render_of(Reloads::new(usize::MAX, std::time::Duration::MAX));
+    r.set_wait_limit(limit);
+    let started = std::time::Instant::now();
+    let mut n = 0;
+    while let Some((_, k)) = r.next_block(&s) {
+        n += k;
+    }
+    assert_eq!(n, 4096);
+    let again = seen.prepares.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(again > 1, "it started over {again} times");
+    assert!(started.elapsed() < limit * 2, "it waited {:?} with a limit of {limit:?}, over {again} new starts", started.elapsed());
+}
+
+/// One that stops reading files for a while before it has loaded, as on a busy machine, is waited for
+/// all the same, also when it read them only while it was made.
+#[test]
+fn a_render_waits_for_an_instrument_that_pauses_while_it_loads() {
+    // It pauses for longer than a render waits for one that reads no file.
+    let loads = Reloads::LOADS + Reloads::LOADS / 2;
+    let (s, _) = session_that_reloads();
+    for reads in [loads / 6, std::time::Duration::ZERO] {
+        let make = move || {
+            let mut plugin = Reloads::new(0, loads);
+            plugin.reads = reads;
+            plugin
+        };
+        let out = with_reloads(make, |_| render_range(&s, Range::new(0, 4096), 512));
+        assert_eq!(out[0].iter().position(|x| x.abs() > 0.1), Some(100), "where the note starts, with reads for {reads:?}");
+    }
+}
+
+/// Runs `f` where the instrument of [`session_that_reloads`] is what `make` gives, and tells what the
+/// last one made shows of itself.
+fn with_reloads<T>(make: impl Fn() -> Reloads + 'static, f: impl FnOnce(&dyn Fn() -> Arc<Reloading>) -> T) -> T {
+    let last: std::rc::Rc<std::cell::RefCell<Arc<Reloading>>> = Default::default();
+    let made = last.clone();
+    instances::register_test_plugin("clap:test.reloads", move || {
+        let plugin = make();
+        *made.borrow_mut() = plugin.seen.clone();
+        Box::new(plugin)
+    });
+    let out = f(&|| last.borrow().clone());
+    instances::unregister_test_plugin("clap:test.reloads");
+    out
+}
+
+/// The timing the stems of a mix are rendered with is that of the mix once its instruments found their
+/// latencies, also when they still load where it is measured.
+#[test]
+fn the_timing_of_a_mix_waits_for_an_instrument_that_loads() {
+    let (mut s, inst) = session_that_reloads();
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(inst).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let of = |plugin: fn() -> Reloads| with_reloads(plugin, |_| Alignment::of(&s, Range::new(0, 4096)));
+    let known = of(|| {
+        let mut plugin = Reloads::new(0, std::time::Duration::ZERO);
+        plugin.reported = 64;
+        plugin
+    });
+    assert!(known.path.is_some() && known.tracks >= 64, "{known:?}");
+    assert_eq!(of(|| Reloads::new(1, Reloads::LOADS)), known);
+}
+
+/// A freeze gives its caller the thread back while the instrument loads, so its window can draw and drop
+/// it, and has all of what the track plays when it goes on.
+#[test]
+fn a_freeze_waits_for_an_instrument_that_loads() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (s, inst) = session_that_reloads();
+    for cancel in [true, false] {
+        with_reloads(
+            || Reloads::new(1, Reloads::LOADS),
+            |seen| {
+                let mut freeze = crate::FreezeRender::new(&s, inst).unwrap();
+                let mut waited = 0;
+                let out = loop {
+                    let done = freeze.step(|| false).unwrap();
+                    if done.is_some() {
+                        break done;
+                    }
+                    if seen().loading.load(Relaxed) {
+                        assert_eq!(freeze.progress(), 0.0, "nothing is rendered while it loads");
+                        waited += 1;
+                        // The second time is the one after its latency changed.
+                        if cancel && seen().prepares.load(Relaxed) > 1 {
+                            break None;
+                        }
+                    }
+                };
+                assert!(waited > 0, "the freeze kept the thread while the instrument loaded");
+                drop(freeze);
+                assert!(seen().dropped.load(Relaxed), "the instrument goes with the freeze");
+                assert_eq!(out.is_none(), cancel);
+                let Some(out) = out else { return };
+                assert_eq!(out[0].iter().position(|x| x.abs() > 0.1), Some(100), "where the note starts");
+                assert_eq!(out[0].iter().skip(100).position(|x| x.abs() < 0.1), None, "where it stops");
+                assert_eq!(out[0].len(), 96_100, "it goes on to the end of its clip");
+            },
+        );
+    }
+}
+
+/// A frozen track plays its render: its instrument isn't run, given time to load, or waited for.
+#[test]
+fn a_render_does_not_wait_for_the_instrument_of_a_frozen_track() {
+    let (mut s, inst) = session_that_reloads();
+    let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 8192]; 2] };
+    s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(audio)));
+    freeze::set_frozen_source(&mut s, inst, Some(SourceId(905)));
+    with_reloads(
+        || Reloads::new(1, Reloads::LOADS),
+        |seen| {
+            let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+            let mut n = 0;
+            while let Some((chunk, k)) = r.next_block(&s) {
+                assert!(k > 0, "the render waited after {n} samples");
+                assert!(chunk[0][..k].iter().all(|x| x.abs() > 0.1), "the render of the track plays");
+                n += k;
+            }
+            assert_eq!(n, 4096);
+            assert!(!seen().ran.load(std::sync::atomic::Ordering::Relaxed), "its instrument ran");
+        },
+    );
+}
+
 /// A master fader's breakpoint acts on its own sample too.
 #[test]
 fn master_volume_automation_follows_its_breakpoints_in_any_block_size() {
@@ -7710,6 +8080,725 @@ fn an_input_up_to_a_punch_out_inside_a_block_does_not_wait_on_an_output_path() {
             assert_eq!(at, None, "channel {first}, send: {send}: samples from the block of the punch-out");
         }
     }
+}
+
+/// A mono track hearing "In 1" (monitored, or armed and punched in over `punch` while recording)
+/// routed to `output`, on an engine with 4 device channels and delay compensation on.
+fn adv_listening_track(s: &mut Session, output: Route, punch: Option<Range>) -> (TrackId, MixEngine) {
+    s.edit.click = false;
+    s.edit.delay_compensation = true;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let m = &mut s.track_mut(t).unwrap().mixer;
+    m.input = Route::Hardware("In 1".into());
+    m.output = output;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    match punch {
+        None => s.track_mut(t).unwrap().mixer.input_monitor = true,
+        Some(range) => {
+            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+            s.track_mut(t).unwrap().mixer.record_arm = true;
+            eng.recording = true;
+            eng.punch = Some(range);
+        }
+    }
+    (t, eng)
+}
+
+/// Renders 4096 frames of `s`, the input carrying an impulse of 0.25 at each of `impulses`: the
+/// main mix's first channel, then each physical channel.
+fn adv_render(s: &Session, eng: &mut MixEngine, impulses: &[usize]) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let (mut main, mut physical) = (Vec::new(), vec![Vec::new(); 4]);
+    for pos in (0..4096).step_by(512) {
+        let mut input = vec![0.0f32; 512];
+        for &at in impulses.iter().filter(|&&at| (pos..pos + 512).contains(&at)) {
+            input[at - pos] = 0.25;
+        }
+        eng.input = vec![input];
+        eng.clear_hardware_output(512);
+        eng.render(s, pos as i64, 512, &mut out);
+        main.extend_from_slice(&out[0][..512]);
+        for (dst, src) in physical.iter_mut().zip(eng.hardware_output()) {
+            dst.extend_from_slice(&src[..512]);
+        }
+    }
+    (main, physical)
+}
+
+/// Punched in and out inside blocks (2 and 4), with impulses in the input frames of both split
+/// blocks and of the whole block between them; or monitored, with one impulse.
+const ADV_PUNCH: Range = Range { start: 1024 + 50, end: 2048 + 300 };
+fn adv_cases() -> [(Option<Range>, &'static [usize]); 2] {
+    [(None, &[1100]), (Some(ADV_PUNCH), &[1100, 1600, 2100])]
+}
+
+/// A monitored input routed to a cue path and sent through an aux with a look-ahead that returns
+/// there: the dry signal is heard at once and the return comes later by the aux's latency, like
+/// extra pre-delay on the effect (a known limit: the input does not wait for an aux it feeds). The
+/// same on the main mix. Also for an input punched in and out inside blocks: each copy once,
+/// nothing else, nothing after the punch-out.
+#[test]
+fn adv_monitored_input_dry_and_aux_return_on_cue_line_up() {
+    // The cue on its own channels, and the main mix the same way.
+    for to in [Route::Hardware("Cue".into()), Route::Main] {
+        for (punch, impulses) in adv_cases() {
+            for by_send in [false, true] {
+                let mut s = Session::default();
+                s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Mono });
+                let bus = s.add_bus("Verb Bus", ChannelFormat::Mono);
+                let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+                let a = &mut s.track_mut(aux).unwrap().mixer;
+                a.input = Route::Bus(bus);
+                a.output = to.clone();
+                a.inserts[0] = Some(lookahead());
+                let output = if by_send { Route::None } else { to.clone() };
+                let (t, mut eng) = adv_listening_track(&mut s, output, punch);
+                let m = &mut s.track_mut(t).unwrap().mixer;
+                for (slot, target) in [(0, Some(Route::Bus(bus))), (1, by_send.then(|| to.clone()))] {
+                    m.sends[slot] = target.map(|target| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(target) });
+                }
+                let (main, physical) = adv_render(&s, &mut eng, impulses);
+                let heard = if to == Route::Main { &main } else { &physical[2] };
+                let mut want: Vec<usize> = impulses.iter().flat_map(|&at| [at, at + 240]).collect();
+                want.sort_unstable();
+                let case = format!("{to:?}, punch {punch:?}, send: {by_send}");
+                assert_eq!(impulse_at(heard), want, "{case}: the dry input at once, the aux return 240 later");
+                for &at in impulses {
+                    assert!(heard[at].abs() > 0.1, "{case}: the dry input at {at}: {}", heard[at]);
+                }
+            }
+        }
+    }
+}
+
+/// A monitored input on the main mix and sent to a mono cue that shares the main mix's first
+/// channel, with a look-ahead on the master fader: both copies reach that channel on the same
+/// frame, so it is heard once. Also for a punch inside blocks.
+#[test]
+fn adv_monitored_input_on_main_and_overlapping_cue_heard_once() {
+    for (punch, impulses) in adv_cases() {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let (t, mut eng) = adv_listening_track(&mut s, Route::Main, punch);
+        let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        let (main, physical) = adv_render(&s, &mut eng, impulses);
+        let want: Vec<usize> = impulses.iter().map(|at| at + 240).collect();
+        assert_eq!(impulse_at(&main), want, "punch {punch:?}: the master look-ahead delays the main mix");
+        assert_eq!(impulse_at(&physical[0]), want, "punch {punch:?}: the cue on channel 0 lines up with the main mix");
+    }
+}
+
+/// A monitored track routed to a subgroup (a bus to an aux without latency, onto the main mix) and
+/// sent to a mono cue on the main mix's first channel, with a look-ahead on the master fader: its
+/// copy on the main mix goes through the master inserts, so the cue's waits for them too and the
+/// input is heard once on that channel. Also for a punch inside blocks.
+#[test]
+fn zz_adv_subgroup_on_main_and_overlapping_cue_heard_once() {
+    for (punch, impulses) in adv_cases() {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let bus = s.add_bus("Vox Bus", ChannelFormat::Mono);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Vox"));
+        let a = &mut s.track_mut(aux).unwrap().mixer;
+        (a.input, a.output) = (Route::Bus(bus), Route::Main);
+        let (t, mut eng) = adv_listening_track(&mut s, Route::Bus(bus), punch);
+        let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        let (main, physical) = adv_render(&s, &mut eng, impulses);
+        let want: Vec<usize> = impulses.iter().map(|at| at + 240).collect();
+        assert_eq!(impulse_at(&main), want, "punch {punch:?}: the master look-ahead delays the subgroup on the main mix");
+        assert_eq!(impulse_at(&physical[0]), want, "punch {punch:?}: the cue on channel 0 lines up with the main mix");
+    }
+}
+
+/// A monitored track that only sends to a cue on the main mix's first channel, its send to the
+/// main mix muted (or at the silent floor): nothing of it is on the main mix, so the cue does not
+/// wait for the master inserts.
+#[test]
+fn zz_adv_muted_main_send_cue_waits_anyway() {
+    for silenced in ["mute", "floor"] {
+        for (punch, impulses) in adv_cases() {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let (t, mut eng) = adv_listening_track(&mut s, Route::None, punch);
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) });
+            let mut main_send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Main) };
+            match silenced {
+                "mute" => main_send.mute = true,
+                _ => main_send.level_db = f32::NEG_INFINITY,
+            }
+            m.sends[1] = Some(main_send);
+            let (main, physical) = adv_render(&s, &mut eng, impulses);
+            assert_eq!(impulse_at(&main), Vec::<usize>::new(), "{silenced}, punch {punch:?}: the main mix is silent");
+            assert_eq!(impulse_at(&physical[0]), impulses.to_vec(), "{silenced}, punch {punch:?}: the cue plays the input at once");
+        }
+    }
+}
+
+/// A monitored track on the main mix with a send to a cue on its first channel and a send to an
+/// effects aux (with a look-ahead) that returns to the main mix, with and without a look-ahead on
+/// the master fader: the dry input reaches the cue where it reaches the main mix, once. The
+/// effects return is a different signal, 240 later, and is not on the cue; it does not make the dry
+/// cue wait for it.
+#[test]
+fn zz_adv_monitored_input_with_an_effects_send_is_heard_once_on_the_cue() {
+    for master_la in [false, true] {
+        for (punch, impulses) in adv_cases() {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+            if master_la {
+                let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+                s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            }
+            let bus = s.add_bus("Verb Bus", ChannelFormat::Mono);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+            let a = &mut s.track_mut(aux).unwrap().mixer;
+            (a.input, a.output) = (Route::Bus(bus), Route::Main);
+            a.inserts[0] = Some(lookahead());
+            let (t, mut eng) = adv_listening_track(&mut s, Route::Main, punch);
+            let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(open(Route::Hardware("Cue".into())));
+            m.sends[1] = Some(open(Route::Bus(bus)));
+            let (main, physical) = adv_render(&s, &mut eng, impulses);
+            let la = if master_la { 240 } else { 0 };
+            let case = format!("master {master_la}, punch {punch:?}");
+            let dry: Vec<usize> = impulses.iter().map(|at| at + la).collect();
+            let mut both: Vec<usize> = impulses.iter().flat_map(|at| [at + la, at + la + 240]).collect();
+            both.sort_unstable();
+            assert_eq!(impulse_at(&main), both, "{case}: the main mix has the dry input, then the effects return");
+            assert_eq!(impulse_at(&physical[0]), dry, "{case}: the cue has the dry input once, with the main mix's");
+        }
+    }
+}
+
+/// A monitored input sent to a cue on the main mix's first channel and, by a bus, to a subgroup
+/// that is muted, with a look-ahead on the master fader: nothing of it reaches the main mix, so
+/// the cue plays it at once.
+#[test]
+fn zz_adv_muted_subgroup_does_not_make_the_cue_wait() {
+    for (punch, impulses) in adv_cases() {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let bus = s.add_bus("Vox Bus", ChannelFormat::Mono);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Vox"));
+        let a = &mut s.track_mut(aux).unwrap().mixer;
+        (a.input, a.output, a.mute) = (Route::Bus(bus), Route::Main, true);
+        a.inserts[0] = Some(lookahead());
+        let (t, mut eng) = adv_listening_track(&mut s, Route::None, punch);
+        let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+        let m = &mut s.track_mut(t).unwrap().mixer;
+        m.sends[0] = Some(open(Route::Hardware("Cue".into())));
+        m.sends[1] = Some(open(Route::Bus(bus)));
+        let (main, physical) = adv_render(&s, &mut eng, impulses);
+        assert_eq!(impulse_at(&main), Vec::<usize>::new(), "punch {punch:?}: the muted subgroup is silent");
+        assert_eq!(impulse_at(&physical[0]), impulses.to_vec(), "punch {punch:?}: the cue plays the input at once");
+    }
+}
+
+/// A monitored track on the main mix (channels 0-1) and sent to a mono cue on channel 3, which
+/// shares channels only with a four-channel path on 0-3, with a look-ahead on the master fader.
+/// While the track does not play on the four-channel path no copy from the main mix reaches the
+/// cue, which plays at once; when it also sends there, the cue lines up with the main mix.
+#[test]
+fn zz_adv_cue_linked_to_the_main_mix_only_by_an_unplayed_path_does_not_wait() {
+    for plays_wide in [false, true] {
+        for (punch, impulses) in adv_cases() {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 3, format: ChannelFormat::Mono });
+            s.outputs.push(soundcraft_model::OutputPath { name: "Wide".into(), first_channel: 0, format: ChannelFormat::Quad });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let (t, mut eng) = adv_listening_track(&mut s, Route::Main, punch);
+            let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(open(Route::Hardware("Cue".into())));
+            m.sends[1] = plays_wide.then(|| open(Route::Hardware("Wide".into())));
+            let (main, physical) = adv_render(&s, &mut eng, impulses);
+            let later: Vec<usize> = impulses.iter().map(|at| at + 240).collect();
+            let case = format!("plays on the wide path: {plays_wide}, punch {punch:?}");
+            assert_eq!(impulse_at(&main), later, "{case}: the main mix waits for the master look-ahead");
+            let want = if plays_wide { later } else { impulses.to_vec() };
+            assert_eq!(impulse_at(&physical[3]), want, "{case}: the cue on channel 3");
+        }
+    }
+}
+
+/// A monitored track whose output is the main mix's path by its name (as a session saved by an
+/// older build can hold it), with a send to a cue on the first channel, a look-ahead on the master
+/// fader and one on an aux: it is heard as with `Route::Main`, the main mix and the cue together.
+#[test]
+fn zz_adv_output_to_the_main_path_by_name_is_heard_as_the_main_mix() {
+    for (punch, impulses) in adv_cases() {
+        let mut heard = Vec::new();
+        for by_name in [false, true] {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let bus = s.add_bus("Fx Bus", ChannelFormat::Mono);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Fx"));
+            let a = &mut s.track_mut(aux).unwrap().mixer;
+            (a.input, a.output) = (Route::Bus(bus), Route::Main);
+            a.inserts[0] = Some(lookahead());
+            let output = if by_name { Route::Hardware(s.outputs[0].name.clone()) } else { Route::Main };
+            let (t, mut eng) = adv_listening_track(&mut s, output, punch);
+            let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+            s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+            heard.push(adv_render(&s, &mut eng, impulses));
+        }
+        assert_eq!(heard[0], heard[1], "punch {punch:?}: the path by name plays as the main mix");
+    }
+}
+
+/// A monitored track on the main mix with an open pre-fader send to a cue on its first channel,
+/// another track soloed, a look-ahead on the master fader: the solo silences the track's output
+/// but not its pre-fader send, so no copy reaches the main mix and the cue plays at once.
+#[test]
+fn zz_adv_soloing_another_track_does_not_make_a_pre_fader_cue_wait() {
+    for (punch, impulses) in adv_cases() {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(other).unwrap().mixer.solo = true;
+        let (t, mut eng) = adv_listening_track(&mut s, Route::Main, punch);
+        let send = soundcraft_model::SendSlot { level_db: 0.0, pre_fader: true, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        let (main, physical) = adv_render(&s, &mut eng, impulses);
+        assert_eq!(impulse_at(&main), Vec::<usize>::new(), "punch {punch:?}: the solo silences the main mix copy");
+        assert_eq!(impulse_at(&physical[0]), impulses.to_vec(), "punch {punch:?}: the pre-fader cue plays the input at once");
+    }
+}
+
+/// A monitored input sent to a cue on the main mix's first channel and, by a bus, to an aux with
+/// no latency that has only a pre-fader send to the main mix, while an unrelated aux has a
+/// look-ahead: a pre-fader send is not lined up with the other auxes, so the input reaches the
+/// main mix at once and the cue plays it at once too.
+#[test]
+fn zz_adv_aux_pre_fader_send_to_the_main_mix_is_not_aligned_for_the_cue() {
+    for (punch, impulses) in adv_cases() {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let bus = s.add_bus("Dry Bus", ChannelFormat::Mono);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Dry"));
+        let a = &mut s.track_mut(aux).unwrap().mixer;
+        (a.input, a.output) = (Route::Bus(bus), Route::None);
+        a.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, pre_fader: true, ..soundcraft_model::SendSlot::new(Route::Main) });
+        let slow_bus = s.add_bus("Slow Bus", ChannelFormat::Mono);
+        let slow = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Slow"));
+        let a = &mut s.track_mut(slow).unwrap().mixer;
+        (a.input, a.output) = (Route::Bus(slow_bus), Route::Main);
+        a.inserts[0] = Some(lookahead());
+        let (t, mut eng) = adv_listening_track(&mut s, Route::Hardware("Cue".into()), punch);
+        s.track_mut(t).unwrap().mixer.sends[0] =
+            Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Bus(bus)) });
+        let (main, physical) = adv_render(&s, &mut eng, impulses);
+        assert_eq!(impulse_at(&main), impulses.to_vec(), "punch {punch:?}: the pre-fader send reaches the main mix at once");
+        assert_eq!(impulse_at(&physical[0]), impulses.to_vec(), "punch {punch:?}: the cue plays the input at once");
+    }
+}
+
+/// A monitored input on the main mix and sent to a cue on its first channel, with a look-ahead
+/// on the master fader: input monitoring switched off while the input is still waiting for the
+/// master inserts drops what the cue holds of it, as it does without that wait (the master
+/// fader's own look-ahead still plays it on the main mix).
+#[test]
+fn zz_adv_switching_monitoring_off_drops_the_input_still_waiting() {
+    let mut s = Session::default();
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let (t, mut eng) = adv_listening_track(&mut s, Route::Main, None);
+    let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // The impulse at 400 plays at 640, in the next block, unless monitoring stops first.
+    for (pos, monitored) in [(0, true), (512, false)] {
+        s.track_mut(t).unwrap().mixer.input_monitor = monitored;
+        let mut input = vec![0.0f32; 512];
+        if pos == 0 {
+            input[400] = 0.25;
+        }
+        eng.input = vec![input];
+        eng.clear_hardware_output(512);
+        eng.render(&s, pos, 512, &mut out);
+        if pos > 0 {
+            assert_eq!(impulse_at(&eng.hardware_output()[0][..512]), Vec::<usize>::new(), "the cue");
+        }
+    }
+}
+
+/// An aux that plays a hardware input, to a cue on the main mix's first channel and sent to the
+/// main mix, with a look-ahead on the master fader: both copies wait for it, as on the main mix.
+#[test]
+fn zz_adv_aux_on_a_hardware_input_keeps_its_output_wait() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    s.edit.delay_compensation = true;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Talkback"));
+    let a = &mut s.track_mut(aux).unwrap().mixer;
+    a.input = Route::Hardware("In 1".into());
+    a.output = Route::Hardware("Cue".into());
+    a.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Main) });
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    let (main, physical) = adv_render(&s, &mut eng, &[1100]);
+    assert_eq!(impulse_at(&main), vec![1340], "the main mix waits for the master look-ahead");
+    assert_eq!(impulse_at(&physical[0]), vec![1340], "the cue lines up with it");
+}
+
+/// Random small routings around a monitored (or punched) input. It reaches the main mix by any
+/// of: its output, a send, a subgroup aux (by output, or by a send muted but unmuted by its
+/// automation), or two auxes deep; several at once. Its cue is a path on the main mix's first
+/// channel, on its own channel, or one that shares a channel only with another path on the main
+/// mix's second channel (which the track plays on too, or not). Look-aheads on the master, the
+/// subgroup and an unrelated effects aux, and a decoy muted send to the main mix that must count
+/// for nothing. The main mix hears one
+/// copy per way there, each where delay compensation puts it (the dry input at once, a copy
+/// through auxes after their alignment: the documented limit for a track routed both ways). The
+/// cue's copy plays at once, unless it shares channels with the main mix: then it lands with the
+/// earliest copy there (the dry input when it plays there directly), as far as the cue's own wait
+/// reaches (one aux level). Every device channel hears only those times.
+#[test]
+fn zz_adv_random_routings_hear_a_monitored_input_where_documented() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut pick = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for case in 0..400 {
+        let (master_la, layout, fx, fx_la, fx_to_cue) = (pick(2) == 1, pick(3), pick(2) == 1, pick(2) == 1, pick(2) == 1);
+        let (group_la, cue_by_output, decoy, punched) = (pick(2) == 1, pick(2) == 1, pick(2) == 1, pick(2) == 1);
+        // In the third layout, whether the track plays on the cue's neighbour on the main mix.
+        let plays_neighbour = pick(2) == 1;
+        // The ways to the main mix: output to it, a send to it, output to the subgroup, an
+        // automation-unmuted send to the subgroup, a send two auxes deep.
+        let ways: Vec<bool> = (0..5).map(|_| pick(3) == 0).collect();
+        let mut s = Session::default();
+        // The path the track's cue copy goes to, and its device channel.
+        let (cue, cue_ch) = match layout {
+            0 => ("Cue", 0usize),
+            1 => ("Cue", 2),
+            _ => ("Cue2", 2),
+        };
+        let (first, format) = if layout == 2 { (1u16, ChannelFormat::Stereo) } else { (cue_ch as u16, ChannelFormat::Mono) };
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: first, format });
+        if layout == 2 {
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue2".into(), first_channel: 2, format: ChannelFormat::Mono });
+        }
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        if master_la {
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        }
+        let group = s.add_bus("Group", ChannelFormat::Mono);
+        let g = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Sub"));
+        let a = &mut s.track_mut(g).unwrap().mixer;
+        (a.input, a.output) = (Route::Bus(group), Route::Main);
+        if group_la {
+            a.inserts[0] = Some(lookahead());
+        }
+        let deep = s.add_bus("Deep", ChannelFormat::Mono);
+        let d = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Deep"));
+        let a = &mut s.track_mut(d).unwrap().mixer;
+        (a.input, a.output) = (Route::Bus(deep), Route::Bus(group));
+        if fx {
+            let fx_bus = s.add_bus("Fx", ChannelFormat::Mono);
+            let f = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Fx"));
+            let a = &mut s.track_mut(f).unwrap().mixer;
+            a.input = Route::Bus(fx_bus);
+            a.output = if fx_to_cue { Route::Hardware("Cue".into()) } else { Route::Main };
+            if fx_la {
+                a.inserts[0] = Some(lookahead());
+            }
+        }
+        let output = if ways[0] {
+            Route::Main
+        } else if ways[2] {
+            Route::Bus(group)
+        } else if cue_by_output {
+            Route::Hardware(cue.into())
+        } else {
+            Route::None
+        };
+        let cue_by_send = output != Route::Hardware(cue.into());
+        // In both blocks a punch edge splits, apart by more than the longest wait.
+        let (impulses, punch): (&[usize], _) = if punched { (&[1100, 2100], Some(ADV_PUNCH)) } else { (&[1100], None) };
+        let (t, mut eng) = adv_listening_track(&mut s, output.clone(), punch);
+        let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.sends[0] = ways[1].then(|| open(Route::Main));
+        tr.mixer.sends[1] = ways[3].then(|| soundcraft_model::SendSlot { mute: true, ..open(Route::Bus(group)) });
+        if ways[3] {
+            tr.lane_mut(&AutoParam::SendMute(1)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
+        }
+        tr.mixer.sends[2] = ways[4].then(|| open(Route::Bus(deep)));
+        tr.mixer.sends[3] = cue_by_send.then(|| open(Route::Hardware(cue.into())));
+        tr.mixer.sends[4] = decoy.then(|| soundcraft_model::SendSlot { mute: true, ..open(Route::Main) });
+        tr.mixer.sends[5] = (layout == 2 && plays_neighbour).then(|| open(Route::Hardware("Cue".into())));
+        // When each way reaches the main mix's sum, then the master's look-ahead.
+        let lat = |on: bool| if on { 240 } else { 0 };
+        // With the cue on its own channels (the second layout) no monitored input is heard on a path
+        // that shares the main mix's, so the independent-path plan lines up each route by the
+        // latency along it: a copy through auxes waits the subgroup's, also two levels deep, and
+        // the effects aux it does not play on counts for nothing.
+        let planned = layout == 1;
+        let aux = lat(group_la || (fx && fx_la && !planned));
+        let direct = ways[0] || ways[1];
+        let grouped = (output == Route::Bus(group)) || ways[3];
+        let deep_wait = if planned { aux } else { 2 * aux };
+        let arrivals: Vec<usize> =
+            [(direct, 0), (grouped, aux), (ways[4], deep_wait)].iter().filter(|(on, _)| *on).map(|&(_, at)| at + lat(master_la)).collect();
+        let mut main_at = arrivals.clone();
+        main_at.sort_unstable();
+        main_at.dedup();
+        let shares_main = layout == 0 || (layout == 2 && plays_neighbour);
+        // The cue's whole wait there: the aux returns and the master's look-ahead.
+        let cue_wait = if shares_main { aux + lat(master_la) } else { 0 };
+        let cue_at = match main_at.first() {
+            Some(&earliest) if shares_main => earliest.min(cue_wait),
+            _ => 0,
+        };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut device = vec![Vec::new(); 4];
+        let (mut main, mut cue_heard) = (Vec::new(), Vec::new());
+        for pos in (0..4096).step_by(512) {
+            let mut input = vec![0.0f32; 512];
+            for &at in impulses.iter().filter(|&&at| (pos..pos + 512).contains(&at)) {
+                input[at - pos] = 0.25;
+            }
+            eng.input = vec![input];
+            eng.clear_hardware_output(512);
+            eng.render(&s, pos as i64, 512, &mut out);
+            let hw = eng.hardware_output();
+            for (c, dst) in device.iter_mut().enumerate() {
+                let on = out.get(c).map_or(&[][..], |x| &x[..512]);
+                dst.extend((0..512).map(|i| hw[c][i] + on.get(i).copied().unwrap_or(0.0)));
+            }
+            main.extend_from_slice(&out[0][..512]);
+            cue_heard.extend_from_slice(&hw[cue_ch][..512]);
+        }
+        let what = format!(
+            "case {case}: master {master_la}, layout {layout}, fx {fx}/{fx_la}/to cue {fx_to_cue}, neighbour {plays_neighbour}, ways {ways:?}, group {group_la}, cue by output {}, decoy {decoy}, punched {punched}",
+            !cue_by_send
+        );
+        let within = |ch: &[f32], at: usize| impulse_at(ch.get(at..at + 900).unwrap_or(&[]));
+        for &at in impulses {
+            assert_eq!(within(&main, at), main_at, "{what}: the main mix's copies of {at}");
+            assert_eq!(within(&cue_heard, at), vec![cue_at], "{what}: the cue's copy of {at}");
+            for (c, ch) in device.iter().enumerate() {
+                let heard = within(ch, at);
+                assert!(heard.iter().all(|x| main_at.contains(x) || *x == cue_at), "{what}: impulse {at} on channel {c} at {heard:?}");
+            }
+        }
+    }
+}
+
+/// A track that only plays (no input) keeps its whole wait in one line, so a change in its way to
+/// the main mix during playback (a muted send to it unmuted, a send added, its output moved there)
+/// leaves its cue on the main mix's first channel as it was: every clip impulse once, after the
+/// master's look-ahead, none repeated or lost.
+#[test]
+fn zz_adv_a_playing_tracks_routing_change_leaves_its_cue_whole() {
+    for change in ["unmute", "add send", "output"] {
+        let mut s = Session::default();
+        s.edit.click = false;
+        s.edit.delay_compensation = true;
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let mut clip = vec![0.0f32; 4096];
+        for at in (40..4096).step_by(100) {
+            clip[at] = 0.25;
+        }
+        s.pool.insert(SourceId(940), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clip] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(940), 0, 0, 4096));
+        tr.mixer.output = Route::None;
+        let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+        tr.mixer.sends[0] = Some(open(Route::Hardware("Cue".into())));
+        if change == "unmute" {
+            tr.mixer.sends[1] = Some(soundcraft_model::SendSlot { mute: true, ..open(Route::Main) });
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_hardware_channels(4);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut cue = Vec::new();
+        for pos in (0..4096).step_by(512) {
+            if pos == 1024 {
+                let m = &mut s.track_mut(t).unwrap().mixer;
+                match change {
+                    "unmute" => m.sends[1].as_mut().unwrap().mute = false,
+                    "add send" => m.sends[1] = Some(open(Route::Main)),
+                    _ => m.output = Route::Main,
+                }
+            }
+            eng.clear_hardware_output(512);
+            eng.render(&s, pos as i64, 512, &mut out);
+            cue.extend_from_slice(&eng.hardware_output()[0][..512]);
+        }
+        let want: Vec<usize> = (40..4096 - 240).step_by(100).map(|at| at + 240).collect();
+        assert_eq!(impulse_at(&cue), want, "{change}: the cue's copy of every clip impulse, once");
+    }
+}
+
+/// Changes in the middle of playback to a track on the main mix and on a cue that shares its first
+/// channel (look-ahead 240 on the master; a subgroup with look-ahead 240): (a) armed, or the
+/// option to hear armed tracks switched on; (b) armed, its way to the main mix changes; (c) input
+/// monitoring switched on; (d) switched off while it hears; (e) heard, its send to the subgroup
+/// unmuted and muted again. Every clip and input impulse carries its own level, so one heard twice
+/// on the cue or on the main mix is a repeat: none may be.
+#[test]
+fn zz_adv_transitions_never_repeat_on_a_cue_sharing_the_main_mix() {
+    let changes: [(&str, fn(&mut Session, TrackId)); 7] = [
+        ("a: armed", |s, t| s.track_mut(t).unwrap().mixer.record_arm = true),
+        ("a: option on", |s, _| s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true)),
+        ("b: main send unmuted", |s, t| s.track_mut(t).unwrap().mixer.sends[1].as_mut().unwrap().mute = false),
+        ("b: output to the subgroup", |s, t| s.track_mut(t).unwrap().mixer.output = Route::Bus(BusId(2))),
+        ("c: monitor on", |s, t| s.track_mut(t).unwrap().mixer.input_monitor = true),
+        ("d: monitor off", |s, t| s.track_mut(t).unwrap().mixer.input_monitor = false),
+        ("e: subgroup send toggled", |s, t| {
+            let send = s.track_mut(t).unwrap().mixer.sends[2].as_mut().unwrap();
+            send.mute = !send.mute;
+        }),
+    ];
+    for (name, change) in changes {
+        let mut s = Session::default();
+        s.edit.click = false;
+        s.edit.delay_compensation = true;
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let group = s.add_bus("Group", ChannelFormat::Mono);
+        assert_eq!(group, BusId(2));
+        let g = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Sub"));
+        let a = &mut s.track_mut(g).unwrap().mixer;
+        (a.input, a.output, a.inserts[0]) = (Route::Bus(group), Route::Main, Some(lookahead()));
+        let n = 16 * 512;
+        // Clip impulses every 67 frames, input impulses every 61, each at its own level.
+        let mut clip = vec![0.0f32; n];
+        for (k, at) in (30..n).step_by(67).enumerate() {
+            clip[at] = 0.0013 + 0.002 * k as f32;
+        }
+        s.pool.insert(SourceId(950), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clip] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(950), 0, 0, n as i64));
+        tr.mixer.input = Route::Hardware("In 1".into());
+        // (e) reaches the main mix only through the subgroup (both ways at once are two copies there,
+        // a documented limit).
+        tr.mixer.output = if name.starts_with("b") || name.starts_with("e") { Route::None } else { Route::Main };
+        tr.mixer.sends[0] = Some(open(Route::Hardware("Cue".into())));
+        tr.mixer.sends[1] = name.starts_with("b: main").then(|| soundcraft_model::SendSlot { mute: true, ..open(Route::Main) });
+        tr.mixer.sends[2] = name.starts_with("e").then(|| soundcraft_model::SendSlot { mute: true, ..open(Route::Bus(group)) });
+        if name.starts_with("e") {
+            // Unmuted from the start: muted at the first change, unmuted at the second.
+            tr.mixer.sends[2].as_mut().unwrap().mute = false;
+        }
+        match &name[..1] {
+            "a" if name.contains("option") => tr.mixer.record_arm = true,
+            "a" => s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true),
+            "b" => {
+                tr.mixer.record_arm = true;
+                s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+            }
+            "d" | "e" => tr.mixer.input_monitor = true,
+            _ => {}
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_hardware_channels(4);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let (mut main, mut cue) = (Vec::new(), Vec::new());
+        for pos in (0..n).step_by(512) {
+            // Changes inside the run, twice for the toggles: at blocks 5 and 10.
+            if pos == 5 * 512 || (pos == 10 * 512 && name.starts_with("e")) {
+                change(&mut s, t);
+            }
+            let mut input = vec![0.0f32; 512];
+            for (k, at) in (0..n).step_by(61).enumerate().filter(|(_, at)| (pos..pos + 512).contains(at)) {
+                input[at - pos] = 0.001 * (k + 1) as f32 * 2.0;
+            }
+            eng.input = vec![input];
+            eng.clear_hardware_output(512);
+            eng.render(&s, pos as i64, 512, &mut out);
+            main.extend_from_slice(&out[0][..512]);
+            cue.extend_from_slice(&eng.hardware_output()[0][..512]);
+        }
+        for (what, ch) in [("cue", &cue), ("main mix", &main)] {
+            let mut levels: Vec<(f32, usize)> = impulse_at(ch).into_iter().map(|i| (ch[i].abs(), i)).collect();
+            levels.sort_by(|x, y| x.0.total_cmp(&y.0));
+            for pair in levels.windows(2) {
+                assert!(pair[1].0 - pair[0].0 > 1e-4, "{name}: on the {what}, one impulse at {} and again at {}", pair[0].1, pair[1].1);
+            }
+        }
+    }
+}
+
+/// Input monitoring switched on during playback, on a track with a send to a reverb bus and one to
+/// a cue that shares the main mix's channels: none of its lines or buffers is made or moved in
+/// that block or after (they were made ahead, on the control side).
+#[test]
+fn zz_adv_monitoring_on_with_a_bus_send_takes_no_memory() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    s.edit.delay_compensation = true;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let verb = s.add_bus("Verb", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let a = &mut s.track_mut(aux).unwrap().mixer;
+    (a.input, a.output, a.inserts[0]) = (Route::Bus(verb), Route::Main, Some(lookahead()));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+    let m = &mut s.track_mut(t).unwrap().mixer;
+    m.input = Route::Hardware("In 1".into());
+    m.output = Route::Main;
+    m.sends[0] = Some(open(Route::Bus(verb)));
+    m.sends[1] = Some(open(Route::Hardware("Cue".into())));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let places = |eng: &MixEngine| {
+        let st = &eng.strips[&t];
+        let lines = st.send_kept.iter().map(|l| &l.bufs).chain(st.send_extra.iter().map(|l| &l.bufs));
+        let mut p = st.places();
+        p.extend(lines.flat_map(|b| std::iter::once(strip::place(b)).chain(b.iter().map(strip::place))));
+        p
+    };
+    for pos in (0..8 * 512).step_by(512) {
+        eng.input = vec![vec![0.1; 512]];
+        if pos == 2 * 512 {
+            let before = places(&eng);
+            s.track_mut(t).unwrap().mixer.input_monitor = true;
+            eng.render(&s, pos as i64, 512, &mut out);
+            assert_eq!(places(&eng), before, "monitoring on made or moved a line");
+            continue;
+        }
+        eng.render(&s, pos as i64, 512, &mut out);
+    }
+    assert!(eng.strips[&t].hears);
 }
 
 /// The monitored input's exemption is its own: a track playing back during the same pass still

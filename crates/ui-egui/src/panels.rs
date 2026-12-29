@@ -17,7 +17,9 @@ mod history;
 pub(crate) mod keyboard_shortcuts;
 pub(crate) mod list_focus;
 mod list_search;
+pub(crate) mod lost_output;
 mod memory;
+mod plugin_controls;
 mod plugin_view;
 mod plugins;
 pub(crate) use plugins::{preset_dir, preset_file, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name};
@@ -34,8 +36,8 @@ pub(crate) use color_palette::{retarget as palette_retarget, target_color as pal
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
 pub(crate) use midi_editor::{fret_has_keyboard, roll_has_keyboard};
-pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
+pub(crate) use plugins::{has_skins, plugin_window_has_keyboard};
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
@@ -125,6 +127,7 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     transport_window(app, ctx);
     big_counter(app, ctx);
     plugin_windows(app, ctx);
+    crate::skin::let_go(ctx);
     crate::mix_window::send_window(app, ctx);
     crate::mix_window::output_window(app, ctx);
     about(app, ctx);

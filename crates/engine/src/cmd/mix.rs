@@ -231,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Send Level",
             [],
             None,
-            "{track?, slot, db?, pan?, mute?, pre_fader?, group_levels?: [{track, db: the level a linked send moves from}]}",
+            "{track?, slot, db?, pan?, mute?, pre_fader?, group_from_db?: the displayed level that `db` moves from, for the linked sends, group_levels?: [{track, db: the level a linked send moves from}]}",
             has_selection,
             send_level
         ),
@@ -544,6 +544,15 @@ fn toggle_tracks(
     Ok(json!({"value": v}))
 }
 
+/// `reply`, which names the record-enabled tracks that can't be recorded in its `warnings`, if there are any.
+pub(super) fn with_refused_takes(e: &Engine, mut reply: Value) -> Value {
+    let refused = crate::io::refused_takes(e.session());
+    if !refused.is_empty() {
+        reply["warnings"] = json!(refused);
+    }
+    reply
+}
+
 /// Record-enable tracks and their group siblings, except those in Record Safe.
 fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.record_arm";
@@ -578,7 +587,8 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.record_arm = v;
         }
     }
-    Ok(json!({"value": v, "record_safe": kept_out}))
+    let reply = json!({"value": v, "record_safe": kept_out});
+    Ok(if v { with_refused_takes(e, reply) } else { reply })
 }
 
 /// Put tracks in Record Safe or release them. A take being recorded goes on: what a pass records
@@ -632,12 +642,12 @@ fn toggle_runtime(
 
 // A control following Read can start at a different level from the stored fader. Its
 // absolute target still sets that fader, but only the visible move belongs to the group.
-fn group_origin(p: &Value, count: usize, absolute: bool) -> Result<Option<f32>> {
+fn group_origin(p: &Value, cmd: &str, count: usize, absolute: bool) -> Result<Option<f32>> {
     let Some(value) = p.get("group_from_db") else { return Ok(None) };
     if count != 1 || !absolute {
-        return Err(bad("mix.volume", "`group_from_db` requires one target and `db`"));
+        return Err(bad(cmd, "`group_from_db` requires one target and `db`"));
     }
-    let db = value.as_f64().filter(|v| (-144.0..=12.0).contains(v)).ok_or_else(|| bad("mix.volume", "`group_from_db` must be in -144..12"))?;
+    let db = value.as_f64().filter(|v| (-144.0..=12.0).contains(v)).ok_or_else(|| bad(cmd, "`group_from_db` must be in -144..12"))?;
     Ok(Some(db as f32))
 }
 
@@ -672,7 +682,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     if !levels.is_empty() && tracks.len() != 1 {
         return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
-    let from = group_origin(p, tracks.len(), abs.is_some())?;
+    let from = group_origin(p, "mix.volume", tracks.len(), abs.is_some())?;
     let mut linked = e.linked_moves();
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
@@ -1606,7 +1616,7 @@ fn plan_many<'a>(
 /// reason; the whole call is one undo step. Each reply entry gives the width its strip processes.
 fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.insert", "`plugin` required"))?.to_string();
-    let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", format!("unknown plugin `{plugin}`")))?;
+    let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", super::clap::no_plugin(&plugin)))?;
     let targets = insert_targets(e, p)?;
     let explicit = optional_slot(p, "mix.insert", INSERT_SLOTS)?;
     let wide = super::clap::mono_to_stereo(info.id);
@@ -1883,7 +1893,7 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = plugin_ref(e.session(), t, slot, "mix.insert_param")?.plugin.clone();
     let index = plugin_slot_index(slot);
     let Some(info) = super::clap::plugin_info(&plugin) else {
-        return Err(bad("mix.insert_param", format!("unknown plugin `{plugin}`")));
+        return Err(bad("mix.insert_param", super::clap::no_plugin(&plugin)));
     };
     let pi = lookup_param("mix.insert_param", info, &param)?;
     // A knob drag sends a number on every tick: store it without copying the insert (and its
@@ -1973,7 +1983,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let ins = plugin_ref(e.session(), t, slot, "mix.insert_params")?.clone();
     let preset = str_param(p, "preset").map(str::to_string);
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", format!("unknown plugin `{}`", ins.plugin)))?;
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", super::clap::no_plugin(&ins.plugin)))?;
     // Keys first, including duplicates, so a later failure cannot store an earlier value.
     let bound = bind_param_values("mix.insert_params", info, &obj)?;
     let index = plugin_slot_index(slot);
@@ -2216,6 +2226,10 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     let s = e.session();
     let ins = s.track(t).ok_or_else(|| bad(CMD, "no track"))?.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let to_track = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    // Until its try ends it isn't known whether it is an instrument, or makes stereo of a mono track.
+    if super::clap::plugin_info(&ins.plugin).is_none() && soundcraft_mix::plugin_trying(&ins.plugin) {
+        return Err(bad(CMD, super::clap::no_plugin(&ins.plugin)));
+    }
     // The same rule as `mix.insert`: only audio-path tracks have inserts, and those get audio only,
     // so an instrument plugin there would play nothing.
     let reason = match super::clap::plugin_info(&ins.plugin) {
@@ -2350,6 +2364,7 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
     let levels = group_levels(e, p, "mix.send_level")?;
+    let from = group_origin(p, "mix.send_level", 1, p.get("db").and_then(Value::as_f64).is_some())?;
     let empty = || bad("mix.send_level", "empty send slot");
     if e.session().track(t).and_then(|tr| tr.mixer.sends.get(slot)).is_none_or(Option::is_none) {
         return Err(empty());
@@ -2374,7 +2389,7 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let out = sl.clone();
     // Linked send level and pan move the siblings' sends in the same slot by the same amount, as
     // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
-    let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
+    let (dl, dp) = (out.level_db - from.unwrap_or(old_level), out.pan - old_pan);
     let members = group_members(s, t, Some(slot));
     // Without a level of its own the call moves none of the others either.
     let moves = p.get("db").and_then(Value::as_f64).is_some();
@@ -2430,7 +2445,12 @@ pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &Auto
     if key.chars().nth(super::param_key::MAX_PARAM_KEY_CHARS).is_some() {
         return Err(bad(cmd, super::param_key::ResolveError::TooLong.to_string()));
     }
-    let Some(info) = tr.plugin_at(*slot).and_then(|insert| super::clap::plugin_info(&insert.plugin)) else {
+    let Some(insert) = tr.plugin_at(*slot) else { return Ok(param.clone()) };
+    let Some(info) = super::clap::plugin_info(&insert.plugin) else {
+        // Still being tried: a lane it has goes on, a new one waits until its parameters are known.
+        if tr.lane(param).is_none() && soundcraft_mix::plugin_trying(&insert.plugin) {
+            return Err(bad(cmd, super::clap::no_plugin(&insert.plugin)));
+        }
         return Ok(param.clone());
     };
     let resolved = super::param_key::resolve_automation_param(info, key).map_err(|err| bad(cmd, err.to_string()))?;
@@ -2523,6 +2543,12 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     check_instrument_lane(e, cmd, &tracks, &parsed)?;
     let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
     validate_automation_lanes(e, cmd, &lanes)?;
+    // A lane without points gets the current value around the range.
+    for (t, param) in &lanes {
+        if let Some(tr) = e.session().track(*t).filter(|tr| tr.lane(param).is_none_or(|l| l.points.is_empty())) {
+            current_value_known(tr, param, cmd)?;
+        }
+    }
     let s = e.session_mut();
     for (t, param) in &lanes {
         if let Some(tr) = s.track_mut(*t) {
@@ -2531,6 +2557,17 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({}))
+}
+
+/// An error while [`current_value`] would only guess: the session doesn't hold the value, so it is the plugin's default,
+/// and that isn't known before the plugin has been tried.
+fn current_value_known(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &str) -> Result<()> {
+    let AutoParam::Plugin { slot, param: id } = param else { return Ok(()) };
+    let Some(i) = tr.plugin_at(*slot).filter(|i| !i.params.contains_key(id)) else { return Ok(()) };
+    if super::clap::plugin_info(&i.plugin).is_none() && soundcraft_mix::plugin_trying(&i.plugin) {
+        return Err(bad(cmd, super::clap::no_plugin(&i.plugin)));
+    }
+    Ok(())
 }
 
 /// The static (non-automated) value of a parameter on a track. A plugin parameter the insert
@@ -2689,6 +2726,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             vec![lane]
         };
         for param in params {
+            current_value_known(tr, &param, cmd)?;
             match stored_current(tr, &param) {
                 Some(v) => writes.push((*t, v, param)),
                 None => skipped += 1,
@@ -3274,7 +3312,7 @@ pub(crate) use linked_moves::LinkedMoves;
 mod send_transfer;
 
 mod route_to_track;
-pub use route_to_track::{route_to_track_destinations, route_to_track_refusal};
+pub use route_to_track::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 
 #[cfg(test)]
 mod tests;

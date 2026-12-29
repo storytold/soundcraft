@@ -374,6 +374,21 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// Quit and opening another session ask first while a plugin editor gesture still holds a state
+/// the session hasn't taken: closing without the question would drop the edit with its autosave.
+#[test]
+fn quit_and_open_ask_during_a_plugin_editor_gesture() {
+    for (gesture, id) in [(false, "app.quit"), (true, "app.quit"), (false, "session.open"), (true, "session.open")] {
+        let (mut app, dir) = app_with_editor_gesture("gesture-ask", gesture);
+        let gone = dir.join("Other.scraft");
+        let params = if id == "session.open" { json!({"path": gone}) } else { json!({}) };
+        let _ = crate::dialogs::run_or_ask(&mut app, id, params);
+        assert_eq!(app.dialogs.open_name() == Some("save_changes"), gesture, "{id}");
+        assert_eq!(app.quit_requested, !gesture && id == "app.quit", "{id}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The recovery copy kept at the end has what was changed in a plugin's editor since the last poll.
 #[test]
 fn the_final_autosave_includes_an_edit_waiting_in_the_editor() {
@@ -2604,6 +2619,9 @@ fn a_settled_pass_that_did_not_receive_the_batch_does_not_ack_it() {
 fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let ctx = egui::Context::default();
     let mut app = super::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+    // Freeze the app clock so only the time the test asks for passes, not how long a loaded
+    // machine spent between the calls.
+    app.advance_test_clock(std::time::Duration::ZERO);
     app.sim = Some((0, None, None));
     app.engine.transport.playing = true;
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
@@ -2761,6 +2779,77 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history().len(), undo);
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
+}
+
+/// A key held in the MIDI Keyboard window is let go when the window is hidden: a hidden tick runs
+/// no UI pass that would see the button come up.
+#[test]
+fn a_hidden_tick_lets_go_of_the_midi_keyboard_key() {
+    let ctx = egui::Context::default();
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("midi-keyboard-held"), Some(48u8)));
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+    let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
+    let raw = egui::RawInput { screen_rect: Some(rect), viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    let (count, last) = app.midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.expect("a note off arrived");
+    assert_eq!((count, last.status & 0xF0, last.data1), (1, 0x80, 48));
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert_eq!(app.midi_inputs.as_ref().unwrap().feed().activity().0, 1, "let go once");
+}
+
+/// Merge Markers that leaves out a copied track marker says so on the status line.
+#[test]
+fn merge_markers_status_line_reports_skipped_track_markers() {
+    let mut session = soundcraft_model::Session::default();
+    let lane = session.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+    app.run("markers.add", json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+    app.run("edit.select", json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.engine.replace_session(soundcraft_model::Session::default());
+    app.ui.status.clear();
+    app.run("edit.paste_merge_markers", json!({"at": 100})).unwrap();
+    assert!(app.ui.status.contains("skipped"), "status: {}", app.ui.status);
+    assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear it");
+    assert_eq!(app.ui.announcements, 1);
+
+    let track = app.run("track.new", json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("markers.add", json!({"name": "Ruler", "at": 10})).unwrap();
+    app.run("edit.select", json!({"tracks": [track], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("edit.paste_merge_markers", json!({"at": 200})).unwrap();
+    assert!(app.ui.status.is_empty(), "a paste that skips nothing takes the warning back: {}", app.ui.status);
+}
+
+/// The status line keeps its Merge Markers warning across `ui.set` and a recalled configuration, and so does the
+/// record of whose warning it is, so a later paste that skips nothing still takes it back.
+#[test]
+fn merge_markers_warning_is_still_taken_back_after_the_ui_state_is_replaced() {
+    let mut session = soundcraft_model::Session::default();
+    let lane = session.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+    app.run("markers.add", json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+    app.run("markers.add", json!({"name": "Ruler", "at": 10})).unwrap();
+    app.run("edit.select", json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.engine.replace_session(soundcraft_model::Session::default());
+    app.run("edit.paste_merge_markers", json!({"at": 100})).unwrap();
+    assert!(app.ui.status.contains("skipped"), "status: {}", app.ui.status);
+    app.run("ui.set", json!({"undo_levels": 9})).unwrap();
+    assert!(app.ui.status.contains("skipped"), "ui.set keeps the status: {}", app.ui.status);
+    let saved = serde_json::to_value(&app.ui).unwrap();
+    crate::panels::windows::recall_configuration(&mut app, &saved).unwrap();
+    assert!(app.ui.status.contains("skipped"), "a recalled configuration keeps the status: {}", app.ui.status);
+
+    let track = app.run("track.new", json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("markers.add", json!({"name": "Ruler 2", "at": 10})).unwrap();
+    app.run("edit.select", json!({"tracks": [track], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("edit.paste_merge_markers", json!({"at": 200})).unwrap();
+    assert!(app.ui.status.is_empty(), "the warning is taken back: {}", app.ui.status);
 }
 
 /// A command's error leaves the status line when that command next succeeds, also after a settings
@@ -3019,13 +3108,13 @@ fn an_audio_file_dropped_beside_the_recovery_question_lands_at_the_pointer() {
     let ctx = egui::Context::default();
     crate::framework::install_headless(&ctx);
     let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
-    app.leftovers = vec![soundcraft_engine::autosave::Leftover {
-        dir: std::env::temp_dir().join("no-such-autosave"),
-        name: "Song".into(),
-        origin: None,
-        saved: std::time::SystemTime::now(),
-        recording: false,
-    }];
+    let root = tempfile::tempdir().unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.path().to_owned());
+    writer.write(app.engine.session_arc(), None, None);
+    writer.flush().unwrap();
+    drop(writer);
+    app.leftovers = soundcraft_engine::autosave::leftovers(root.path());
+    assert_eq!(app.leftovers.len(), 1);
     let wav = drop_tone("beside-recovery.wav");
     for _ in 0..4 {
         drop_frame(&mut app, &ctx, None, &[], &[]);
@@ -3154,6 +3243,34 @@ fn a_hovering_file_is_measured_and_its_drop_lands_without_a_second_read() {
     drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
     drop_frame(&mut app, &ctx, Some(p), &[], &[]);
     assert_eq!(app.file_drops.hover_frames(), None);
+}
+
+/// A file at another rate that hovered before the drop is converted at the quality set for imports, as one picked in
+/// the Import dialog is.
+#[test]
+fn a_file_dropped_after_hovering_is_converted_at_the_quality_set() {
+    let dropped = |quality: &str| {
+        let (ctx, mut app, audio) = drop_app();
+        app.run("setup.src_quality", serde_json::json!({"quality": quality})).unwrap();
+        let wav = drop_tone(&format!("quality-{quality}.wav"));
+        let tone: Vec<f32> = (0..4_410).map(|i| (i as f32 * 0.7).sin() * 0.2).collect();
+        let buf = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![tone] };
+        std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let p = drop_lane_point(&app, audio);
+        for _ in 0..2_000 {
+            drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+            if app.file_drops.hover_frames().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.file_drops.hover_frames().is_some(), "decoded while it hovered");
+        drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+        let s = app.engine.session();
+        let source = s.sources.last().unwrap().id;
+        s.pool.get(source).unwrap().buffer.channels.clone()
+    };
+    assert_ne!(dropped("low"), dropped("best"));
 }
 
 /// A file written to while it hovered is not placed from what the hover decoded: the drop reads it again, and the
@@ -5910,8 +6027,9 @@ fn a_linked_send_rides_from_the_level_its_curve_plays() {
         app.run("transport.locate", json!({"at": sec})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 40);
-        // Grabbed twice: the second ride goes on from where the first one left a send in Latch.
-        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-3.0, -4.0], if mode == "latch" { -34.0 } else { -32.0 })] {
+        // Grabbed twice, from 0 dB: let go, the held send is back on its curve. The second ride goes on from where the
+        // first one left a send in Latch.
+        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-1.0, -2.0], if mode == "latch" { -34.0 } else { -32.0 })] {
             app.pointer_down = true;
             for db in dbs {
                 crate::mix_window::move_send_fader(&mut app, kick, 5, db);
@@ -6074,7 +6192,8 @@ fn undo_of_a_stopped_group_move_returns_the_members_to_their_curves() {
         let_go(app);
         app.pointer_down = true;
         crate::mix_window::move_track_fader(app, kick, -10.0, -12.0);
-        crate::mix_window::move_send_fader(app, kick, 5, -5.0);
+        // Its curve holds the send at -30 dB, so this too is a move of a few dB.
+        crate::mix_window::move_send_fader(app, kick, 5, -35.0);
         let_go(app);
     };
 
@@ -6587,4 +6706,50 @@ fn undo_of_a_removed_linked_send_takes_it_on_after_a_move_or_another_send() {
         let after = app.engine.session().track(snare).unwrap().lane(&lane).unwrap().value_at(stop + sec, 0.0);
         assert!((after - -20.0).abs() < 0.5, "replaced: {replaced}: the curve after the ride stays at {after}");
     }
+}
+
+/// The words of the recovery offer's warning that the session file is newer.
+const RECOVERY_NEWER: &str = "saved after this autosave";
+
+/// The offer of the leftover autosave under `root`, drawn: whether it warns that its session file is newer, and whether
+/// Recover is there to press.
+fn recovery_offer(root: &std::path::Path) -> (bool, bool) {
+    use egui_kittest::kittest::Queryable;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.autosave_dir = None;
+    app.leftovers = soundcraft_engine::autosave::leftovers(root);
+    assert_eq!(app.leftovers.len(), 1, "the unsaved work is offered");
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(|ctx| {
+            crate::framework::install_headless(ctx);
+            crate::fonts::install(ctx, true);
+        })
+        .with_size(egui::vec2(1200.0, 800.0))
+        .build_ui_state(|ui, app: &mut SoundApp| crate::recovery::show(app, ui.ctx()), app);
+    h.run_steps(3);
+    (h.query_by_label_contains(RECOVERY_NEWER).is_some(), h.query_by_label("Recover").is_some())
+}
+
+/// When the session file was saved after the autosave, the recovery offer says so before Recover can be pressed, so the
+/// older copy isn't taken for the newest work. An older session file gets no such warning.
+#[test]
+fn the_recovery_offer_warns_when_its_session_file_was_saved_after_the_autosave() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.scraft");
+    let root = dir.path().join("Autosave");
+    let mut earlier = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    earlier.autosave_dir = Some(root.clone());
+    earlier.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    earlier.run("session.save_as", json!({"path": path})).unwrap();
+    earlier.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    earlier.close_autosave();
+    drop(earlier);
+    let saved = soundcraft_engine::autosave::leftovers(&root)[0].saved;
+    let set_time = |t| std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+
+    set_time(saved - Duration::from_secs(2));
+    assert_eq!(recovery_offer(&root), (false, true), "a session file older than the autosave");
+    set_time(saved + Duration::from_secs(2));
+    assert_eq!(recovery_offer(&root), (true, true), "a session file saved after the autosave");
 }

@@ -330,6 +330,71 @@ fn a_lost_output_is_not_described_as_open() {
     }
 }
 
+/// Both main windows say that the output is lost, whatever the status line has moved on to, until an output runs again: a
+/// Reconnect that finds none to open is not that.
+#[test]
+fn a_lost_output_is_said_in_both_main_windows_until_one_runs() {
+    const LOST: &str = "No sound: the audio output “UFX” is not running.";
+    const NONE: &str = "No sound: no audio output is open.";
+    let mut app = new_app();
+    app.run("ui.audio_device", json!({"buffer_size": 256})).unwrap();
+    let mut h = playback_engine_harness_for(app);
+    h.state_mut().ui.show_playback_engine = false;
+    h.state_mut().player_mut().unwrap().silent = true;
+    h.run_steps(3);
+    let said = |h: &Harness<'_, SoundApp>, text: &str| h.query_all_by_label(text).count();
+    assert_eq!((said(&h, LOST), said(&h, NONE)), (0, 0), "no output was lost, there was none");
+
+    let gone = soundcraft_playback::Player::lost_for_tests(h.state().engine.session_arc(), "UFX", false);
+    let mut other = std::mem::replace(h.state_mut().player_mut().unwrap(), gone);
+    h.run_steps(5);
+    h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+    h.state_mut().ui.status = "Something else".into();
+    for (window, shown) in [("window.edit", 1), ("window.mix", 1), ("window.mix_separate", 2)] {
+        h.state_mut().run(window, json!({"value": true})).unwrap();
+        h.run_steps(4);
+        assert_eq!(said(&h, LOST), shown, "{window}");
+    }
+    h.state_mut().run("window.mix_separate", json!({"value": false})).unwrap();
+    h.state_mut().run("window.edit", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Playback Engine...").click();
+    h.run_steps(3);
+    assert!(h.state().ui.show_playback_engine);
+
+    other.silent = true;
+    *h.state_mut().player_mut().unwrap() = other;
+    h.run_steps(3);
+    assert_eq!((said(&h, LOST), said(&h, NONE)), (0, 1), "nothing was found to open");
+    h.state_mut().player_mut().unwrap().silent = false;
+    h.run_steps(3);
+    assert_eq!((said(&h, LOST), said(&h, NONE)), (0, 0), "an output runs");
+}
+
+/// The status line stops saying that the output is unavailable once one runs again. Anything else it says stays.
+#[test]
+fn the_status_line_lets_go_of_a_lost_output_once_one_runs() {
+    for (line, left) in [("LOST", ""), ("Something else", "Something else"), ("A take. LOST A file.", "A take. A file.")] {
+        let mut app = new_app();
+        app.run("ui.audio_device", json!({"buffer_size": 256})).unwrap();
+        let mut h = playback_engine_harness_for(app);
+        let gone = soundcraft_playback::Player::lost_for_tests(h.state().engine.session_arc(), "UFX", false);
+        let mut open = std::mem::replace(h.state_mut().player_mut().unwrap(), gone);
+        h.run_steps(5);
+        assert!(h.state().ui.status.contains("UFX"), "{}", h.state().ui.status);
+        let said = line.replace("LOST", &h.state().ui.status);
+        h.state_mut().ui.status = said;
+        let lost = h.state().ui.status.clone();
+        open.silent = true;
+        *h.state_mut().player_mut().unwrap() = open;
+        h.run_steps(3);
+        assert_eq!(h.state().ui.status, lost, "a Reconnect that finds no output is not one");
+        h.state_mut().player_mut().unwrap().silent = false;
+        h.run_steps(3);
+        assert_eq!(h.state().ui.status, left);
+    }
+}
+
 /// The memory limit for files played from disk applies as soon as it is chosen, also by keyboard.
 #[test]
 fn the_playback_engine_sets_the_memory_for_files_played_from_disk() {
@@ -364,6 +429,7 @@ fn four_pairs(system: &str, main: u16) -> std::sync::Arc<Vec<soundcraft_playback
         buffer_min: None,
         buffer_max: None,
         server: false,
+        name_only: false,
     };
     let outputs = ["Line 1-2", "Line 3-4", "Line 5-6", "Line 7-8"].map(pair).to_vec();
     std::sync::Arc::new(vec![soundcraft_playback::devices::AudioSystem { name: system.into(), is_default: true, outputs, inputs: vec![] }])
