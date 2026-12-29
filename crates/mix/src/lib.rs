@@ -1276,16 +1276,10 @@ impl MixEngine {
         out
     }
 
-    /// The tracks of `s` whose plugins delay them by more than delay compensation handles, each with how many samples
-    /// late that leaves it, in track order. Only those heard over `range` in the main mix, or in `bus` when one is named.
-    /// None with Delay Compensation off: nothing is made up for then.
-    pub fn late_tracks(&self, s: &Session, bus: Option<BusId>, range: Range) -> Vec<(TrackId, usize)> {
-        if !s.edit.delay_compensation || self.strips.values().all(|strip| strip.over_limit == 0) {
-            return Vec::new();
-        }
-        let heard = self.tracks_heard(s, bus, range);
-        let over = |t: &Track| self.strips.get(&t.id).map_or(0, |strip| strip.over_limit);
-        s.tracks.iter().filter(|t| heard.contains(&t.id)).map(|t| (t.id, over(t))).filter(|(_, over)| *over > 0).collect()
+    /// The tracks whose plugins delayed them by more than delay compensation handles in the last block, each with how many
+    /// samples late that leaves it.
+    pub(crate) fn over_limit(&self) -> impl Iterator<Item = (TrackId, usize)> + '_ {
+        self.strips.iter().map(|(id, strip)| (*id, strip.over_limit)).filter(|(_, over)| *over > 0)
     }
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.

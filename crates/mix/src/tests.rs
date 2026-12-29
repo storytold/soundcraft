@@ -3071,6 +3071,56 @@ fn a_plugins_bogus_latency_is_capped() {
     assert_eq!((eng.track_latency, eng.latency), (MAX_LATENCY, 2 * MAX_LATENCY));
 }
 
+/// #4352: a track counts as late for the whole render when its plugin was over the limit for a part of it, and only when the
+/// range asked for has it: the render goes on past the end by the latency.
+#[test]
+fn a_track_late_for_a_part_of_the_range_is_named_and_one_heard_only_after_it_is_not() {
+    struct Shrinks {
+        inner: Box<dyn Plugin>,
+        played: usize,
+    }
+    impl Plugin for Shrinks {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.inner.info()
+        }
+        fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+            self.inner.prepare(sr, mb, ch);
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.inner.set_param(id, v)
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.inner.param(id)
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            self.played += frames;
+            self.inner.process(io, frames);
+        }
+        fn latency(&self) -> usize {
+            // Over the limit until a part of the range is delivered.
+            if self.played < MAX_LATENCY + 24_000 { MAX_LATENCY + 500 } else { 0 }
+        }
+    }
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("test.shrinks"));
+    instances::register_test_plugin("test.shrinks", || Box::new(Shrinks { inner: soundcraft_dsp::create("gain").unwrap(), played: 0 }));
+    let late = |s: &Session| {
+        let mut render = RangeRender::new(s, None, Range::new(0, 48_000), 16_384);
+        while render.next_block(s).is_some() {}
+        render.late_tracks(s)
+    };
+    assert_eq!(late(&s), [(t, 500)]);
+
+    let mut volume = soundcraft_model::AutomationLane::new(AutoParam::Volume);
+    volume.points = [(0, -144.0), (48_000, -144.0), (49_000, 0.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).to_vec();
+    s.track_mut(t).unwrap().automation.push(volume);
+    assert_eq!(late(&s), []);
+    instances::unregister_test_plugin("test.shrinks");
+}
+
 #[test]
 fn a_hosted_instruments_latency_is_compensated() {
     // #1474: a synth that reports latency plays late. Its delay must count toward the mix

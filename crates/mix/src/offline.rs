@@ -25,7 +25,7 @@ pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Ve
 }
 
 /// The audio, the plugins that dropped out of it ([`MixEngine::failed_plugins`]) and the tracks late in it
-/// ([`MixEngine::late_tracks`]).
+/// ([`RangeRender::late_tracks`]).
 /// `after` is called behind each block, with the render and the number of samples rendered before the block.
 fn render_in_memory(
     s: &Session,
@@ -139,6 +139,8 @@ pub struct RangeRender {
     done: usize,
     total: usize,
     latency: usize,
+    /// The most each track was late in a block of what is delivered, past what is made up for.
+    over_limit: std::collections::HashMap<TrackId, usize>,
     /// The start of the render while it goes on, see [`RangeRender::render_first`].
     starting: Option<Starting>,
     wait: Wait,
@@ -166,10 +168,15 @@ impl RangeRender {
         self.eng.failed_plugins(s, self.bus(), self.rendered())
     }
 
-    /// The tracks whose plugins delay them by more than delay compensation handles, and by how many samples
-    /// ([`MixEngine::late_tracks`]).
+    /// The tracks heard in the render so far ([`RangeRender::tracks_heard`]) whose plugins delayed them by more than delay
+    /// compensation handles at some point of it, each with the most samples late that left it, in track order. None with
+    /// Delay Compensation off: nothing is made up for then.
     pub fn late_tracks(&self, s: &Session) -> Vec<(TrackId, usize)> {
-        self.eng.late_tracks(s, self.bus(), self.rendered())
+        if !s.edit.delay_compensation || self.over_limit.is_empty() {
+            return Vec::new();
+        }
+        let heard = self.tracks_heard(s);
+        s.tracks.iter().filter(|t| heard.contains(&t.id)).filter_map(|t| Some((t.id, *self.over_limit.get(&t.id)?))).collect()
     }
 
     fn bus(&self) -> Option<BusId> {
@@ -212,6 +219,7 @@ impl RangeRender {
             done: 0,
             total: len,
             latency: 0,
+            over_limit: std::collections::HashMap::new(),
             starting: None,
             wait: Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_QUIET, INSTRUMENT_WAIT_LIMIT),
         }
@@ -354,6 +362,13 @@ impl RangeRender {
         }
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
+        // Of a block that ends inside the head that is dropped, nothing is delivered.
+        if self.done > self.latency {
+            for (track, over) in self.eng.over_limit() {
+                let most = self.over_limit.entry(track).or_default();
+                *most = over.max(*most);
+            }
+        }
         if skip > 0 && skip < n {
             for c in &mut self.tmp {
                 c.copy_within(skip..n, 0);
@@ -473,7 +488,7 @@ pub struct PreFader {
     pub late: Vec<(Samples, Samples)>,
     /// The plugins that dropped out of the render ([`MixEngine::failed_plugins`]).
     pub failed: Vec<(TrackId, usize)>,
-    /// The track, when its plugins delay it by more than is made up for ([`MixEngine::late_tracks`]).
+    /// The track, when its plugins delay it by more than is made up for ([`RangeRender::late_tracks`]).
     pub over_limit: Vec<(TrackId, usize)>,
 }
 

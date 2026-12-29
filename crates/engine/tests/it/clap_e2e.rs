@@ -667,7 +667,7 @@ fn a_render_names_the_tracks_that_stay_late_in_it() {
     let mix = json!({"path": dir.path().join("Mix.wav"), "replace": true});
     let r = e.execute("file.bounce_mix", &mix).unwrap();
     let samples = r["late_tracks"][0]["samples"].as_u64().unwrap();
-    assert!(samples > 0 && samples < 1_440_000, "only what is over the limit: {r}");
+    assert_eq!(samples, 391_424, "what 1,440,000 is over the limit of 2^20: {r}");
     assert_eq!(r["late_tracks"], json!([{"track": "Late", "samples": samples}]));
     assert!(r["warning"].as_str().is_some_and(|w| w.contains(&format!("Late by {samples} samples"))), "{r}");
 
