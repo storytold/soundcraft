@@ -439,3 +439,44 @@ fn return_to_zero_while_waiting_moves_the_start_point() {
     assert_eq!(state(&mut h), (false, false, true));
     assert!((0..RATE / 2).contains(&h.state().position()), "{}", h.state().position());
 }
+
+/// Play from a script or a control surface while a dialog is open (Wait for Note off, plain
+/// Record Ready) starts no pass behind it either.
+#[test]
+fn play_after_a_dialog_opened_in_record_ready_starts_nothing() {
+    let (mut h, _) = armed();
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (true, false, false));
+    // A dialog opened by a click, after this frame's wait was looked at; the Play comes next.
+    h.state_mut().dialogs.open = Some(soundcraft_ui_egui::dialogs::Dialog::SaveChanges { then: ("session.new".into(), json!({})) });
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(2);
+    // Disarmed first: the Play only plays, it records nothing.
+    assert_eq!(state(&mut h), (false, false, false), "{}", h.state().ui.status);
+}
+
+/// The selection a Record kept (Return to Zero in its frame) gives way to a selection made later,
+/// as the insertion point moved while waiting does; and a Stop, Record and Return to Zero in one
+/// frame of an armed transport keep the Record's selection.
+#[test]
+fn a_new_selection_while_waiting_moves_the_start_point() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 3 * RATE, "end": 3 * RATE})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (true, true, false));
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.state_mut().run("transport.record", json!({})).unwrap();
+    h.state_mut().run("transport.rtz", json!({})).unwrap();
+    h.run_steps(3);
+    let at = |h: &mut Harness<'_, SoundApp>| h.state_mut().run("transport.status", json!({})).unwrap()["position"].clone();
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    assert_eq!(at(&mut h), 3 * RATE, "the Record's own selection");
+    h.state_mut().run("edit.select", json!({"start": 5 * RATE, "end": 5 * RATE})).unwrap();
+    h.run_steps(3);
+    assert_eq!(at(&mut h), 5 * RATE, "the new selection");
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, true));
+    assert!((5 * RATE..5 * RATE + RATE / 2).contains(&h.state().position()), "{}", h.state().position());
+}

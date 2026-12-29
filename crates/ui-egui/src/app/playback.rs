@@ -458,7 +458,7 @@ impl SoundApp {
     /// selection (punch, pre-roll, Loop Record).
     #[track_caller]
     pub(crate) fn start_recording(&mut self, asked: Option<Range>) {
-        let asked = asked.or(self.record_ready_asked.take());
+        let asked = asked.or(self.record_ready_start());
         self.leave_record_ready();
         // The input cannot arm the next takes while it still takes in the last punch's tail.
         self.settle_take_tail();
@@ -1914,8 +1914,37 @@ impl SoundApp {
         } else {
             self.enter_record_ready();
             if self.record_ready() {
-                self.record_ready_asked = asked;
+                self.record_ready_asked = asked.map(|a| (a, self.engine.session().edit.selection));
             }
+        }
+    }
+
+    /// Where a pass that Record Ready starts records: the selection a Record that only armed was
+    /// asked with, while the edit selection is still the one it saw (see `record_ready_asked`).
+    pub(super) fn record_ready_start(&self) -> Option<Range> {
+        self.record_ready_asked.filter(|(_, seen)| *seen == self.engine.session().edit.selection).map(|(asked, _)| asked)
+    }
+
+    /// A move of the playhead while the transport waits moves where the pass starts, as a new
+    /// selection does: the selection a Record was asked with goes. Not a Return to Zero handled
+    /// in the batch of that Record (`asked_here`): that is what the Record was asked before.
+    fn forget_asked_start(&mut self, r: &TransportRequest, asked_here: bool) {
+        if r.moves_playhead() && !asked_here {
+            self.record_ready_asked = None;
+        }
+    }
+
+    /// A dialog that needs an answer (not a floating one), or a session being opened: Record
+    /// Ready ends, so nothing starts a pass behind it (a note with Wait for Note on, Play from a
+    /// script or a control surface) into a session that may be replaced.
+    pub(super) fn disarm_behind_dialog(&mut self) {
+        if !self.record_ready() {
+            return;
+        }
+        if self.dialogs.open.as_ref().is_some_and(|d| !d.floats()) {
+            self.disarm_record_ready("Record Ready off: a dialog opened.");
+        } else if self.opening.busy() {
+            self.disarm_record_ready("Record Ready off: a session is being opened.");
         }
     }
 
@@ -2227,6 +2256,8 @@ impl SoundApp {
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
+        // Before Play in Record Ready can start a pass behind a dialog opened last frame.
+        self.disarm_behind_dialog();
         self.sync_live_audio();
         // A preview among the requests is for the folder a command turned to before it.
         crate::panels::workspace::follow_folder(self);
@@ -2235,22 +2266,20 @@ impl SoundApp {
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
-        // Armed before this batch: a move of the playhead now moves where the pass starts, also
-        // from a selection a Record was asked with. In the batch of that Record, its own Return to
-        // Zero is what it was asked before.
-        let armed_before = self.record_ready();
+        // Whether a Record of this batch kept the selection it was asked with (see `forget_asked_start`).
+        let mut asked_here = false;
         while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
             let moved_stopped = r.moves_playhead() && !self.is_playing();
-            if armed_before && r.moves_playhead() {
-                self.record_ready_asked = None;
-            }
+            self.forget_asked_start(&r, asked_here);
+            let asked_before = self.record_ready_asked;
             // A command queued after this one in the same batch already set the selection.
             let cue_after = reqs.as_slice().iter().any(|q| matches!(q, TransportRequest::Cue(_)));
             match r {
                 TransportRequest::ResetSession => {
                     // Nothing of the old document's take is placed in the new one.
                     self.take_plan = None;
+                    self.record_ready_asked = None;
                     // The take belongs to the document it was recorded in, which is gone: the
                     // commands that replace it finish the take first (`ask_to_save`).
                     self.take_tail = None;
@@ -2380,6 +2409,7 @@ impl SoundApp {
                 TransportRequest::Preview { at, .. } => self.start_preview(at),
                 TransportRequest::PreviewStop => self.stop_preview(),
             }
+            asked_here |= self.record_ready_asked.is_some() && self.record_ready_asked != asked_before;
             self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
             if moved_stopped {
                 crate::panels::midi_editor::audition_located(self, &mut auditions, reqs.as_slice());

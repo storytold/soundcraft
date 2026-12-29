@@ -84,9 +84,7 @@ impl SoundApp {
         // A dialog needs an answer first, and New Session, Open and the like replace the session
         // the pass would record into: the transport is disarmed, so no note starts a pass behind
         // it. Checked before the wait goes on, so a note noted meanwhile starts nothing.
-        if self.record_ready() && self.dialogs.open.is_some() {
-            self.disarm_record_ready("Record Ready off: a dialog opened.");
-        }
+        self.disarm_behind_dialog();
         let waiting = self.waiting_for_note();
         let was = std::mem::replace(&mut self.note_wait, waiting);
         self.engine.transport.waiting_for_note = waiting;
@@ -136,7 +134,7 @@ impl SoundApp {
         // The transport stands where the pass will start, and says so (`transport.status`): the
         // insertion point or the start of the selection, without a pre-roll. A selection
         // made without locating leaves the transport's own position elsewhere until then.
-        self.engine.transport.position = self.record_ready_asked.unwrap_or(self.engine.session().edit.selection).start;
+        self.engine.transport.position = self.record_ready_start().unwrap_or(self.engine.session().edit.selection).start;
         // Also when Record Ready's own message took its place: a Stop and a Record in one frame
         // arm the transport again while the wait goes on.
         if !was || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
