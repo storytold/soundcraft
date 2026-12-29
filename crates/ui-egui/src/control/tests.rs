@@ -213,6 +213,8 @@ fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
     warm(&mut a, &ctx);
     let dir = tempfile::tempdir().unwrap();
     let shot = dir.path().join("shot.png");
+    // Keep the screenshot deadline independent of the wait for bounce publication.
+    a.advance_test_clock(Duration::ZERO);
     let reply = request(&mut a, Some(&shot));
     let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
     let callback = take_callback(&out).expect("the request is issued from the UI pass");
