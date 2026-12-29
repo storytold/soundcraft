@@ -1,8 +1,8 @@
 use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{chase_controllers, schedule_notes};
+use super::midi::{ChaseEvent, chase_controllers, chase_scratch, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -94,6 +94,12 @@ struct ParamState {
     /// What the plugin made of the last value a lane sent over the stored one (third-party plugins).
     /// When it reports another, an edit in its own window moved it off the lane.
     settled: Option<f32>,
+    /// The last value the plugin was given for this parameter, restored or chosen; none before any.
+    given: Option<f32>,
+    /// The host has chosen a value for it: an automated one, or a stored one that changed after the
+    /// plugin had one. Until then the plugin has only been given the session's stored value, which
+    /// it may skip when it is its own untouched default (`Plugin::admit_restored_param`).
+    chosen: bool,
 }
 
 /// Stands in `PluginSlot::applied` for a stored key the plugin has no parameter for.
@@ -143,6 +149,13 @@ pub(crate) struct PluginSlot {
     /// The last block went past the plugin (bypassed, inactive or failed), so what it still holds is
     /// old sound. See [`PluginSlot::plays`].
     skipped: bool,
+    /// The strip starts too (`Strip::started`), so the values the plugin gets in the next processing pass
+    /// ([`apply_params`]) are where it starts from. Finding its latency (`note_insert_latency`) sends
+    /// values too, but reads them on an earlier clock, so it leaves the start to that pass.
+    pub(crate) starting: bool,
+    /// The plugin has not yet been given all the stored values once: those it gets until then are
+    /// restored, not chosen (see [`ParamState::chosen`]).
+    restoring: bool,
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
@@ -218,6 +231,8 @@ impl PluginSlot {
             retried: false,
             skipped: false,
             impulse,
+            starting: true,
+            restoring: true,
         }
     }
 
@@ -279,9 +294,10 @@ pub(crate) struct Strip {
     pub(crate) sample: Option<Arc<SourceAudio>>,
     /// What the instrument plays it from, held here too so that it is not freed when the instrument lets go of it.
     pub(crate) sample_source: Option<Arc<dyn SampleSource>>,
-    /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek. Room
-    /// for [`HELD_NOTES`] from the start, so the audio thread never grows it.
-    pub(crate) held: Vec<u8>,
+    /// Preallocated scratch for controller chase.
+    chase_events: Vec<ChaseEvent>,
+    /// MIDI notes currently sounding on the instrument (channel and pitch), for note-offs at stops/seek.
+    pub(crate) held: [u128; 16],
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
@@ -308,6 +324,9 @@ pub(crate) struct Strip {
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     /// How many clip effects this strip had to make or drop itself.
     pub(crate) clip_fx_made: usize,
+    /// A block went by since the strip was made, reset or given another number of channels, also when
+    /// its track was inactive and had no part in it.
+    pub(crate) started: bool,
     clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
@@ -357,9 +376,6 @@ pub(crate) struct Strip {
     /// waiting as long until playback starts anew, or every other track would skip ahead.
     pub(crate) held_latency: usize,
 }
-
-/// Most clip notes a strip keeps track of for their note-offs.
-pub(crate) const HELD_NOTES: usize = 128;
 
 /// Most latency delay compensation handles: 2^20 samples, about 22 s at 48 kHz. A strip reports
 /// at most this, whatever its plugins claim, so a bogus value can't stall offline renders.
@@ -502,6 +518,26 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+    /// How many of the latest input frames the line still holds.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+    /// Copy `frames` of the input that came `back` frames before the newest, oldest first, into `dst`
+    /// (each channel is cleared first). Stays within what the line holds and what `dst` has room for.
+    pub(crate) fn read_back(&self, dst: &mut [Vec<f32>], back: usize, frames: usize) {
+        for (ring, out) in self.bufs.iter().zip(dst) {
+            out.clear();
+            let cap = ring.len();
+            if cap == 0 || back > self.held.min(cap) || frames > back {
+                out.resize(frames, 0.0);
+                continue;
+            }
+            let start = (self.idx % cap + cap - back) % cap;
+            let first = frames.min(cap - start);
+            out.extend_from_slice(ring.get(start..start + first).unwrap_or(&[]));
+            out.extend_from_slice(ring.get(..frames - first).unwrap_or(&[]));
+        }
+    }
 
     /// Replaces what the line holds with what `past` writes: the `len` samples before this block,
     /// into silent buffers.
@@ -549,7 +585,7 @@ impl Strip {
             p.plugin.reset();
         }
         self.clip_fx.values_mut().for_each(ClipFx::reset);
-        self.held.clear();
+        self.held.fill(0);
         self.live.clear();
         self.chase = true;
     }
@@ -646,7 +682,8 @@ impl Strip {
             instrument: None,
             sample: None,
             sample_source: None,
-            held: Vec::with_capacity(HELD_NOTES),
+            chase_events: chase_scratch(),
+            held: [0; 16],
             live: LiveNotes::default(),
             chase: true,
             restore_controllers: false,
@@ -660,6 +697,7 @@ impl Strip {
             send_faders: [None; SEND_SLOTS],
             clip_fx: HashMap::new(),
             clip_fx_made: 0,
+            started: false,
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
@@ -703,7 +741,7 @@ impl Strip {
         let lines = [&self.align, &self.align_pre, &self.out_extra].map(|d| &d.bufs);
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.steps].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
-        let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];
+        let mut out = vec![place(&self.scratch), place(&self.plugins)];
         out.extend(planar.flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))));
         out.extend(slots.flat_map(|p| [place(&p.applied), place(&p.lanes), place(&p.holds)]));
         out
@@ -765,7 +803,7 @@ impl SlotCtx<'_> {
             return Some(slot);
         } else {
             self.offered.made_here();
-            let state = if third { ins.state_bytes() } else { None };
+            let state = if has_state(&ins.plugin) { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
         let room = match self.offered.room(t, idx, &ins.plugin) {
@@ -910,6 +948,12 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
                 if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < frames {
                     strip.clipbuf = vec![vec![0.0; frames.max(strip.scratch.len())]; nch];
                 }
+                // Where the sound starts there is nothing to glide from. Effects added while the clip plays
+                // do glide in. A loop goes on with what the effects hold, as if there were no seam.
+                if fx.starting && (!strip.started || clip.start >= pos) {
+                    fx.reset();
+                }
+                fx.starting = false;
                 fx.render(s, clip, pos, frames, &mut strip.clipbuf);
                 for (d, c) in strip.buf.iter_mut().zip(strip.clipbuf.iter()) {
                     for (x, y) in d.iter_mut().zip(c.iter()).take(frames) {
@@ -980,10 +1024,13 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // A start or seek: notes already sounding are struck again too (not when only a live
         // source went away, below; those notes are still held).
         let chase = std::mem::take(&mut strip.chase);
-        let mut chased = chase | std::mem::take(&mut strip.restore_controllers);
+        // A seek sends every channel's controllers again; live controllers that were let go only
+        // moved the first channel, where live input plays.
+        let restore = std::mem::take(&mut strip.restore_controllers);
+        let channels = if chase { u16::MAX } else { u16::from(restore) };
+        let mut chased = channels != 0;
         if chased {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, channels, &mut strip.live);
             // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
             strip.live.resend_controllers(inst.plugin.as_mut());
         }
@@ -997,8 +1044,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // start of the block keeps its new value.
         strip.live.begin_block();
         if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, 1, &mut strip.live);
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }
@@ -1015,9 +1061,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
             // end left the clips' notes without their note-offs: end them here, except a pitch a
             // live key still holds.
-            for note in strip.held.drain(..) {
-                if !strip.live.holds(note) {
-                    inst.plugin.note_off(0, note);
+            for (channel, notes) in strip.held.iter_mut().enumerate() {
+                let notes = std::mem::take(notes);
+                for note in (0..128u8).filter(|note| notes & (1u128 << note) != 0) {
+                    if channel != 0 || !strip.live.holds(note) {
+                        inst.plugin.note_off_channel(0, channel as u8, note);
+                    }
                 }
             }
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
@@ -1026,10 +1075,14 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // The same after the clips' controllers were sent again while stopped (a live device
             // went away): a pedal the clips hold down there has no pedal-up coming either.
             if std::mem::take(&mut strip.clips_played) || chased {
-                inst.plugin.midi(0, [0xB0, 64, 0]);
+                let channels = if is_third_party(&inst.id) { 16 } else { 1 };
+                for channel in 0..channels {
+                    inst.plugin.midi(0, [0xB0 | channel, 64, 0]);
+                }
             }
         }
-        strip.live.set_clip_notes(&strip.held);
+        let first_channel_notes = strip.held.first().copied().unwrap_or(0);
+        strip.live.set_clip_notes((0..128u8).filter(|note| first_channel_notes & (1u128 << note) != 0));
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {
@@ -1080,9 +1133,11 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 // source goes away (the clips' values here, then live input's, a held bend or the
                 // mod wheel), and not by a chase in a later block, whose controller reset would
                 // undo live input's. Stopped, the clips' pedal is not held (as above).
-                let from_clips = chase_controllers(s, t, pos, inst);
-                inst.plugin.midi(0, [0xB0, 64, 0]);
-                strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+                // The reset took every channel's controllers, so every channel gets them back.
+                chase_controllers(s, t, pos, inst, &mut strip.chase_events, u16::MAX, &mut strip.live);
+                for channel in 0..if is_third_party(&inst.id) { 16 } else { 1 } {
+                    inst.plugin.midi(0, [0xB0 | channel, 64, 0]);
+                }
                 strip.live.resend_controllers(inst.plugin.as_mut());
             }
         }
@@ -1534,13 +1589,25 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
-        apply_params(slot, ins, t, i, blk.clock(age.delayed(latency)).at(0));
+        // Only to learn the latency: the settings here are read on an earlier clock than the
+        // processing pass reads them on (an aux's input age is the last block's), so the start of
+        // the plugin waits for that pass.
+        push_params(slot, ins, t, i, blk.clock(age.delayed(latency)).at(0));
         latency = latency.saturating_add(slot.plugin.latency());
     }
     strip.latency = latency.min(MAX_LATENCY);
 }
 
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
+    push_params(slot, ins, t, i, pos);
+    // A built-in plugin glides to a new value, and a reset ends the glide. Nothing has played yet
+    // here, so there is nothing to glide from. Hosted plugins smooth, or don't, as they like.
+    if std::mem::take(&mut slot.starting) && !crate::is_third_party(&slot.id) {
+        slot.plugin.reset();
+    }
+}
+
+fn push_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     apply_params_at(slot, ins, t, i, pos, pos);
 }
 
@@ -1673,6 +1740,8 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         }
     }
     slot.lanes = order;
+    // Every stored value has been given to the plugin once.
+    slot.restoring = false;
     // An insert stored without `solo` plays its audition, its lane or the plugin's default, whatever was
     // last sent (the stored-values pass never visits a key the map lacks).
     // Built-ins only: a third-party plugin's baseline is its saved state, not its defaults.
@@ -1872,22 +1941,34 @@ fn apply_values(
         let place = slot.applied.get(index).copied();
         let (param, last) = place.unwrap_or_else(|| (plugin_param_index(slot, k).unwrap_or(UNLISTED), f32::NAN));
         let (val, by_lane) = value(k, *v);
-        let settled = slot.params.get(param).and_then(|s| s.settled).filter(|_| by_lane && third_party);
+        let state = slot.params.get(param).copied().unwrap_or_default();
+        let sent = state.given.is_some();
+        let settled = state.settled.filter(|_| by_lane && third_party);
         let diverged = settled.is_some_and(|settled| slot.plugin.param(k).is_some_and(|live| live_differs_from_lane(live, settled)));
         // Only queue pressure keeps the target pending. A rejected ID or impossible mapping
         // must not cost a host lookup on each unchanged audio block.
-        if val.to_bits() != last.to_bits() || diverged {
+        let differs = val.to_bits() != last.to_bits();
+        // A lane taking over a value that was only restored: the plugin may have skipped that one.
+        let takes_over = by_lane && sent && !state.chosen;
+        if differs || diverged || takes_over {
             note_own(slot, param);
+            // A stored value the plugin was given before (or is first given), and nothing chose
+            // since: a change after the plugin had a value, and a lane, are choices.
+            let changed = state.given.is_some_and(|given| given.to_bits() != val.to_bits());
+            let restore = !by_lane && !state.chosen && !changed && (slot.restoring || sent);
             // Queue pressure is shared by the slot. Stop at the first refusal instead of
             // asking a full queue about every pending target, even when it never drains.
             // This bound is per apply_params call: delay-compensated aux/master inserts can
             // be visited in both latency discovery and processing in a single audio block.
-            if slot.plugin.admit_param(k, val) == ParamAdmission::Retry {
+            let admission = if restore { slot.plugin.admit_restored_param(k, val) } else { slot.plugin.admit_param(k, val) };
+            if admission == ParamAdmission::Retry {
                 slot.deferred_target = index;
                 return false;
             }
             if let Some(state) = slot.params.get_mut(param) {
                 state.settled = (by_lane && third_party).then(|| slot.plugin.param(k).unwrap_or(val));
+                state.given = Some(val);
+                state.chosen |= !restore;
             }
             if k == crate::AUDITION_PARAM {
                 slot.solo_sent = Some(val);
@@ -1985,6 +2066,37 @@ mod apply_params_tests {
             l.set_point(0, v);
         }
         l
+    }
+
+    /// Finding a plugin's latency takes the settings of an earlier clock than the block's processing
+    /// pass does, so it leaves the start of the plugin to that pass.
+    #[test]
+    fn finding_the_latency_does_not_start_a_plugin() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.automation = vec![{
+            let mut l = lane(0, "gain", Some(0.0));
+            l.set_point(99, 0.0);
+            l.set_point(100, -12.0);
+            l
+        }];
+        tr.mixer.inserts[0] = Some(Insert::new("gain"));
+        let tr = s.track(t).unwrap();
+        let ins = tr.mixer.inserts[0].clone().unwrap();
+        let (slot, sets) = recorder();
+        let mut strip = Strip::new();
+        strip.plugins = vec![Some(slot)];
+        let blk = Block { pos: 100, start: Some(0), frames: 16, soloed_out: false };
+        // The input is as late as in the last block, which had nothing: the value before the step.
+        note_insert_latency(tr, &mut strip, blk, SignalAge::Known(50));
+        let slot = strip.plugins[0].as_mut().unwrap();
+        assert_eq!(sets.lock().unwrap().last().map(|s| s.1), Some(0.0));
+        assert!(slot.starting, "the plugin has not started");
+        // The processing pass has the final clock: the value after it, and the plugin starts there.
+        apply_params(slot, &ins, tr, 0, blk.clock(SignalAge::Known(0)).at(0));
+        assert_eq!(sets.lock().unwrap().last().map(|s| s.1), Some(-12.0));
+        assert!(!slot.starting);
     }
 
     #[test]
@@ -2905,6 +3017,98 @@ mod apply_params_tests {
         budget.store(9, Ordering::Relaxed);
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert!(sets.lock().unwrap().contains(&("gain".to_string(), -3.0)), "{:?}", sets.lock().unwrap());
+    }
+
+    /// A gain that logs how each parameter was set: a value restored from the session as
+    /// `restore <id>`, a chosen one as `<id>`.
+    struct IntentLog {
+        inner: Box<dyn Plugin>,
+        info: &'static soundcraft_dsp::PluginInfo,
+        sets: Arc<Mutex<Vec<(String, f32)>>>,
+    }
+
+    impl Plugin for IntentLog {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.info
+        }
+        fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+            self.inner.prepare(sr, mb, ch);
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.sets.lock().unwrap().push((id.to_string(), v));
+            true
+        }
+        fn admit_restored_param(&mut self, id: &str, v: f32) -> ParamAdmission {
+            self.sets.lock().unwrap().push((format!("restore {id}"), v));
+            ParamAdmission::Accepted
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.inner.param(id)
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            self.inner.process(io, frames);
+        }
+    }
+
+    fn intent_log(ins: &Insert) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let info = info_of(["a", "b", "c", "d"].map(String::from));
+        let plugin = Box::new(IntentLog { inner: soundcraft_dsp::create("gain").unwrap(), info, sets: Arc::clone(&sets) });
+        let mut slot = PluginSlot::test_instance("gain".into(), 2, plugin);
+        slot.reserve_for(ins);
+        (slot, sets)
+    }
+
+    fn pairs(v: &[(&str, f32)]) -> Vec<(String, f32)> {
+        v.iter().map(|(k, x)| (k.to_string(), *x)).collect()
+    }
+
+    #[test]
+    fn only_the_first_pass_over_stored_params_restores_them() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("b".into(), 1.0);
+        ins.params.insert("d".into(), 2.0);
+        let (mut slot, sets) = intent_log(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        // An edit to a stored param, and a new one, are chosen, also when they equal a default.
+        ins.params.insert("b".into(), 0.0);
+        ins.params.insert("c".into(), 0.0);
+        slot.reserve_for(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        // The new key makes the slot send every value again; only the changed ones are choices.
+        assert_eq!(got, pairs(&[("restore b", 1.0), ("restore d", 2.0), ("b", 0.0), ("c", 0.0), ("restore d", 2.0)]));
+        // Automation is a choice from the first pass on.
+        tr.automation = vec![lane(0, "b", Some(0.0))];
+        let (mut slot, sets) = intent_log(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        assert!(got.contains(&("b".to_string(), 0.0)), "{got:?}");
+        assert!(got.contains(&("restore c".to_string(), 0.0)), "{got:?}");
+    }
+
+    #[test]
+    fn a_lane_taking_over_a_restored_value_sends_it_even_when_the_number_is_the_same() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("a".into(), 0.0);
+        ins.params.insert("b".into(), 0.0);
+        let (mut slot, sets) = intent_log(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        // A lane for `a` starts reading, at the number that was restored.
+        tr.automation = vec![lane(0, "a", Some(0.0))];
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        assert_eq!(got, pairs(&[("restore a", 0.0), ("restore b", 0.0), ("a", 0.0)]), "sent once, and not again while it stays the same");
     }
 
     #[test]

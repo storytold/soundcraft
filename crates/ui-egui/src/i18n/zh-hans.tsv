@@ -1008,6 +1008,10 @@ automation	trim	微调
 	Set the session tempo from the beats	用这些节拍设定会话速度
 	Timecode burn-in	烧录时间码
 	Delay compensation	延迟补偿
+	Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB	内存：SoundCraft {}；内存中的会话音频 {:.1} MB；磁盘预读 {:.1} MB
+	{:.0} MB	{:.0} MB
+	Disk: {} files played from disk; {} samples read late, {} reads failed	磁盘：{} 个文件从磁盘播放；{} 个采样读取过晚，{} 次读取失败
+	not reported	未报告
 	Volume	音量
 	Pan {n}	声像 {n}
 	Send {slot} level	发送 {slot} 电平
@@ -1191,7 +1195,7 @@ automation	trim	微调
 	A bounce is already running	已有导出任务正在进行
 	BED	声床
 	Bounce cancelled	导出已取消
-	Bounced {name} (peak {peak} dBFS, {lufs} LUFS)	已导出 {name}（峰值 {peak} dBFS，{lufs} LUFS）
+	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)
@@ -1251,6 +1255,7 @@ automation	trim	微调
 	Check the audio device, then use Reconnect audio device in Setup › Playback Engine.	请检查音频设备，然后在 Setup › Playback Engine 中使用 Reconnect audio device。
 	Could not save the preset	无法保存预设
 	Create up to 128 tracks at a time.	一次最多可创建 128 条轨道。
+	Czech	捷克语
 	Drop an audio file here	将音频文件拖放到此处
 	End tempo (BPM)	结束速度（BPM）
 	English	英语
@@ -1261,6 +1266,8 @@ automation	trim	微调
 	Join us on Discord	加入我们的 Discord
 	Loading SoundCraft…	正在加载 SoundCraft…
 	Loop Length	循环长度
+	Fit to Grid	适应网格
+	{n} clip(s) were not looped: {reason}	有 {n} 个片段未被循环：{reason}
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
 	MIDI input was dropped during the take: it is incomplete, and notes held at that point end there	录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束
@@ -1337,13 +1344,13 @@ automation	trim	微调
 	 It is used by {users}	 它被{users}使用
 	 They are used by {users}	 它们被{users}使用
 	 {n} of the files are used by {users}	 {n} 个文件被{users}使用
-	1 {what}	1 {what}
+	1 clip	1 个片段
+	1 file	1 个文件
 	Close “{name}” without saving?	不保存就关闭“{name}”吗？
 	Exported {} clip(s) to {}	已将 {} 个片段导出至 {}
 	Revert “{name}” to its last saved version?	将“{name}”恢复到上次保存的版本吗？
 	Value in {suffix}	数值（{suffix}）
 	{b}-bit	{b} 位
-	{n} {what}s	{n} {what}
 	{question} Your changes will be lost.	{question} 你的更改将丢失。
 	“{}” already exists. Do you want to replace it?	“{}”已存在。要替换吗？
 	Opened {name}	已打开 {name}
@@ -1352,8 +1359,6 @@ automation	trim	微调
 	Could not open {path}: {e}	无法打开 {path}：{e}
 	{path}\nnot found	{path}\n未找到
 	{}  (missing)	{}  （缺失）
-	{n} {unit} ago	{n} {unit}前
-	{n} {unit}s ago	{n} {unit}前
 	First clip: {}	首个片段：{}
 	Panel layout could not be restored: {error}	无法恢复面板布局：{error}
 	Panel move was not applied: {error}	面板移动未生效：{error}
@@ -1429,6 +1434,7 @@ automation	trim	微调
 	File path	文件路径
 	Folder path	文件夹路径
 	French	法语
+	German	德语
 	Spanish	西班牙语
 	Finnish	芬兰语
 	Report a problem	报告问题
@@ -1451,6 +1457,20 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Add random variation to velocity, timing and duration	为力度、时间和时长添加随机变化
+	Timing	时间
+	 ticks	 Tick
+	960 ticks = one quarter note	960 Tick = 一个四分音符
+	Humanize	人性化
+	Humanize…	人性化…
+	Humanize all notes in the clip	人性化片段中的所有音符
+	Humanize 1 selected note	人性化所选的 1 个音符
+	Humanize {n} selected notes	人性化所选的 {n} 个音符
+	Humanized 1 note.	已人性化 1 个音符。
+	Humanized {n} notes.	已人性化 {n} 个音符。
+	New Variation	新的变化
+	Try another random pattern with the same amounts	以相同幅度尝试另一种随机模式
+	Set velocity, timing or duration above 0.	请将力度、时间或时长设为大于 0。
 	AAF with embedded audio	带内嵌音频的 AAF
 	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
 	Copy full sources when saving	保存时复制完整源文件

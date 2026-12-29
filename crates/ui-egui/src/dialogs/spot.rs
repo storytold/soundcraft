@@ -65,7 +65,7 @@ impl Spot {
             Target::Clips { clips, first: c.id, track, copy: false, anchor: None },
             c.start.saturating_add(delta),
             c.length,
-            c.sync_point,
+            inside_sync(c),
             stamp,
         ))
     }
@@ -81,7 +81,7 @@ impl Spot {
             && let Some(c) = first_movable(s, clips)
         {
             *first = c.id;
-            (self.len, self.sync, self.stamp) = (c.length, c.sync_point, stamp_of(s, c));
+            (self.len, self.sync, self.stamp) = (c.length, inside_sync(c), stamp_of(s, c));
         }
     }
 
@@ -269,6 +269,12 @@ fn move_destinations(s: &Session, clips: &[ClipId], track: Option<TrackId>) -> V
 
 fn moving(s: &Session, track: TrackId, c: &Clip) -> Moving {
     Moving { range: c.range(), midi: matches!(c.content, ClipContent::Midi { .. }), on_bars: s.track(track).is_some_and(|t| t.ticks_timebase) }
+}
+
+/// The sync point of `c`, or 0 when it lies past the clip's end: it doesn't count then. One at the end does, as Identify
+/// Sync Point allows it.
+fn inside_sync(c: &Clip) -> Samples {
+    if (0..=c.length).contains(&c.sync_point) { c.sync_point } else { 0 }
 }
 
 /// Where `c` was recorded, by its file's time stamp.

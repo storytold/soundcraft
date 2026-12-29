@@ -2,7 +2,7 @@ use egui::emath::GuiRounding as _;
 
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
 use super::tracks::{
-    FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
+    FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_menu, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
 };
 use super::{
     Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
@@ -41,6 +41,10 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     view_selector(app, ui, track, head, inset);
     voice_row(app, ui, track, head, inset);
     field_row(app, ui, track, head, head_bg, inset);
+    // A basic folder has no audio path yet, so no level to meter.
+    if track.kind == TrackKind::BasicFolder {
+        return;
+    }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let channels = meter_channels(app.engine.session(), track);
     // Every track's meter starts where a stereo meter would; wider ones run on into the space the
@@ -110,7 +114,7 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     }
 }
 
-/// The strip's round options button and the automation-lane toggle.
+/// The strip's round options button, the track height button and the automation-lane toggle.
 fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) {
     let id = track.id;
     let h = strip_r.height();
@@ -138,10 +142,38 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
     });
+    if h >= 40.0 {
+        let hr = at(3.0, 15.0, 9.0, 9.0);
+        let hresp = ui.interact(hr, ui.scope_id().with(("height", id.0)), Sense::click());
+        let name = crate::localized_format!("Track height for {name}", name = track.name);
+        hresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
+        ui.painter().rect_filled(hr, 1.5, shade(strip, if hresp.hovered() { 0.6 } else { 0.45 }));
+        let (c, stroke) = (hr.center(), Stroke::new(1.0, ink));
+        let (top, bottom) = (hr.min.y + 1.5, hr.max.y - 1.5);
+        ui.painter().line_segment([pos2(c.x, top), pos2(c.x, bottom)], stroke);
+        for (tip, back) in [(top, top + 2.0), (bottom, bottom - 2.0)] {
+            ui.painter().line_segment([pos2(c.x - 2.0, back), pos2(c.x, tip)], stroke);
+            ui.painter().line_segment([pos2(c.x + 2.0, back), pos2(c.x, tip)], stroke);
+        }
+        if hresp.has_focus() {
+            ui.painter().rect_stroke(hr.expand(1.0), 2.0, Stroke::new(1.5, focus_ring_on(&[strip], &Tokens::current())), StrokeKind::Inside);
+        }
+        let hresp = hresp.on_hover_text(crate::localization::text("Track height"));
+        let open = egui::Popup::menu(&hresp)
+            .show(|ui| {
+                let selected = app.engine.session().edit.selected_tracks.clone();
+                height_menu(app, ui, id, &selected);
+            })
+            .is_some();
+        hresp.ctx.accesskit_node_builder(hresp.id, |node| {
+            node.set_has_popup(egui::accesskit::HasPopup::Menu);
+            node.set_expanded(open);
+        });
+    }
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
-        let showing = soundcraft_model::parse_auto_param(&track.view).is_some();
+        let showing = super::automation::lane_automation(track).is_some();
         ui.painter().rect_filled(ar, 1.5, shade(strip, if aresp.hovered() || showing { 0.6 } else { 0.45 }));
         let (a, b) = (ar.min + vec2(2.5, 2.5), ar.max - vec2(2.5, 2.5));
         ui.painter().line_segment([a, b], Stroke::new(1.0, ink));
@@ -303,7 +335,8 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let m = &track.mixer;
     let is_master = track.kind == TrackKind::Master;
     if h >= 37.0 && !is_master {
-        let (records, mixes) = (track.kind.has_playlist(), true);
+        // A basic folder has no audio path yet, so it has nothing to solo or mute.
+        let (records, mixes) = (track.kind.has_playlist(), track.kind != TrackKind::BasicFolder);
         let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
         let record_safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
         let keys = [
@@ -354,7 +387,8 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     let is_master = track.kind == TrackKind::Master;
     let view_y = if is_master { 20.0 } else { 39.0 };
     let view_min_h = if is_master { 37.0 } else { 58.0 };
-    if h >= view_min_h {
+    // A basic folder has no clips and no audio path yet: no view to pick.
+    if h >= view_min_h && track.kind != TrackKind::BasicFolder {
         let vresp = header_selector(
             ui,
             at(17.0 + inset, view_y, 105.0 - inset, 17.0),
@@ -383,9 +417,9 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     }
 }
 
-/// Freeze, voice and automation mode.
+/// Freeze, voice and automation mode. A basic folder has no audio path yet, so none of them.
 fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: f32) {
-    if track.kind == TrackKind::Master {
+    if matches!(track.kind, TrackKind::Master | TrackKind::BasicFolder) {
         return;
     }
     let t = Tokens::current();
@@ -789,6 +823,10 @@ fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
 /// One optional Edit-window column for a track (I/O, inserts, sends, comments).
 pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
     match col {
+        // A basic folder has no audio path yet: no I/O, instrument, inserts or sends to show.
+        "io" | "instruments" | "inserts_ae" | "inserts_fj" | "sends_ae" | "sends_fj" if track.kind == TrackKind::BasicFolder => {
+            ui.painter().rect_filled(r, 0.0, Tokens::current().slot_well);
+        }
         "io" => io_column(app, ui, track, r),
         "comments" => {
             ui.painter().rect_filled(r, 0.0, head_bg);

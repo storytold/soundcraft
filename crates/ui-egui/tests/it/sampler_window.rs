@@ -7,7 +7,10 @@ use egui::{DroppedFile, Event, Modifiers, PointerButton, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
-use soundcraft_model::TrackId;
+use soundcraft_engine::Engine;
+use soundcraft_model::{ChannelFormat, Insert, TrackId, TrackKind};
+use soundcraft_playback::Player;
+use soundcraft_ui_egui::sampler_window::SampleRead;
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,6 +138,29 @@ fn dropping_audio_without_a_path_reads_its_bytes() {
     h.state_mut().load_sample_bytes(&reads[0], Err("permission denied".into()));
     assert!(h.state().ui.status.contains("permission denied"));
     assert_eq!(h.state().engine.session().sources.len(), before);
+}
+
+/// A sample whose bytes the shell reads replaces a hosted instrument as one with a path does: Undo brings the
+/// instrument back with the settings it played with, not those the session last stored.
+#[test]
+fn undo_of_a_sample_dropped_without_a_path_brings_the_instrument_back_as_it_was() {
+    crate::track_preset_state::install_clap_fixture();
+    let mut engine = Engine::default();
+    let track = engine.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+    engine.session_mut().track_mut(track).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    let player = Player::new(engine.session_arc());
+    let live = player.capture_states().remove(0).2;
+    let stale: Vec<u8> = [0.25_f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    assert_ne!(live, stale);
+    engine.session_mut().track_mut(track).unwrap().instrument.as_mut().unwrap().set_state_bytes(&stale);
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    let file = Arc::new(Dropped { path: PathBuf::from("web drop.wav"), bytes: wav(0.25) });
+    app.load_sample_bytes(&SampleRead { track, file: file.clone() }, file.bytes());
+    let instrument = |app: &SoundApp| app.engine.session().track(track).unwrap().instrument.clone().unwrap();
+    assert_eq!(instrument(&app).plugin, "sampler");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(instrument(&app).plugin, "clap:org.soundcraft.test.gain");
+    assert_eq!(instrument(&app).state_bytes(), Some(live));
 }
 
 /// With Loop on, the loop's start "L" is drawn over the sample's start "S" as long as both are at the beginning, and

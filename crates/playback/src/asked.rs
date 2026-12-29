@@ -97,6 +97,7 @@ mod tests {
                 load: Arc::default(),
                 watch: Mutex::new(None),
                 tx,
+                plays: AtomicU64::new(0),
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -109,6 +110,8 @@ mod tests {
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                extras: Default::default(),
+                main_device_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,

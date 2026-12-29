@@ -310,6 +310,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retard (ticks)",
         "Delay Compensation" => "Compensation du délai",
         "Delay compensation" => "Compensation du délai",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Mémoire : SoundCraft {} ; audio de la session en mémoire {:.1} Mo ; lecture anticipée du disque {:.1} Mo"
+        }
+        "{:.0} MB" => "{:.0} Mo",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disque : {} fichiers lus depuis le disque ; {} échantillons lus en retard, {} lectures échouées"
+        }
+        "not reported" => "non indiqué",
         "Delete" => "Supprimer",
         "Delete Group" => "Supprimer le groupe",
         "Delete Memory Location" => "Supprimer l'emplacement mémoire",
@@ -384,6 +392,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm fin ",
         "End to Fill Selection" => "Fin pour remplir la sélection",
         "End to Insertion" => "Fin au point d'insertion",
+        "Czech" => "Tchèque",
         "English" => "Anglais",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -1191,6 +1200,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espacer les clips…",
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
+        "German" => "Allemand",
         "Finnish" => "Finnois",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
