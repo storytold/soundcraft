@@ -61,6 +61,20 @@ fn rows(h: &Harness<'_, SoundApp>) -> (Vec<String>, Vec<String>) {
     labels.partition(|label| label.ends_with("ch)"))
 }
 
+/// The standalone panel paints its header in the app's bold font before it draws the rows.
+fn list_harness(s: Session) -> Harness<'static, SoundApp> {
+    let app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| {
+            soundcraft_ui_egui::framework::install_headless(ctx);
+            soundcraft_ui_egui::fonts::install(ctx, false);
+        })
+        .with_size(vec2(300.0, 400.0))
+        .build_ui_state(|ui, app: &mut SoundApp| panels::clip_list(app, ui), app);
+    h.run_steps(3);
+    h
+}
+
 #[test]
 fn the_subset_name_is_searchable_and_selects_only_the_trimmed_clip() {
     let mut s = Session::default();
@@ -71,12 +85,7 @@ fn the_subset_name_is_searchable_and_selects_only_the_trimmed_clip() {
     let part = Clip::audio(s.new_clip_id(), "Take", source, 25, 100, 75);
     let id = part.id;
     s.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([whole, part]);
-    let app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
-    let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
-        .with_size(vec2(300.0, 400.0))
-        .build_ui_state(|ui, app: &mut SoundApp| panels::clip_list(app, ui), app);
-    h.run_steps(3);
+    let mut h = list_harness(s);
     let (files, clips) = rows(&h);
     assert_eq!(files.len(), 1);
     assert!(!files[0].contains("subset"));
@@ -102,15 +111,7 @@ fn the_files_and_clips_switches_narrow_the_list_and_nothing_else() {
         let clip = Clip::audio(s.new_clip_id(), name, id, 0, i as i64 * 100, 100);
         s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
     }
-    let app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
-    let mut h = Harness::builder()
-        .with_context_setup(|ctx| {
-            soundcraft_ui_egui::framework::install_headless(ctx);
-            soundcraft_ui_egui::fonts::install(ctx, false);
-        })
-        .with_size(vec2(300.0, 400.0))
-        .build_ui_state(|ui, app: &mut SoundApp| panels::clip_list(app, ui), app);
-    h.run_steps(3);
+    let mut h = list_harness(s);
     assert_eq!((rows(&h).0.len(), rows(&h).1.len()), (2, 2), "both kinds show at first");
     let clip = h.state().engine.session().tracks[0].clips()[0].id.0;
     h.state_mut().run("edit.select", json!({"clips": [clip]})).unwrap();
