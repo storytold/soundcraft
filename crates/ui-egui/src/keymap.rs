@@ -75,8 +75,8 @@ pub(crate) fn on_platform<T>(mac: bool, f: impl FnOnce() -> T) -> T {
 /// The two defaults that exchange the same chord on macOS and other platforms.
 pub(crate) fn platform_default(id: &str, default: Option<&'static str>, mac: bool) -> Option<&'static str> {
     match id {
-        "setup.preferences" => mac.then_some("Cmd+,"),
-        "clip.identify_sync_point" => (!mac).then_some("Cmd+,"),
+        "setup.preferences" => mac.then_some(MAC_PREFERENCES),
+        "clip.identify_sync_point" => (!mac).then_some(MAC_PREFERENCES),
         _ => default,
     }
 }
@@ -237,20 +237,9 @@ impl Rebinds {
         (!left.is_empty()).then(|| left.join(", "))
     }
 
-    /// Whether ⌘, opens Preferences: on macOS, as in every Mac app, until Preferences is given other keys or another
-    /// command these. They are the default of Identify Sync Point, which has them elsewhere.
-    fn comma_is_preferences(&self, mac: bool) -> bool {
-        mac && !self.is_changed("setup.preferences") && self.taker_of(MAC_PREFERENCES, "").is_none()
-    }
-
-    /// The first shortcut `id` has now on this platform: [`Rebinds::shortcut_of`], but for ⌘, on macOS, which is
-    /// Preferences' and not Identify Sync Point's while [`Rebinds::comma_is_preferences`].
+    /// The first shortcut `id` has now on this platform ([`Rebinds::shortcut_of`] with `mac` as the platform).
     pub fn shortcut_on(&self, id: &str, mac: bool) -> Option<String> {
-        match id {
-            "setup.preferences" if self.comma_is_preferences(mac) => Some(MAC_PREFERENCES.to_owned()),
-            "clip.identify_sync_point" if self.comma_is_preferences(mac) => self.shortcut_of(id).filter(|keys| !same_chord(keys, MAC_PREFERENCES)),
-            _ => self.shortcut_of(id),
-        }
+        on_platform(mac, || self.shortcut_of(id))
     }
 
     /// The keys of its default that `id` has left once another command was given one of them. `None` while it has all.
@@ -298,16 +287,12 @@ impl Rebinds {
     /// from then on, until it is given some or reset. Setting a command's default clears its change. Fails for an
     /// unknown command or a string that is no chord.
     pub fn set(&mut self, id: &str, chord: Option<&str>) -> Result<(), String> {
-        self.set_on(id, chord, cfg!(target_os = "macos"))
-    }
-
-    fn set_on(&mut self, id: &str, chord: Option<&str>, mac: bool) -> Result<(), String> {
         let id = known(id).ok_or_else(|| format!("no command `{id}`"))?;
         if !takes_keys(id) {
             return Err(fixed_keys(id));
         }
         let Some(chord) = chord else {
-            if default_of(id).is_some() || mac && id == "setup.preferences" {
+            if default_of(id).is_some() {
                 self.0.insert(id.to_owned(), Vec::new());
             } else {
                 self.0.remove(id);
@@ -420,7 +405,7 @@ impl Rebinds {
     pub fn shared(&self, mac: bool) -> Keymap {
         on_platform(mac, || {
             let platform = if mac { Platform::Mac } else { Platform::Windows };
-            Keymap::new(catalog(mac, self.comma_is_preferences(mac)), Scopes::new(), platform).with_overrides(self.overrides(mac))
+            Keymap::new(catalog(mac), Scopes::new(), platform).with_overrides(self.overrides(mac))
         })
     }
 
@@ -447,7 +432,7 @@ impl Rebinds {
             }
             let chords: Vec<String> =
                 chords.iter().filter_map(|c| Binding::parse(c).ok()?.trigger.chord()).map(|chord| registry_chord(&chord, mac)).collect();
-            if chords.is_empty() && default_of(id).is_none() && !(mac && id == "setup.preferences") {
+            if chords.is_empty() && default_of(id).is_none() {
                 self.0.remove(id);
             } else {
                 self.0.insert(id.to_owned(), chords);
@@ -469,11 +454,6 @@ pub fn shortcut_of(id: &str) -> Option<String> {
 /// The shortcut `id` has now on this platform ([`Rebinds::shortcut_on`]), on this thread's [`sync`]ed changes.
 pub fn shortcut_on(id: &str, mac: bool) -> Option<String> {
     current().shortcut_on(id, mac)
-}
-
-/// Whether ⌘, opens Preferences ([`Rebinds::comma_is_preferences`]), on this thread's [`sync`]ed changes.
-pub fn comma_is_preferences(mac: bool) -> bool {
-    current().comma_is_preferences(mac)
 }
 
 /// The tooltip of a button that runs `id`, in the interface language. `text` ends with the command's default keys in
@@ -596,7 +576,7 @@ pub(crate) fn listed(command: &CommandDef) -> bool {
 /// The commands that can be given a shortcut, for the shared dialog: named and filed in the
 /// interface language, found by their English name too. Those that keep their keys are there as well, not [`listed`],
 /// so that the dialog knows whose a key is.
-fn catalog(mac: bool, preferences_comma: bool) -> Vec<CommandDef> {
+fn catalog(mac: bool) -> Vec<CommandDef> {
     let mut seen = std::collections::HashSet::new();
     commands()
         .filter(|(id, _, _, default)| (default.is_some() || takes_keys(id)) && seen.insert(*id))
@@ -609,11 +589,6 @@ fn catalog(mac: bool, preferences_comma: bool) -> Vec<CommandDef> {
             if name != label {
                 def = def.with_alias(label);
             }
-            let default = match id {
-                "setup.preferences" if preferences_comma => Some(MAC_PREFERENCES),
-                "clip.identify_sync_point" if preferences_comma => None,
-                _ => default,
-            };
             let keys = default.map(keys_in).unwrap_or_default();
             keys.into_iter().filter_map(|k| shared_binding(k, mac)).fold(def, CommandDef::with_default)
         })
@@ -679,7 +654,7 @@ fn command_current(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<s
     let chord = chord.as_deref();
     let replaced = change(app, |r| {
         let holder = chord.and_then(|c| r.holder_of(c, id));
-        r.set_on(id, chord, mac).map(|()| holder)
+        r.set(id, chord).map(|()| holder)
     })?;
     Ok(state(&app.ui.shortcuts, id, replaced, mac))
 }
@@ -1035,42 +1010,55 @@ mod tests {
 
     #[test]
     fn clearing_preferences_by_command_keeps_the_mac_shortcut_clear() {
-        let ctx = egui::Context::default();
-        ctx.set_os(egui::os::OperatingSystem::Mac);
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        app.docking_context = Some(ctx);
-        let id = "setup.preferences";
-        let result = command(&mut app, &serde_json::json!({"command": id, "shortcut": null})).unwrap();
-        assert_eq!(result["changed"], true);
-        assert_eq!(app.ui.shortcuts.shortcut_on(id, true), None);
-        command(&mut app, &serde_json::json!({"command": "session.save", "shortcut": "Cmd+Alt+F9"})).unwrap();
-        assert_eq!(app.ui.shortcuts.shortcut_on(id, true), None);
-        assert!(app.ui.shortcuts.shortcut_on("clip.identify_sync_point", true).is_some());
-        let reset = command(&mut app, &serde_json::json!({"command": id, "reset": true})).unwrap();
-        assert_eq!(reset["shortcut"], MAC_PREFERENCES);
-        assert_eq!(reset["default"], MAC_PREFERENCES);
+        for host_mac in [false, true] {
+            on_platform(host_mac, || {
+                let ctx = egui::Context::default();
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                app.docking_context = Some(ctx);
+                let id = "setup.preferences";
+                let result = command(&mut app, &serde_json::json!({"command": id, "shortcut": null})).unwrap();
+                assert_eq!(result["changed"], true);
+                assert_eq!(app.ui.shortcuts.shortcut_on(id, true), None);
+                command(&mut app, &serde_json::json!({"command": "session.save", "shortcut": "Cmd+Alt+F9"})).unwrap();
+                assert_eq!(app.ui.shortcuts.shortcut_on(id, true), None);
+                assert_eq!(app.ui.shortcuts.shortcut_on("clip.identify_sync_point", true), None);
+                let reset = command(&mut app, &serde_json::json!({"command": id, "reset": true})).unwrap();
+                assert_eq!(reset["shortcut"], MAC_PREFERENCES);
+                assert_eq!(reset["default"], MAC_PREFERENCES);
+            });
+        }
     }
 
     #[test]
     fn on_macos_command_comma_is_preferences_until_the_keys_go_elsewhere() {
-        let comma = default_of("clip.identify_sync_point").unwrap();
-        let unchanged = Rebinds::default();
-        assert!(unchanged.shortcut_on("setup.preferences", true).is_some_and(|keys| same_chord(&keys, comma)));
-        assert_eq!(unchanged.shortcut_on("clip.identify_sync_point", true), None);
-        let mut dialog = unchanged.shared(true);
-        assert!(dialog.bindings(&"clip.identify_sync_point".into()).is_empty());
-        assert_eq!(dialog.bindings(&"setup.preferences".into()).len(), 1);
-        dialog.clear(&"setup.preferences".into());
-        let mut cleared = unchanged.clone();
-        cleared.follow(&dialog);
-        assert_eq!(cleared.shortcut_on("setup.preferences", true), None);
-        assert_eq!(cleared.shortcut_on("clip.identify_sync_point", true).as_deref(), Some(comma));
-        for id in ["setup.preferences", "clip.identify_sync_point"] {
-            assert_eq!(unchanged.shortcut_on(id, false), unchanged.shortcut_of(id), "{id}: elsewhere the keys are the registry's");
+        let comma = default_for("clip.identify_sync_point", false).unwrap();
+        for host_mac in [false, true] {
+            on_platform(host_mac, || {
+                let unchanged = Rebinds::default();
+                assert!(unchanged.shortcut_on("setup.preferences", true).is_some_and(|keys| same_chord(&keys, comma)));
+                assert_eq!(unchanged.shortcut_on("clip.identify_sync_point", true), None);
+                let mut dialog = unchanged.shared(true);
+                assert!(dialog.bindings(&"clip.identify_sync_point".into()).is_empty());
+                assert_eq!(dialog.bindings(&"setup.preferences".into()).len(), 1);
+                dialog.clear(&"setup.preferences".into());
+                let mut cleared = unchanged.clone();
+                cleared.follow(&dialog);
+                assert_eq!(cleared.shortcut_on("setup.preferences", true), None);
+                assert_eq!(cleared.shortcut_on("clip.identify_sync_point", true), None);
+                for id in ["setup.preferences", "clip.identify_sync_point"] {
+                    assert_eq!(
+                        unchanged.shortcut_on(id, false),
+                        on_platform(false, || unchanged.shortcut_of(id)),
+                        "{id}: elsewhere the keys are the registry's"
+                    );
+                }
+                let moved = Rebinds(BTreeMap::from([("setup.preferences".to_owned(), vec!["Cmd+Shift+P".to_owned()])]));
+                assert_eq!(moved.shortcut_on("setup.preferences", true).as_deref(), Some("Cmd+Shift+P"));
+                assert_eq!(moved.shortcut_on("clip.identify_sync_point", true), None);
+                let taken = Rebinds(BTreeMap::from([("window.shortcuts".to_owned(), vec![comma.to_owned()])]));
+                assert_eq!(taken.shortcut_on("setup.preferences", true), None, "another command was given the keys");
+            });
         }
-        let moved = Rebinds(BTreeMap::from([("setup.preferences".to_owned(), vec!["Cmd+Shift+P".to_owned()])]));
-        assert_eq!(moved.shortcut_on("clip.identify_sync_point", true).as_deref(), Some(comma), "Preferences has other keys");
-        let taken = Rebinds(BTreeMap::from([("window.shortcuts".to_owned(), vec![comma.to_owned()])]));
-        assert_eq!(taken.shortcut_on("setup.preferences", true), None, "another command was given the keys");
     }
 }
