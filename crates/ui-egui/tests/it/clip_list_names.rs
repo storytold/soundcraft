@@ -162,7 +162,7 @@ fn whole_recordings_stay_whole_when_session_import_rounds_their_ends() {
     let source = soundcraft_engine::io::add_source(s, "Take", audio, None, FileFormat::Wav);
     // At 48 kHz these whole clips fall short of the scaled file by one, one and two samples.
     for (index, stretch) in [(1, 1), (2, 2), (4, 4)] {
-        let mut clip = Clip::audio(s.new_clip_id(), &format!("Take {index}"), source, 0, index * 2_237, 1_001 * stretch);
+        let mut clip = Clip::audio(s.new_clip_id(), format!("Take {index}"), source, 0, index * 2_237, 1_001 * stretch);
         clip.stretch = stretch as f64;
         s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
     }
