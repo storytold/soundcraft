@@ -313,7 +313,7 @@ fn a_focused_note_scrolled_out_of_the_roll_has_no_place_on_screen() {
         h.query_all_by_role(Role::ListBoxOption).find(|n| n.accesskit_node().is_focused()).unwrap().accesskit_node().data().bounds().is_some()
     };
     assert!(placed(&h));
-    h.state_mut().midi.scroll = 0.0;
+    h.state_mut().midi.view.scroll = 0.0;
     h.run_steps(2);
     assert!(!placed(&h));
 }

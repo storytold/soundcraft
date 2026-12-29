@@ -33,5 +33,10 @@ audio_thread_priority.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 thread-priority.workspace = true
 
+# Needs the main thread, where the standard harness runs no test.
+[[test]]
+name = "instrument_loads_on_the_main_thread"
+harness = false
+
 [lints]
 workspace = true

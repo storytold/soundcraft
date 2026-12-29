@@ -931,10 +931,12 @@ impl MixEngine {
         let solo = super::any_solo(&now);
         let pause = !synced && a.pauses();
         for t in now.tracks.iter().filter(|t| is_live(t)) {
+            let plays_bus = self.plays_bus(&now, t);
             let Some(st) = self.strips.get_mut(&t.id) else { continue };
             // A band held soloed for listening is heard at once, so its track stays here.
             let solo_held = held.iter().flatten().any(|x| x.track == t.id);
             let ahead = a.given_up.is_none()
+                && !plays_bus
                 && can_go_ahead(t, playing, &self.audition)
                 && !solo_held
                 && !a.keeps(t)
