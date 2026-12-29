@@ -1147,7 +1147,6 @@ mod audio_health_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod playback_engine_menu_tests {
     use super::*;
     use egui::accesskit::Role;
