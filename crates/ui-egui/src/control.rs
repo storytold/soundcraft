@@ -701,6 +701,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             }
             None => err("no audio output"),
         },
+        "ui.system_usage" => ok(json!(crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open()))),
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);

@@ -170,6 +170,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
     win(ctx, &mut open, "System Usage", vec2(320.0, 260.0), |ui| {
         let t = Tokens::current();
+        // The figures change without input: look again when the memory sampler has a new reading.
+        ui.ctx().request_repaint_after(crate::system_usage::SAMPLE_EVERY);
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.checkbox(&mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
         ui.label(crate::localized_format!(
@@ -211,6 +213,28 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
+        let u = crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open());
+        use crate::system_usage::mib;
+        let process =
+            u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
+        ui.label(crate::localized_format!(
+            "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB",
+            process,
+            mib(u.audio_bytes),
+            mib(u.disk_cache_bytes)
+        ));
+        let late = u.late_samples > 0 || u.failed_reads > 0;
+        let disk = crate::localized_format!(
+            "Disk: {} files played from disk; {} samples read late, {} reads failed",
+            u.streamed_files,
+            u.late_samples,
+            u.failed_reads
+        );
+        if late {
+            ui.label(egui::RichText::new(disk).color(ui.visuals().warn_fg_color));
+        } else {
+            ui.label(disk);
+        }
     });
     app.ui.show_system_usage = open;
 }
@@ -402,7 +426,7 @@ pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitc
     let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
     let s = app.engine.session();
     let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-    let _ = app.run("transport.locate", json!({"at": next, "cue": true}));
+    app.move_insertion(next);
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
@@ -602,6 +626,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.midi_inputs_off = app.ui.midi_inputs_off.clone();
     st.workspace_dir = app.ui.workspace_dir.clone();
     st.status = app.ui.status.clone();
+    // The status stays, so the record of which Merge Markers warning it is stays with it.
+    st.merge_markers_warning = app.ui.merge_markers_warning.clone();
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
@@ -616,6 +642,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    st.src_quality = app.ui.src_quality.clone();
     st.loop_record_new_playlists = app.ui.loop_record_new_playlists;
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
@@ -766,9 +793,12 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui.weak("No audio engine, so MIDI devices are not opened.");
         return;
     };
+    // A system that does not answer keeps the ports it last listed: they and their switches stay, under the message.
     if let Some(e) = m.error() {
         ui.colored_label(ui.visuals().warn_fg_color, e);
-        return;
+        if m.ports().is_empty() {
+            return;
+        }
     }
     let ports = m.ports().to_vec();
     if ports.is_empty() {

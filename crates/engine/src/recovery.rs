@@ -308,9 +308,11 @@ pub fn target(e: &Engine, cmd: &str, p: &Value, unsaved: bool) -> Result<Leftove
 /// is autosaved again.
 pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     let claim = autosave::claim(left)?;
+    // A scoped save can leave the document clean with only its autosave
+    // confirmed. Switching to another recovery does not confirm that save.
+    let keep_current = e.needs_recovery_copy();
     let (missing, kept) = claim.recover(e)?;
-    // Unsaved work in the session before was dropped on request (`replace`).
-    e.recovery.recovered = false;
+    e.recovery.recovered = keep_current;
     keep_changes(e);
     e.recovery.recovered = e.recovery.keeper == Keeper::Commands;
     e.recovery.settle();

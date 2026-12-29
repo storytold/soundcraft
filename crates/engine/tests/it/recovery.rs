@@ -163,6 +163,31 @@ fn scoped_save_keeps_the_replacement_until_an_unscoped_save_confirms_it() {
 }
 
 #[test]
+fn opening_a_second_recovery_keeps_the_first_after_a_scoped_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let (mut e, _) = recovered_vocal(&root);
+    confine(Some(&AutomationRoots::local()), || {
+        run(&mut e, "session.save_as", json!({"path": dir.path().join("Song.scraft")}));
+    });
+    assert!(!e.is_dirty() && e.needs_recovery_copy());
+
+    let mut other = session(&root);
+    run(&mut other, "track.new", json!({"name": "Drums"}));
+    drop(other);
+    let drums = found(&mut e);
+    assert_eq!(drums.len(), 1);
+    run(&mut e, "session.recovery.open", json!({"dir": drums[0]["dir"]}));
+    assert!(e.session().track_by_name("Drums").is_some());
+
+    let mut next = session(&root);
+    let vocal = found(&mut next);
+    assert_eq!(vocal.len(), 1);
+    run(&mut next, "session.recovery.open", json!({"dir": vocal[0]["dir"]}));
+    assert!(next.session().track_by_name("Vocal").is_some());
+}
+
+#[test]
 fn a_replaced_session_leaves_nothing_and_the_new_one_is_autosaved() {
     let dir = folder("replaced");
     let mut e = session(&dir);

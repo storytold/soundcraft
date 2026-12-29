@@ -108,6 +108,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Memória: SoundCraft {}; áudio da sessão na memória {:.1} MB; leitura antecipada do disco {:.1} MB"
+        }
+        "{:.0} MB" => "{:.0} MB",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disco: {} arquivos reproduzidos do disco; {} amostras lidas com atraso, {} leituras com falha"
+        }
+        "not reported" => "não informada",
         "Delete" => "Excluir",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",
@@ -158,6 +166,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Level" => "Nível",
         "Load and edit sounds in the plugin's own editor." => "Carregue e edite sons no editor próprio do plugin.",
         "Load Sample…" => "Carregar amostra…",
+        "Fit to Grid" => "Encaixar na grade",
+        "{n} clip(s) were not looped: {reason}" => "{n} clipe(s) não foram repetidos: {reason}",
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",

@@ -11,6 +11,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let Some(left) = app.leftovers.first().cloned() else { return };
+    let newer = soundcraft_engine::autosave::origin_saved_after(&left);
     let mut open = true;
     let mut recover = None;
     let mut open_later = false;
@@ -45,7 +46,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let age = saved_age(left.saved);
             let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
             ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
-            if left.is_copy() {
+            // Warn before the user chooses the latest or an earlier version.
+            if newer {
+                ui.label(crate::localization::text(
+                    "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both.",
+                ));
+            } else if left.is_copy() {
                 ui.label(crate::localization::text("Recovery will open a copy to protect the original."));
             }
             if !left.earlier().is_empty() {
