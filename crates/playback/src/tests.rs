@@ -4156,7 +4156,7 @@ fn the_midi_keyboard_window_is_heard_while_recording_with_no_device_connected() 
     feed.set_connected(0);
     feed.set_keyboard_open(true);
     tx.send(Cmd::Recording(true, 0)).unwrap();
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
     heard(&mut st, 1);
     feed.receive(0, &[0x90, 60, 100]);
     assert!(heard(&mut st, 4), "the armed instrument plays the window's key during the pass");
