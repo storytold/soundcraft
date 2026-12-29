@@ -33,9 +33,32 @@ std::vector<unsigned char> OrionResource(const std::string &filename)
     return it == files().end() ? std::vector<unsigned char>() : it->second;
 }
 
-// Its reader of Plaine & Easie is left out (it doesn't compile with every compiler), but another one names it.
+// Its reader and writer of Plaine & Easie are left out (they don't compile with every compiler), but other parts name
+// them: not every linker drops those parts first, so each name is here, and does nothing.
 PAEInput::PAEInput(Doc *doc) : Input(doc) {}
 PAEInput::~PAEInput() {}
+nlohmann::json PAEInput::GetValidationLog()
+{
+    return {};
+}
+PAEOutput::PAEOutput(Doc *doc) : Output(doc) {}
+PAEOutput::~PAEOutput() {}
+std::string PAEOutput::Export()
+{
+    return {};
+}
+bool PAEOutput::WriteObject(Object *)
+{
+    return false;
+}
+bool PAEOutput::WriteObjectEnd(Object *)
+{
+    return false;
+}
+std::string PAEOutput::GetPaeDur(data_DURATION, int)
+{
+    return {};
+}
 } // namespace vrv
 
 struct OrionEngraver
