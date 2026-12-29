@@ -231,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Send Level",
             [],
             None,
-            "{track?, slot, db?, pan?, mute?, pre_fader?, group_levels?: [{track, db: the level a linked send moves from}]}",
+            "{track?, slot, db?, pan?, mute?, pre_fader?, group_from_db?: the displayed level that `db` moves from, for the linked sends, group_levels?: [{track, db: the level a linked send moves from}]}",
             has_selection,
             send_level
         ),
@@ -544,6 +544,15 @@ fn toggle_tracks(
     Ok(json!({"value": v}))
 }
 
+/// `reply`, which names the record-enabled tracks that can't be recorded in its `warnings`, if there are any.
+pub(super) fn with_refused_takes(e: &Engine, mut reply: Value) -> Value {
+    let refused = crate::io::refused_takes(e.session());
+    if !refused.is_empty() {
+        reply["warnings"] = json!(refused);
+    }
+    reply
+}
+
 /// Record-enable tracks and their group siblings, except those in Record Safe.
 fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.record_arm";
@@ -578,7 +587,8 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.record_arm = v;
         }
     }
-    Ok(json!({"value": v, "record_safe": kept_out}))
+    let reply = json!({"value": v, "record_safe": kept_out});
+    Ok(if v { with_refused_takes(e, reply) } else { reply })
 }
 
 /// Put tracks in Record Safe or release them. A take being recorded goes on: what a pass records
@@ -632,12 +642,12 @@ fn toggle_runtime(
 
 // A control following Read can start at a different level from the stored fader. Its
 // absolute target still sets that fader, but only the visible move belongs to the group.
-fn group_origin(p: &Value, count: usize, absolute: bool) -> Result<Option<f32>> {
+fn group_origin(p: &Value, cmd: &str, count: usize, absolute: bool) -> Result<Option<f32>> {
     let Some(value) = p.get("group_from_db") else { return Ok(None) };
     if count != 1 || !absolute {
-        return Err(bad("mix.volume", "`group_from_db` requires one target and `db`"));
+        return Err(bad(cmd, "`group_from_db` requires one target and `db`"));
     }
-    let db = value.as_f64().filter(|v| (-144.0..=12.0).contains(v)).ok_or_else(|| bad("mix.volume", "`group_from_db` must be in -144..12"))?;
+    let db = value.as_f64().filter(|v| (-144.0..=12.0).contains(v)).ok_or_else(|| bad(cmd, "`group_from_db` must be in -144..12"))?;
     Ok(Some(db as f32))
 }
 
@@ -672,7 +682,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     if !levels.is_empty() && tracks.len() != 1 {
         return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
-    let from = group_origin(p, tracks.len(), abs.is_some())?;
+    let from = group_origin(p, "mix.volume", tracks.len(), abs.is_some())?;
     let mut linked = e.linked_moves();
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
@@ -2350,6 +2360,7 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
     let levels = group_levels(e, p, "mix.send_level")?;
+    let from = group_origin(p, "mix.send_level", 1, p.get("db").and_then(Value::as_f64).is_some())?;
     let empty = || bad("mix.send_level", "empty send slot");
     if e.session().track(t).and_then(|tr| tr.mixer.sends.get(slot)).is_none_or(Option::is_none) {
         return Err(empty());
@@ -2374,7 +2385,7 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let out = sl.clone();
     // Linked send level and pan move the siblings' sends in the same slot by the same amount, as
     // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
-    let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
+    let (dl, dp) = (out.level_db - from.unwrap_or(old_level), out.pan - old_pan);
     let members = group_members(s, t, Some(slot));
     // Without a level of its own the call moves none of the others either.
     let moves = p.get("db").and_then(Value::as_f64).is_some();
@@ -3274,7 +3285,7 @@ pub(crate) use linked_moves::LinkedMoves;
 mod send_transfer;
 
 mod route_to_track;
-pub use route_to_track::{route_to_track_destinations, route_to_track_refusal};
+pub use route_to_track::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 
 #[cfg(test)]
 mod tests;

@@ -11,11 +11,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let Some(left) = app.leftovers.first().cloned() else { return };
+    let newer = soundcraft_engine::autosave::origin_saved_after(&left);
     let mut open = true;
     let mut recover = None;
+    let mut open_later = false;
+    let mut selected = &left;
+    let confirm = egui::Id::unique(("discard recovery", &left.dir));
+    let mut deleting = ctx.data_mut(|d| d.get_temp::<bool>(confirm).unwrap_or_default());
     // The question holds the keyboard while it is the only thing in the way. The mouse still reaches the session behind it,
-    // so a press outside the window sets the question aside until it is answered: from then on Space and Enter are the
-    // session's again, not Recover's, which would replace what is open. An open dialog comes first too.
+    // so an outside press returns focus to the session. Tab can still bring the user back to a specific answer.
     let aside_id = egui::Id::unique("recover_unsaved_work_aside");
     let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Recover Unsaved Work"));
     let mut aside = ctx.data(|d| d.get_temp::<bool>(aside_id).unwrap_or(false));
@@ -29,39 +33,84 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // so it would land at the edit selection instead of where it is let go.
     let holds = !aside && ctx.input(|i| i.raw.hovered_files.is_empty());
     // Escape closes the question for now, as the window's close button does: the autosave stays for the next run.
-    if holds && crate::framework::escape_pressed(ctx) {
+    let native = !aside && crate::os_dialog::native(ctx);
+    if !native && holds && crate::framework::escape_pressed(ctx) {
         open = false;
     }
     let window = egui::Window::new(egui::RichText::new(crate::localization::text("Recover Unsaved Work")).font(bold(13.0)))
         .id(egui::Id::unique("Recover Unsaved Work"))
-        .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
-        .show(ctx, |ui| {
-            let age = left.saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()));
-            let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
-            ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
-            ui.separator();
-            ui.horizontal(|ui| {
-                let discard = ui.button(crate::localization::text("Discard"));
-                if answers(ui, &discard) {
-                    recover = Some(false);
-                }
-                let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
-                let can_recover = !app.engine.transport.recording;
-                let recover_resp =
-                    ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
-                // The question starts on Recover, its default. Only while the focus is outside the window, so Tab can still
-                // reach its close button.
-                if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
-                    recover_resp.request_focus();
-                }
-                if answers(ui, &recover_resp) {
-                    recover = Some(true);
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0));
+    let mut escape = false;
+    let body = |ui: &mut egui::Ui| {
+        if native && holds && crate::framework::escape_pressed(ui.ctx()) {
+            escape = true;
+            return;
+        }
+        let age = saved_age(left.saved);
+        let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
+        ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
+        // Warn before the user chooses the latest or an earlier version.
+        if newer {
+            ui.label(crate::localization::text(
+                "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both.",
+            ));
+        } else if left.is_copy() {
+            ui.label(crate::localization::text("Recovery will open a copy to protect the original."));
+        }
+        if !left.earlier().is_empty() {
+            ui.label(crate::localized_format!("Latest usable version {n}", n = left.number()));
+            ui.collapsing(crate::localization::text("Earlier versions"), |ui| {
+                ui.label(crate::localization::text("Earlier versions open as copies."));
+                for version in left.earlier() {
+                    let label = crate::localized_format!("Open version {n} · {age}", n = version.number(), age = saved_age(version.saved));
+                    let version_button = ui.add_enabled(!app.engine.transport.recording, egui::Button::new(label));
+                    if answers(ui, &version_button) {
+                        selected = version;
+                        recover = Some(true);
+                    }
                 }
             });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if deleting {
+                if answer_button(ui, "Delete all recovery versions") {
+                    recover = Some(false);
+                }
+                if answer_button(ui, "Cancel") {
+                    deleting = false;
+                }
+            } else if answer_button(ui, "Discard") {
+                deleting = true;
+            }
+            if answer_button(ui, "Later") {
+                open_later = true;
+            }
+            let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
+            let can_recover = !app.engine.transport.recording;
+            let recover_resp = ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
+            // The question starts on Recover, its default. Only while the focus is outside the window, so Tab can still
+            // reach its close button.
+            if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
+                recover_resp.request_focus();
+            }
+            if answers(ui, &recover_resp) {
+                recover = Some(true);
+            }
         });
+    };
+    let window = if native {
+        let closed = crate::os_dialog::show(ctx, window, "Recover Unsaved Work", true, crate::os_dialog::Size::Content, body);
+        if closed || escape {
+            open = false;
+            recover = None;
+        }
+        None
+    } else {
+        window.open(&mut open).show(ctx, body)
+    };
     // Set aside, it is closed by Escape as the other floating windows are.
     crate::panels::escape::window(ctx, &window, &mut open);
     if let Some(window) = &window {
@@ -79,25 +128,42 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         if pressed_outside {
             // A key that comes with the press is the session's as well.
             recover = None;
+            open_later = false;
+            deleting = ctx.data(|d| d.get_temp::<bool>(confirm).unwrap_or_default());
             if !aside {
                 set_aside(ctx, aside_id, layer);
             }
         }
     }
-    if !open || recover.is_some() {
-        app.leftovers.retain(|l| *l != left);
-        ctx.data_mut(|d| d.remove::<bool>(aside_id));
-    }
+    let mut dismiss = !open || open_later;
     match recover {
-        Some(true) => app.recover(&left),
-        Some(false) => match soundcraft_engine::autosave::claim(&left).map(soundcraft_engine::autosave::Claim::discard) {
-            Ok(true) => {}
-            Ok(false) => app.ui.status = crate::localized_format!("Couldn't delete all of “{name}”.", name = left.name),
-            // Nothing was deleted: another SoundCraft has it, or it is gone already.
-            Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Some(true) => {
+            let epoch = app.doc_epoch;
+            app.recover(selected);
+            dismiss = app.doc_epoch != epoch;
+            app.ui.announcement.clone_from(&app.ui.status);
+            app.ui.announcements += 1;
+        }
+        Some(false) => match soundcraft_engine::autosave::discard(&left) {
+            Ok(()) => dismiss = true,
+            Err(err) => {
+                dismiss = false;
+                app.ui.status = crate::localization::error_text(&err.to_string());
+                app.ui.announcement.clone_from(&app.ui.status);
+                app.ui.announcements += 1;
+            }
         },
         None => {}
     }
+    ctx.data_mut(|d| d.insert_temp(confirm, deleting && !dismiss));
+    if dismiss {
+        ctx.data_mut(|d| d.remove::<bool>(aside_id));
+        app.leftovers.retain(|l| *l != left);
+    }
+}
+
+fn saved_age(saved: std::time::SystemTime) -> String {
+    saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()))
 }
 
 /// Whether there is work in the open session or on its way into it, or something else that needs the keyboard.
@@ -114,7 +180,7 @@ fn begun(app: &SoundApp) -> bool {
         || app.has_unsaved_changes()
 }
 
-/// From now on the keyboard is the session's again.
+/// Release focus without preventing an explicit return by Tab.
 fn set_aside(ctx: &egui::Context, aside_id: egui::Id, layer: egui::LayerId) {
     ctx.data_mut(|d| d.insert_temp(aside_id, true));
     if let Some(id) = ctx.memory(|m| m.focused())
@@ -124,11 +190,20 @@ fn set_aside(ctx: &egui::Context, aside_id: egui::Id, layer: egui::LayerId) {
     }
 }
 
+fn answer_button(ui: &mut egui::Ui, label: &'static str) -> bool {
+    let button = ui.button(crate::localization::text(label));
+    answers(ui, &button)
+}
+
 /// Whether `button` was pressed by the pointer, assistive technology or a fresh key: an Enter still held from the last
 /// question doesn't answer this one.
 fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
     let assistive = ui.input(|i| i.has_accesskit_action_request(button.id, egui::accesskit::Action::Click));
-    button.clicked() && (button.clicked_by(egui::PointerButton::Primary) || assistive || !crate::dialogs::only_key_repeats(ui))
+    // Focus decides which button receives a fresh key, even after the question stops being modal.
+    button.clicked()
+        && (button.clicked_by(egui::PointerButton::Primary)
+            || assistive
+            || (ui.input(|i| i.raw.hovered_files.is_empty()) && !crate::dialogs::only_key_repeats(ui)))
 }
 
 fn ago(secs: u64) -> String {

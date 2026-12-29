@@ -131,6 +131,45 @@ fn selected(s: &soundcraft_model::Session) -> Vec<serde_json::Value> {
     calls
 }
 
+/// Undoes what a press on the timeline did that a pinch took back, now that egui has let go of it.
+pub(crate) fn undo_pinched_press(app: &mut SoundApp, ctx: &egui::Context) {
+    let taken = app.edit_layout.selected_before.as_ref().is_some_and(|(_, taken)| *taken);
+    let (down, pressed, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_pressed(), i.pointer.any_released()));
+    // The next press, in this pass, has done nothing yet. The pass of a release can bring the whole pinch.
+    if if taken { down && !pressed } else { down || released } {
+        return;
+    }
+    if let Some((before, true)) = app.edit_layout.selected_before.take() {
+        if let Some(edit) = app.engine.merge_key().map(str::to_owned) {
+            app.engine.cancel_merge(&edit);
+        }
+        if before != selected(app.engine.session()) {
+            before.iter().for_each(|call| _ = app.engine.execute("edit.select", call));
+        }
+    }
+}
+
+/// Runs the commands of agents. A pinch that takes back the press that goes on keeps what they selected, and not what the
+/// press did: the tracks and the range count each for itself. A new range lets go of the clips.
+pub(crate) fn drain(app: &mut SoundApp, ctx: &egui::Context) {
+    let before = app.edit_layout.selected_before.is_some().then(|| selected(app.engine.session()));
+    crate::control::drain(app, ctx);
+    let Some(before) = before else { return };
+    let now = selected(app.engine.session());
+    let Some((kept, _)) = app.edit_layout.selected_before.as_mut().filter(|_| now != before) else { return };
+    if kept.len() != now.len() || before.len() != now.len() {
+        *kept = now;
+        return;
+    }
+    for ((kept, before), now) in kept.iter_mut().zip(&before).zip(&now) {
+        for keys in [&["tracks"][..], &["start", "end", "clips", "sources"]] {
+            if keys.iter().any(|key| before.get(key) != now.get(key)) {
+                keys.iter().filter_map(|key| Some((key, now.get(key)?))).for_each(|(key, value)| kept[*key] = value.clone());
+            }
+        }
+    }
+}
+
 /// Fingers on a touch screen either drag or zoom. Two or more on the timeline zoom it, around the middle between them, and
 /// what the press of one of them did is taken back. One that comes while another one drags does nothing.
 fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
@@ -148,18 +187,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let dragged = ui.ctx().dragged_id().is_some();
     // A browser reports a press for the next finger too, while the first one drags.
     let first = !dragged || ui.ctx().drag_started_id().is_some();
-    if !down {
-        // egui has just let go of what the press took, if a pinch took it back.
-        if let Some((before, true)) = app.edit_layout.selected_before.take() {
-            if let Some(edit) = app.engine.merge_key().map(str::to_owned) {
-                app.engine.cancel_merge(&edit);
-            }
-            if before != selected(app.engine.session()) {
-                before.iter().for_each(|call| _ = app.engine.execute("edit.select", call));
-            }
-        }
-        app.edit_layout.fingers.values_mut().for_each(|finger| finger.drags = false);
-    } else if first && press.is_some_and(here) {
+    if down && first && press.is_some_and(here) {
         app.edit_layout.selected_before.get_or_insert_with(|| (selected(app.engine.session()), false));
     }
     let dragged = dragged && app.edit_layout.selected_before.is_some();
@@ -167,36 +195,46 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let by_finger = app.held_press.press.is_none_or(|(_, finger)| finger.is_some());
     let fingers = &mut app.edit_layout.fingers;
     let (near, soon) = ui.ctx().options(|o| (o.input_options.max_click_dist, o.input_options.max_double_click_delay));
-    let (mut joined, mut factor) = (false, 1.0);
+    let (mut joined, mut factor, mut middle) = (false, 1.0, 0.0);
     for (id, phase, pos) in touches {
         let before = spread(fingers).1;
         match phase {
             Start if by_finger => {
-                joined = true;
+                // A tap after the pinch, in the same input, is its own press.
+                joined &= !fingers.is_empty();
                 if here(pos) && !fingers.values().any(|finger| finger.drags && now - finger.since > soon) {
                     fingers.insert(id, Finger { from: pos, since: now, at: pos, drags: false });
                 }
+                joined |= fingers.len() > 1;
             }
             Start => {}
             Move => {
                 let Some(finger) = fingers.get_mut(&id) else { continue };
                 finger.at = pos;
                 finger.drags |= dragged && finger.from.distance(pos) > near;
-                factor *= spread(fingers).1 / before;
+                if fingers.len() > 1 {
+                    let (at, wide) = spread(fingers);
+                    (factor, middle) = (factor * wide / before, at.x);
+                }
             }
-            End | Cancel => _ = fingers.remove(&id),
+            End | Cancel => {
+                fingers.remove(&id);
+            }
         }
     }
-    if fingers.len() < 2 {
-        return;
+    if !down {
+        fingers.values_mut().for_each(|finger| finger.drags = false);
     }
-    let x = spread(fingers).0.x.clamp(tl.min.x, tl.max.x) - tl.min.x;
-    if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| joined) {
+    let pinched = joined && (fingers.len() > 1 || factor != 1.0);
+    if !pinched && !down {
+        app.edit_layout.selected_before.take_if(|(_, taken)| !*taken);
+    }
+    if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| pinched) {
         *taken = true;
         app.held_press.waiting.get_or_insert_default();
-        app.keep_merge = true;
     }
     if factor != 1.0 && by_finger {
+        let x = middle.clamp(tl.min.x, tl.max.x) - tl.min.x;
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "x": x}));
     }
 }
@@ -352,6 +390,11 @@ fn pan(app: &mut SoundApp, px: f64) {
     }
 }
 
+/// How far this pass drags a scroll bar. The pass of a press can bring the pointer's way to the bar too, which is no drag.
+pub(super) fn bar_drag(resp: &egui::Response) -> egui::Vec2 {
+    if resp.drag_started() { egui::Vec2::ZERO } else { resp.drag_delta() }
+}
+
 /// Draw and drag the horizontal timeline scrollbar; its thumb reflects the visible sample range plus trailing space.
 pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     let t = Tokens::current();
@@ -368,7 +411,7 @@ pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the timeline")));
     ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
     if resp.dragged() {
-        let dx = resp.drag_delta().x / sb.width();
+        let dx = bar_drag(&resp).x / sb.width();
         let by_px = f64::from(dx) * total / s.edit.zoom.samples_per_px;
         pan(app, by_px);
     }

@@ -1,4 +1,4 @@
-//! Test-only VST3 plugin for soundcraft-vst3-host (eleven audio module classes):
+//! Test-only VST3 plugin for soundcraft-vst3-host (twelve audio module classes):
 //!
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
@@ -22,6 +22,9 @@
 //!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too.
 //! - "Fixture Synth Channel 1" (`Instrument|Synth`): the same instrument, but `IMidiMapping`
 //!   answers for channel 1 only, as many plug-ins do.
+//! - "Fixture Kit Synth" (`Instrument|Synth`): "Fixture Synth", but silent until it has loaded its
+//!   sounds. On Windows a thread reads them from a file piece by piece, and posts each piece to the
+//!   hidden window of the thread that made the plugin; it reads the next one once that arrived.
 //! - "Fixture CC Synth" (`Instrument|Synth`): a single-component instrument that hosts MIDI
 //!   controllers the way JUCE does: 16 × 130 visible stand-in parameters (`IMidiMapping` on every
 //!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
@@ -41,6 +44,12 @@
 //! - "Fixture Mono In" (`Fx`): starts mono in and out, and accepts only a mono input with a stereo
 //!   output; the right output is the input at half level.
 //! - "Fixture Any Layout" (`Fx`): "Fixture Echo", but accepts every bus arrangement it is asked for.
+//! - "Fixture CC" (`Fx`): a single-component effect whose parameters MIDI controllers drive through
+//!   `IMidiMapping`: 1 "Volume" (automatable, CC 7 on channel 1) and 2 "Expression" (not
+//!   automatable, CC 11 on channel 2 only). Both report 0, their default, while the processor
+//!   starts at 1.0: a host that sends an untouched default silences it. Output channel 0 is the
+//!   processor's Volume, channel 1 its Expression. It loads both as LE f64 but saves no state, so the
+//!   controller is not synced at creation. It reports an editor edit of Volume to 0.75.
 //!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
 //! lifecycle" below) and aborts the process when it is broken. With `VST3_FIXTURE_CRASH_IN` set,
@@ -70,6 +79,8 @@ const MONO_IN_CID: TUID = uid(0x5C0A1D08, 0x11112222, 0x33334444, 0x55556666);
 const ANY_LAYOUT_CID: TUID = uid(0x5C0A1D09, 0x11112222, 0x33334444, 0x55556666);
 const CC_SYNTH_CID: TUID = uid(0x5C0A1D0A, 0x11112222, 0x33334444, 0x55556666);
 const SYNTH_CH1_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
+const CC_CID: TUID = uid(0x5C0A1D0C, 0x11112222, 0x33334444, 0x55556666);
+const KIT_SYNTH_CID: TUID = uid(0x5C0A1D0D, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -820,6 +831,8 @@ struct Synth {
     first_channel_only: bool,
     /// The thread that created the instance; edit-controller methods are only legal there.
     thread: AtomicUsize,
+    /// The sounds it needs before it plays ("Fixture Kit Synth").
+    kit: Option<messages::Kit>,
     _live: Live,
 }
 
@@ -987,7 +1000,7 @@ impl IAudioProcessorTrait for Synth {
             for &(_, v) in volume.iter().filter(|(at, _)| *at == i) {
                 level = v;
             }
-            *o = level;
+            *o = if self.kit.as_ref().is_none_or(messages::Kit::loaded) { level } else { 0.0 };
         }
         self.level.store(level.to_bits(), Ordering::Relaxed);
         self.active_note.store(active_note, Ordering::Relaxed);
@@ -1277,6 +1290,211 @@ impl IEditControllerTrait for CcSynth {
     }
 }
 
+// ---- controller-driven parameters ------------------------------------------------------------
+
+/// (id, title, flags, mapped channel (0-based), controller)
+const CC_PARAMS: [(u32, &str, i32, i16, CtrlNumber); 2] =
+    [(1, "Volume", ParameterInfo_::ParameterFlags_::kCanAutomate, 0, 7), (2, "Expression", 0, 1, 11)];
+
+struct Cc {
+    /// What the processor plays, per entry of `CC_PARAMS`.
+    played: [AtomicU64; 2],
+    /// What the controller reports, per entry of `CC_PARAMS`.
+    shown: [AtomicU64; 2],
+    _live: Live,
+}
+
+impl Cc {
+    fn index(id: u32) -> Option<usize> {
+        CC_PARAMS.iter().position(|p| p.0 == id)
+    }
+}
+
+impl Class for Cc {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController, IMidiMapping);
+}
+
+impl IMidiMappingTrait for Cc {
+    unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
+        match CC_PARAMS.iter().find(|p| bus == 0 && p.3 == channel && p.4 == ctrl) {
+            Some(p) => {
+                unsafe { *id = p.0 };
+                kResultOk
+            }
+            None => kResultFalse,
+        }
+    }
+}
+
+impl IPluginBaseTrait for Cc {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for Cc {
+    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+    unsafe fn getBusCount(&self, media: MediaType, _dir: BusDirection) -> i32 {
+        if media == MediaTypes_::kAudio as MediaType { 1 } else { 0 }
+    }
+    unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        if media != MediaTypes_::kAudio as MediaType || index != 0 {
+            return kInvalidArgument;
+        }
+        audio_bus(bus, dir, "Main");
+        kResultOk
+    }
+    unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setActive(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        for played in &self.played {
+            let mut bytes = [0u8; 8];
+            let mut n = 0;
+            if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } != kResultOk || n != 8 {
+                return kResultFalse;
+            }
+            played.store(f64::from_le_bytes(bytes).to_bits(), Ordering::Relaxed);
+        }
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kNotImplemented
+    }
+}
+
+impl IAudioProcessorTrait for Cc {
+    unsafe fn setBusArrangements(&self, _i: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        if n_in == 1 && n_out == 1 && unsafe { *outputs } == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
+    }
+    unsafe fn getBusArrangement(&self, _dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        unsafe { *arr = SpeakerArr::kStereo };
+        kResultOk
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        if size == SymbolicSampleSizes_::kSample32 as i32 { kResultOk } else { kNotImplemented }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        let d = unsafe { &*data };
+        if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
+            for i in 0..unsafe { changes.getParameterCount() } {
+                let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
+                let (mut at, mut v) = (0i32, 0f64);
+                let n = unsafe { q.getPointCount() };
+                if let Some(k) = Cc::index(unsafe { q.getParameterId() })
+                    && n > 0
+                    && unsafe { q.getPoint(n - 1, &mut at, &mut v) } == kResultOk
+                {
+                    self.played[k].store(v.to_bits(), Ordering::Relaxed);
+                }
+            }
+        }
+        if d.numOutputs == 1 {
+            let outs = unsafe { channels(&*d.outputs, d.numSamples.max(0) as usize) };
+            for (ch, played) in outs.into_iter().zip(&self.played) {
+                ch.fill(f64::from_bits(played.load(Ordering::Relaxed)) as f32);
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+}
+
+impl IEditControllerTrait for Cc {
+    unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        for shown in &self.shown {
+            let mut bytes = [0u8; 8];
+            let mut n = 0;
+            if unsafe { s.read(bytes.as_mut_ptr().cast(), 8, &mut n) } == kResultOk && n == 8 {
+                shown.store(f64::from_le_bytes(bytes).to_bits(), Ordering::Relaxed);
+            }
+        }
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getParameterCount(&self) -> i32 {
+        CC_PARAMS.len() as i32
+    }
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        let Some(&(id, title, flags, ..)) = CC_PARAMS.get(index as usize) else { return kInvalidArgument };
+        let i = unsafe { &mut *info };
+        i.id = id;
+        copy_c16(title, &mut i.title);
+        copy_c16(title, &mut i.shortTitle);
+        copy_c16("", &mut i.units);
+        i.stepCount = 0;
+        i.defaultNormalizedValue = 0.0;
+        i.unitId = 0;
+        i.flags = flags;
+        kResultOk
+    }
+    unsafe fn getParamStringByValue(&self, _id: u32, _n: f64, _s: *mut String128) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn normalizedParamToPlain(&self, _id: u32, n: f64) -> f64 {
+        n
+    }
+    unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
+        v
+    }
+    unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        Cc::index(id).map_or(0.0, |k| f64::from_bits(self.shown[k].load(Ordering::Relaxed)))
+    }
+    unsafe fn setParamNormalized(&self, id: u32, v: f64) -> tresult {
+        if let Some(k) = Cc::index(id) {
+            self.shown[k].store(v.to_bits(), Ordering::Relaxed);
+        }
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        if let Some(h) = unsafe { ComRef::from_raw(handler) } {
+            assert_eq!(unsafe { h.performEdit(1, 0.75) }, kResultOk);
+        }
+        kResultOk
+    }
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        std::ptr::null_mut()
+    }
+}
+
 // ---- wide layouts --------------------------------------------------------------------------
 
 struct Wide {
@@ -1517,7 +1735,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 12] = [
+const CLASSES: [(TUID, &str, &str, &str); 14] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -1530,6 +1748,8 @@ const CLASSES: [(TUID, &str, &str, &str); 12] = [
     (ANY_LAYOUT_CID, "Audio Module Class", "Fixture Any Layout", "Fx"),
     (CC_SYNTH_CID, "Audio Module Class", "Fixture CC Synth", "Instrument|Synth"),
     (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
+    (CC_CID, "Audio Module Class", "Fixture CC", "Fx"),
+    (KIT_SYNTH_CID, "Audio Module Class", "Fixture Kit Synth", "Instrument|Synth"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -1585,12 +1805,14 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID {
+        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID || cid == KIT_SYNTH_CID {
+            let kit = (cid == KIT_SYNTH_CID).then(messages::Kit::load);
             ComWrapper::new(Synth {
                 level: AtomicU32::new(0),
                 active_note: AtomicU32::new(u32::MAX),
                 first_channel_only: cid == SYNTH_CH1_CID,
                 thread: AtomicUsize::new(0),
+                kit,
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
@@ -1610,6 +1832,10 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
+        } else if cid == CC_CID {
+            let played = [AtomicU64::new(1f64.to_bits()), AtomicU64::new(1f64.to_bits())];
+            let shown = [AtomicU64::new(0), AtomicU64::new(0)];
+            ComWrapper::new(Cc { played, shown, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))
@@ -1821,6 +2047,7 @@ extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
 /// thread, as many plugins do on Windows. Off until a test turns it on for its thread.
 mod messages {
     use std::cell::Cell;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     thread_local! {
@@ -1860,13 +2087,36 @@ mod messages {
         window::gone(_object);
     }
 
+    /// Sounds that load in pieces, each finished by a message. Elsewhere than on Windows they are there at once.
+    pub struct Kit(Arc<AtomicU32>);
+
+    /// How many pieces there are, and how long a thread is busy with each: more in all than a host that
+    /// doesn't see it reading waits for (250 ms).
+    const PIECES: u32 = 6;
+    #[cfg(windows)]
+    const PIECE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    impl Kit {
+        pub fn load() -> Kit {
+            let arrived = Arc::new(AtomicU32::new(if cfg!(windows) { 0 } else { PIECES }));
+            #[cfg(windows)]
+            window::load(&arrived);
+            Kit(arrived)
+        }
+
+        pub fn loaded(&self) -> bool {
+            self.0.load(Ordering::SeqCst) >= PIECES
+        }
+    }
+
     #[cfg(windows)]
     mod window {
-        use super::{HANDLED, LATE};
+        use super::{HANDLED, LATE, PIECE, PIECES};
         use std::collections::HashSet;
         use std::ffi::c_void;
-        use std::sync::atomic::Ordering;
-        use std::sync::{LazyLock, Mutex};
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, LazyLock, Mutex, Weak};
 
         type Handle = *mut c_void;
         type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -1898,6 +2148,9 @@ mod messages {
         }
 
         const WM_APP: u32 = 0x8000;
+        /// A piece of a kit has been read: `l` is a `Weak` of the count, which the message owns. It doesn't
+        /// keep the kit, so one that is never handed out doesn't keep the thread that reads it either.
+        const PIECE_READ: u32 = WM_APP + 1;
         const GWLP_WNDPROC: i32 = -4;
 
         static ALIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
@@ -1920,7 +2173,41 @@ mod messages {
                 }
                 return 0;
             }
+            if message == PIECE_READ {
+                // SAFETY: `l` is from `Weak::into_raw` in `load`, and each message is handled once.
+                if let Some(count) = unsafe { Weak::from_raw(l as *const AtomicU32) }.upgrade() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                return 0;
+            }
             unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
+        }
+
+        /// Reads some file (the program's own) over and over, on a thread that ends early once the kit is gone.
+        pub fn load(arrived: &Arc<AtomicU32>) {
+            // The window belongs to the thread that makes it.
+            let window = WINDOW.0;
+            let arrived = Arc::downgrade(arrived);
+            std::thread::spawn(move || {
+                for piece in 0..PIECES {
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < PIECE {
+                        let mut some = [0u8; 4096];
+                        let exe = std::env::current_exe().and_then(std::fs::File::open);
+                        exe.and_then(|mut f| f.read(&mut some)).expect("a file to read");
+                        std::thread::sleep(PIECE / 20);
+                    }
+                    if arrived.strong_count() == 0 {
+                        return;
+                    }
+                    // SAFETY: accepts any handle. The message owns this `Weak`, and `procedure` takes it back.
+                    unsafe { PostMessageW(window as Handle, PIECE_READ, 0, Weak::into_raw(arrived.clone()) as isize) };
+                    // The next piece waits for this one, without holding on to the kit.
+                    while arrived.upgrade().is_some_and(|count| count.load(Ordering::SeqCst) <= piece) {
+                        std::thread::sleep(PIECE / 20);
+                    }
+                }
+            });
         }
 
         pub fn post(object: usize) {

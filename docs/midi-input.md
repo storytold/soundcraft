@@ -33,6 +33,13 @@ The switches are app preferences: they are kept on this computer, for every sess
 device that was switched off stays off the next time it is plugged in. They are not part of the
 session file.
 
+Devices are listed by the names the system gives them. On macOS, **Setup › MIDI › MIDI Studio…**
+opens Audio MIDI Setup: in its MIDI Studio window (**Window › Show MIDI Studio** if it is not
+showing) you can add the instruments connected to a MIDI interface and name them. SoundCraft
+lists each port by the name macOS reports for it (its display name, which reflects that setup).
+Windows and Linux have no such app, and SoundCraft has
+no MIDI Studio window of its own yet: there the menu item says so.
+
 ## 2. Choose what a track listens to
 
 A MIDI or instrument track listens to **all devices on all channels** until told otherwise; its
@@ -77,6 +84,21 @@ the track's instrument, with the transport stopped or running.
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
 
+Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key (left
+button), or slide across the keys. From the computer keyboard, Tab to the keys, move between them
+with the Left and Right arrows (Home and End for the ends), and hold Space or Enter to play the
+focused key; each key is named after its note (middle C, note 60, is C3). Without the GUI,
+`midi.keyboard_send` plays the open window: `{"note": 60}` sends a note on (velocity 100, or
+`"velocity"` 1 to 127) and `{"note": 60, "on": false}` its note off. While it is open it counts as a MIDI input, listed as *MIDI Keyboard* (its id is
+`soundcraft:midi-keyboard`, which no device takes), so the instrument is heard and a record pass
+takes what it plays even when no device is connected.
+While the transport is stopped, a click (or Space or Enter) also step-enters the note into the
+selected MIDI clip at the insertion point and moves on by an eighth note; during playback or a
+record pass a key only plays.
+Closing the window ends the notes it holds; during a record pass they end there in the take,
+which stays complete (closing the window is not lost input). A device whose own port is called *MIDI Keyboard*
+stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
+
 ## 4. Record
 
 Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then
@@ -90,7 +112,9 @@ that received nothing gets no clip. The clip covers the pass, the punch range, o
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range.
+from the start of the range. Recording from an insertion point with pre-roll on starts at the
+insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
+pre-roll, the pass records nothing and leaves no take file.
 One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
 on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
 A finished part of a long take that the session uses (linked into it while the take went on)
@@ -167,6 +191,39 @@ anywhere. Scripts and agents use
 `event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
 are saved with the session, and a change during recording applies to the next pass.
 
+## Retrospective Record
+
+What you play on a MIDI input while the transport runs without recording is kept, so a part played
+along is not lost. **Event › Retrospective Record** (Option-Shift-Z) turns it into a clip on each
+record-enabled or input-monitored MIDI or instrument track whose input took it (with none of those,
+on the first selected MIDI or instrument track). The notes go where you heard them on the timeline,
+as a record pass would have put them, and the clip spans the playback, from where it started to
+where it stopped. Round a loop, the clip is the loop, and a key held over the loop end goes on from
+the loop start; one held for a whole round or longer covers the loop. Playing on from somewhere
+else leaves the loop: the clip then spans everything played, and a key held over the loop end
+before that still goes on from the loop start, as long as it is let go before you play on (one
+still held then is read in a line, from where it was pressed). Locating to a place ahead of the loop
+while it plays leaves the loop in the same way; from a place past the loop end, the playback goes
+back round the loop, and the clip is still the loop.
+
+Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
+Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
+(a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest
+(Retrospective Record then says that some of what was played was lost, also when it makes no clip). A record pass empties it,
+and so does Retrospective Record once it made a clip, so a second Retrospective Record adds nothing.
+When the audio engine does not answer a Stop within a tenth of a second, the clip is made of what
+is there, and the status line and the reply (`confirmed: false`) say its last notes may be missing.
+Punching out while the transport plays on starts it over from there, and so does a clip made while
+the transport still plays: what you play next is kept for the next one. Until the next playback,
+Retrospective Record does not replace a clip it made, or a take you punched out, earlier in the same
+playback (round a loop, every clip is the loop again): within its range the new clip holds what that
+one holds, edits included, and what you undid or deleted does not come back. A muted or locked
+earlier clip stays as it is, under the new one. The part after a separation in an earlier clip is a
+new clip, and is replaced like any other. Opening or starting another session lets it go. Input
+Quantize applies, on the session's grid (a note it would move out of the clip stays where it was
+played), and Event › Restore Performance brings back the notes as played. One **Undo** removes the
+clip.
+
 ## If something is lost
 
 The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about
@@ -208,6 +265,12 @@ far; each delivery of a SysEx message counts, so the number keeps moving during 
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+
+`setup.midi_studio` replies with the `devices` names kept in the session (a list it stores,
+nothing more). In the desktop app the reply also has `ports`, the MIDI input ports as the system
+names them, and `opened`; a headless query returns `devices` only. With `{"open": true}`, as the
+menu item does, it opens Audio MIDI Setup on macOS (`opened` names it); elsewhere, or without the
+desktop app, it fails with the reason. See [control-protocol.md](control-protocol.md).
 
 ## MIDI input verification
 
