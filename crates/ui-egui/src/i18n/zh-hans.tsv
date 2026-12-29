@@ -1213,6 +1213,7 @@ automation	trim	微调
 	Quantize	量化
 	Return to Zero (Home)	回到零点 (Home)
 	Select an instrument track	请选择一条乐器轨道
+	Make the track active to use its instrument	请先启用该轨道以使用其乐器
 	Send {which}	发送 {which}
 	Send {which} · Choose destination	发送 {which} · 选择目标
 	Send {which} · {name}	发送 {which} · {name}
