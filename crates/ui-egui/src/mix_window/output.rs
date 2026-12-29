@@ -488,6 +488,60 @@ mod tests {
         assert!(lane.points.iter().any(|p| p.at > saved), "disarmed, the pass writes the play level");
     }
 
+    /// Armed in the middle of a pass that is writing its play level (Write, or a touched Latch), a track writes no
+    /// volume while it is on its record level, and the first point after it leaves that level clears nothing before it:
+    /// a point saved in the armed stretch stays.
+    #[test]
+    fn arming_and_disarming_during_a_write_pass_keeps_the_armed_stretch() {
+        use soundcraft_model::AutoParam;
+        let _palette = crate::theme::lock_test_palette();
+        for mode in ["write", "latch"] {
+            let (mut h, kick) = edit_window_with_io();
+            h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": mode})).unwrap();
+            h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+            h.state_mut().engine.transport.playing = true;
+            if mode == "latch" {
+                h.state_mut().touched.insert(kick);
+            }
+            let lane = |h: &Harness<'_, SoundApp>| {
+                h.state()
+                    .engine
+                    .session()
+                    .track(kick)
+                    .unwrap()
+                    .lane(&AutoParam::Volume)
+                    .cloned()
+                    .unwrap_or_else(|| soundcraft_model::AutomationLane::new(AutoParam::Volume))
+            };
+            let advance = |h: &mut Harness<'_, SoundApp>| {
+                h.state_mut().engine.transport.position += 4_800;
+                h.run_steps(2);
+            };
+            for _ in 0..4 {
+                advance(&mut h);
+            }
+            assert!(!lane(&h).points.is_empty(), "{mode}: the play level is written before the arm");
+            let armed_at = h.state().engine.transport.position;
+            h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+            advance(&mut h);
+            let released = lane(&h).points.clone();
+            for _ in 0..10 {
+                advance(&mut h);
+            }
+            assert_eq!(lane(&h).points, released, "{mode}: nothing is written while on the record level");
+            let saved = h.state().engine.transport.position - 9_600;
+            assert!(saved > armed_at + 24_000, "{mode}: the saved point is in the armed stretch, past the glide back");
+            h.state_mut().engine.session_mut().track_mut(kick).unwrap().lane_mut(&AutoParam::Volume).set_point(saved, -9.0);
+            h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+            for _ in 0..4 {
+                advance(&mut h);
+            }
+            let after = lane(&h);
+            assert!(after.points.iter().any(|p| p.at == saved && p.value == -9.0), "{mode}: the saved point survived: {:?}", after.points);
+            assert!(after.points.iter().any(|p| p.at > saved), "{mode}: disarmed, the pass writes the play level again");
+        }
+    }
+
     /// A fader drag stays with the level it began on: disarming, arming or linking the levels
     /// before the button is released moves neither level and, during playback, is not a touch
     /// of the play level.

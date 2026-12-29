@@ -547,8 +547,16 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         let unread = self.capture_plugin_states_checked();
         let captured = self.stored_plugin_states();
+        // As playback hears it: a record-enabled audio track at its record level.
+        let session = self.engine.audio_session_arc();
+        #[cfg(test)]
+        {
+            if self.player.as_ref().is_some_and(Player::output_answered) {
+                self.opened_player_session = Some(std::sync::Arc::clone(&session));
+            }
+        }
         let Some(p) = &self.player else { return };
-        let Some(player) = p.late_output(self.engine.audio_session_arc(), self.engine.state_generations()) else {
+        let Some(player) = p.late_output(session, self.engine.state_generations()) else {
             if !p.output_pending() {
                 self.ui.say(
                     crate::localization::text(
@@ -2104,6 +2112,35 @@ mod signal_tests {
         app.ui.status = "Saved".into();
         app.reconnect_audio();
         assert_eq!(app.ui.status, "Saved");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// An output device that answers late is taken up with the session as it is heard: a record-enabled audio track at
+    /// its record level, without its volume lane.
+    #[test]
+    fn a_late_output_hears_an_armed_track_at_its_record_level() {
+        use soundcraft_model::AutoParam;
+        let mut app = app();
+        app.run("track.new", serde_json::json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+        app.engine.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -3.0);
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": true})).unwrap();
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": -20.0})).unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        app.player = Some(soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
+        answer.send(true).unwrap();
+        let came = (0..1_000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.player.as_ref().is_some_and(soundcraft_playback::Player::output_answered)
+        });
+        assert!(came, "the device did not answer");
+        app.await_output();
+        assert!(app.player.as_ref().is_some_and(|p| !p.silent), "the late device is taken up");
+        let s = app.opened_player_session.clone().expect("the late device's player got a session");
+        let tr = s.track(vox).unwrap();
+        assert_eq!((tr.mixer.volume_db, tr.lane(&AutoParam::Volume).is_some()), (-20.0, false));
         if let Some(p) = app.player.take() {
             p.stop();
         }
