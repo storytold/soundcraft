@@ -26,18 +26,24 @@ runtime. The SoundCraft contributors encoded a single quarter-note middle C by h
 
 ## Fonts
 
-SoundCraft ships one font file, for the web build only. Everything else is the default fonts
-shipped inside the `egui` crate (Ubuntu-Light: Ubuntu Font Licence 1.0; Hack: MIT; Noto Emoji:
-OFL-1.1; emoji-icon-font: MIT) and, at runtime, the operating system's own UI fonts when available
-(never redistributed).
+Interface text draws in Inter Regular and SemiBold (The Inter Project Authors, OFL-1.1), subsets that
+the `craft-ui` crate embeds; craft-libs' `ATTRIBUTION.md` gives their source. Monospace text draws in
+JetBrains Mono (The JetBrains Mono Project Authors, OFL-1.1, unmodified) in a build made with
+`CRAFT_FONTS_DIR` set to a [`storytold/craft-fonts`](https://github.com/storytold/craft-fonts) checkout
+that has it; craft-fonts' `ATTRIBUTION.md` gives its source. Neither file is in this repository.
+
+The one font file here is for the web build, and for native builds with the `bundled-han` feature.
+Behind these faces are the default fonts shipped inside the `egui` crate (Ubuntu-Light: Ubuntu Font
+Licence 1.0; Hack: MIT; Noto Emoji: OFL-1.1; emoji-icon-font: MIT) and, at runtime, the operating
+system's own UI fonts when available (never redistributed).
 
 The browser cannot reach the operating system's fonts, and egui's bundled faces carry no Han
 glyphs, so a Simplified Chinese interface would draw boxes. `assets/fonts/NotoSansSC-SoundCraftSubset.ttf`
-is therefore compiled into the web build alone (`crates/ui-egui/src/fonts.rs`): a subset of the
+is therefore compiled into the web build (`crates/ui-egui/src/fonts.rs`): a subset of the
 Noto Sans SC variable font, pinned at weight 400 and reduced with fontTools to the UI glyph set
 (the zh-Hans catalog, GB 2312 level-1 common characters, ASCII, Latin-1 letters and the UI's
 punctuation, arrows and triangles; about 1.1 MiB). It is SIL Open Font License 1.1 — see
-`assets/fonts/OFL.txt`. Native builds never embed it and keep drawing with system fonts.
+`assets/fonts/OFL.txt`. Native builds embed it only with the `bundled-han` feature.
 
 ## Bundled egui font icons
 
@@ -86,3 +92,11 @@ contribute it here under Apache-2.0 OR MIT. It is not taken from another product
 ## FreeBSD audio
 
 The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/46a1628163deed5c3304e042897cf061df6e6ab1) (Apache-2.0) with the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT). Its licence is in `NOTICE`.
+
+## Audio thread priority
+
+Linux builds use [thread-priority 3.1.1](https://crates.io/crates/thread-priority/3.1.1) by Victor Polevoy (MIT) to ask for realtime priority. Its licence is in `NOTICE`.
+
+## Captured amps
+
+The Captured Amp (`crates/dsp/src/plugins/captured_amp.rs`) plays `.nam` files with [nam-rs 0.5.1](https://crates.io/crates/nam-rs/0.5.1) (MIT), which ports code from Neural Amp Modeler by Steven Atkinson and NeuralAudio by Mike Oliphant (both MIT). The licence and their notices are in `NOTICE`. No amp files are included: each one a user loads has its own terms.
