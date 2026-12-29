@@ -156,6 +156,21 @@ mod tests {
         assert_eq!(l.read(), (true, 48_512));
     }
 
+    /// A pass that a note started is counted like Play: once the callback has taken it, the
+    /// player reads where the callback is, and the moves after it count too.
+    #[test]
+    fn a_pass_started_by_a_note_is_counted_like_play() {
+        let mut l = Late::new();
+        assert!(l.player.play_from_event(48_000, None, None, 0));
+        l.deliver();
+        l.render();
+        assert_eq!(l.read(), (true, 48_512), "where the callback is, not where it was asked to start");
+        l.player.locate(96_000);
+        l.deliver();
+        l.render();
+        assert_eq!(l.read(), (true, 96_512));
+    }
+
     #[test]
     fn a_player_told_to_play_while_the_last_range_runs_out_plays_on() {
         let mut l = Late::new();

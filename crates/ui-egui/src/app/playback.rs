@@ -2235,9 +2235,16 @@ impl SoundApp {
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
+        // Armed before this batch: a move of the playhead now moves where the pass starts, also
+        // from a selection a Record was asked with. In the batch of that Record, its own Return to
+        // Zero is what it was asked before.
+        let armed_before = self.record_ready();
         while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
             let moved_stopped = r.moves_playhead() && !self.is_playing();
+            if armed_before && r.moves_playhead() {
+                self.record_ready_asked = None;
+            }
             // A command queued after this one in the same batch already set the selection.
             let cue_after = reqs.as_slice().iter().any(|q| matches!(q, TransportRequest::Cue(_)));
             match r {

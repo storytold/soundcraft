@@ -414,3 +414,28 @@ fn a_dialog_opened_while_waiting_disarms_and_a_note_then_records_nothing() {
         assert_eq!(state(&mut h), (false, false, false), "{letter:?}: nor after it closed");
     }
 }
+
+/// Return to Zero pressed while the transport already waits for a note moves the start point
+/// there, as any move of the insertion point does: the note then records from zero. Also when
+/// the wait kept the selection of a Record and Return to Zero handled in one frame.
+#[test]
+fn return_to_zero_while_waiting_moves_the_start_point() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": 3 * RATE, "end": 3 * RATE})).unwrap();
+    h.run_steps(2);
+    h.state_mut().run("transport.record", json!({})).unwrap();
+    h.state_mut().run("transport.rtz", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false));
+    let s = h.state_mut().run("transport.status", json!({})).unwrap();
+    assert_eq!(s["position"], 3 * RATE, "the Record's own selection");
+    h.state_mut().run("transport.rtz", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "still waiting");
+    let s = h.state_mut().run("transport.status", json!({})).unwrap();
+    assert_eq!(s["position"], 0, "it waits at zero now");
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, true));
+    assert!((0..RATE / 2).contains(&h.state().position()), "{}", h.state().position());
+}
