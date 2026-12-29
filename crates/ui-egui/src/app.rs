@@ -18,7 +18,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{InputWidth, LowLatency, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -73,6 +73,9 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            auto_reopened: None,
+            reopen_pending: None,
+            clock_stop: None,
             input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
