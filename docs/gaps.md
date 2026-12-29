@@ -86,6 +86,24 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   automatically, as Pro Tools suspends it on record-enabled and TrackInput tracks (Reference Guide
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
+  On a path that shares the main mix's channels (directly, or through other paths the track
+  plays on), the input waits as long as its copy on the main mix does: at once when it goes there
+  directly, else through a subgroup's alignment, by the earliest way; then the master inserts. So it
+  is heard once there. Known limits: the return of an aux the monitored input feeds is not waited for, so it
+  comes later than the dry input by the slowest aux return's latency in the session. For a reverb
+  that is extra pre-delay; for a track sent both to the main mix and to a subgroup that returns it
+  there, it is a comb: while monitoring, route the track only through the subgroup. Delay
+  compensation counts one aux level, so through two auxes in a row playback is late as well, and
+  a cue on the main mix's channels lines up only one aux level deep.
+  Switching monitoring or arming, or changing a heard track's way to the main mix, during playback
+  never plays anything twice on such a path: its delay lines are written ahead, so a change only
+  moves where new frames go. A longer wait leaves that much silence; a shorter one drops that much
+  of what was waiting (input heard just before the change, or the clip at a punch-in, as before).
+  Where a track may hear its input (its monitor switch on, or record-armed with Monitor Input on
+  Record-Enabled Tracks) and a named output path other than the main mix's own shares the main
+  mix's channels, the whole session lines up with these strip delay lines; otherwise the
+  independent-path plan does. Arming or monitoring such a track during playback therefore switches
+  the whole session between the two.
   Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) mutes SoundCraft's own copy of a
   monitored input when one interface both records and plays, its effect sends included. SoundCraft can't
   switch on an interface's own monitor mix, and with two devices the option does nothing.
