@@ -1,6 +1,6 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
-use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
+use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
     text_toggle, vec2,
@@ -56,6 +56,7 @@ const LETTER_WIDTH: f32 = 10.5;
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
+    let enabled = ui.is_enabled() && !track.inactive;
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
     let pre_fader = snd.as_ref().is_some_and(|send| send.pre_fader);
@@ -71,7 +72,11 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
     // A used send's letter is also its drag handle (see `send_drag`).
-    let route_sense = if snd.is_some() { Sense::click_and_drag() } else { Sense::click() };
+    let route_sense = match (enabled, snd.is_some()) {
+        (false, _) => Sense::hover(),
+        (true, true) => Sense::click_and_drag(),
+        (true, false) => Sense::click(),
+    };
     let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), route_sense);
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
     route_resp.widget_info(|| {
@@ -80,25 +85,35 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         } else {
             crate::localized_format!("{letter}, Send {which} for {track}", letter = letter, which = which, track = track.name)
         };
-        egui::WidgetInfo::selected(egui::Role::Button, true, muted, name)
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, muted, name)
     });
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&route_resp));
+    }
     let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted };
     match &snd {
         Some(s) => {
             let name = output_name(app, &s.target);
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
-            let color = if muted { t.mute } else { t.text };
-            used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
+            // A send that cannot be used keeps its mute colour, dimmed.
+            let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
+            let color = dimmed(if muted { t.mute } else { t.text }, t.text_dim, enabled);
+            used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let shown = app.ui.send_window == Some((id, slot));
-            let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
+            let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+            let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), level_sense);
             level_resp.widget_info(|| {
                 let label = if compact {
                     crate::localized_format!("Send {which} level for {track}", which = which, track = track.name)
                 } else {
                     crate::localized_format!("{dest}, Send {which} level for {track}", dest = name, which = which, track = track.name)
                 };
-                egui::WidgetInfo::selected(egui::Role::Button, true, muted, label)
+                egui::WidgetInfo::selected(egui::Role::Button, enabled, muted, label)
             });
+            if !enabled {
+                egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&level_resp));
+                return;
+            }
             if shown {
                 let mark_r = if compact { r } else { icon_r };
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
@@ -141,7 +156,10 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
             }
         }
-        None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
+        None => empty_slot(ui.painter(), r, enabled && ui.rect_contains_pointer(r), mark),
+    }
+    if !enabled {
+        return;
     }
     show_focus(ui.painter(), route_resp.rect, &route_resp);
     super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
@@ -202,11 +220,13 @@ pub(crate) fn sync_rename_draft(app: &SoundApp, ctx: &egui::Context) -> Option<e
     popup_id
 }
 
-/// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
+/// Draw the floating send window while the track is active and the send still exists.
 fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     let popup_id = sync_rename_draft(app, ctx);
     let Some((id, slot)) = app.ui.send_window else { return };
-    let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
+    let Some((name, send)) =
+        app.engine.session().track(id).filter(|t| !t.inactive).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?)))
+    else {
         app.ui.send_window = None;
         return;
     };

@@ -12,8 +12,12 @@ use super::{
 
 /// Apply snapping when the current edit mode or Snap to Grid option enables it.
 pub(super) fn snap(s: &Session, at: Samples) -> Samples {
-    let on = s.edit.edit_mode.is_grid() || s.edit.flag(ops::SNAP_TO_GRID);
-    if on { s.snap_to_grid(at) } else { at }
+    if snapping(s) { s.snap_to_grid(at) } else { at }
+}
+
+/// Whether positions snap to the grid: Grid mode, or Snap to Grid in another mode.
+pub(super) fn snapping(s: &Session) -> bool {
+    s.edit.edit_mode.is_grid() || s.edit.flag(ops::SNAP_TO_GRID)
 }
 
 pub(super) fn clip_at(track: &Track, at: Samples) -> Option<&Clip> {

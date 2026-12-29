@@ -131,6 +131,14 @@ fn instrument(app: &SoundApp) -> Node {
             Item::new(app_row("instrument", Value::Null), text("Instrument")).enabled(false).disabled_reason(text("Select an instrument track")),
         );
     };
+    // A submenu that closes itself would take the whole Track menu with it: an inactive track's is a disabled item.
+    if app.engine.session().track(track).is_some_and(|t| t.inactive) {
+        return Node::Item(
+            Item::new(app_row("instrument", Value::Null), text("Instrument"))
+                .enabled(false)
+                .disabled_reason(text("Make the track active to use its instrument")),
+        );
+    }
     // A MIDI track whose instrument sits in an insert: only that instrument's name, changed in the insert.
     if let Some(name) = app.engine.session().track(track).and_then(crate::mix_window::midi_instrument_insert_name) {
         return Node::submenu(text("Instrument"), vec![Node::Item(Item::new(app_row("instrument", Value::Null), name).enabled(false))])

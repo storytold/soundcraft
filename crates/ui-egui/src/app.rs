@@ -13,11 +13,12 @@ mod control;
 mod files;
 mod input;
 mod midi;
+pub(crate) use midi::RetroBuffer;
 mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{InputWidth, LowLatency, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -72,6 +73,9 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            auto_reopened: None,
+            reopen_pending: None,
+            clock_stop: None,
             input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
@@ -94,6 +98,7 @@ impl SoundApp {
             midi_take_sysex: Default::default(),
             midi_take_lost: 0,
             midi_preview: Default::default(),
+            retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,
@@ -106,6 +111,8 @@ impl SoundApp {
             take_just_ended: false,
             take_unsaved: false,
             ui: UiState::default(),
+            playback_engine_section: super::PlaybackEngineSection::default(),
+            playback_engine_section_request: None,
             document_command_status: None,
             status_seen: (String::new(), 0),
             copy_to_send_status: None,
