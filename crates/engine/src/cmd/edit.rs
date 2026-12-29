@@ -505,6 +505,9 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     let sources =
         p.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::SourceId).collect::<Vec<_>>());
     let list_changes = clips.is_some() || sources.is_some() || st.is_some();
+    // A click or drag that sets the selection ends a pause (Play then starts from the selection),
+    // also when it lands on the selection that is already there.
+    let sets_selection = st.is_some() || clips.is_some();
     let exact = bool_or(p, "exact", false);
     let s = e.session();
     let mut ed = s.edit.clone();
@@ -535,6 +538,10 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     let out = json!({"selection": ed.selection, "tracks": ed.selected_tracks, "clips": ed.selected_clips, "sources": ed.selected_sources});
     if ed != s.edit {
         e.session_mut().edit = ed;
+    }
+    if sets_selection {
+        e.transport.paused = false;
+        e.transport.paused_selection = None;
     }
     Ok(out)
 }

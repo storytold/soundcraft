@@ -225,6 +225,17 @@ fn a_new_selection_after_pause_is_where_play_starts() {
     app.handle_transport(0.25);
     assert!(app.is_playing() && !app.engine.transport.paused);
     assert_eq!(app.position(), 480_000 + i64::from(app.engine.session().sample_rate.hz()) / 4);
+    // A click back on the very point that was selected before the pause counts as a click too.
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    let insertion = app.engine.session().edit.selection.start;
+    app.run("edit.select", json!({"start": insertion})).unwrap();
+    assert_eq!(app.position(), insertion, "the counter follows a click on the same spot");
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing());
+    assert_eq!(app.position(), insertion + i64::from(app.engine.session().sample_rate.hz()) / 4);
     // A new range does the same.
     app.run("transport.toggle", json!({})).unwrap();
     app.handle_transport(0.0);

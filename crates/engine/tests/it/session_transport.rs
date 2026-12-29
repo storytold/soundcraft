@@ -67,3 +67,19 @@ fn a_pause_ends_when_the_selection_changes() {
     assert_eq!(engine.transport_requests, vec![TransportRequest::Locate(96_000 + 48_000)]);
     assert_eq!(engine.execute("transport.status", &json!({})).unwrap()["paused"], json!(false));
 }
+
+#[test]
+fn selecting_again_where_the_selection_already_is_ends_the_pause() {
+    for params in [json!({"start": 0}), json!({"start": 0, "end": 0})] {
+        let mut engine = paused_at(1_440_000);
+        let before = engine.session().edit.selection;
+        engine.execute("edit.select", &params).unwrap();
+        assert_eq!(engine.session().edit.selection, before, "the click lands on the selection that is there");
+        assert!(!engine.is_paused(), "{params}");
+        assert_eq!(engine.transport_position(), before.start);
+    }
+    // Choosing tracks only leaves the selection, and the pause, alone.
+    let mut engine = paused_at(1_440_000);
+    engine.execute("edit.select", &json!({"tracks": []})).unwrap();
+    assert!(engine.is_paused());
+}
