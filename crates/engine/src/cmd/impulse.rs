@@ -95,7 +95,13 @@ pub(super) type Set = (String, [PathBuf; 4]);
 pub(super) fn set_of(path: &Path) -> Option<Set> {
     let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
     let room = SET.iter().find_map(|end| stem.strip_suffix(end)).filter(|room| !room.is_empty())?;
-    let files = SET.map(|end| path.with_file_name(format!("{room}{end}.{ext}")));
+    // One of them may be in another format; one in the format of `path` comes first.
+    let files = SET.map(|end| {
+        let named = |ext: &str| path.with_file_name(format!("{room}{end}.{ext}"));
+        let same = named(ext);
+        let other = || craft_audio::DECODE_EXTENSIONS.iter().map(|ext| named(ext)).find(|f| crate::io::file_found(f));
+        if crate::io::file_found(&same) { same } else { other().unwrap_or(same) }
+    });
     let beside = files.iter().any(|f| f != path && crate::io::file_found(f));
     beside.then(|| (format!("{room}.{ext}"), files))
 }
@@ -106,11 +112,16 @@ pub fn impulse_files(path: &Path) -> Vec<PathBuf> {
     set_of(path).map_or_else(|| vec![path.to_path_buf()], |(_, files)| files.to_vec())
 }
 
+/// Why a set of which some files are missing is refused. `None` when all four are there.
+pub(super) fn incomplete(files: &[PathBuf; 4]) -> Option<String> {
+    let missing: Vec<&str> = files.iter().filter(|f| !crate::io::file_found(f)).filter_map(|f| f.file_name()?.to_str()).collect();
+    (!missing.is_empty()).then(|| format!("a true-stereo set has four files, and its folder lacks {}", missing.join(", ")))
+}
+
 /// Reads the four files of a set as one response of four channels, as long as the longest of them.
 fn read_set(name: String, files: &[PathBuf; 4]) -> Result<Response> {
-    let missing: Vec<&str> = files.iter().filter(|f| !crate::io::file_found(f)).filter_map(|f| f.file_name()?.to_str()).collect();
-    if !missing.is_empty() {
-        return Err(EngineError::Io(format!("a true-stereo set has four files, and its folder lacks {}", missing.join(", "))));
+    if let Some(why) = incomplete(files) {
+        return Err(EngineError::Io(why));
     }
     let parts = files.iter().map(|f| read(f)).collect::<Result<Vec<Response>>>()?;
     let (format, rate) = parts.first().map_or((FileFormat::Wav, 0), |p| (p.format, p.audio.sample_rate));
@@ -461,6 +472,24 @@ mod tests {
             }
             assert!(e.undo());
             assert_eq!(e.session().sources.len(), sources, "one undo step takes all of it back");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_files_of_a_set_may_be_in_two_formats() {
+        let d = dir("set-formats");
+        let (mut e, t) = clicked(&d);
+        let file = |end: &str, ext: &str| d.join(format!("Hall.{end}.{ext}"));
+        let one = || AudioBuffer { sample_rate: 48_000, channels: vec![click(4800, 480, 0.5)] };
+        wav(&file("L.L", "wav"), 48_000, one().channels);
+        let flac = EncodeOptions::new(craft_audio::EncodeFormat::Flac).with_bit_depth(BitDepth::Int24);
+        for end in ["L.R", "R.L", "R.R"] {
+            std::fs::write(file(end, "flac"), craft_audio::encode(&one(), &flac).unwrap()).unwrap();
+        }
+        for picked in [file("L.L", "wav"), file("R.R", "flac")] {
+            let r = e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": picked.to_string_lossy()})).unwrap();
+            assert_eq!((r["name"].as_str(), r["channels"].as_u64()), (Some("Hall"), Some(4)), "{r}");
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

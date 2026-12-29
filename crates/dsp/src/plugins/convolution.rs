@@ -490,6 +490,10 @@ impl ConvolutionReverb {
         };
         let mut taps = self.at_rate(self.sr);
         let all = loudest(&taps);
+        // A true-stereo response whose sides cancel each other in the middle is silent there, but it is a response.
+        if all <= 0.0 && taps.len() < self.impulse.len() && loudest(&self.impulse) > 0.0 {
+            return taps;
+        }
         if all <= 0.0 || !all.is_finite() {
             return Vec::new();
         }
@@ -841,6 +845,11 @@ mod tests {
             let x: Vec<Vec<f32>> = (0..channels).map(|c| noise(50 + c as u32, 60_000)).collect();
             let y = run(&mut reverb(h.clone(), 48_000.0, channels), &x, 512);
             assert_eq!(y, run(&mut reverb(middle.clone(), 48_000.0, channels), &x, 512), "{channels} channels");
+            // Sides that cancel each other are heard as silence, not as the dry track.
+            let minus = |side: &[f32]| side.iter().map(|v| -v).collect::<Vec<_>>();
+            let apart = vec![h[0].clone(), h[1].clone(), minus(&h[0]), minus(&h[1])];
+            let y = run(&mut reverb(apart, 48_000.0, channels), &x, 512);
+            assert!(y.iter().flatten().all(|v| *v == 0.0), "{channels} channels");
         }
     }
 

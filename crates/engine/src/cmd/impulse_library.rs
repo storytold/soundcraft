@@ -1,7 +1,7 @@
 //! A folder of impulse responses for the IR Reverb: `mix.impulse_list` says what is in it, and
 //! `mix.impulse_step` loads the next or the previous one in the same order, so a whole library can
 //! be tried without a file dialog for each response.
-use super::impulse::{MAX_IMPULSE_VALUES, Set, check_channels, load_file, reverb_slot, set_of};
+use super::impulse::{MAX_IMPULSE_VALUES, Set, check_channels, incomplete, load_file, reverb_slot, set_of};
 use super::{CommandSpec, always, bad, has_selection, str_param};
 
 use crate::{Engine, EngineError, Result, cmd};
@@ -151,9 +151,14 @@ fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Respon
     for (name, parts) in sets {
         // Four stereo files with such names are four responses. Only the headers of a set are read.
         let whole = parts.len() == 4 && parts.values().all(|(path, _)| crate::io::probe_file(path).is_ok_and(|info| info.channels == 1));
+        let some_missing = parts.len() < 4;
         for (path, mut place) in parts.into_values() {
             if !whole {
-                found.push(response(path, place));
+                // A part of an incomplete set is refused here as it is by `mix.impulse_load`.
+                let lacks = if some_missing { set_of(&path).and_then(|(_, files)| incomplete(&files)) } else { None };
+                let mut own = response(path, place);
+                own.error = own.error.or(lacks);
+                found.push(own);
                 continue;
             }
             place.pop();
@@ -612,6 +617,16 @@ mod tests {
             assert_eq!((r["place"].as_u64(), r["of"].as_u64()), (Some(i as u64 + 1), Some(4)), "{r}");
             assert_eq!(r["path"].as_str(), d.path().join(file).to_str(), "{r}");
         }
+    }
+
+    #[test]
+    fn a_step_goes_past_the_files_of_an_incomplete_set() {
+        let d = library(&["Hall.L.L.wav", "Hall.R.R.wav", "Room.L.L.wav"]);
+        let (mut e, t) = reverb();
+        let r = step(&mut e, t, d.path(), 1);
+        // A file with none of the others beside it is a response of its own.
+        assert_eq!(r["path"].as_str(), d.path().join("Room.L.L.wav").to_str(), "{r}");
+        assert_eq!(r["skipped"].as_array().map(Vec::len), Some(2), "{r}");
     }
 
     /// A track preset describes a response and holds no audio: it needs the response to stay in the session.
