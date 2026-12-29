@@ -7006,6 +7006,7 @@ dependencies = [
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",
+ "soundcraft-engrave",
  "soundcraft-midi",
  "soundcraft-mix",
  "soundcraft-model",

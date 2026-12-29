@@ -57,7 +57,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 |---|---|---|---|---|
 | Standard MIDI File (type 0/1) | import/export | ✅ | 🟡 | Exported MIDI omits imported controllers and ignores the tracks filter (#87, #98; PR #125) |
 | MusicXML (to Sibelius) | export | — | ✅ | `file.export_sibelius`, `score.rs` |
-| Printable score | print | — | ✅ (SVG) | |
+| Printable score | print | — | ✅ (PDF) | engraved by Verovio, `file.print_score` |
 
 SMF `F0` and `F7` SysEx packets retain their payload, packet type and tick when imported,
 saved/reopened in a session and exported to MIDI, including setup tracks containing only

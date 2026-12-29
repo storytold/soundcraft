@@ -132,6 +132,7 @@ mod rtp_window;
 mod sampler_window;
 mod save_as_replace;
 mod save_changes;
+mod score_editor;
 mod scroll_into_view;
 mod scroll_to_track;
 mod send_drag;

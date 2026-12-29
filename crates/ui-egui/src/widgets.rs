@@ -590,7 +590,10 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     let mut last = f32::NEG_INFINITY;
     for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0] {
         let y = slot.max.y - slot.height() * soundcraft_model::fader_db_to_pos(mark);
-        p.hline(slot.min.x - 7.0..=slot.min.x - 4.0, y, Stroke::new(1.0, ON_PLATE.gamma_multiply(0.7)));
+        // On both sides of the slot, as on the plate's model.
+        let line = Stroke::new(1.2, ON_PLATE.gamma_multiply(0.8));
+        p.hline(slot.min.x - 9.0..=slot.min.x - 5.0, y, line);
+        p.hline(slot.max.x + 5.0..=slot.max.x + 9.0, y, line);
         if numbers_x - r.min.x >= 10.0 && y - last >= 9.0 {
             p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, format!("{}", mark.abs()), regular(8.0), ON_PLATE);
             last = y;

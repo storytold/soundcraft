@@ -458,3 +458,10 @@ Effects of Soundshed Guitar, https://github.com/webprofusion/soundshed-guitar, r
 GNU Affero General Public License, version 3: crates/guitar/LICENSE. An app built with it is passed on under that licence, with
 its source. With it, in crates/guitar/cpp/third, each beside its licence: NeuralAmpModelerCore and AudioDSPTools (MIT), JSON for
 Modern C++ (MIT), Signalsmith Linear and Signalsmith Stretch (MIT), StftPitchShift (MIT), Eigen (MPL-2.0).
+
+--------------------------------------------------------------------------------
+The music engraver (crates/engrave/cpp/verovio)
+Verovio 6.5.0, https://www.verovio.org, Copyright (c) RISM Digital Center and others
+GNU Lesser General Public License, version 3 or later: crates/engrave/cpp/verovio/COPYING.LESSER. The libraries in it are named with
+their licences in crates/engrave/cpp/verovio/THIRD_PARTY_NOTICES.md. Its fonts Leipzig, Bravura and Tinos are under the SIL Open
+Font License 1.1.

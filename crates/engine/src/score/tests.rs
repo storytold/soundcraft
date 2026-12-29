@@ -10,8 +10,8 @@ fn session(name: &str, notes: &[(u8, i64, i64)]) -> Session {
     let mut e = crate::Engine::default();
     e.execute("track.new", &serde_json::json!({"kind": "midi", "name": name})).unwrap();
     let mut s = e.session().clone();
-    let mut q = soundcraft_midi::Sequence::default();
-    q.notes = notes.iter().map(|&(pitch, start, length)| Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start, length }).collect();
+    let notes = notes.iter().map(|&(pitch, start, length)| Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start, length }).collect();
+    let q = soundcraft_midi::Sequence { notes, ..Default::default() };
     let id = s.new_clip_id();
     let length = s.tempo.tick_to_samples(960 * 64, s.sample_rate);
     let t = s.tracks[0].id;

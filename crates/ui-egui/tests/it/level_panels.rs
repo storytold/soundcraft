@@ -1,4 +1,4 @@
-//! The Track Meter and Main Meter tabs, the loudness beside the Master strip's fader, and the track header's button to the Mix
+//! The Track Meter and Main Meter tabs, the Master strip in the Mix window, and the track header's button to the Mix
 //! window.
 
 use egui::accesskit::Role;
@@ -76,20 +76,17 @@ fn one_measure_at_a_time_is_chosen_and_the_true_peak_stays() {
     assert!(h.state_mut().run("meters.measure", json!({"value": "loud"})).is_err());
 }
 
-/// The same block is in the Mix window, once, beside the Master strip's fader, and every fader stays level.
+/// The strips have no loudness; a master, which has nothing to pan, solo or record, has a taller fader.
 #[test]
-fn the_master_strip_has_the_same_block() {
+fn the_master_strip_is_all_fader() {
     let mut h = harness();
     h.state_mut().run("window.mix", json!({})).unwrap();
-    h.state_mut().run("meters.measure", json!({"value": "integrated"})).unwrap();
     h.run_steps(6);
-    let list = h.get_by_role_and_label(Role::ComboBox, "Loudness measure").rect();
-    let reset = h.get_by_role_and_label(Role::Button, "RESET").rect();
-    let fader = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_role_and_label(Role::Slider, &format!("{name} level")).rect();
-    let (master, kick) = (fader(&h, "Master 1"), fader(&h, "Kick"));
-    assert_eq!(master.y_range(), kick.y_range());
-    assert!(list.min.x > master.max.x && reset.max.y <= master.max.y + 1.0, "{list:?} {reset:?} {master:?}");
-    h.get_by_label("Integrated: – LUFS");
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Loudness measure").is_none());
+    let fader = |name: &str| h.get_by_role_and_label(Role::Slider, &format!("{name} level")).rect();
+    let (master, kick) = (fader("Master 1"), fader("Kick"));
+    assert_eq!((master.max.y, master.width()), (kick.max.y, kick.width()));
+    assert!(master.min.y <= kick.min.y - 90.0, "{master:?} {kick:?}");
 }
 
 #[test]

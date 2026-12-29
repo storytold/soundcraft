@@ -29,6 +29,7 @@ soundcraft-au-host.workspace = true
 soundcraft-model.workspace = true
 soundcraft-mix.workspace = true
 soundcraft-engine.workspace = true
+soundcraft-engrave.workspace = true
 soundcraft-playback.workspace = true
 soundcraft-video.workspace = true
 # 0.37 makes the bundled faces opt-in; the app's own font loader starts from

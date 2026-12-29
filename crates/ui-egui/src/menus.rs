@@ -1171,6 +1171,7 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "window.track_color" => |app, _| crate::track_color::command(app, &json!({"open": true})),
         "ui.language" => language_command,
         "ui.audiosuite" => crate::suite::command,
+        "window.score" => crate::score_editor::command,
         "window.midi_editor_window" => crate::panels::midi_editor::window::command,
         "ui.midi_zoom" => crate::panels::midi_editor::zoom::command,
         #[cfg(not(target_arch = "wasm32"))]
@@ -1356,7 +1357,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.automation" => toggle(&mut app.ui.show_automation),
         "window.clip_effects" | "window.clip_effects_dock" => toggle(&mut app.ui.show_clip_effects),
         "window.search" => toggle(&mut app.ui.show_search),
-        "window.score" => toggle(&mut app.ui.show_score),
         "window.beat_detective" => toggle(&mut app.ui.show_beat_detective),
         "window.tempo_ops" => toggle(&mut app.ui.show_tempo_ops),
         "window.time_ops" => toggle(&mut app.ui.show_time_ops),

@@ -72,6 +72,7 @@ impl SoundApp {
             before_first_frame: true,
             signal: Default::default(),
             midi_inputs: None,
+            score: Default::default(),
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
             midi_take_lost: 0,
@@ -388,6 +389,8 @@ impl SoundApp {
         let midi_seen = |i: &egui::InputState| {
             self.ui.midi_window && i.raw.viewports.get(&midi_editor::window::viewport()).is_some_and(|w| w.visible() != Some(false))
         };
+        let score_seen =
+            |i: &egui::InputState| self.ui.show_score && i.raw.viewports.get(&score_editor::viewport()).is_some_and(|w| w.visible() != Some(false));
         #[cfg(not(target_arch = "wasm32"))]
         let spectral_seen = |i: &egui::InputState| {
             let seen = |id| i.raw.viewports.get(&id).is_some_and(|w| w.visible() != Some(false));
@@ -395,7 +398,7 @@ impl SoundApp {
         };
         #[cfg(target_arch = "wasm32")]
         let spectral_seen = |_: &egui::InputState| false;
-        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i) && !midi_seen(i) && !spectral_seen(i));
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i) && !midi_seen(i) && !score_seen(i) && !spectral_seen(i));
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;

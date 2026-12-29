@@ -231,7 +231,7 @@ fn metric(m: Meter, a: i64, b: i64, sounds: bool) -> i64 {
 
 /// The value that lasts `length` units.
 fn value(length: i64) -> Option<Value> {
-    (0..7).map(|k| (1u32 << k, 4 * QUARTER >> k)).find_map(|(part, v)| {
+    (0..7).map(|k| (1u32 << k, (4 * QUARTER) >> k)).find_map(|(part, v)| {
         let dotted = length == v + v / 2;
         (length == v || dotted).then_some(Value { part, dotted, triplet: false })
     })

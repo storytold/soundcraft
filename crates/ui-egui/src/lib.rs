@@ -850,6 +850,7 @@ pub struct SoundApp {
     /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
+    pub(crate) score: score_editor::ScoreEditor,
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,

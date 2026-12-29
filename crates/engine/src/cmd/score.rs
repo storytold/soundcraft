@@ -75,7 +75,9 @@ fn note_add(e: &mut Engine, p: &Value) -> Result<Value> {
     // After those that start with it or before, as a sorted sequence has it.
     let index = sequence.notes.partition_point(|o| (o.start, o.pitch) <= (n.start, n.pitch));
     sequence.notes.insert(index, n);
-    Ok(json!({"clip": clip, "index": index}))
+    let moved = (0..sequence.notes.len() - 1).map(|i| Some(if i < index { i } else { i + 1 }));
+    let map = super::midi::note_map(clip, moved);
+    Ok(json!({"clip": clip, "index": index, "note_map": [map]}))
 }
 
 fn clip_at(e: &Engine, t: TrackId, at: i64) -> Option<ClipId> {

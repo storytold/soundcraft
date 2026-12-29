@@ -11,10 +11,8 @@ use serde_json::{Value, json};
 use soundcraft_mix::Loudness;
 use soundcraft_model::{ChannelFormat, TrackKind};
 
-/// How wide the block is beside the Master strip's fader.
-pub(crate) const BLOCK_W: f32 = 92.0;
-/// The least height of the block: what it says, without its bar.
-const BLOCK_MIN_H: f32 = 116.0;
+/// How wide the block is at least.
+const BLOCK_W: f32 = 92.0;
 /// What the bar of a loudness goes from; the top is 0 LUFS.
 const FLOOR_LUFS: f32 = -60.0;
 /// The top of the bar of a loudness range, LU.
@@ -325,15 +323,6 @@ pub(crate) fn main_meter(app: &mut SoundApp, ui: &mut Ui) {
     }
     highest(ui, at.peak, &md);
     loudness_block(app, ui, block);
-}
-
-/// The block beside the Master strip's fader, down to `r`'s foot and as high as its bar reads well.
-pub(crate) fn beside_master(app: &mut SoundApp, ui: &mut Ui, r: Rect, fader_top: f32) {
-    let t = Tokens::current();
-    let top = fader_top.min(r.max.y - 320.0).max(r.min.y).min(r.max.y - BLOCK_MIN_H);
-    let r = r.with_min_y(top);
-    inset(ui.painter(), r, t.strip_section);
-    ui.push_id("master-loudness", |ui| loudness_block(app, ui, r.shrink(4.0)));
 }
 
 #[cfg(test)]

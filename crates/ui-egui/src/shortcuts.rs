@@ -324,6 +324,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     if wants_keys && !transport && !chords {
         return;
     }
+    if !wants_keys && crate::score_editor::has_keys(app) {
+        crate::score_editor::handle_keys(app, ctx);
+    }
     // A scripted press is identified by its exact position in this pass's events, not by matching
     // key/modifier values. A fresh host press with the same chord must still run its own action in
     // addition to the scripted one, while a host auto-repeat runs only a zoom command: egui rewrites
@@ -1311,6 +1314,7 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 fn edit_has_keys(app: &SoundApp) -> bool {
     !crate::mix_window::pass_is_separate(app)
         && !crate::midi_editor::window::pass_is_own(app)
+        && !crate::score_editor::has_keys(app)
         && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
 }
 

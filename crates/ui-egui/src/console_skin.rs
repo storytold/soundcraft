@@ -7,12 +7,12 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke, TextureHandle, TextureId, pos2,
 pub(crate) const ON_PLATE: Color32 = Color32::from_gray(208);
 
 /// How wide the cap's picture is beside its height.
-pub(crate) const CAP_ASPECT: f32 = 284.0 / 574.0;
+pub(crate) const CAP_ASPECT: f32 = 242.0 / 526.0;
 /// Where the groove across the cap is: it is what shows the level.
-const GROOVE: f32 = 0.478;
-/// The ends of the plate, which hold its screws, and of the slot, beside their width: they keep their shape, and what is
+const GROOVE: f32 = 0.502;
+/// The rounded ends of the plate and of the slot, beside their width: they keep their shape, and what is
 /// between them stretches.
-const PLATE_END: f32 = 0.2;
+const PLATE_END: f32 = 0.12;
 const SLOT_END: f32 = 0.6;
 const SLOT_WIDTH: f32 = 10.0;
 
@@ -75,9 +75,9 @@ fn stretched(p: &Painter, part: Part, r: Rect, end: f32, v: f32) {
 
 /// The plate a fader slides on, over `r`, and its slot round `travel`, where the cap's groove goes.
 pub(crate) fn fader_plate(p: &Painter, r: Rect, travel: Rect) {
-    stretched(p, Part::Plate, r, r.width() * PLATE_END, PLATE_END * 263.0 / 1191.0);
+    stretched(p, Part::Plate, r, r.width() * PLATE_END, PLATE_END * 362.0 / 1406.0);
     let slot = Rect::from_center_size(travel.center(), vec2(SLOT_WIDTH, travel.height() + 12.0));
-    stretched(p, Part::Slot, slot, SLOT_WIDTH * SLOT_END, SLOT_END * 52.0 / 880.0);
+    stretched(p, Part::Slot, slot, SLOT_WIDTH * SLOT_END, SLOT_END * 80.0 / 1310.0);
 }
 
 /// The fader's cap, `height` high, with its groove at `at`. Its rectangle.
@@ -90,8 +90,6 @@ pub(crate) fn fader_cap(p: &Painter, at: Pos2, height: f32) -> Rect {
     if let Some(t) = texture(p, Part::Cap, size.x) {
         p.image(t, r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
     }
-    // Light in the groove, so that the level is read at a glance.
-    p.hline(r.min.x + 2.0..=r.max.x - 2.0, at.y, Stroke::new(1.0, Color32::from_white_alpha(190)));
     r
 }
 

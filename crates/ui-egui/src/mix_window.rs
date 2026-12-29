@@ -760,12 +760,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
-    // The main mix's loudness is beside its fader.
-    let beside = if session.master().is_some_and(|m| m.id == id) { crate::level_panels::BLOCK_W + 4.0 } else { 0.0 };
-    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow) + beside, h), Sense::hover());
+    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow), h), Sense::hover());
     let color = app.ui.mix_views.iter().any(|v| v == "color");
     let mut r = column.shrink2(vec2(0.0, deep_top));
-    r.max.x -= beside;
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.
@@ -840,10 +837,6 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = toggle_rows(app, ui, &cx, y);
     let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
     fader_and_meter(app, ui, &cx, y);
-    if beside > 0.0 {
-        let foot = (r.max.y - cx.foot_h()).max(y + MIN_FADER_H);
-        crate::level_panels::beside_master(app, ui, Rect::from_min_max(pos2(r.max.x, r.min.y + STRIP_MARGIN), pos2(column.max.x - 4.0, foot)), y);
-    }
     name_and_readout(app, ui, &cx);
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
     let comments = comments_section(app, ui, &cx);
@@ -1324,9 +1317,9 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             app.engine.end_merge();
         }
         y += size + rows * 11.0 + 6.0;
-    } else if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca {
-        // A master fader has nothing to pan. The room for the knobs stays, so its fader is level with the others.
-        let n = if soundcraft_mix::has_pan_and_sends(track.kind) { track.mixer.pan.len().min(2) } else { 0 };
+    } else if !track.mixer.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind) {
+        // A track with nothing to pan, such as a master, has a taller fader instead.
+        let n = track.mixer.pan.len().min(2);
         let ks = if n == 2 { (inner_w / 2.0 - 6.0).min(32.0) } else { 34.0 };
         for i in 0..n {
             let cx = if n == 2 { x0 + inner_w * (0.25 + 0.5 * i as f32) } else { x0 + inner_w * 0.5 };
@@ -1396,8 +1389,8 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", on);
             }
         }
+        y += 22.0;
     }
-    y += 22.0;
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
@@ -1421,8 +1414,8 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 crate::solo_mute::mute_click(app, id, mods);
             }
         }
+        y += 26.0;
     }
-    y += 26.0;
     y
 }
 
