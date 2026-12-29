@@ -216,6 +216,9 @@ impl ClipEffects {
     /// Save just the audio settings. Bypassed clip gain still needs its original level
     /// when enabled again. Keeping the effective level in RoomTone also serves old readers.
     pub(crate) fn capture_tone(s: &mut Session, clip: ClipId, gain_db: f32) -> bool {
+        if !gain_db.is_finite() {
+            return false;
+        }
         let bypassed = s.edit.flag(&bypass(clip));
         let gain_bypassed = soundcraft_mix::clip_gain_bypassed(s, clip);
         let Some(effects) = Self::tone_audio(s, &prefix(clip), bypassed, gain_bypassed, 1) else { return false };
@@ -232,9 +235,13 @@ impl ClipEffects {
 
     pub(crate) fn for_fill(s: &Session, copies: usize) -> Option<(ClipEffects, f32)> {
         let tone = s.room_tone?;
-        let gain = s.edit.values.get(TONE_BYPASSED_GAIN).copied();
-        let effects = Self::tone_audio(s, TONE_PARAMS, s.edit.values.contains_key(TONE_BYPASS), gain.is_some(), copies)?;
-        Some((effects, gain.map_or(tone.gain_db, |db| db as f32)))
+        let saved_gain = s.edit.values.get(TONE_BYPASSED_GAIN).map(|&db| db as f32);
+        let gain = saved_gain.unwrap_or(tone.gain_db);
+        if !gain.is_finite() {
+            return None;
+        }
+        let effects = Self::tone_audio(s, TONE_PARAMS, s.edit.values.contains_key(TONE_BYPASS), saved_gain.is_some(), copies)?;
+        Some((effects, gain))
     }
 
     // Match selection_repeat's metadata budget across the whole fill, including both

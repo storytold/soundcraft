@@ -1732,7 +1732,10 @@ fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
     assert!(e.session().track(kick).unwrap().clips().is_empty());
     e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().sample = Some(sample);
     e.session_mut().room_tone = Some(soundcraft_model::RoomTone { source: sample, offset: 0, length: 100, gain_db: 0.0 });
-    e.session_mut().edit.values.insert("room_tone.fx.params.gain".into(), -6.0);
+    let params = [("room_tone.fx.params.gain", -6.0), ("room_tone.fx.bypass", 1.0), ("room_tone.fx.bypassed_gain_db", -12.0)];
+    for (key, value) in params {
+        e.session_mut().edit.values.insert(key.into(), value);
+    }
     let all = e.session().sources.len();
     for (tracks, used, tone) in [(vec![kick], vec![kick_file], false), (vec![kick, keys], vec![kick_file, sample], true)] {
         let dir = tempfile::tempdir().unwrap();
@@ -1748,7 +1751,9 @@ fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
         assert_eq!(ids, used);
         assert_eq!(files_in(&dir.path().join("Audio Files")), used.len());
         assert_eq!(part.session().room_tone.is_some(), tone, "the room tone goes with its file");
-        assert_eq!(part.session().edit.values.contains_key("room_tone.fx.params.gain"), tone);
+        for (key, value) in params {
+            assert_eq!(part.session().edit.values.get(key).copied(), tone.then_some(value), "{key}");
+        }
     }
     assert_eq!(e.session().sources.len(), all, "the open session keeps every file");
 }

@@ -372,11 +372,75 @@ mod tests {
     }
 
     #[test]
+    fn replacing_room_tone_changes_its_file_and_effects_without_touching_existing_tiles() {
+        let (mut e, track, ids) = engine(&[(0, RATE), (RATE, RATE)]);
+        let s = e.session_mut();
+        let first = s.find_clip(ids[0]).unwrap().1.source().unwrap();
+        let mut source = s.source(first).unwrap().clone();
+        source.id = SourceId(s.alloc());
+        source.name = "Another take".into();
+        source.path = "Another take.wav".into();
+        let second = source.id;
+        let audio = Arc::clone(s.pool.get(first).unwrap());
+        s.pool.insert(second, audio);
+        s.sources.push(source);
+        let clip = s.find_clip_mut(ids[1]).unwrap();
+        let ClipContent::Audio { source, .. } = &mut clip.content else { panic!("room tone needs audio") };
+        *source = second;
+
+        e.execute("clip.gain", &json!({"clip": ids[0].0, "db": -12.0})).unwrap();
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -6.0}})).unwrap();
+        e.execute("clip.effects_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute("clip.gain_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute("clip.effects_set", &json!({"clip": ids[1].0, "params": {"gain": -9.0}})).unwrap();
+        let first_effects = ClipEffects::of(e.session(), ids[0]);
+        let second_effects = ClipEffects::of(e.session(), ids[1]);
+        e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        e.execute(FILL, &json!({"tracks": [track.0], "start": 2 * RATE, "end": 3 * RATE})).unwrap();
+        e.execute(SET, &json!({"clip": ids[1].0})).unwrap();
+        e.execute(FILL, &json!({"tracks": [track.0], "start": 3 * RATE, "end": 4 * RATE})).unwrap();
+
+        let tiles = clips(&e, track);
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[2].source(), Some(first));
+        assert_eq!(tiles[3].source(), Some(second));
+        assert_eq!(tiles[2].gain_db, -12.0);
+        assert_eq!(tiles[3].gain_db, 0.0);
+        assert_eq!(ClipEffects::of(e.session(), tiles[2].id), first_effects);
+        assert_eq!(ClipEffects::of(e.session(), tiles[3].id), second_effects);
+    }
+
+    #[test]
+    fn a_saved_bypassed_gain_that_cannot_fit_a_clip_is_refused_atomically() {
+        let (mut e, track, ids) = engine(&[(0, RATE)]);
+        e.execute("clip.gain", &json!({"clip": ids[0].0, "db": -12.0})).unwrap();
+        e.execute("clip.gain_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        let saved = ClipEffects::for_fill(e.session(), 1);
+        assert!(saved.is_some());
+        assert!(!ClipEffects::capture_tone(e.session_mut(), ids[0], f32::NAN));
+        assert_eq!(ClipEffects::for_fill(e.session(), 1), saved);
+
+        // EditState stores f64 but the restored Clip stores f32.
+        let gain = f64::from(f32::MAX) * 2.0;
+        e.session_mut().edit.values.insert("room_tone.fx.bypassed_gain_db".into(), gain);
+        let before = e.session_arc();
+        let undo = e.undo_step();
+        let fill = json!({"tracks": [track.0], "start": RATE, "end": 2 * RATE});
+        assert!(e.execute(FILL, &fill).unwrap_err().to_string().contains("settings"));
+        assert!(Arc::ptr_eq(&before, &e.session_arc()));
+        assert_eq!(e.undo_step(), undo);
+    }
+
+    #[test]
     fn effect_budget_counts_bypasses_and_all_tiles_before_changing_the_session() {
         let (mut e, t, ids) = engine(&[(0, RATE), (8193 * RATE, RATE)]);
-        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -6.0, "eq.output_gain": 3.0, "comp.makeup": 1.0}})).unwrap();
+        e.execute("clip.effects_set", &json!({"clip": ids[0].0, "params": {"gain": -6.0, "eq.output_gain": 3.0}})).unwrap();
+        e.execute("clip.gain", &json!({"clip": ids[0].0, "db": -12.0})).unwrap();
         e.execute("clip.effects_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
+        e.execute("clip.gain_bypass", &json!({"clip": ids[0].0, "value": true})).unwrap();
         e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
+        // Two parameters and both bypass settings fill the budget exactly.
         assert!(ClipEffects::for_fill(e.session(), 16_384).is_some());
         let before = e.session().to_json().unwrap();
         let history = e.undo_step();
