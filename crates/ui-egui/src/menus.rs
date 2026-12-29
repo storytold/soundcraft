@@ -1047,13 +1047,7 @@ fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if id == "ui.agent_settings" {
-        return Some(agent_settings(app, p));
-    }
-    if id == "window.import_aaf" {
-        return Some(crate::aaf_import::command(app, p));
-    }
+fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if let Some(r) = window_command(app, id, p) {
         return Some(r);
     }
@@ -1069,29 +1063,30 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
     }
-    if id == "ui.plugin_slot" {
-        return Some(plugin_slot_command(app, p));
+    match id {
+        "ui.plugin_slot" => Some(plugin_slot_command(app, p)),
+        "midi.keyboard_send" => Some(crate::windows::midi_keyboard_command(app, p)),
+        "ui.audio_device" => Some(crate::windows::audio_device_command(app, p)),
+        "ui.tuner" => Some(crate::panels::tuner::command(app, p)),
+        "ui.audio_load" => Some(crate::windows::audio_load_command(app, p)),
+        // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
+        // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
+        "setup.playback_engine" | "setup.hardware" => Some(crate::windows::setup_audio_command(app, id, p)),
+        // The devices themselves, not only the session's list (#1753).
+        "setup.midi_input_devices" => Some(app.midi_input_devices_command(p)),
+        _ => None,
     }
-    if id == "midi.keyboard_send" {
-        return Some(crate::windows::midi_keyboard_command(app, p));
+}
+
+pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.agent_settings" {
+        return Some(agent_settings(app, p));
     }
-    if id == "ui.audio_device" {
-        return Some(crate::windows::audio_device_command(app, p));
+    if id == "window.import_aaf" {
+        return Some(crate::aaf_import::command(app, p));
     }
-    if id == "ui.tuner" {
-        return Some(crate::panels::tuner::command(app, p));
-    }
-    if id == "ui.audio_load" {
-        return Some(crate::windows::audio_load_command(app, p));
-    }
-    // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
-    // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
-    if matches!(id, "setup.playback_engine" | "setup.hardware") {
-        return Some(crate::windows::setup_audio_command(app, id, p));
-    }
-    // The devices themselves, not only the session's list (#1753).
-    if id == "setup.midi_input_devices" {
-        return Some(app.midi_input_devices_command(p));
+    if let Some(r) = run_delegated_ui_command(app, id, p) {
+        return Some(r);
     }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
