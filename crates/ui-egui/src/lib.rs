@@ -612,6 +612,8 @@ pub struct SoundApp {
     take_plan: Option<soundcraft_engine::io::Recording>,
     /// The pass Stop ended whose takes aren't placed yet: their files are still being finished.
     finishing: Option<app::playback::FinishingPass>,
+    /// The session as it was before a take was placed that the Edit window hasn't drawn yet.
+    before_unshown_take: Option<std::sync::Arc<soundcraft_model::Session>>,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a

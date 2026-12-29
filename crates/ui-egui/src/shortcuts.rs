@@ -200,9 +200,11 @@ fn shortcuts_held(app: &SoundApp) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
 }
 
-/// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
+/// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead, or
+/// may have one on a selected track once it has placed the take still being finished.
 pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session())
+    let s = app.engine.session();
+    !dialog_open(app) && (soundcraft_engine::cmd::tab_stop_ahead(s) || app.finishing.is_some() && !s.edit.selected_tracks.is_empty())
 }
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats

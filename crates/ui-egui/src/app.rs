@@ -58,6 +58,7 @@ impl SoundApp {
             lost_shown: 0,
             take_plan: None,
             finishing: None,
+            before_unshown_take: None,
             ui: UiState::default(),
             document_command_status: None,
             audio_health_report: None,
@@ -349,7 +350,10 @@ impl SoundApp {
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
-            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            // The Edit window ends its own drags at the release, but it isn't drawn while the Mix window is shown: a
+            // drag let go there is over, and would otherwise hold back a take waiting to be placed.
+            let edit_shown = self.ui.mix_separate || self.ui.window == MainWindow::Edit;
+            if !edit_shown || matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
             // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
@@ -547,6 +551,8 @@ impl SoundApp {
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             self.edit_layout.cancel_middle_pan();
         }
+        // A take placed by now is drawn in this pass, when the Edit window is.
+        let draws_take = (self.ui.mix_separate || self.ui.window == MainWindow::Edit) && self.before_unshown_take.is_some();
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
@@ -576,6 +582,10 @@ impl SoundApp {
         self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
+        // After every release of this pass: they were aimed at what the pass before drew.
+        if draws_take {
+            self.before_unshown_take = None;
+        }
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host

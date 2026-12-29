@@ -12,6 +12,15 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// The clips of `s` that lie where `landings` are.
+fn clips_in(s: &soundcraft_model::Session, landings: &[(TrackId, Range)]) -> Vec<soundcraft_model::ClipId> {
+    landings
+        .iter()
+        .filter_map(|(track, landing)| Some((s.track(*track)?, landing)))
+        .flat_map(|(track, landing)| track.clips().iter().filter(move |c| Range::new(c.start, c.end()).overlaps(landing)).map(|c| c.id))
+        .collect()
+}
+
 /// From this many bytes on, the files of takes in Media Folders are finished off the UI thread.
 /// Fewer are read in a moment.
 pub(crate) const FINISH_IN_BACKGROUND: u64 = 32 << 20;
@@ -501,26 +510,48 @@ impl SoundApp {
     }
 
     /// Wait for the pass Stop ended, when its files are still being finished, and place it: for
-    /// what can't go on without it.
-    pub(crate) fn finish_waiting_pass(&mut self) {
-        if let Some(finishing) = self.finishing.take() {
-            let published = finishing.rx.recv().unwrap_or_default();
-            self.place_finishing(finishing, published);
+    /// what can't go on without it. True when that added its undo step.
+    pub(crate) fn finish_waiting_pass(&mut self) -> bool {
+        let Some(finishing) = self.finishing.take() else { return false };
+        let published = finishing.rx.recv().unwrap_or_default();
+        self.place_finishing(finishing, published)
+    }
+
+    /// Undo the `later` steps Undo History lists after the one picked there. A take still being
+    /// finished isn't listed yet, and the first Undo would place it: it is placed first, and its
+    /// step is undone too.
+    pub(crate) fn undo_later_steps(&mut self, later: usize) {
+        if later == 0 {
+            return;
+        }
+        let steps = later.saturating_add(usize::from(self.finish_waiting_pass()));
+        for _ in 0..steps {
+            let _ = self.run("edit.undo", json!({}));
         }
     }
 
+    /// Place a take still being finished, ahead of a drag or drop that now puts material at
+    /// `landings`. True when a take the Edit window hasn't drawn yet changes what lies there: the
+    /// release would cover what was never shown, and is to be refused.
+    pub(crate) fn would_cover_unshown_take(&mut self, landings: &[(TrackId, Range)]) -> bool {
+        self.finish_waiting_pass();
+        let Some(shown) = &self.before_unshown_take else { return false };
+        clips_in(shown, landings) != clips_in(self.engine.session(), landings)
+    }
+
     /// Place a pass whose files are finished as Stop would have: an undo step of its own, with the
-    /// folders Stop could read, whoever's command waited for it.
-    fn place_finishing(&mut self, finishing: FinishingPass, published: soundcraft_engine::io::PublishedTakes) {
+    /// folders Stop could read, whoever's command waited for it. True when it added that step.
+    fn place_finishing(&mut self, finishing: FinishingPass, published: soundcraft_engine::io::PublishedTakes) -> bool {
         use soundcraft_engine::file_access;
         self.engine.end_merge();
-        match &finishing.roots {
+        let added = match &finishing.roots {
             Some(roots) => file_access::confine(Some(roots), || self.place_pass(finishing.ended, published)),
             None => file_access::unconfined(|| self.place_pass(finishing.ended, published)),
-        }
+        };
         if let Some(why) = finishing.why {
             self.ui.status = format!("{why} {}", self.ui.status);
         }
+        added
     }
 
     /// The status says why a recording just ended. A long take is placed only later, with a status
@@ -532,21 +563,26 @@ impl SoundApp {
     }
 
     /// [`Self::finish_waiting_pass`] when command `id` needs the session with the take in it: it
-    /// edits it, which Undo takes back before the recording, or copies, reads, writes or replaces it.
+    /// edits it, which Undo takes back before the recording, or copies, reads, writes or replaces it,
+    /// or works out a selection or a place from where its clips are.
     pub(crate) fn finish_waiting_pass_for(&mut self, id: &str) {
         if self.finishing.is_some()
             && (id.starts_with("session.")
                 || id.starts_with("file.")
                 || id.starts_with("edit.copy")
                 || matches!(id, "edit.undo" | "edit.redo" | "app.quit")
+                || matches!(id, "edit.select_all" | "edit.tab" | "transport.go_to_end" | "view.zoom_fit")
                 || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable))
         {
             self.finish_waiting_pass();
         }
     }
 
-    /// Place the takes and the MIDI of a pass that ended, and say what was recorded.
-    fn place_pass(&mut self, ended: EndedPass, published: soundcraft_engine::io::PublishedTakes) {
+    /// Place the takes and the MIDI of a pass that ended, and say what was recorded. True when
+    /// that added an undo step.
+    fn place_pass(&mut self, ended: EndedPass, published: soundcraft_engine::io::PublishedTakes) -> bool {
+        // What the Edit window drew last, for a drag or drop released before it draws the take.
+        self.before_unshown_take.get_or_insert_with(|| self.engine.session_arc());
         let EndedPass { plan, takes, problem, midi_pass, midi_confirmed, midi_loop, midi_start, stopped_at } = ended;
         let tracks = takes.len().max(1);
         // A loop take stopped before the middle of its first pass is discarded.
@@ -594,6 +630,8 @@ impl SoundApp {
         if let Some(note) = unkept {
             self.ui.status = format!("{} {note}", self.ui.status);
         }
+        // The MIDI of a pass with audio goes in the audio's step.
+        !ids.is_empty() || midi_clips > 0
     }
 
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
@@ -1448,9 +1486,18 @@ mod tests {
     #[test]
     fn a_long_media_folder_take_is_finished_in_the_background() {
         use soundcraft_engine::io::{Recording, Take};
-        for needed in
-            [None, Some("trouble"), Some("edit.copy"), Some("session.save"), Some("edit.undo"), Some("app.quit"), Some("track.playlist_new")]
-        {
+        for needed in [
+            None,
+            Some("trouble"),
+            Some("edit.copy"),
+            Some("session.save"),
+            Some("edit.undo"),
+            Some("app.quit"),
+            Some("track.playlist_new"),
+            Some("edit.select_all"),
+            Some("transport.go_to_end"),
+            Some("history"),
+        ] {
             let dir = std::env::temp_dir().join(format!("soundcraft-stop-long-take-{needed:?}-{}", std::process::id()).replace(['"', '(', ')'], ""));
             let _ = std::fs::remove_dir_all(&dir);
             let (media, song) = (dir.join("Stage"), dir.join("Song.scraft"));
@@ -1460,6 +1507,8 @@ mod tests {
             app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
+            // A later step than the track's, for Undo History to go back past.
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             app.run("session.save_as", json!({"path": song})).unwrap();
             let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
             let frames = FINISH_IN_BACKGROUND / 4;
@@ -1492,6 +1541,24 @@ mod tests {
                 Some("edit.copy") => {
                     app.run("edit.copy", json!({"tracks": [track], "start": 120, "end": 1_120})).unwrap();
                     assert!(app.engine.clipboard.tracks.iter().flatten().next().is_some(), "Copy finds the take");
+                }
+                Some("edit.select_all") => {
+                    app.run("edit.select_all", json!({})).unwrap();
+                    assert_eq!(app.engine.session().edit.selection.end, 120 + frames as i64, "a bounce of the selection has the whole take");
+                }
+                Some("transport.go_to_end") => {
+                    app.run("transport.go_to_end", json!({})).unwrap();
+                    assert_eq!(app.engine.session().edit.playhead, 120 + frames as i64);
+                }
+                // Undo History goes back to the first of the two steps it lists.
+                Some("history") => {
+                    let listed = app.engine.undo_history().len();
+                    app.undo_later_steps(listed - 1);
+                    assert_eq!(app.engine.session().tracks.len(), 1, "the step after the picked one is undone too");
+                    assert!(clips(&app).is_empty());
+                    assert_eq!(app.engine.undo_history().len(), 1);
+                    app.run("edit.redo", json!({})).unwrap();
+                    app.run("edit.redo", json!({})).unwrap();
                 }
                 Some(id) if id != "trouble" => drop(app.run(id, json!({})).unwrap()),
                 _ => {

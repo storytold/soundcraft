@@ -1,4 +1,4 @@
-use super::{SoundApp, Tokens, Ui, json};
+use super::{SoundApp, Tokens, Ui};
 use craft_behavior::{DisplayOrder, ItemSource, Selection};
 use craft_ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, ShowCollection as _, Sizing, SpaceAction};
 use craft_ui::list::{List, ListRow};
@@ -73,8 +73,6 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         ui.add(egui::Label::new(line));
     }
     if let Some(i) = picked {
-        for _ in 0..n.saturating_sub(i + 1) {
-            let _ = app.run("edit.undo", json!({}));
-        }
+        app.undo_later_steps(n.saturating_sub(i + 1));
     }
 }
