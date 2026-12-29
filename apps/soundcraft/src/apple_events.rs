@@ -366,9 +366,12 @@ mod tests {
     }
 
     /// Answers the Save Changes question with Don't Save, as its button does: the action it
-    /// carries on with runs.
+    /// carries on with runs, and an open is told that the changes may go.
     fn dont_save(app: &mut SoundApp) {
-        let Some(Dialog::SaveChanges { then: (cmd, params) }) = app.dialogs.open.take() else { panic!("no Save Changes question") };
+        let Some(Dialog::SaveChanges { then: (cmd, mut params) }) = app.dialogs.open.take() else { panic!("no Save Changes question") };
+        if cmd == "session.open" {
+            params["replace"] = json!(true);
+        }
         app.run(&cmd, params).unwrap();
     }
 
