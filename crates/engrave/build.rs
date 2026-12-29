@@ -73,7 +73,8 @@ fn main() {
     b.file(format!("{VEROVIO}/external/pugixml/src/pugixml.cpp"));
     b.compile("orion_engrave");
     let mut b = cpp();
-    for lean in ["HB_LEAN", "HB_MINI", "HB_OPTIMIZE_SIZE_MORE"] {
+    // The last is for a file its authors left out, which only Windows would look for.
+    for lean in ["HB_LEAN", "HB_MINI", "HB_OPTIMIZE_SIZE_MORE", "HB_NO_WIN1256"] {
         b.define(lean, None);
     }
     b.define("HB_CONFIG_OVERRIDE_H", "\"verovio-hb-config.h\"");

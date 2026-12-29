@@ -18,8 +18,9 @@
 #include <sstream>
 #include <vector>
 
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(__MINGW32__)
 #include <dirent.h>
+#include <sys/time.h>
 #else
 #include "win_dirent.h"
 #include "win_time.h"
