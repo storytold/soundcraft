@@ -5,8 +5,9 @@ MIDI clips.
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
 See [MIDI input verification](#midi-input-verification) for which paths were tested.
-There is no MIDI input on FreeBSD or in the web version. MIDI output, MIDI clock, and loop
-or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
+There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
+and instrument tracks, see [midi-output.md](midi-output.md). MIDI Thru to external gear, MIDI
+clock, and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
@@ -18,9 +19,12 @@ To see the devices, or to switch one off, open **Setup › Playback Engine…** 
 window.
 
 - Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
+  On Linux the ports SoundCraft itself makes to send MIDI out are not listed: listening to them
+  would bring back everything SoundCraft sends.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
-  through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.
+  through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*. A SysEx
+  message (a patch dump) reads *System Exclusive (SysEx)*.
 
 On Windows many MIDI drivers let only one program use a device at a time. While SoundCraft has
 a device open, another program may not be able to use it: untick the device here to give it up.
@@ -34,6 +38,11 @@ session file.
 A MIDI or instrument track listens to **all devices on all channels** until told otherwise; its
 input selector reads *All MIDI*.
 
+One kind of port is left out of "all": the one a keyboard has for controlling a DAW, known by the
+word *Mackie*, *HUI* or *MCU* in its name (`Oxygen Pro Mini Mackie/HUI`). Its faders, knobs and
+buttons are sent as notes and controllers with another meaning, which would sound on the instrument
+and end up in the recording. Choose the port on a track to hear or record it there.
+
 Click the track's input selector (in the Mix window, or the I/O column of the Edit window) to
 choose one device, one channel (1–16), or both. A device the track listens to stays in the list
 while it is unplugged, marked *not connected*.
@@ -43,8 +52,8 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 
 | Input | The track listens to |
 |---|---|
-| `none` or `MIDI:*:*` | every device, every channel |
-| `MIDI:10:*` | channel 10 of every device |
+| `none` or `MIDI:*:*` | every device but control ports, every channel |
+| `MIDI:10:*` | channel 10 of every device but control ports |
 | `MIDI:*:Launchkey MK3 MIDI 1` | every channel of that device |
 | `MIDI:1:Launchkey MK3 MIDI 1` | channel 1 of that device |
 
@@ -52,10 +61,10 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 {"command": "track.input", "params": {"tracks": [3], "input": "MIDI:10:Drum Pad"}}
 ```
 
-The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
-hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
-track's input monitor on.
+The device name is the one shown in Setup › Playback Engine. The channel must be 1-16 or `*`;
+a malformed MIDI input is refused and leaves the track unchanged. An audio input or a bus is
+refused on these tracks, and they keep the input they had. To hear a hardware synth, put the audio
+input it is plugged into on an audio track and switch that track's input monitor on.
 
 ## 3. Play
 
@@ -82,20 +91,30 @@ stopped before its end (Stop, or Record pressed again) replaces only up to the s
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
-One **Undo** removes the take.
+One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
+on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+A finished part of a long take that the session uses (linked into it while the take went on)
+stays on disk, as after Stop, and a file that can't be deleted is named on the status bar. With
+**Options › Destructive Record** on, the key is refused: recording goes on, the status bar says
+why, and the take is kept when you stop. While only playing the key is Stop, and while stopped it
+does nothing.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
 buffer plus the device's own output delay), and that is taken off, so a take played in time with
 the click lands on the beat at any buffer size. A key played before the first sound of a pass from
-stop goes to the start of the pass; in loop recording, a key heard just before the loop went round
+stop goes to the start of the pass, also when it is pressed after **Record** while the audio engine is
+still starting or the audio input is still being opened. When SoundCraft first has to read the session's
+files from a slow disk for more than a tenth of a second, what is played up to the end of that read stays
+out of the take, as it does for audio. In loop recording, a key heard just before the loop went round
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
-WASAPI stays where it was rendered, as before. What the instrument plays live is not delayed by
-this. An audio callback that runs late takes what arrived meanwhile as that much older, so it can
-place it up to its lateness early, but never before what was played ahead of it: the take keeps the
-order things were played in.
+WASAPI stays where it was rendered, as before. The same goes for a host that can't be identified
+(the output device does not say which audio system it belongs to). What the instrument plays live
+is not delayed by this. An audio callback that runs late takes what arrived meanwhile as that much
+older, so it can place it up to its lateness early, but never before what was played ahead of it:
+the take keeps the order things were played in.
 
 While the pass records, each of those tracks shows a record clip that grows with the playhead,
 with the notes played so far drawn in it as the take will hold them; a key still held reaches the
@@ -105,11 +124,27 @@ round and covers the whole loop once it has gone round, with the notes of every 
 Quantize on, the notes show where they were played and go to the grid when the pass ends. In Blocks view the clip is drawn without its notes, as other
 clips are there; another track view shows them. Nothing is in the session until the pass stops.
 
-**Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
+System Exclusive (SysEx) messages are recorded too: a patch dump, a GM/GS/XG reset or a SysEx
+parameter change sent during the pass goes into the clip at the place it began, with its bytes
+as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MIDI cable about
+1.3 s): it is placed where the player heard the music when its first byte arrived, not when its
+last one did, as in Pro Tools, where a dump recorded with Wait for Note starts at the insertion
+point (Reference Guide p.1057). In loop recording that is in the round it began in. On macOS
+(CoreMIDI) and Linux (ALSA) the MIDI library hands a message that arrives in several parts over
+only once it is whole, so there such a message is placed where its last part arrived; Windows
+hands over each part as it comes. A SysEx message has no channel, so a track
+takes the SysEx of the device its input listens to (of every device when the input is *All*),
+whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
+recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
+delivery (Windows hands SysEx over 1 KiB at a time) is put together again. Sending recorded SysEx
+back to an instrument or device on playback is not there yet.
+
+**Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch, or System
+Exclusive) out of recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
 kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
-with the session. System Exclusive and real-time messages are not currently recorded, so their
-filter settings do not change a take. A filter change during recording applies to the next pass,
+with the session. Real-time messages are not recorded, so their filter setting does not
+change a take. To record a SysEx dump alone, as in Pro Tools, choose **Only** and check System
+Exclusive. A filter change during recording applies to the next pass,
 so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
@@ -123,10 +158,14 @@ next one starts. Notes of one pitch that sounded together may still share a line
 Operations › Restore Performance…** puts the notes of the take back as they were played; do that
 before you trim or split the clip or record over part of it. As with any clip that keeps its
 performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again. Input Quantize has no window yet
-([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
-`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
-with the session, and a change during recording applies to the next pass.
+doesn't join its pieces again.
+
+Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
+settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
+Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+anywhere. Scripts and agents use
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
+are saved with the session, and a change during recording applies to the next pass.
 
 ## If something is lost
 
@@ -137,7 +176,15 @@ late, by up to about a tenth of a second, as long as no more than about 1,000 me
 during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
 rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
 and then ends every note that device is holding, so nothing is left sounding. Press the keys again
-to go on. The same happens when a device is unplugged with keys down.
+to go on. The same happens when a device is unplugged with keys down. When a device in use is
+unplugged, the status line names it and says the notes held on it were released; when it is plugged
+in again, the status line says so. Switching a device off in Setup › Playback Engine says nothing.
+The exception is a problem with an audio device (a recording that stopped, a device to reconnect,
+an input that didn't open): while the status line still shows it, that line stays and the MIDI news
+goes only to the log, whichever device the news is about. This keeps what to do about the audio on
+screen, for example when an audio interface with MIDI ports is unplugged. The hold ends when
+anything else is said, and with Play, Record, Apply or Reconnect audio device. A disk problem
+doesn't hold the line.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
@@ -145,10 +192,19 @@ did not answer at the end of the pass (an audio device that stopped): the last n
 then be missing, and a new pass that records MIDI does not start until the audio engine answers. The MIDI inputs section of Setup › Playback Engine
 shows how many messages were dropped.
 
+A SysEx message that cannot be recorded whole is left out of the take, and the status line says
+so: one that is broken (cut off by another message from the device; clock and other real-time
+messages inside it are fine), one begun again before it ended, one still unfinished when the
+pass stops or its device is disconnected, one that arrives while the queue to the audio engine or
+the one back to the take is full, and one that would take the pass past 16 MiB of SysEx (counting
+messages still coming in) or past 64,000 SysEx messages.
+Notes are not affected.
+
 ## For agents
 
-`ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
-and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+`ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so
+far; each delivery of a SysEx message counts, so the number keeps moving during a long dump) and
+`midi_events_dropped`. See [control-protocol.md](control-protocol.md).
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
@@ -174,7 +230,27 @@ checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
   session, the saved clip drove the built-in subtractive synth during transport playback.
   The Mix meter showed signal only with the clip unmuted; a separate offline bounce was
   silent when muted and non-silent when unmuted.
+- **2026-12-26, macOS 27.3.1 (M1 Pro), physical keyboard:** an M-Audio Oxygen Pro Mini over USB,
+  played by a person. The build was
+  [`96cca70d7`](https://github.com/lybekkc/soundcraft/commit/96cca70d7) of a fork: `main` at
+  `5b9d233e1` with 31 commits on top, most of them open pull requests that day: changes to the
+  playback engine, to built-in effects and the subtractive synth (`crates/dsp`), and to editing,
+  file and session code (`crates/engine`). Audio output was the MacBook Pro speakers at 48 kHz and
+  512 frames, on a machine under heavy load. Keys and pitch bend played the built-in subtractive
+  synth live. A 35 s take with a one-bar countoff held 162 notes, each with its note-off and none
+  doubled, at 40 different velocities from 1 to 127, along with the pitch bend and modulation. The
+  eight pads were recorded in another take, at velocities 6 to 127. SoundCraft reported no dropped
+  messages in the session (more than 12,000 received). After saving, the session opened in a new
+  process gave a MIDI export with the same events, and an offline bounce of it was not silent. With
+  a note held, pulling the USB cable ended the note; the keyboard was open again about 4 s after the
+  status line reported it gone, and played without a restart. Not checked: how close the recorded
+  times are to what was played, the latency, and the saved clip played by the transport.
+  Two things came up. The keyboard's second port (`Oxygen Pro Mini Mackie/HUI`) was heard as a
+  musical one, so its faders ended up in the take
+  ([#4089](https://github.com/storytold/soundcraft/pull/4089)). And once, after the knobs had been
+  turned, notes went on sounding; it did not happen again with the same steps, and the cause was not
+  found (the keyboard has an arpeggiator with a latch of its own).
 
-This macOS check verifies record, save, reopen and playback through a virtual input. It does
-not retest a physical controller, drivers, or Windows playback on the same revision. The
+The macOS check of 2026-12-14 verifies record, save, reopen and playback through a virtual input, and
+the one of 2026-12-26 a physical keyboard on a build that is not `main`. Neither covers Windows. The
 [alpha gate](roadmap.md#alpha-gate) remains open.

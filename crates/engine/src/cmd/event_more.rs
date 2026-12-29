@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::Note;
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
-use soundcraft_time::{MAX_POSITION, Range, Samples, TICKS_PER_QUARTER, TempoMap};
+use soundcraft_time::{FrameRate, GridValue, MAX_POSITION, MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
 
 /// Most tempo events one curve may write.
 const MAX_TEMPO_EVENTS: i64 = 10_000;
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Song Start...",
             ["Event", "Time Operations"],
             None,
-            "{to: position} — moves the song start; tick-based clips and later tempo/meter events move with it",
+            "{to: position} — moves the song start; clips and automation on tick-based tracks and later tempo, meter and key changes move with it; `changes_lost` says that going back took changes away",
             always,
             move_song_start
         ),
@@ -104,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — returns MIDI clips to their stored original performance",
             has_selection,
-            |e, p| performance(e, p, false)
+            |e, p| performance(e, "event.restore_performance", p, false)
         ),
         cmd!(
             "event.flatten_performance",
@@ -113,9 +113,9 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — makes the current notes the performance that Restore returns to",
             has_selection,
-            |e, p| performance(e, p, true)
+            |e, p| performance(e, "event.flatten_performance", p, true)
         ),
-        cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets", always, midi_offsets),
+        cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}, global?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets (each within ±10 s), for the instrument and the external MIDI output, and the global MIDI playback offset that is added to every track's (within ±10,000 samples)", always, midi_offsets),
         cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool} — 960 ticks per quarter note", always, midi_rtp),
         cmd!(
             "event.extract_chords",
@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Beat Analysis",
             ["Event"],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false}",
+            "{tracks?, start?, end?, sensitivity?: 0.5, subdivision?: \"1/4\" (\"1/8.\" dotted, \"1/8t\" triplet) keeps the hit nearest each such line of the session's tempo, separate?: false, set_tempo?: false}",
             has_range,
             beat_detective
         ),
@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Identify Beat...",
             ["Event"],
             Some("Cmd+I"),
-            "{start?, end?, bars?: 1, beats?: 0} — sets the tempo so the selection lasts that many bars; with only a cursor, so the time from the previous tempo change (or sample 0) to the cursor does; a span that would cross a later tempo change is rejected",
+            "{start?, end?, bars?: 1, beats?: 0, numerator?, denominator?} — sets the tempo so the selection lasts that many bars; with only a cursor, so the time from the previous tempo change (or sample 0) to the cursor does; a span that would cross a later tempo change is rejected; a meter writes a meter event on the bar where that span starts first, with an omitted half kept from the meter there",
             always,
             identify_beat
         ),
@@ -194,33 +194,68 @@ fn move_song_start(e: &mut Engine, p: &Value) -> Result<Value> {
     let from = s.edit.value("song.start", 0.0).max(0.0) as Samples;
     let delta = to - from;
     if delta == 0 {
-        return Ok(json!({"song_start": to, "moved": 0}));
+        return Ok(json!({"song_start": to, "moved": 0, "changes_lost": false}));
     }
-    let bpm0 = s.tempo.tempo_at_tick(0);
-    let dticks = (delta as f64 * bpm0 * TICKS_PER_QUARTER as f64 / (60.0 * s.sample_rate.as_f64())).round() as i64;
-    // Tempo and meter events after the start move with the song.
-    let old = s.tempo.clone();
-    let mut map = TempoMap::new(old.tempo_at_tick(0), old.meter_at_tick(0).numerator, old.meter_at_tick(0).denominator)
-        .map_err(|err| bad(id, err.to_string()))?;
-    for t in old.tempos().iter().filter(|t| t.tick > 0) {
-        map.set_tempo((t.tick + dticks).max(1), t.bpm).map_err(|err| bad(id, err.to_string()))?;
+    // Going back takes this much time away at the start of the timeline. A clip in it has nowhere to go.
+    let removed = (-delta).max(0);
+    let on_ticks = |tr: &soundcraft_model::Track| tr.ticks_timebase;
+    let clips = s.tracks.iter().filter(|t| on_ticks(t)).flat_map(|t| t.playlists.iter().map(move |pl| (t, pl)));
+    let first = clips.flat_map(|(t, pl)| pl.clips.iter().map(move |c| (c.start, t, pl))).min_by_key(|(start, ..)| *start);
+    if let Some((_, track, pl)) = first.filter(|(start, ..)| removed > 0 && *start < removed) {
+        // The clip can be out of sight, on a hidden track or another playlist.
+        let on = if track.playlist().is_some_and(|active| std::ptr::eq(active, pl)) { String::new() } else { format!(", playlist {}", pl.name) };
+        let why = format!("a clip on {}{on} would start before the beginning of the timeline: move it later first", track.name);
+        return Err(bad(id, why));
     }
-    for m in old.meters().iter().filter(|m| m.tick > 0) {
-        map.set_meter((m.tick + dticks).max(1), m.numerator, m.denominator).map_err(|err| bad(id, err.to_string()))?;
+    let lost = changes_before(s, removed);
+    // The tempo, meter and key changes keep their place in the song, as with Insert Time and Cut Time.
+    super::event::move_tempo_and_meter(s, 0, removed, removed + delta).map_err(|err| bad(id, err.to_string()))?;
+    let key_at_start = s.key_signatures.iter().filter(|(at, _)| *at <= removed).max_by_key(|(at, _)| *at).cloned();
+    s.key_signatures.retain(|(at, _)| *at > removed);
+    for (at, _) in &mut s.key_signatures {
+        *at = at.saturating_add(delta);
     }
-    s.tempo = map;
+    if let Some((_, key)) = key_at_start {
+        s.key_signatures.insert(0, (0, key));
+    }
     let mut moved = 0;
-    for tr in s.tracks.iter_mut().filter(|t| t.ticks_timebase && t.kind.has_playlist()) {
-        if let Some(pl) = tr.playlist_mut() {
+    for tr in s.tracks.iter_mut().filter(|t| on_ticks(t)) {
+        let active = tr.active_playlist;
+        for (i, pl) in tr.playlists.iter_mut().enumerate() {
             for c in &mut pl.clips {
-                c.start = c.start.saturating_add(delta).max(0);
-                moved += 1;
+                c.start = c.start.saturating_add(delta);
+                moved += usize::from(i == active);
             }
             pl.sort();
         }
+        for lane in &mut tr.automation {
+            // What was set in the time that goes still holds where the song now starts.
+            if lane.points.iter().any(|p| p.at < removed) {
+                let held = lane.value_at(removed, 0.0);
+                lane.clear_range(Samples::MIN, removed);
+                lane.set_point(removed, held);
+            }
+            lane.shift_from(removed, delta);
+        }
     }
     s.edit.values.insert("song.start".into(), to as f64);
-    Ok(json!({"song_start": to, "moved": moved}))
+    Ok(json!({"song_start": to, "moved": moved, "changes_lost": lost}))
+}
+
+/// Whether the tempo, meter, key or an automation lane of a tick-based track changes within the
+/// first `end` samples, so taking that time away loses more than what holds at `end` anyway.
+fn changes_before(s: &Session, end: Samples) -> bool {
+    if end <= 0 {
+        return false;
+    }
+    let tick = s.tempo.samples_to_ticks(end, s.sample_rate);
+    let (bpm, meter) = (s.tempo.tempo_at_tick(tick), s.tempo.meter_at_tick(tick));
+    let key = |at: Samples| s.key_signatures.iter().filter(|(k, _)| *k <= at).max_by_key(|(k, _)| *k).map(|(_, key)| key);
+    let mut lanes = s.tracks.iter().filter(|t| t.ticks_timebase).flat_map(|t| &t.automation);
+    s.tempo.tempos().iter().any(|t| t.tick < tick && t.bpm != bpm)
+        || s.tempo.meters().iter().any(|m| m.tick < tick && (m.numerator, m.denominator) != (meter.numerator, meter.denominator))
+        || s.key_signatures.iter().any(|(at, k)| *at < end && Some(k) != key(end))
+        || lanes.any(|l| l.points.iter().any(|p| p.at < end && p.value != l.value_at(end, 0.0)))
 }
 
 fn selection_ticks(e: &Engine, p: &Value, id: &str) -> Result<(Range, i64, i64)> {
@@ -280,7 +315,7 @@ fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
         m.remove("length");
     }
     let (r, t0, t1) = selection_ticks(e, &range_params, id)?;
-    let factor = match position_param(e, id, p, "length")? {
+    let factor = match super::sample_amount_param(e, id, p, "length")? {
         Some(l) if l > 0 => l as f64 / r.len() as f64,
         _ => f64_or(p, "factor", f64::NAN),
     };
@@ -327,12 +362,13 @@ fn change_tempos(s: &mut Session, id: &str, t0: i64, t1: i64, new: impl Fn(f64) 
     Ok(events.len())
 }
 
-fn midi_clip_ids(e: &Engine, p: &Value) -> Vec<(TrackId, ClipId)> {
+fn midi_clip_ids(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<(TrackId, ClipId)>> {
     let s = e.session();
-    clip_ids_param(e, p)
+    let ids = clip_ids_param(e, cmd, p)?;
+    Ok(ids
         .into_iter()
         .filter_map(|id| s.find_clip(id).filter(|(_, c)| matches!(c.content, ClipContent::Midi { .. })).map(|(t, _)| (t, id)))
-        .collect()
+        .collect())
 }
 
 fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -344,7 +380,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         Some("split") => true,
         Some(a) => return Err(bad(id, format!("unknown action `{a}`"))),
     };
-    let clips = midi_clip_ids(e, p);
+    let clips = midi_clip_ids(e, id, p)?;
     if clips.is_empty() {
         return Err(bad(id, "select MIDI clips"));
     }
@@ -374,7 +410,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         };
         let mut nc = c.clone();
-        nc.id = s.new_clip_id();
+        nc.id = crate::clip_effects::id_for_copy(s, c.id);
         // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
         // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
         // start.)
@@ -483,7 +519,7 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
                     added += 1;
                 }
             }
-            sequence.sort();
+            super::midi::sort_tracked(sequence);
         }
         if end > c.end() {
             c.trim_end_to(clip_end);
@@ -495,8 +531,8 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clip": host, "notes": added, "next": end}))
 }
 
-fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
-    let clips = midi_clip_ids(e, p);
+fn performance(e: &mut Engine, cmd: &str, p: &Value, flatten: bool) -> Result<Value> {
+    let clips = midi_clip_ids(e, cmd, p)?;
     let s = e.session_mut();
     let mut n = 0;
     for (_, cid) in clips {
@@ -505,7 +541,7 @@ fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
                 s.midi_originals.insert(cid.0, sequence);
                 n += 1;
             }
-        } else if let Some(orig) = s.midi_originals.get(&cid.0).cloned()
+        } else if let Some(orig) = s.midi_originals.get(&cid.0).map(crate::edit::performance_in_clip)
             && let Some(c) = s.find_clip_mut(cid)
             && let ClipContent::Midi { sequence } = &mut c.content
             && *sequence != orig
@@ -523,11 +559,16 @@ pub const MIDI_OFFSET_SECONDS: f64 = 10.0;
 fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.midi_track_offsets";
     let t = track_param(e, id, p, "track")?;
-    let off = position_param(e, id, p, "offset")?;
+    let off = super::sample_amount_param(e, id, p, "offset")?;
+    let global = super::sample_amount_param(e, id, p, "global")?;
     let s = e.session_mut();
+    let lim = s.sample_rate.samples(MIDI_OFFSET_SECONDS);
     if let (Some(t), Some(o)) = (t, off) {
-        let lim = s.sample_rate.samples(MIDI_OFFSET_SECONDS);
         s.edit.values.insert(format!("midi.offset.{}", t.0), o.clamp(-lim, lim) as f64);
+    }
+    if let Some(g) = global {
+        let glim = soundcraft_mix::GLOBAL_MIDI_OFFSET_LIMIT;
+        s.edit.values.insert(soundcraft_mix::GLOBAL_MIDI_OFFSET.to_string(), g.clamp(-glim, glim) as f64);
     }
     let all: Vec<Value> = s
         .tracks
@@ -535,7 +576,7 @@ fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
         .filter(|tr| tr.kind.is_midi())
         .map(|tr| json!({"track": tr.id, "name": tr.name, "offset": s.edit.value(&format!("midi.offset.{}", tr.id.0), 0.0)}))
         .collect();
-    Ok(json!({"offsets": all}))
+    Ok(json!({"offsets": all, "global": s.edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0)}))
 }
 
 fn midi_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -718,6 +759,13 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    let subdivision = match p.get("subdivision").filter(|v| !v.is_null()) {
+        Some(_) => match super::view::grid_param(p, "subdivision") {
+            Some(g @ GridValue::Note { .. }) => Some(g),
+            _ => return Err(bad(id, "subdivision must be a note value: 1/4, 1/8, 1/16, 1/32, with . for dotted or t for triplet")),
+        },
+        None => None,
+    };
     let s = e.session();
     let sr = s.sample_rate;
     let mut hits: Vec<Samples> = Vec::new();
@@ -729,7 +777,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     hits.sort_unstable();
     let min_gap = sr.samples(0.03);
     let mut beats: Vec<Samples> = Vec::new();
-    for h in hits {
+    for &h in &hits {
         if beats.last().is_none_or(|l| h - l >= min_gap) {
             beats.push(h);
         }
@@ -750,7 +798,18 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         (b * 100.0).round() / 100.0
     });
     let separate = bool_or(p, "separate", false);
-    let set_tempo = bool_or(p, "set_tempo", false);
+    let mut tempo = s.tempo.clone();
+    if bool_or(p, "set_tempo", false)
+        && let Some(b) = bpm
+    {
+        tempo.set_tempo(tempo.samples_to_ticks(r.start, sr), b).map_err(|err| bad(id, err.to_string()))?;
+    }
+    // The tempo above is that of every hit: the lines are the session's, which the recording may not follow yet. When
+    // that tempo is set too, they are the ones the session gets. All hits are looked at, not only the first of those
+    // close together, which may not be the one nearest the line.
+    if let Some(grid) = subdivision {
+        beats = nearest_to_lines(&tempo, s.frame_rate, sr, grid, &hits);
+    }
     let s = e.session_mut();
     let mut separated = 0;
     if separate {
@@ -760,12 +819,34 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    if set_tempo && let Some(b) = bpm {
-        let tick = s.tempo.samples_to_ticks(r.start, sr);
-        s.tempo.set_tempo(tick, b).map_err(|err| bad(id, err.to_string()))?;
-    }
+    s.tempo = tempo;
     let shown: Vec<Samples> = beats.iter().take(2000).copied().collect();
     Ok(json!({"beats": shown, "count": beats.len(), "bpm": bpm, "separated": separated}))
+}
+
+/// Of the sorted `hits`, the one nearest each line of the note value `grid` along the tempo `map`. A hit further from its
+/// line than a fifth of the gap it lies in belongs to a finer subdivision (a sixteenth is a quarter of the way between
+/// beats) and is left out.
+fn nearest_to_lines(map: &TempoMap, rate: FrameRate, sr: SampleRate, grid: GridValue, hits: &[Samples]) -> Vec<Samples> {
+    let mut kept: Vec<(Samples, Samples)> = Vec::new();
+    for &hit in hits {
+        let line = grid.snap(hit, sr, map, rate);
+        let off = hit.abs_diff(line);
+        // The last gap of a bar can be shorter than the others: dotted values begin again in every bar.
+        let before = grid.line_at_or_before(hit, sr, map, rate);
+        if off.saturating_mul(5) > grid.next_line(before, sr, map, rate).abs_diff(before) {
+            continue;
+        }
+        match kept.last_mut() {
+            Some((at, best)) if *at == line => {
+                if off < best.abs_diff(line) {
+                    *best = hit;
+                }
+            }
+            _ => kept.push((line, hit)),
+        }
+    }
+    kept.into_iter().map(|(_, hit)| hit).collect()
 }
 
 /// The span Identify Beat measures and its first tick: the selection, or with only a cursor, from the
@@ -786,9 +867,75 @@ fn identify_span(e: &Engine, p: &Value, id: &str) -> Result<(Range, i64)> {
     Ok((r, t0))
 }
 
+/// The tick where Identify Beat's span starts for the current selection or cursor, which is where a declared meter
+/// goes. `None` when there is nothing to measure.
+pub fn identify_start_tick(e: &Engine) -> Option<i64> {
+    identify_span(e, &json!({}), "event.identify_beat").ok().map(|(_, t0)| t0)
+}
+
 fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.identify_beat";
     let (r, t0) = identify_span(e, p, id)?;
+    // A declared meter writes its event first (snapped to the containing bar line, where
+    // meter changes live): Pro Tools' Identify Beat writes meter and tempo together, and
+    // the tempo below is computed in that meter.
+    if p.get("numerator").is_some() || p.get("denominator").is_some() {
+        let active = e.session().tempo.meter_at_tick(t0);
+        let num = i64_or(p, "numerator", i64::from(active.numerator)).clamp(1, 64) as u32;
+        let den = i64_or(p, "denominator", i64::from(active.denominator)).clamp(1, 64) as u32;
+        let snap = if t0 <= 0 { 0 } else { e.session().tempo.bar_start_tick(e.session().tempo.bar_beat_at_tick(t0).bar) };
+        e.session_mut().tempo.set_meter(t0, num, den).map_err(|err| bad(id, err.to_string()))?;
+        // set_meter re-anchors later meter changes at their bar numbers under the new meter; one
+        // can land at or before the selection start and displace the declared meter there. Move
+        // that prefix far enough past t0, cascading any following changes only when their bars
+        // collide, so their order and otherwise-unaffected bar positions are preserved.
+        let later: Vec<MeterEvent> = e
+            .session()
+            .tempo
+            .meters()
+            .iter()
+            .filter(|m| m.tick >= snap && !(m.tick == snap && m.numerator == num && m.denominator == den))
+            .copied()
+            .collect();
+        if later.first().is_some_and(|m| m.tick <= t0) {
+            let declared = MeterEvent { tick: snap, numerator: num, denominator: den };
+            let snap_bar = e.session().tempo.bar_beat_at_tick(snap).bar;
+            let min_first_bar = snap_bar.saturating_add(t0.saturating_sub(snap) / declared.ticks_per_bar()).saturating_add(1);
+            let mut next_bar = min_first_bar;
+            let mut placements = Vec::with_capacity(later.len());
+            for ev in later {
+                let original_bar = e.session().tempo.bar_beat_at_tick(ev.tick).bar;
+                let bar = original_bar.max(next_bar);
+                placements.push((bar, ev));
+                next_bar = bar.saturating_add(1);
+            }
+
+            let mut tick = snap;
+            let mut bar = snap_bar;
+            let mut ticks_per_bar = declared.ticks_per_bar();
+            let mut targets = Vec::with_capacity(placements.len());
+            for (target_bar, ev) in &placements {
+                tick = tick.saturating_add(target_bar.saturating_sub(bar).saturating_mul(ticks_per_bar));
+                targets.push((tick, *ev));
+                bar = *target_bar;
+                ticks_per_bar = ev.ticks_per_bar();
+            }
+
+            let mut removed: Vec<i64> = placements.iter().map(|(_, ev)| ev.tick).collect();
+            removed.sort_unstable_by(|a, b| b.cmp(a));
+            removed.dedup();
+            for tick in removed {
+                if tick != 0 {
+                    e.session_mut().tempo.remove_meter(tick);
+                }
+            }
+            // remove_meter leaves tick 0 alone; re-declaring there replaces a stray that landed on it.
+            e.session_mut().tempo.set_meter(snap, num, den).map_err(|err| bad(id, err.to_string()))?;
+            for (tick, ev) in targets {
+                e.session_mut().tempo.set_meter(tick, ev.numerator, ev.denominator).map_err(|err| bad(id, err.to_string()))?;
+            }
+        }
+    }
     let s = e.session();
     let m = s.tempo.meter_at_tick(t0);
     let bars = f64_or(p, "bars", 1.0).max(0.0);
@@ -1125,6 +1272,84 @@ mod tests {
     }
 
     #[test]
+    fn identify_beat_writes_the_declared_meter() {
+        let mut e = Engine::default();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        // 2 s = 1 bar of 6/8 = 3 quarter notes -> 90 bpm; the meter event lands at the selection's start.
+        assert!((e.session().tempo.tempo_at_tick(0) - 90.0).abs() < 1e-9);
+        assert_eq!(e.session().tempo.meter_at_tick(0).numerator, 6);
+        assert_eq!(e.session().tempo.meter_at_tick(0).denominator, 8);
+        // Beats without bars still describe a positive length.
+        let mut e = Engine::default();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 0, "beats": 4})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+    }
+
+    /// With only a cursor, a declared meter goes where the span starts: the last tempo change, not the cursor.
+    #[test]
+    fn identify_beat_with_only_a_cursor_writes_the_declared_meter_where_the_span_starts() {
+        let mut e = Engine::default();
+        let bar2 = 4 * TICKS_PER_QUARTER;
+        let s = e.session_mut();
+        s.tempo.set_tempo(bar2, 90.0).unwrap();
+        let from = s.tempo.tick_to_samples(bar2, s.sample_rate);
+        s.edit.selection = Range::point(from + 192_000);
+        assert_eq!(identify_start_tick(&e), Some(bar2));
+        e.execute("event.identify_beat", &json!({"bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        let t = &e.session().tempo;
+        // 4 s = 1 bar of 6/8 = 3 quarter notes -> 45 bpm.
+        assert!((t.tempo_at_tick(bar2) - 45.0).abs() < 1e-9, "{}", t.tempo_at_tick(bar2));
+        assert!((t.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+        assert_eq!((t.meter_at_tick(bar2).numerator, t.meter_at_tick(bar2).denominator), (6, 8));
+        assert_eq!((t.meter_at_tick(0).numerator, t.meter_at_tick(0).denominator), (4, 4));
+    }
+
+    #[test]
+    fn identify_beat_completes_a_partial_meter_from_the_selection_meter() {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 6, 8).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "numerator": 7})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 105.0).abs() < 1e-9);
+        assert_eq!((e.session().tempo.meter_at_tick(0).numerator, e.session().tempo.meter_at_tick(0).denominator), (7, 8));
+
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 5, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "denominator": 8})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 75.0).abs() < 1e-9);
+        assert_eq!((e.session().tempo.meter_at_tick(0).numerator, e.session().tempo.meter_at_tick(0).denominator), (5, 8));
+    }
+
+    #[test]
+    fn identify_beat_keeps_the_declared_meter_past_a_later_change() {
+        let mut e = Engine::default();
+        // A 5/4 change sits inside the selection (tick 3840 > start tick 3360); declaring 6/8
+        // must not let it slide back over the selection start.
+        e.session_mut().tempo.set_meter(3840, 5, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 84_000, "end": 180_000, "bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        // The 2 s selection is one bar of 6/8: 90 bpm, computed in the declared meter.
+        assert!((e.session().tempo.tempo_at_tick(3360) - 90.0).abs() < 1e-9);
+        let m = e.session().tempo.meter_at_tick(3360);
+        assert_eq!((m.numerator, m.denominator), (6, 8));
+        assert!(e.session().tempo.meters().iter().any(|m| m.numerator == 5 && m.denominator == 4 && m.tick > 3360));
+    }
+
+    #[test]
+    fn identify_beat_keeps_later_meter_changes_in_order() {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(3840, 5, 4).unwrap();
+        e.session_mut().tempo.set_meter(8640, 7, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 84_000, "end": 180_000, "bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        let meters = e.session().tempo.meters();
+        let five = meters.iter().find(|m| m.numerator == 5 && m.denominator == 4).unwrap();
+        let seven = meters.iter().find(|m| m.numerator == 7 && m.denominator == 4).unwrap();
+        assert!(five.tick > 3360, "the relocated change starts after the selection start: {five:?}");
+        assert!(five.tick < seven.tick, "5/4 stays before 7/4: {meters:?}");
+        assert_eq!(e.session().tempo.bar_beat_at_tick(five.tick).bar, 3);
+        assert_eq!(e.session().tempo.bar_beat_at_tick(seven.tick).bar, 4);
+        assert_eq!((e.session().tempo.meter_at_tick(3360).numerator, e.session().tempo.meter_at_tick(3360).denominator), (6, 8));
+    }
+
+    #[test]
     fn split_notes_to_new_track() {
         let (mut e, t) = midi_engine();
         let r = e
@@ -1218,6 +1443,161 @@ mod tests {
         assert!(r["bpm"].as_f64().is_some());
     }
 
+    /// Clicks every 1/16 at the session's 120 bpm, each a little late, with one eighth-note triplet off every beat.
+    fn clicks() -> (Engine, TrackId) {
+        let mut e = crate::demo::demo_engine();
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        e.session_mut().tempo = Session::default().tempo;
+        e.session_mut().tempo.set_tempo(0, 120.0).unwrap();
+        let mut data = vec![0.0f32; 48_000 * 4];
+        let sixteenths = (0..32).map(|i| i * 6_000 + 240);
+        let triplets = (0..8).map(|i| i * 24_000 + 8_000 + 240);
+        for at in sixteenths.chain(triplets) {
+            for (i, x) in data.iter_mut().skip(at).take(600).enumerate() {
+                *x += 0.8 * (-(i as f32) / 80.0).exp() * if i % 8 < 4 { 1.0 } else { -1.0 };
+            }
+        }
+        let id = soundcraft_model::SourceId(9_999);
+        let s = e.session_mut();
+        let clip = s.track(kick).unwrap().clips()[0].clone();
+        let mut source = s.sources.iter().find(|x| Some(x.id) == clip.source()).unwrap().clone();
+        (source.id, source.frames) = (id, data.len() as _);
+        s.sources.push(source);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![data] };
+        s.pool.insert(id, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+        s.track_mut(kick).unwrap().playlist_mut().unwrap().clips = vec![Clip::audio(clip.id, "Clicks", id, 0, 0, 48_000 * 4)];
+        (e, kick)
+    }
+
+    #[test]
+    fn beat_analysis_keeps_the_hits_on_the_subdivision_asked_for() {
+        let (mut e, kick) = clicks();
+        // The first click has nothing before it to stand out from, so the detector never reports it.
+        let near = |r: &Value, lines: &[i64]| {
+            let beats: Vec<i64> = r["beats"].as_array().unwrap().iter().map(|b| b.as_i64().unwrap()).collect();
+            assert_eq!(beats.len(), lines.len(), "{beats:?}");
+            assert!(beats.iter().zip(lines).all(|(b, l)| (b - l).abs() < 700), "{beats:?} not at {lines:?}");
+        };
+        let all = e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000})).unwrap();
+        assert!(all["count"].as_u64().unwrap() > 32, "{all}");
+        for (subdivision, step) in [("1/4", 24_000), ("1/8", 12_000), ("1/16", 6_000), ("1/8.", 18_000)] {
+            let r = e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": subdivision})).unwrap();
+            // As the grid's, dotted lines begin again in every bar.
+            let lines = (0..192_000).filter(|x| x % 96_000 % step == 0).skip(1);
+            near(&r, &lines.collect::<Vec<_>>());
+            assert!((r["bpm"].as_f64().unwrap() - 120.0).abs() < 2.0, "{subdivision}: {r}");
+        }
+        // The beat and the triplet after it; the sixteenth nearest the last third is too far off.
+        let r = e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": "1/8t"})).unwrap();
+        near(&r, &(0..192_000).step_by(24_000).flat_map(|x| [x as i64, x as i64 + 8_000]).skip(1).collect::<Vec<_>>());
+        // Separating cuts at those only.
+        let p = json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": "1/4", "separate": true});
+        e.execute("event.beat_detective", &p).unwrap();
+        assert_eq!(e.session().track(kick).unwrap().clips().len(), 8);
+        for wrong in [json!("1/7"), json!({"seconds": 1.0}), json!(4)] {
+            assert!(e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": wrong})).is_err());
+        }
+    }
+
+    /// The subdivision's lines are the session's, so on a recording at another tempo they can't tell its tempo.
+    #[test]
+    fn a_subdivision_leaves_the_tempo_of_a_recording_at_another_one_right() {
+        let mut s = Session::default();
+        s.tempo.set_tempo(0, 120.0).unwrap();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut x = vec![0.0f32; 48_000 * 15];
+        let sixteenth = 48_000.0 * 60.0 / 140.0 / 4.0;
+        for i in 1..138 {
+            let at = (f64::from(i) * sixteenth) as usize;
+            let level = if i % 4 == 0 { 0.9 } else { 0.6 };
+            for k in 0..600 {
+                x[at + k] = level * (1.0 - k as f32 / 600.0) * (k as f32 * 0.9).sin();
+            }
+        }
+        let end = x.len() as i64;
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] };
+        let src = crate::io::add_source(&mut s, "clicks", buf, None, soundcraft_model::FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "clicks", src, 0, 0, end));
+        let mut e = Engine::new(s);
+        for subdivision in ["1/4", "1/8", "1/16"] {
+            let r = e.execute("event.beat_detective", &json!({"tracks": [t.0], "start": 0, "end": end, "subdivision": subdivision})).unwrap();
+            assert!((r["bpm"].as_f64().unwrap() - 140.0).abs() < 2.0, "{subdivision}: {r}");
+        }
+    }
+
+    /// A session with one track that clicks at `at`.
+    fn clicks_at(at: &[usize], len: usize) -> (Engine, soundcraft_model::TrackId) {
+        let mut s = Session::default();
+        s.tempo.set_tempo(0, 120.0).unwrap();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut x = vec![0.0f32; len];
+        for at in at {
+            for k in 0..600 {
+                x[at + k] = 0.8 * (1.0 - k as f32 / 600.0) * (k as f32 * 0.9).sin();
+            }
+        }
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] };
+        let src = crate::io::add_source(&mut s, "clicks", buf, None, soundcraft_model::FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "clicks", src, 0, 0, len as i64));
+        (Engine::new(s), t)
+    }
+
+    /// Dotted eighths begin again in every bar, so the last gap of a 4/4 bar is a third of the others: 90,000 to 96,000.
+    #[test]
+    fn a_hit_is_judged_by_the_gap_it_lies_in() {
+        // Early for the last line by a seventh of the long gap before it, and for the bar by two fifths of the short one.
+        for (hit, kept) in [(87_600, true), (93_600, false)] {
+            let (mut e, t) = clicks_at(&[hit], 192_000);
+            let p = json!({"tracks": [t.0], "start": 0, "end": 192_000, "subdivision": "1/8."});
+            let r = e.execute("event.beat_detective", &p).unwrap();
+            assert_eq!(r["count"], u32::from(kept), "{hit}: {r}");
+        }
+    }
+
+    /// With Set Tempo in the same go, the clip is cut on the lines the session gets, not on those it had.
+    #[test]
+    fn separate_with_set_tempo_cuts_on_the_lines_of_the_new_tempo() {
+        let beat = 48_000.0 * 60.0 / 140.0;
+        let at: Vec<usize> = (1..30).map(|i| (f64::from(i) * beat) as usize).collect();
+        let (mut e, t) = clicks_at(&at, 48_000 * 14);
+        let p = json!({"tracks": [t.0], "start": 0, "end": 48_000 * 14, "subdivision": "1/4", "separate": true, "set_tempo": true});
+        let r = e.execute("event.beat_detective", &p).unwrap();
+        assert!((r["bpm"].as_f64().unwrap() - 140.0).abs() < 1.0, "{r}");
+        assert_eq!(e.session().track(t).unwrap().clips().len(), at.len() + 1, "{r}");
+    }
+
+    /// Hits on two tracks closer than 30 ms count as one, but the one on the line is the one to keep.
+    #[test]
+    fn a_hit_just_before_the_line_does_not_hide_the_one_on_it() {
+        let mut s = Session::default();
+        let mut track = |shift: usize| {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let mut x = vec![0.0f32; 192_000];
+            for beat in 1..8 {
+                for k in 0..600 {
+                    x[beat * 24_000 - shift + k] = 0.8 * (1.0 - k as f32 / 600.0) * (k as f32 * 0.9).sin();
+                }
+            }
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] };
+            let src = crate::io::add_source(&mut s, "clicks", buf, None, soundcraft_model::FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(&mut s, t, Clip::audio(id, "clicks", src, 0, 0, 192_000));
+            t
+        };
+        let (on, early) = (track(0), track(1_000));
+        let mut e = Engine::new(s);
+        let mut beats = |tracks: Value| {
+            let p = json!({"tracks": tracks, "start": 0, "end": 192_000, "subdivision": "1/32"});
+            e.execute("event.beat_detective", &p).unwrap()["beats"].clone()
+        };
+        let alone = beats(json!([on.0]));
+        assert_eq!(alone.as_array().unwrap().len(), 7, "{alone}");
+        assert_eq!(beats(json!([early.0])), json!([]));
+        assert_eq!(beats(json!([on.0, early.0])), alone);
+    }
+
     #[test]
     fn extract_chords_survives_huge_note_start() {
         let (mut e, t) = midi_engine();
@@ -1248,6 +1628,92 @@ mod tests {
         e.execute("event.move_song_start", &json!({"to": 48_000})).unwrap();
         assert_eq!(e.session().track(t).unwrap().clips()[0].start, 48_000);
         assert_eq!(e.session().edit.value("song.start", 0.0), 48_000.0);
+        // A session file can hold a clip that starts before the timeline. Moving later is never refused for it.
+        e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips[0].start = -100;
+        e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap();
+        assert_eq!(e.session().track(t).unwrap().clips()[0].start, 47_900);
+        assert_eq!(e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap()["changes_lost"], false, "already there");
+    }
+
+    #[test]
+    fn move_song_start_takes_the_whole_song_along() {
+        let (mut e, t) = midi_engine();
+        let seconds = |n: i64| n * 48_000;
+        e.execute("event.retrospective_record", &json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0}]})).unwrap();
+        e.execute("track.playlist_duplicate", &json!({"track": t.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": seconds(1), "value": -6.0})).unwrap();
+        // One bar of 5/4 between two others.
+        e.execute("event.meter", &json!({"numerator": 5, "at": seconds(2)})).unwrap();
+        e.execute("event.meter", &json!({"numerator": 3, "at": seconds(2) + 5 * 24_000})).unwrap();
+        e.session_mut().key_signatures = vec![(0, "C".into()), (seconds(2), "G".into())];
+        let song = |e: &Engine| {
+            let s = e.session();
+            let tr = s.track(t).unwrap();
+            let clips: Vec<Vec<_>> = tr.playlists.iter().map(|pl| pl.clips.iter().map(|c| c.start).collect()).collect();
+            let points: Vec<_> = tr.automation.iter().flat_map(|l| l.points.iter().map(|p| p.at)).collect();
+            (clips, points, s.tempo.meters().to_vec(), s.key_signatures.clone())
+        };
+        let before = song(&e);
+        e.execute("event.move_song_start", &json!({"to": seconds(4)})).unwrap();
+        let after = song(&e);
+        assert_eq!(after.0, before.0.iter().map(|pl| pl.iter().map(|at| at + seconds(4)).collect()).collect::<Vec<Vec<_>>>());
+        assert_eq!(after.1, before.1.iter().map(|at| at + seconds(4)).collect::<Vec<_>>());
+        assert_eq!(after.2.len(), before.2.len());
+        assert_eq!(after.3, [(0, "C".into()), (seconds(6), "G".into())]);
+        e.execute("event.move_song_start", &json!({"to": 0})).unwrap();
+        assert_eq!(song(&e), before);
+    }
+
+    #[test]
+    fn move_song_start_back_never_piles_clips_up_at_zero() {
+        let (mut e, t) = midi_engine();
+        e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap();
+        for beat in [0, 2] {
+            let notes = json!([{"pitch": 60, "start_ticks": beat * TICKS_PER_QUARTER}]);
+            e.execute("event.retrospective_record", &json!({"track": t.0, "notes": notes})).unwrap();
+        }
+        let before = e.session_arc();
+        assert!(e.execute("event.move_song_start", &json!({"to": 0})).is_err());
+        assert_eq!(e.session().track(t), before.track(t));
+    }
+
+    /// The clip in the way can be out of sight: the refusal says where it is.
+    #[test]
+    fn move_song_start_names_the_clip_that_stops_it() {
+        let (mut e, t) = midi_engine();
+        e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap();
+        e.execute("event.retrospective_record", &json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0}]})).unwrap();
+        e.execute("track.playlist_new", &json!({"track": t.0})).unwrap();
+        let (track, playlist) = (e.session().track(t).unwrap().name.clone(), e.session().track(t).unwrap().playlists[0].name.clone());
+        let why = e.execute("event.move_song_start", &json!({"to": 0})).unwrap_err().to_string();
+        assert!(why.contains(&track) && why.contains(&format!("playlist {playlist}")), "{why}");
+    }
+
+    /// What goes with the time taken away is said when it changed anything, and one Undo brings it all back.
+    #[test]
+    fn move_song_start_says_when_changes_go() {
+        for (id, change) in [
+            ("event.tempo", json!({"bpm": 90, "at": 48_000})),
+            ("event.meter", json!({"numerator": 3, "at": 96_000})),
+            ("automation.set_point", json!({"param": "volume", "at": 48_000, "value": -20.0})),
+        ] {
+            let (mut e, t) = midi_engine();
+            let mut change = change;
+            change["track"] = json!(t.0);
+            e.execute("event.move_song_start", &json!({"to": 480_000})).unwrap();
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 0, "value": 0.0})).unwrap();
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 480_000, "value": 0.0})).unwrap();
+            let moved = e.execute("event.move_song_start", &json!({"to": 240_000})).unwrap();
+            assert_eq!(moved["changes_lost"], false, "nothing changed in the time that went");
+            e.execute("edit.undo", &json!({})).unwrap();
+            e.execute(id, &change).unwrap();
+            let before = e.session_arc();
+            let moved = e.execute("event.move_song_start", &json!({"to": 240_000})).unwrap();
+            assert_eq!(moved["changes_lost"], true, "{id}");
+            e.execute("edit.undo", &json!({})).unwrap();
+            let (a, b) = (e.session(), &before);
+            assert_eq!((&a.tracks, &a.tempo, &a.key_signatures), (&b.tracks, &b.tempo, &b.key_signatures), "{id}");
+        }
     }
 
     #[test]

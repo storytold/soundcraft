@@ -3,8 +3,8 @@
 use crate::{Engine, EngineError, Result};
 pub(crate) use midi::NoteSteps;
 use serde_json::Value;
-use soundcraft_model::{ClipId, TrackId};
-use soundcraft_time::{Range, Samples};
+use soundcraft_model::{ClipId, Session, TrackId};
+use soundcraft_time::{BarBeat, Range, Samples, TICKS_PER_QUARTER, to_samples};
 use std::sync::OnceLock;
 
 pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
@@ -25,8 +25,13 @@ mod file;
 pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
+mod impulse_library;
+mod insert_sections;
 mod instrument;
-mod midi;
+#[cfg(any(unix, windows))]
+mod media;
+mod merge_strip;
+pub(crate) mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
 mod midi_range;
@@ -50,6 +55,7 @@ mod tab;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
+mod track_rename;
 mod transport;
 mod video;
 pub(crate) mod view;
@@ -93,23 +99,28 @@ mod panic_probe {
 
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
-pub use clip::elastic_ratio;
+pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
-pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
-pub use file::bounce_job;
+pub use event::humanize_preview;
+pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick};
+pub use file::{bounce_job, stems_job};
+pub(crate) use impulse_library::Run as ImpulseRun;
+pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub(crate) use midi::sort_edited_notes;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
-pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
+pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
+pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::current_value;
-pub use mix::{route_to_track_destinations, route_to_track_refusal};
+pub(crate) use mix::{LinkedMoves, current_value};
+pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
+pub use track::{can_create_track, can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -186,6 +197,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
+        v.extend(track_rename::specs());
         v.extend(clip::specs());
         v.extend(event::specs());
         v.extend(mix::specs());
@@ -194,6 +206,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tab::specs());
         v.extend(query::specs());
         v.extend(health::specs());
+        #[cfg(any(unix, windows))]
+        v.extend(media::specs());
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
@@ -220,6 +234,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(impulse::specs());
+        v.extend(impulse_library::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
@@ -376,9 +391,43 @@ pub fn track_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option
     Err(bad(cmd, format!("`{key}` must be a track id or name")))
 }
 
+/// `params` without a `tracks`, `clips` or `clip` that is null, which means the same as leaving it out.
+pub fn without_null_targets(params: &Value) -> std::borrow::Cow<'_, Value> {
+    let mut params = std::borrow::Cow::Borrowed(params);
+    for key in ["tracks", "clips", "clip"] {
+        if params.get(key).is_some_and(Value::is_null)
+            && let Some(p) = params.to_mut().as_object_mut()
+        {
+            p.remove(key);
+        }
+    }
+    params
+}
+
+/// The list given as `key`, or `None` when it is left out or null. Anything else is refused: taken as left out, a
+/// single name or id would turn the command on the selection instead of what it names. `of` says what is listed.
+pub fn list_param<'a>(p: &'a Value, cmd: &str, key: &str, of: &str) -> Result<Option<&'a [Value]>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(list)) => Ok(Some(list)),
+        Some(_) => Err(not_a_list(cmd, key, of)),
+    }
+}
+
+/// `key` isn't a list, or lists something that isn't one of `of`.
+pub fn not_a_list(cmd: &str, key: &str, of: &str) -> EngineError {
+    bad(cmd, format!("`{key}` must be a list of {of}"))
+}
+
+/// The ids listed as `key`, in the order given, or `None` when it is left out or null.
+pub fn ids_param(p: &Value, cmd: &str, key: &str, of: &str) -> Result<Option<Vec<u64>>> {
+    let Some(list) = list_param(p, cmd, key, of)? else { return Ok(None) };
+    list.iter().map(|v| v.as_u64().ok_or_else(|| not_a_list(cmd, key, of))).collect::<Result<_>>().map(Some)
+}
+
 /// Tracks to act on: `tracks` (array of ids/names) or `track`, else the selected tracks.
 pub fn tracks_param(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
-    if let Some(arr) = p.get("tracks").and_then(Value::as_array) {
+    if let Some(arr) = list_param(p, cmd, "tracks", "track ids or names")? {
         let s = e.session();
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -411,13 +460,83 @@ pub fn tracks_required(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>>
 
 pub use soundcraft_time::MAX_POSITION;
 
-/// Position from `key`: a number of samples, or `{"seconds": x}`, or a string in the main counter format.
-/// Values are clamped to ±[`MAX_POSITION`].
-pub fn position_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
-    Ok(position_param_raw(e, cmd, p, key)?.map(|v| v.clamp(-MAX_POSITION, MAX_POSITION)))
+enum MusicalTime {
+    Beats(i64),
+    Bar(BarBeat),
 }
 
-fn position_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+fn musical_time(cmd: &str, p: &Value, key: &str) -> Result<Option<MusicalTime>> {
+    let Some(unit) = p.get(key).and_then(Value::as_object) else { return Ok(None) };
+    let (beats, bars) = (unit.get("beats"), unit.get("bars"));
+    if beats.is_none() && bars.is_none() {
+        return Ok(None);
+    }
+    if unit.len() != 1 {
+        return Err(bad(cmd, format!("`{key}` must contain just one time unit")));
+    }
+    if let Some(beats) = beats {
+        let beats = beats.as_f64().ok_or_else(|| bad(cmd, format!("`{key}.beats` must be a number of quarter notes")))?;
+        return Ok(Some(MusicalTime::Beats(to_samples(beats * TICKS_PER_QUARTER as f64))));
+    }
+    let bar_beat = bars
+        .and_then(Value::as_str)
+        .and_then(|text| text.trim().split_once(':'))
+        .and_then(|(bar, beat)| Some(BarBeat { bar: bar.trim().parse().ok()?, beat: beat.trim().parse().ok()?, tick: 0 }))
+        .filter(|bb| bb.beat > 0)
+        .ok_or_else(|| bad(cmd, format!(r#"`{key}.bars` must be a "bar:beat" string with a positive beat"#)))?;
+    Ok(Some(MusicalTime::Bar(bar_beat)))
+}
+
+/// Timeline position from samples, a time string, or a seconds, quarter-note, or bar:beat object.
+/// Values are clamped to ±[`MAX_POSITION`].
+pub fn position_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    let s = e.session();
+    let ticks = match musical_time(cmd, p, key)? {
+        Some(MusicalTime::Beats(ticks)) => ticks,
+        Some(MusicalTime::Bar(bb)) => {
+            let meter = s.tempo.meter_at_tick(s.tempo.bar_start_tick(bb.bar));
+            if bb.beat > i64::from(meter.numerator) {
+                return Err(bad(cmd, format!("`{key}.bars` specifies beat {} in a bar with {} beats", bb.beat, meter.numerator)));
+            }
+            s.tempo.tick_at_bar_beat(bb)
+        }
+        None => return sample_time_param(e, cmd, p, key),
+    };
+    Ok(Some(samples_at_tick(s, ticks).clamp(-MAX_POSITION, MAX_POSITION)))
+}
+
+fn samples_at_tick(s: &Session, tick: i64) -> Samples {
+    // Leave headroom for the tempo map's segment subtraction, even for huge input values.
+    s.tempo.tick_to_samples(tick.clamp(i64::MIN / 2, i64::MAX / 2), s.sample_rate)
+}
+
+/// A fixed sample amount with no single musical origin. Preserve its legacy input formats.
+pub(super) fn sample_amount_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    if musical_time(cmd, p, key)?.is_some() {
+        return Err(bad(cmd, format!("`{key}` requires a fixed sample or time amount")));
+    }
+    sample_time_param(e, cmd, p, key)
+}
+
+fn range_length_param(e: &Engine, cmd: &str, p: &Value, start: Samples) -> Result<Option<Samples>> {
+    let s = e.session();
+    match musical_time(cmd, p, "length")? {
+        Some(MusicalTime::Beats(ticks)) => {
+            let start_tick = s.tempo.samples_to_ticks(start, s.sample_rate);
+            let end_tick = start_tick.saturating_add(ticks);
+            let length = samples_at_tick(s, end_tick).saturating_sub(samples_at_tick(s, start_tick));
+            Ok(Some(length.clamp(-MAX_POSITION, MAX_POSITION)))
+        }
+        Some(MusicalTime::Bar(_)) => Err(bad(cmd, "`length.bars` is a timeline position. Use `end.bars` or `length.beats`.")),
+        None => sample_time_param(e, cmd, p, "length"),
+    }
+}
+
+fn sample_time_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    Ok(sample_time_param_raw(e, cmd, p, key)?.map(|v| v.clamp(-MAX_POSITION, MAX_POSITION)))
+}
+
+pub(super) fn sample_time_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
     let Some(v) = p.get(key) else { return Ok(None) };
     let s = e.session();
     if let Some(n) = v.as_i64() {
@@ -458,7 +577,7 @@ fn position_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Opt
 pub fn range_param(e: &Engine, cmd: &str, p: &Value) -> Result<Range> {
     let mut st = if p.get("start").is_some_and(Value::is_null) { None } else { position_param(e, cmd, p, "start")? };
     let en = position_param(e, cmd, p, "end")?;
-    let len = position_param(e, cmd, p, "length")?;
+    let len = range_length_param(e, cmd, p, st.unwrap_or(e.session().edit.selection.start))?;
     if st.is_none() && (en.is_some() || len.is_some()) {
         st = Some(e.session().edit.selection.start);
     }
@@ -474,32 +593,77 @@ pub fn clip_id(p: &Value, cmd: &str) -> Result<ClipId> {
     p.get("clip").and_then(Value::as_u64).map(ClipId).ok_or_else(|| bad(cmd, "`clip` id required"))
 }
 
-pub fn clip_ids_param(e: &Engine, p: &Value) -> Vec<ClipId> {
-    if let Some(arr) = p.get("clips").and_then(Value::as_array) {
+/// Clips to act on: `clips` (array of ids) or `clip`, else the selected clips ([`Engine::target_clips`]).
+pub fn clip_ids_param(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<ClipId>> {
+    if let Some(ids) = ids_param(p, cmd, "clips", "clip ids (numbers)")? {
         // Each clip once, in the order given: a repeated id would otherwise be processed (and,
         // for a render, re-rendered into another source) once per repeat.
         let mut seen = std::collections::HashSet::new();
-        return arr.iter().filter_map(Value::as_u64).map(ClipId).filter(|id| seen.insert(*id)).collect();
+        return Ok(ids.into_iter().map(ClipId).filter(|id| seen.insert(*id)).collect());
     }
-    if let Some(n) = p.get("clip").and_then(Value::as_u64) {
-        return vec![ClipId(n)];
+    match p.get("clip") {
+        None | Some(Value::Null) => Ok(e.target_clips()),
+        Some(v) => v.as_u64().map(|n| vec![ClipId(n)]).ok_or_else(|| bad(cmd, "`clip` must be a clip id (a number)")),
     }
-    let s = e.session();
-    if !s.edit.selected_clips.is_empty() {
-        return s.edit.selected_clips.clone();
-    }
-    // Clips touched by the edit selection on selected tracks.
-    let r = s.edit.selection;
-    s.tracks
-        .iter()
-        .filter(|t| s.edit.selected_tracks.contains(&t.id))
-        .flat_map(|t| t.clips().iter().filter(move |c| if r.is_empty() { c.range().contains(r.start) } else { c.range().overlaps(&r) }).map(|c| c.id))
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn changing_tempo_and_meter() -> Engine {
+        let mut e = Engine::default();
+        let tempo = &mut e.session_mut().tempo;
+        tempo.set_tempo(0, 120.0).unwrap();
+        tempo.set_tempo(4 * TICKS_PER_QUARTER, 60.0).unwrap();
+        tempo.set_meter(4 * TICKS_PER_QUARTER, 3, 4).unwrap();
+        e
+    }
+
+    #[test]
+    fn timeline_positions_accept_musical_unit_objects() {
+        use serde_json::json;
+        let mut e = changing_tempo_and_meter();
+        for at in [json!({"beats": 6.0}), json!({"bars": "2:3"}), json!({"seconds": 4.0}), json!(192_000), json!("bars_beats:2|3|0")] {
+            let result = e.execute("transport.locate", &json!({"at": at})).unwrap();
+            assert_eq!(result["at"], 192_000);
+        }
+        // Bar three begins after the shorter three-beat bar, not after eight quarter notes.
+        assert_eq!(e.execute("transport.locate", &json!({"at": {"bars": "3:1"}})).unwrap()["at"], 240_000);
+        assert_eq!(position_param(&e, "transport.locate", &json!({"at": {"beats": 1e300}}), "at").unwrap(), Some(MAX_POSITION));
+    }
+
+    #[test]
+    fn range_beats_use_the_starting_tempo_and_preserve_the_sample_origin() {
+        use serde_json::json;
+        let mut e = changing_tempo_and_meter();
+        e.session_mut().edit.selection = Range::point(72_007);
+        let length = json!({"length": {"beats": 2}});
+        let across_tempo_change = range_param(&e, "edit.copy", &length).unwrap();
+        assert_eq!(across_tempo_change, Range::new(72_007, 144_007));
+        let from_zero = range_param(&e, "edit.copy", &json!({"start": 0, "length": {"beats": 2}})).unwrap();
+        assert_eq!(from_zero, Range::new(0, 48_000));
+        let with_end = range_param(&e, "edit.copy", &json!({"start": 72_000, "end": {"bars": "2:2"}})).unwrap();
+        assert_eq!(with_end, Range::new(72_000, 144_000));
+        let zero_length = range_param(&e, "edit.copy", &json!({"length": {"beats": 0}})).unwrap();
+        assert_eq!(zero_length, Range::point(72_007));
+    }
+
+    #[test]
+    fn rejects_ambiguous_musical_units_before_changing_the_session() {
+        use serde_json::json;
+        let mut e = changing_tempo_and_meter();
+        for at in
+            [json!({"seconds": 1.0, "beats": 2}), json!({"beats": "six"}), json!({"bars": "1:0"}), json!({"bars": "1:2:3"}), json!({"bars": "2:4"})]
+        {
+            assert!(e.execute("transport.locate", &json!({"at": at})).is_err());
+        }
+        assert!(range_param(&e, "edit.copy", &json!({"length": {"bars": "2:3"}})).is_err());
+        assert!(e.execute("options.pre_roll", &json!({"length": {"beats": 2}})).is_err());
+        assert_eq!(e.session().edit.selection, Range::point(0));
+        assert!(e.transport_requests.is_empty());
+    }
 
     #[test]
     fn ids_are_unique_and_documented() {
@@ -561,5 +725,162 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The demo session with the Kick track and its first clip selected.
+    fn kick_selected() -> Engine {
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+        e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip]})).unwrap();
+        e
+    }
+
+    /// Whether the help of `c` has the parameter `word` (with its `?` when it can be left out).
+    fn documents(c: &CommandSpec, word: &str) -> bool {
+        c.params.split(|ch: char| !(ch.is_ascii_alphanumeric() || "_?".contains(ch))).any(|w| w == word)
+    }
+
+    /// The commands that document `key?`.
+    fn commands_with(key: &str) -> Vec<&'static CommandSpec> {
+        let optional = format!("{key}?");
+        let commands: Vec<_> = command_specs().iter().filter(|c| documents(c, &optional)).collect();
+        assert!(commands.len() > 3, "only {} commands document `{optional}`", commands.len());
+        commands
+    }
+
+    /// What `c` needs besides its targets: without it, that is what the command refuses.
+    fn needed(c: &CommandSpec, key: &str, path: &std::path::Path) -> Value {
+        let process = if key == "tracks" { "signal_generator" } else { "normalize" };
+        let mut params = json!({});
+        for (word, value) in [
+            ("path", json!(path)),
+            ("dir", json!(path)),
+            ("process", json!(process)),
+            ("plugin", json!("eq_1band")),
+            ("group", json!("Drums")),
+            ("folder", json!("Band")),
+            ("name", json!("New")),
+            ("at", json!(0)),
+            ("db", json!(0)),
+            ("output", json!("Phones")),
+        ] {
+            if documents(c, word) {
+                params[word] = value;
+            }
+        }
+        params
+    }
+
+    /// Commands that refuse a wrong target in other words: Duplicate, Repeat and a closed folder's blocks have their own,
+    /// and Import Session Data reads its file first.
+    const OTHER_WORDS: [&str; 6] =
+        ["edit.duplicate", "edit.duplicate_extend", "edit.move_block", "edit.repeat", "edit.trim_block", "file.import_session_data"];
+
+    /// Gives every command that documents `key?` each of `values` for it, with what else it needs: all must be refused
+    /// for that parameter and leave the session alone.
+    fn every_command_refuses(key: &str, values: &[Value]) {
+        let mut e = kick_selected();
+        for (id, params) in [
+            ("edit.room_tone_set", json!({})),
+            ("track.group", json!({"tracks": ["Snare", "Hats"], "name": "Drums"})),
+            ("track.new", json!({"name": "Band", "kind": "folder"})),
+            ("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 4_800})),
+        ] {
+            e.execute(id, &params).unwrap_or_else(|err| panic!("{id}: {err}"));
+        }
+        let before = e.session().clone();
+        let path = std::env::temp_dir().join("soundcraft-refused-target");
+        for c in commands_with(key) {
+            for v in values {
+                let mut params = needed(c, key, &path);
+                params[key] = v.clone();
+                let why = e.execute(c.id, &params).expect_err(c.id).to_string();
+                assert!(why.contains(&format!("`{key}` must be ")) || OTHER_WORDS.contains(&c.id), "{params}: {why}");
+                assert_eq!(*e.session(), before, "{} with {params}", c.id);
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_refuses_tracks_that_are_no_list() {
+        every_command_refuses("tracks", &[json!("Pad"), json!(1), json!({"Pad": true})]);
+    }
+
+    #[test]
+    fn every_command_refuses_clips_that_are_no_list_of_ids() {
+        every_command_refuses("clips", &[json!(1), json!("1"), json!(["1"]), json!([1, null])]);
+    }
+
+    #[test]
+    fn every_command_refuses_a_clip_that_is_no_id() {
+        every_command_refuses("clip", &[json!("1"), json!([1])]);
+    }
+
+    #[test]
+    fn a_refused_target_says_what_the_parameter_takes() {
+        let mut e = kick_selected();
+        for (id, params, why) in [
+            ("track.delete", json!({"tracks": "Pad"}), "`tracks` must be a list of track ids or names"),
+            ("clip.gain", json!({"clips": 1, "db": -6}), "`clips` must be a list of clip ids (numbers)"),
+            ("clip.gain", json!({"clips": ["1"], "db": -6}), "`clips` must be a list of clip ids (numbers)"),
+            ("clip.gain", json!({"clip": "1", "db": -6}), "`clip` must be a clip id (a number)"),
+            ("edit.select", json!({"sources": 1}), "`sources` must be a list of audio file ids (numbers)"),
+        ] {
+            assert_eq!(e.execute(id, &params).unwrap_err().to_string(), format!("bad parameters for `{id}`: {why}"), "{params}");
+        }
+    }
+
+    /// Also where leaving it out means something else than the selection, such as every MIDI track.
+    #[test]
+    fn every_command_takes_a_target_that_is_null_as_left_out() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-null-target-{}", std::process::id()));
+        let mut wrong = Vec::new();
+        for key in ["tracks", "clips", "clip"] {
+            for c in commands_with(key) {
+                let run = |null: bool| {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let mut e = kick_selected();
+                    e.execute("mix.record_arm", &json!({"tracks": ["Snare"], "value": true})).unwrap();
+                    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].range();
+                    e.session_mut().edit.selection = soundcraft_time::Range::new(clip.start + 4_800, clip.start + 100_800);
+                    let mut params = json!({});
+                    for (word, value) in [("path", json!(dir.join("out"))), ("process", json!("signal_generator"))] {
+                        if documents(c, word) || documents(c, &format!("{word}?")) {
+                            params[word] = value;
+                        }
+                    }
+                    if null {
+                        params[key] = Value::Null;
+                    }
+                    let answer = e.execute(c.id, &params).map_err(|e| e.to_string());
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let clips = |t: &soundcraft_model::Track| t.clips().iter().map(soundcraft_model::Clip::range).collect::<Vec<_>>();
+                    (answer, e.session().tracks.iter().map(clips).collect::<Vec<_>>())
+                };
+                if run(true) != run(false) {
+                    wrong.push((c.id, key));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "null isn't taken as left out by {wrong:?}");
+    }
+
+    #[test]
+    fn a_refused_cut_of_clip_gain_leaves_the_clipboard_alone() {
+        let mut e = kick_selected();
+        e.execute("edit.copy", &json!({"start": 0, "end": 48_000})).unwrap();
+        let copied = e.clipboard.clone();
+        e.execute("edit.cut_clip_gain", &json!({"start": 0, "end": 48_000, "clips": 1})).unwrap_err();
+        assert_eq!(e.clipboard, copied);
+    }
+
+    #[test]
+    fn a_target_that_is_null_means_the_selection() {
+        let mut e = kick_selected();
+        assert_eq!(e.execute("clip.gain", &json!({"clips": null, "clip": null, "db": -6})).unwrap(), json!({"clips": 1}));
+        assert_eq!(e.session().track_by_name("Kick").unwrap().clips()[0].gain_db, -6.0);
+        e.execute("mix.mute", &json!({"tracks": null, "value": true})).unwrap();
+        let muted: Vec<_> = e.session().tracks.iter().filter(|t| t.mixer.mute).map(|t| t.name.as_str()).collect();
+        assert_eq!(muted, ["Kick"]);
     }
 }
