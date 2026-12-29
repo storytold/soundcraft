@@ -1013,14 +1013,16 @@ impl MidiFeed {
 
     /// From now on nothing from these ports ([`midi_port_bit`]) gets into the queue,
     /// and from all others it does. Those that were heard until now are marked as having lost their input in the same
-    /// step: what they hold has no release coming. One that never delivered holds nothing and is not marked, as a take
-    /// would be reported incomplete for it.
+    /// step, for the audio thread and for MIDI Thru: what they hold has no release coming. One that never delivered
+    /// holds nothing and is not marked, as a take would be reported incomplete for it.
     fn shut_off(&self, ports: u64) {
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         let new = ports & !self.shut.swap(ports, Ordering::AcqRel) & self.heard.load(Ordering::Acquire);
         let now = self.now();
         for bit in (0..64u8).filter(|b| new & (1u64 << b) != 0) {
-            self.port_lost_at(if bit == 63 { u8::MAX } else { bit }, now);
+            let port = if bit == 63 { u8::MAX } else { bit };
+            self.port_lost_at(port, now);
+            self.thru.port_lost(port, now);
         }
     }
 
@@ -3730,6 +3732,28 @@ mod tests {
         assert_eq!(feed.take_thru_lost(), midi_port_bit(0));
         let got: Vec<(u8, u8)> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.data1)).collect();
         assert_eq!(got, [(1, 61), (0, 62)], "another port's note, and what came after the loss, play");
+    }
+
+    /// A port switched off is shut at once, before the scan closes its connection: what it holds
+    /// through thru is let go of then, as for the audio thread, and nothing it delivers meanwhile is
+    /// sent on.
+    #[test]
+    fn a_port_shut_off_lets_go_of_what_thru_holds_from_it() {
+        let feed = MidiFeed::default();
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(10);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.receive(1, &[0x90, 61, 100]);
+        while feed.next_thru().is_some() {}
+        feed.set_clock(20);
+        feed.shut_off(midi_port_bit(0));
+        assert_eq!(feed.take_thru_lost(), midi_port_bit(0), "the shut port's note is let go of");
+        feed.set_clock(30);
+        feed.receive(0, &[0x80, 60, 0]);
+        assert!(feed.next_thru().is_none(), "nothing from it is sent on");
+        // Still shut, or never heard: nothing more to let go of.
+        feed.shut_off(midi_port_bit(0) | midi_port_bit(2));
+        assert_eq!(feed.take_thru_lost(), 0);
     }
 
     /// The echo mark rides in the top bit of a channel message's first data byte. A SysEx
