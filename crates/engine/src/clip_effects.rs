@@ -338,9 +338,17 @@ fn owner(key: &str) -> Option<ClipId> {
     id.parse().ok().map(ClipId)
 }
 
-/// The clips that have Clip Effects in `s` but aren't in it.
+/// Whole lengths saved by session import go away with the clips they describe.
+fn setting_owner(key: &str) -> Option<ClipId> {
+    if let Some(rest) = key.strip_prefix(crate::edit::IMPORT_SPAN) {
+        return rest.split_once('.').and_then(|(id, _)| id.parse().ok()).map(ClipId);
+    }
+    owner(key)
+}
+
+/// The clips whose settings survive them.
 fn left_behind(s: &Session) -> BTreeSet<ClipId> {
-    let mut clips: BTreeSet<ClipId> = s.edit.values.keys().chain(&s.edit.flags).filter_map(|key| owner(key)).collect();
+    let mut clips: BTreeSet<ClipId> = s.edit.values.keys().chain(&s.edit.flags).filter_map(|key| setting_owner(key)).collect();
     if !clips.is_empty() {
         for clip in s.tracks.iter().flat_map(|t| &t.playlists).flat_map(|pl| &pl.clips) {
             clips.remove(&clip.id);
@@ -361,7 +369,7 @@ pub(crate) fn forget_gone(before: &Session, s: &mut Arc<Session>) {
         return;
     }
     let edit = &mut Arc::make_mut(s).edit;
-    edit.values.retain(|key, _| owner(key).is_none_or(|clip| !gone.contains(&clip)));
+    edit.values.retain(|key, _| setting_owner(key).is_none_or(|clip| !gone.contains(&clip)));
     edit.flags.retain(|key| owner(key).is_none_or(|clip| !gone.contains(&clip)));
 }
 
@@ -406,6 +414,13 @@ pub(crate) fn id_for_part(s: &mut Session, clip: ClipId, from: Samples) -> ClipI
 pub(crate) fn share(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>) {
     for (clip, new) in pairs {
         ClipEffects::of(s, clip).give(s, new);
+        // A copy starts at the same file and stretch. A later cut compares its own length to this span.
+        let prefix = format!("{}{id}.", crate::edit::IMPORT_SPAN, id = clip.0);
+        if let Some((key, &length)) = s.edit.values.range(prefix.clone()..).next()
+            && let Some(rest) = key.strip_prefix(&prefix)
+        {
+            s.edit.values.insert(format!("{}{id}.{rest}", crate::edit::IMPORT_SPAN, id = new.0), length);
+        }
     }
 }
 
