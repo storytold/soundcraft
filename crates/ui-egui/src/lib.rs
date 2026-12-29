@@ -767,6 +767,9 @@ struct TakeEnd {
     reached: bool,
     /// Where the transport was.
     stopped_at: Samples,
+    /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
+    /// closes): every loop pass it reached is kept.
+    unasked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -827,6 +830,12 @@ pub struct SoundApp {
     /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
     /// placed where it was heard.
     record_heard_lag: Samples,
+    /// Whether a Stop the user asked for kept `take_plan` (a take Stop couldn't read), so recovery
+    /// places it by the Stop's rule; false for a plan a stop nobody asked for kept.
+    take_plan_stopped: bool,
+    /// Whether the pass that ended last left anything: a clip, a take waiting to be placed, or a
+    /// file that couldn't be read. Read by the status of a stop nobody asked for.
+    last_take_kept: bool,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
