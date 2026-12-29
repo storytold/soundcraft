@@ -1,7 +1,7 @@
 use super::editor::EditorLink;
 use super::host::HostContext;
 use super::module::Bundle;
-use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
+use super::process::{BusBuffers, EventList, HostPoint, MemoryStream, NoteEvent, ParamChanges};
 use super::{
     Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
     IPluginBaseTrait, MAP_STRIDE, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, MIDI_CHANNELS, ManuallyDrop, Mutex, Ordering,
@@ -24,7 +24,8 @@ pub(crate) struct RawParam {
 pub(crate) const PARAM_HIDDEN: i32 = sv::ParameterInfo_::ParameterFlags_::kIsHidden;
 
 /// What Program Change drives on each MIDI channel: the parameter `IMidiMapping` assigns it to and
-/// that parameter's step count (`None`: nothing assigned).
+/// that parameter's step count (`None`: nothing assigned, or an answer [`program_assignments`]
+/// doesn't believe).
 pub(crate) type ProgramParams = [Option<(u32, i32)>; MIDI_CHANNELS];
 
 /// Every parameter of controller `c` (`getParameterInfo`). Main thread only.
@@ -52,19 +53,51 @@ pub(super) fn params_of(c: &ComPtr<sv::IEditController>) -> Vec<RawParam> {
     out
 }
 
+/// The parameters to send Program Change to, from each channel's answer for controller 130.
+///
+/// 130 is also the number of controllers, so a plugin with a table of 130 per channel answers with
+/// the entry past the channel's row: the next channel's Bank Select (`bank_select`). Such an answer
+/// is refused unless the parameter says it is a Program Change one (`flagged`). The last channel has
+/// no next one, so once another channel showed the overread, its answer needs the flag too.
+pub(super) fn program_assignments(
+    answers: [Option<u32>; MIDI_CHANNELS],
+    bank_select: impl Fn(usize) -> Option<u32>,
+    flagged: impl Fn(u32) -> bool,
+) -> [Option<u32>; MIDI_CHANNELS] {
+    let aliases: [bool; MIDI_CHANNELS] = std::array::from_fn(|channel| {
+        let next = channel + 1;
+        answers.get(channel).copied().flatten().is_some_and(|id| !flagged(id) && next < MIDI_CHANNELS && bank_select(next) == Some(id))
+    });
+    let overreads = aliases.contains(&true);
+    std::array::from_fn(|channel| {
+        let past_its_row = aliases.get(channel) == Some(&true) || (overreads && channel + 1 == MIDI_CHANNELS);
+        answers.get(channel).copied().flatten().filter(|&id| flagged(id) || !past_its_row)
+    })
+}
+
 /// What Program Change drives on each channel of controller `c`, read again. Main thread only.
 pub(super) fn program_params_of(c: &ComPtr<sv::IEditController>) -> ProgramParams {
     let Some(m) = c.cast::<sv::IMidiMapping>() else { return [None; MIDI_CHANNELS] };
     let params = params_of(c);
-    let program = i16::try_from(PROGRAM_CHANGE).unwrap_or(i16::MAX);
-    std::array::from_fn(|channel| {
+    let assigned = |channel: usize, controller: usize| {
         let mut id: sv::ParamID = 0;
-        let channel = i16::try_from(channel).unwrap_or(i16::MAX);
+        let (channel, controller) = (i16::try_from(channel).ok()?, i16::try_from(controller).ok()?);
         // SAFETY: valid mapping interface on the main thread; `id` is a local.
-        ok(unsafe { m.getMidiControllerAssignment(0, channel, program, &mut id) })
-            .then(|| (id, params.iter().find(|p| p.id == id).map_or(0, |p| p.step_count)))
-    })
+        ok(unsafe { m.getMidiControllerAssignment(0, channel, controller, &mut id) }).then_some(id)
+    };
+    let found = |id: u32| params.iter().find(|p| p.id == id);
+    let ids = program_assignments(
+        std::array::from_fn(|channel| assigned(channel, PROGRAM_CHANGE)),
+        |channel| assigned(channel, BANK_SELECT),
+        |id| found(id).is_some_and(|p| p.flags & PARAM_PROGRAM_CHANGE != 0),
+    );
+    ids.map(|id| id.map(|id| (id, found(id).map_or(0, |p| p.step_count))))
 }
+
+/// MIDI CC 0.
+const BANK_SELECT: usize = 0;
+
+const PARAM_PROGRAM_CHANGE: i32 = sv::ParameterInfo_::ParameterFlags_::kIsProgramChange;
 
 pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIsReadOnly;
 
@@ -137,6 +170,8 @@ pub(crate) struct Instance {
     /// `kRealtime` or `kOffline`, for `setupProcessing` and every `process` call.
     pub(super) process_mode: i32,
     pub(super) in_params: ComWrapper<ParamChanges>,
+    /// The points of the call being made, on their way into `in_params`; sized with it.
+    pub(super) points: Vec<HostPoint>,
     pub(super) out_params: ComWrapper<ParamChanges>,
     pub(super) in_events: ComWrapper<EventList>,
     pub(super) out_events: ComWrapper<EventList>,
@@ -537,12 +572,14 @@ impl Instance {
     pub fn size_param_queues(&mut self, params: usize) {
         let cap = params.min(PARAM_QUEUE_CAP).saturating_add(EVENT_CAP);
         self.in_params = ComWrapper::new(ParamChanges::new(cap, QUEUE_POINTS));
+        self.points = Vec::with_capacity(cap);
     }
 
     /// Runs one `process` call over `frames` frames: `params` (id, value, order) become points at
-    /// offset 0, `controls` (time, id, value, order) points at their time when it falls in this
-    /// call, and `notes` (sorted by time) have their times made relative to `offset`. Of two
-    /// points for one parameter at one offset, the one with the higher order wins.
+    /// offset 0, `controls` points at their time when it falls in this call, and `notes` (sorted by
+    /// time) have their times made relative to `offset`. Of two points for one parameter at one
+    /// offset, the one with the higher order wins, and the parameter queues are made in the order
+    /// of the winning points (see [`ParamChanges::set_all`]).
     pub fn process(&mut self, input: ProcessInput<'_>) -> Result<(), Vst3Error> {
         let ProcessInput { frames, inputs, outputs, params, controls, notes, offset, project_time, transport } = input;
         if !self.active {
@@ -559,14 +596,22 @@ impl Instance {
             self.processing = true;
         }
         self.in_params.clear();
-        for &(id, v, order) in params.iter().take(PARAM_QUEUE_CAP) {
-            self.in_params.set(id, 0, v.clamp(0.0, 1.0), order);
-        }
-        for &(time, id, v, order) in controls {
-            if let Some(at) = time.checked_sub(offset).filter(|&t| (t as usize) < frames) {
-                self.in_params.set(id, i32::try_from(at).unwrap_or(0), v.clamp(0.0, 1.0), order);
-            }
-        }
+        let params = params.iter().take(PARAM_QUEUE_CAP).map(|&(id, value, order)| (0, order, id, value));
+        let controls = controls.iter().filter_map(|c| {
+            let at = c.time.checked_sub(offset).filter(|&t| (t as usize) < frames)?;
+            Some((i32::try_from(at).unwrap_or(0), c.order, c.id, c.value))
+        });
+        self.points.clear();
+        // Never grows: there is room for every host value and controller point.
+        let room = self.points.capacity();
+        self.points.extend(params.chain(controls).take(room).enumerate().map(|(seq, (offset, order, id, value))| HostPoint {
+            offset,
+            order,
+            seq,
+            id,
+            value: value.clamp(0.0, 1.0),
+        }));
+        self.in_params.set_all(&mut self.points);
         self.out_params.clear();
         let event_in = self.event_in;
         self.in_events.with(|v| {
@@ -608,12 +653,26 @@ impl Instance {
     }
 }
 
+/// A controller message waiting for its block.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControlPoint {
+    /// Frames from the start of the host block.
+    pub time: u32,
+    /// The parameter it drives, and the normalized value.
+    pub id: u32,
+    pub value: f64,
+    /// Which host call made it.
+    pub order: u64,
+    /// Whether it came from a Program Change.
+    pub program: bool,
+}
+
 pub(crate) struct ProcessInput<'a> {
     pub frames: usize,
     pub inputs: &'a mut BusBuffers,
     pub outputs: &'a mut BusBuffers,
     pub params: &'a [(u32, f64, u64)],
-    pub controls: &'a [(u32, u32, f64, u64)],
+    pub controls: &'a [ControlPoint],
     pub notes: &'a [NoteEvent],
     pub offset: u32,
     pub project_time: i64,

@@ -83,6 +83,84 @@ fn dense_program_changes_keep_each_offset_across_process_splits() {
     }
 }
 
+/// Equal offsets play in call order, though the first CC 7 and the last share a parameter.
+#[test]
+fn a_controller_written_again_after_a_program_change_at_one_sample_wins() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    for offset in [0, 10] {
+        p.midi(offset, [0xB0, 7, 127]);
+        p.midi(offset, [0xC0, 5, 0]);
+        p.midi(offset, [0xB0, 7, 32]);
+    }
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|&v| (v - 32.0 / 127.0).abs() < 1e-5), "the program replaced the later CC 7: {:?}", &io[0][..12]);
+}
+
+/// A program split adds to the `max_block` splits, so no parameter queue (eight points) gets more
+/// controller points than without it.
+#[test]
+fn a_program_split_drops_no_controller_points() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 16, 2);
+    p.midi(10, [0xC0, 5, 0]);
+    for offset in 11..20u8 {
+        p.midi(usize::from(offset), [0xB0, 7, offset]);
+    }
+    let mut io = vec![vec![0.0f32; 32]; 2];
+    p.process(&mut io, 32);
+    assert!((io[0][10] - 15.0).abs() < 1e-5);
+    for (frame, &sample) in io[0].iter().enumerate().skip(11) {
+        let want = frame.min(19) as f32 / 127.0;
+        assert!((sample - want).abs() < 1e-5, "CC 7 at frame {frame}: {sample}");
+    }
+}
+
+/// Nine program points are one more than a parameter queue holds: each still needs its split after
+/// the plugin reassigns Program Change between the MIDI and the block.
+#[test]
+fn queued_program_changes_keep_their_splits_when_the_mapping_is_replaced() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[7, 3]));
+    for offset in 0..9 {
+        p.midi(offset, [0xC0, if offset % 2 == 0 { 2 } else { 5 }, 0]);
+    }
+    // The fixture assigns no Program Change from this setup on.
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    for (offset, &sample) in io[0].iter().take(9).enumerate() {
+        let want = if offset % 2 == 0 { 12.0 } else { 15.0 };
+        assert!((sample - want).abs() < 1e-5, "program at offset {offset}: {sample}");
+    }
+}
+
+/// A plugin with 130 controllers per channel answers Program Change with the next channel's Bank
+/// Select: that parameter must not get the program number.
+#[test]
+fn the_next_channels_bank_select_does_not_take_the_program_number() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[7, 1]));
+    p.midi(10, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|&v| v == 0.0), "Bank Select got the program: {}", io[0][10]);
+}
+
+#[test]
+fn an_unreported_program_parameter_gets_the_program_over_127() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.load_state(&[7, 2]));
+    p.midi(10, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!((io[0][10] - 5.0 / 127.0).abs() < 1e-5, "{}", io[0][10]);
+}
+
 #[test]
 fn an_unmapped_program_channel_does_not_select_channel_one_programs() {
     let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
@@ -117,7 +195,7 @@ fn program_and_max_block_splits_advance_the_transport_from_the_block_start() {
     p.midi(40, [0xC0, 7, 0]);
     let mut io = vec![vec![0.0f32; 64]; 2];
     p.process(&mut io, 64);
-    for start in [10usize, 26, 40, 56] {
+    for start in [10usize, 16, 32, 40, 48] {
         assert_eq!(io[0][start], (48_000 + start) as f32, "sample position at sub-block {start}");
         assert!((io[1][start] - (2.0 + start as f32 / 24_000.0)).abs() < 1e-6, "quarter-note position at sub-block {start}");
     }

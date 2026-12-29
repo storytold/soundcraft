@@ -23,7 +23,8 @@
 //!   programs: each sets the output to 10 + its number, and the last one outputs the project time
 //!   instead (samples on the left channel, quarter notes on the right). Its state is one byte:
 //!   the number of programs less one (the parameter's step count, 7 by default); loading another
-//!   changes the bank size, as an instrument that loads another bank does.
+//!   changes the bank size, as an instrument that loads another bank does. A second byte loaded
+//!   with it changes what controller 130 answers (see the `MAPPING_*` constants).
 //! - "Fixture Wide 16x64", "Fixture Wide 32 buses", "Fixture Wide 65 buses", "Fixture Wide 65
 //!   channels" (`Fx`): effects advertising wide layouts (16 buses of 64 channels, 32 and 65 buses
 //!   of 2 channels, one bus of 65 channels per direction), through `getBusInfo` only. `process` writes 1.0 into every channel
@@ -48,7 +49,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, uid};
@@ -735,6 +736,8 @@ struct Synth {
     context_output: AtomicBool,
     /// The Program Change parameter's step count: the number of programs less one.
     programs: AtomicI32,
+    /// One of the `MAPPING_*` constants.
+    mapping: AtomicU8,
     _live: Live,
 }
 
@@ -746,14 +749,30 @@ impl Class for Synth {
 const VOLUME_PARAM: ParamID = 1;
 const PROGRAM_PARAM: ParamID = 2000;
 
+/// Controller 130 answers with the entry past channel 1's row of a 130-controller table: channel
+/// 2's Bank Select, here the volume parameter.
+const MAPPING_PAST_THE_ROW: u8 = 1;
+/// Program Change drives the volume parameter, which the controller doesn't report.
+const MAPPING_UNREPORTED: u8 = 2;
+/// From the next `setupProcessing` on, no Program Change is assigned.
+const MAPPING_DROPPED_AT_SETUP: u8 = 3;
+const MAPPING_DROPPED: u8 = 4;
+
 impl IMidiMappingTrait for Synth {
     unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
-        if bus == 0 && channel == 0 && (ctrl == 7 || ctrl == 130) {
-            unsafe { *id = if ctrl == 130 { PROGRAM_PARAM } else { VOLUME_PARAM } };
-            kResultOk
-        } else {
-            kResultFalse
+        let mapping = self.mapping.load(Ordering::Relaxed);
+        let param = match (channel, ctrl) {
+            (0, 7) => VOLUME_PARAM,
+            (1, 0) if mapping == MAPPING_PAST_THE_ROW => VOLUME_PARAM,
+            (0, 130) if matches!(mapping, MAPPING_PAST_THE_ROW | MAPPING_UNREPORTED) => VOLUME_PARAM,
+            (0, 130) if mapping != MAPPING_DROPPED => PROGRAM_PARAM,
+            _ => return kResultFalse,
+        };
+        if bus != 0 {
+            return kResultFalse;
         }
+        unsafe { *id = param };
+        kResultOk
     }
 }
 
@@ -814,11 +833,16 @@ impl IComponentTrait for Synth {
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let mut byte = 0u8;
+        let mut bytes = [0u8; 2];
         let mut n = 0;
         // An empty state keeps the bank as it is.
-        if unsafe { s.read((&raw mut byte).cast(), 1, &mut n) } == kResultOk && n == 1 && byte > 0 {
-            self.programs.store(i32::from(byte), Ordering::Relaxed);
+        if unsafe { s.read(bytes.as_mut_ptr().cast(), 2, &mut n) } == kResultOk {
+            if n >= 1 && bytes[0] > 0 {
+                self.programs.store(i32::from(bytes[0]), Ordering::Relaxed);
+            }
+            if n == 2 {
+                self.mapping.store(bytes[1], Ordering::Relaxed);
+            }
         }
         kResultOk
     }
@@ -848,6 +872,7 @@ impl IAudioProcessorTrait for Synth {
         0
     }
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        let _ = self.mapping.compare_exchange(MAPPING_DROPPED_AT_SETUP, MAPPING_DROPPED, Ordering::Relaxed, Ordering::Relaxed);
         kResultOk
     }
     unsafe fn setProcessing(&self, _state: TBool) -> tresult {
@@ -1283,12 +1308,19 @@ impl IPluginFactoryTrait for Factory {
                 level: AtomicU32::new(0),
                 context_output: AtomicBool::new(false),
                 programs: AtomicI32::new(7),
+                mapping: AtomicU8::new(0),
                 _live: Live::new(&OBJECTS),
             })
-                .to_com_ptr::<FUnknown>()
+            .to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
-            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, any_layout: cid == ANY_LAYOUT_CID, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Echo {
+                held: [AtomicU32::new(0), AtomicU32::new(0)],
+                mono_in,
+                any_layout: cid == ANY_LAYOUT_CID,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))

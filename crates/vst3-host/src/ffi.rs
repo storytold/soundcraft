@@ -48,10 +48,11 @@ mod sizer;
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
 pub(crate) use instance::{
-    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, ProgramParams, RawParam, release_dropped,
+    ControlPoint, Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, ProgramParams, RawParam,
+    release_dropped,
 };
 #[cfg(test)]
-use instance::{apply_transport, split_state};
+use instance::{apply_transport, program_assignments, split_state};
 pub(crate) use module::{Bundle, exit_modules, hex};
 use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
@@ -431,6 +432,34 @@ mod tests {
         want[QUEUE_POINTS - 1] = (1000, 0.5);
         assert_eq!(points(&pc, 0), want);
         assert_eq!(points(&pc, 1), [(1, 0.5)], "a full queue leaves its neighbour alone");
+    }
+
+    /// A queue is made for the latest write of a parameter at an offset, not for its first: a host
+    /// value handed over first still comes after an older controller point of another parameter.
+    #[test]
+    fn param_queues_are_made_in_the_order_of_the_winning_points() {
+        let point = |seq, offset, order, id| process::HostPoint { offset, order, seq, id, value: 0.0 };
+        let pc = ParamChanges::new(3, QUEUE_POINTS);
+        // A host value (9, call 4), then controller points: 5 (call 1), 7 (call 2), 5 again (call 3).
+        let mut points = vec![point(0, 0, 4, 9), point(1, 0, 1, 5), point(2, 0, 2, 7), point(3, 0, 3, 5)];
+        pc.set_all(&mut points);
+        // SAFETY: test calls through our own implementation.
+        let ids: Vec<u32> = pc.queues.iter().map(|q| unsafe { q.as_com_ref::<sv::IParamValueQueue>().unwrap().getParameterId() }).collect();
+        assert_eq!(ids, [7, 5, 9]);
+    }
+
+    /// A 130-per-channel table answers Program Change with the next channel's Bank Select; the last
+    /// channel has none to compare with.
+    #[test]
+    fn program_change_answers_past_a_channels_row_are_refused() {
+        let past_the_row: [Option<u32>; MIDI_CHANNELS] = std::array::from_fn(|channel| Some(101 + channel as u32));
+        let bank = |channel: usize| Some(100 + channel as u32);
+        assert_eq!(program_assignments(past_the_row, bank, |_| false), [None; MIDI_CHANNELS]);
+        // A parameter that says it is a Program Change one is one, wherever it sits.
+        assert_eq!(program_assignments(past_the_row, bank, |_| true), past_the_row);
+        // Without any sign of the overread, unflagged answers stand, the last channel's too.
+        let honest = [Some(7); MIDI_CHANNELS];
+        assert_eq!(program_assignments(honest, bank, |_| false), honest);
     }
 
     #[test]

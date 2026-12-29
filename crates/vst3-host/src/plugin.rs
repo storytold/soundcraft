@@ -2,8 +2,8 @@
 
 use crate::Vst3Error;
 use crate::ffi::{
-    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Hosted, Instance, MIDI_CHANNELS, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND,
-    ProcessInput, ProgramParams, map_index,
+    AFTERTOUCH, BusBuffers, ControlPoint, EVENT_CAP, EditorLink, HostContext, Hosted, Instance, MIDI_CHANNELS, NoteEvent, PARAM_QUEUE_CAP,
+    PITCH_BEND, ProcessInput, ProgramParams, map_index,
 };
 use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
@@ -44,11 +44,6 @@ impl ProgramSlots {
         let id = u32::try_from(bits & 0xFFFF_FFFF).ok()?;
         let steps = i32::try_from((bits >> 32) & 0x7FFF_FFFF).ok()?;
         (bits & ASSIGNED != 0).then_some((id, steps))
-    }
-
-    /// Whether `id` is the program parameter of any channel.
-    fn has(&self, id: u32) -> bool {
-        (0..MIDI_CHANNELS).any(|channel| self.get(channel).is_some_and(|(p, _)| p == id))
     }
 }
 
@@ -101,9 +96,9 @@ pub struct Vst3Plugin {
     /// when the plugin reports a change.
     programs: Arc<ProgramSlots>,
     program_times: Vec<u32>,
-    /// Controller points for the next block: (time, param id, normalized value, call order),
-    /// sorted by time and then call order. Bounded.
-    controls: Vec<(u32, u32, f64, u64)>,
+    /// Controller points for the next block, sorted by time and then call order before they are
+    /// processed. Bounded.
+    controls: Vec<ControlPoint>,
     /// How many host values and controller messages came in: their call order, so the later of the
     /// two wins at one sample.
     calls: u64,
@@ -552,20 +547,23 @@ impl Plugin for Vst3Plugin {
             }
         }
         for c in &mut self.controls {
-            c.0 = c.0.min(last);
+            c.time = c.time.min(last);
         }
         // Retain arrival order at equal offsets (including bank messages before Program).
-        self.controls.sort_unstable_by_key(|&(time, _, _, order)| (time, order));
+        self.controls.sort_unstable_by_key(|c| (c.time, c.order));
         self.program_times.clear();
-        self.program_times.extend(self.controls.iter().filter(|(_, id, _, _)| self.programs.has(*id)).map(|&(time, _, _, _)| time));
+        // As marked when queued: the plugin may have reassigned Program Change since.
+        self.program_times.extend(self.controls.iter().filter(|c| c.program).map(|c| c.time));
         self.program_times.dedup();
         let mut program_times = self.program_times.iter().copied().peekable();
         let mut note_start = 0;
         let mut control_start = 0;
         let mut start = 0usize;
         while start < frames {
-            let mut n = (frames - start).min(self.max_block);
-            // A parameter queue holds only a few points per id. Preserve distinct program offsets.
+            // A parameter queue holds only a few points per id. Program Changes only add splits to
+            // the `max_block` ones, so no piece holds more controller points than without them.
+            let mut n = (frames - start).min(self.max_block - start % self.max_block);
+            // Preserve distinct program offsets.
             while program_times.next_if(|&time| time as usize <= start).is_some() {}
             if let Some(&time) = program_times.peek() {
                 n = n.min(time as usize - start);
@@ -576,7 +574,7 @@ impl Plugin for Vst3Plugin {
                 feed_input(&mut self.inputs, 0, io, ch, (start, n));
             }
             let note_end = note_start + self.notes.get(note_start..).unwrap_or(&[]).partition_point(|event| event.time() < end);
-            let control_end = control_start + self.controls.get(control_start..).unwrap_or(&[]).partition_point(|event| event.0 < end);
+            let control_end = control_start + self.controls.get(control_start..).unwrap_or(&[]).partition_point(|event| event.time < end);
             let offset = u32::try_from(start).unwrap_or(u32::MAX);
             let notes = self.notes.get(note_start..note_end).unwrap_or(&[]);
             let r = self.inst.process(ProcessInput {
@@ -670,7 +668,7 @@ impl Plugin for Vst3Plugin {
                     && self.controls.len() < self.controls.capacity()
                 {
                     let order = self.next_call();
-                    self.controls.push((time, id, value, order));
+                    self.controls.push(ControlPoint { time, id, value, order, program: true });
                 }
                 return;
             }
@@ -684,7 +682,7 @@ impl Plugin for Vst3Plugin {
             && self.controls.len() < self.controls.capacity()
         {
             let order = self.next_call();
-            self.controls.push((time, id, value, order));
+            self.controls.push(ControlPoint { time, id, value, order, program: false });
         }
     }
 
@@ -909,7 +907,6 @@ mod tests {
         params[9] = Some((u32::MAX, i32::MAX));
         slots.set(&params);
         assert_eq!((slots.get(0), slots.get(1), slots.get(9)), (Some((2000, 7)), None, Some((u32::MAX, i32::MAX))));
-        assert!(slots.has(2000) && !slots.has(7));
         // The plugin reports a bank of 16: the new step count replaces the old.
         params[0] = Some((2000, 15));
         slots.set(&params);
