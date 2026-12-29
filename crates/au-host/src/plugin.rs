@@ -262,8 +262,11 @@ impl Plugin for AuPlugin {
             }
             let end = start + n;
             let k = self.events.iter().position(|e| e.time as usize >= end).unwrap_or(self.events.len());
-            for e in self.events.iter().take(k) {
-                let offset = u32::try_from((e.time as usize).saturating_sub(start)).unwrap_or(0);
+            // A SysEx message comes at the start of the part. Past the last cut, what goes before it does too, so they
+            // stay in order.
+            let early = self.events.iter().take(k).rposition(|e| matches!(e.message, Message::SysEx(_))).unwrap_or(0);
+            for (i, e) in self.events.iter().take(k).enumerate() {
+                let offset = if i < early { 0 } else { u32::try_from((e.time as usize).saturating_sub(start)).unwrap_or(0) };
                 match e.message {
                     Message::Channel { status, data1, data2 } => self.inst.midi(status, data1, data2, offset),
                     Message::SysEx(message) => self.inst.sysex(self.sysex.get(message)),
@@ -299,6 +302,9 @@ impl Plugin for AuPlugin {
                 }
             }
             start = end;
+            if start < frames {
+                self.inst.advance_transport(n);
+            }
         }
         // Every event was in this block.
         self.sysex.clear();
@@ -616,6 +622,21 @@ mod tests {
         assert_eq!(take_got(), []);
     }
 
+    /// Each part of a cut block starts where the one before it ended, on the host's clock too.
+    #[test]
+    fn the_transport_moves_on_where_a_sysex_message_cuts_a_block() {
+        use crate::ffi::test_unit::{instance, take_beats};
+        let mut p = AuPlugin::new(instance(), &SILENT, false, true);
+        p.prepare(48_000.0, 512, 2);
+        let mut io = vec![vec![0.0f32; 512]; 2];
+        for playing in [true, false] {
+            p.set_transport(&Transport { playing, tempo: 120.0, numerator: 4, denominator: 4, quarters: 2.0, samples: 48_000, ..Default::default() });
+            p.sysex(240, &mut [&[0xF0, 1, 0xF7][..]].into_iter());
+            p.process(&mut io, 512);
+            assert_eq!(take_beats(), [2.0, if playing { 2.01 } else { 2.0 }]);
+        }
+    }
+
     /// A block is cut only so many times, and the messages after that come early rather than late or not at all.
     #[test]
     fn many_sysex_messages_in_a_block_all_reach_the_unit() {
@@ -624,10 +645,16 @@ mod tests {
         p.prepare(48_000.0, 512, 2);
         let mut io = vec![vec![0.0f32; 512]; 2];
         for i in 1..=40u8 {
+            p.note_on(0, i, 90);
+            p.note_off(usize::from(i) * 10, i);
             p.sysex(usize::from(i) * 10, &mut [&[0xF0, i, 0xF7][..]].into_iter());
         }
         p.process(&mut io, 512);
-        let got = take_got();
+        let (got, notes): (Vec<_>, Vec<_>) = take_got().into_iter().partition(|(_, message)| message[0] == 0xF0);
+        for (at, off) in notes.iter().filter(|(_, message)| message[0] == 0x80) {
+            let message = got.iter().find(|(_, message)| message[1] == off[1]).unwrap();
+            assert!(*at <= message.0, "the note-off at {at} comes before the message of its frame, at {}", message.0);
+        }
         assert_eq!(got.iter().map(|(_, message)| message[1]).collect::<Vec<_>>(), (1..=40).collect::<Vec<_>>());
         assert!(got.iter().all(|(at, message)| *at <= u32::from(message[1]) * 10), "{got:?}");
     }

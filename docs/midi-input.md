@@ -162,7 +162,8 @@ whatever channel it is set to. A pass that received only SysEx still makes a cli
 recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
 delivery (Windows hands SysEx over 1 KiB at a time) is put together again. On playback
 and in a bounce, the clip's SysEx goes to the track's instrument, if that is a CLAP, VST3 or Audio
-Unit plugin that takes MIDI: at its place, before the controllers and notes there. What comes
+Unit plugin that takes MIDI: at its place, before the controllers and notes there. An Audio Unit gets at most
+eight of them at their exact place in one audio block; the rest of that block come a little early. What comes
 before the place playback starts at is not sent again, so start before a patch dump to have it
 take effect. A message that does not fit in the 64 KiB a plugin gets in one audio block is left
 out. Sending SysEx to an external MIDI device is not there yet.

@@ -161,6 +161,7 @@ type MusicalTimeProc = unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mu
 type TransportStateProc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 type TransportState2Proc = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut u8, *mut f64, *mut u8, *mut f64, *mut f64) -> OSStatus;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct HostCallbackInfo {
     host_user_data: *mut c_void,
@@ -212,6 +213,22 @@ impl HostTime {
         self.bar_start.store(t.bar_start.to_bits(), Ordering::Relaxed);
         self.numerator.store(t.numerator, Ordering::Relaxed);
         self.denominator.store(t.denominator, Ordering::Relaxed);
+    }
+
+    /// Moves on by `frames` of a block that is rendered in parts.
+    fn advance(&self, frames: usize) {
+        let rate = load_f64(&self.sample_rate);
+        if !self.playing.load(Ordering::Relaxed) || rate <= 0.0 {
+            return;
+        }
+        let quarters = load_f64(&self.quarters) + frames as f64 / rate * load_f64(&self.tempo) / 60.0;
+        let bar = f64::from(self.numerator.load(Ordering::Relaxed)) * 4.0 / f64::from(self.denominator.load(Ordering::Relaxed).max(1));
+        let bar_start = load_f64(&self.bar_start);
+        if bar > 0.0 && quarters >= bar_start + bar {
+            self.bar_start.store((bar_start + bar).to_bits(), Ordering::Relaxed);
+        }
+        self.samples.fetch_add(i64::try_from(frames).unwrap_or(0), Ordering::Relaxed);
+        self.quarters.store(quarters.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -764,6 +781,11 @@ impl Instance {
     /// The transport the host callbacks report during the next renders.
     pub fn set_transport(&self, t: &Transport) {
         self.time().set(t);
+    }
+
+    /// Moves that transport on by `frames`, for the next part of the same block.
+    pub fn advance_transport(&self, frames: usize) {
+        self.time().advance(frames);
     }
 
     fn set_property<T>(&self, id: u32, scope: u32, element: u32, value: &T) -> OSStatus {

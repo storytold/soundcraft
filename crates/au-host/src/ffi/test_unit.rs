@@ -2,15 +2,18 @@
 //! that comes with macOS shows whether a SysEx message reached it.
 
 use super::{
-    AudioComponentDescription, AudioTimeStamp, CF_STRING_ENCODING_UTF8, CFIndex, CFStringCreateWithBytes, CFTypeRef, Instance, OSStatus, c_void, ptr,
+    AudioComponentDescription, AudioTimeStamp, CF_STRING_ENCODING_UTF8, CFIndex, CFStringCreateWithBytes, CFTypeRef, HostCallbackInfo, Instance,
+    OSStatus, PROP_HOST_CALLBACKS, c_void, ptr,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// A MIDI message, with the frame it came at since the thread's first render.
 pub(crate) type Got = (u32, Vec<u8>);
 
 thread_local! {
     static GOT: RefCell<(u32, Vec<Got>)> = const { RefCell::new((0, Vec::new())) };
+    static HOST: Cell<Option<HostCallbackInfo>> = const { Cell::new(None) };
+    static BEATS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
 #[repr(C)]
@@ -49,8 +52,13 @@ unsafe extern "C" fn get_property(_this: *mut c_void, _id: u32, _scope: u32, _el
     NO_SUCH_PROPERTY
 }
 
-/// Takes the stream format (8) and the longest render (14).
-unsafe extern "C" fn set_property(_this: *mut c_void, id: u32, _scope: u32, _element: u32, _data: *const c_void, _size: u32) -> OSStatus {
+/// Takes the stream format (8), the longest render (14) and the host's callbacks.
+unsafe extern "C" fn set_property(_this: *mut c_void, id: u32, _scope: u32, _element: u32, data: *const c_void, _size: u32) -> OSStatus {
+    if id == PROP_HOST_CALLBACKS {
+        // SAFETY: the value of this property is a `HostCallbackInfo`.
+        HOST.set(Some(unsafe { *data.cast::<HostCallbackInfo>() }));
+        return 0;
+    }
     if matches!(id, 8 | 14) { 0 } else { NO_SUCH_PROPERTY }
 }
 
@@ -62,6 +70,12 @@ unsafe extern "C" fn render(
     frames: u32,
     _data: *mut c_void,
 ) -> OSStatus {
+    if let Some((host, beat)) = HOST.get().and_then(|host| Some((host, host.beat_and_tempo?))) {
+        let (mut at, mut tempo) = (0.0, 0.0);
+        // SAFETY: the instance that renders gave the callback and its data; the out pointers are to locals.
+        unsafe { beat(host.host_user_data, &mut at, &mut tempo) };
+        BEATS.with_borrow_mut(|beats| beats.push(at));
+    }
     GOT.with_borrow_mut(|(now, _)| *now += frames);
     0
 }
@@ -114,6 +128,11 @@ pub(crate) fn instance() -> Instance {
         assert!(!registered.is_null());
     });
     Instance::new(ty, subtype, manufacturer, false).expect("the unit is registered")
+}
+
+/// The beat the host told at each render on this thread since the last call. For one instance at a time.
+pub(crate) fn take_beats() -> Vec<f64> {
+    BEATS.take()
 }
 
 /// What this thread's units got since the last call.

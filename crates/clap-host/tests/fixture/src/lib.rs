@@ -283,8 +283,11 @@ fn apply(f: &mut Fx, h: &clap_event_header) -> bool {
         }
         CLAP_EVENT_MIDI_SYSEX => {
             // The level that the test's own message gives.
+            // SAFETY: the header's type says that it starts a `clap_event_midi_sysex`.
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_midi_sysex) };
-            if let [0xF0, 0x7D, level, 0xF7] = unsafe { std::slice::from_raw_parts(e.buffer, e.size as usize) } {
+            // SAFETY: the host keeps `size` bytes readable at `buffer` during `process`.
+            let message = unsafe { std::slice::from_raw_parts(e.buffer, e.size as usize) };
+            if let [0xF0, 0x7D, level, 0xF7] = message {
                 f.level = f64::from(*level) / 127.0;
             }
         }
