@@ -39,6 +39,28 @@ fn bounce_single_roundtrips_audio_and_keeps_current_document_and_history() {
 }
 
 #[test]
+fn a_bus_input_keeps_the_source_clip_at_its_own_position_across_bounce_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("print.wav");
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let sample_rate = s.sample_rate.hz();
+    let ramp: Vec<f32> = (0..4096).map(|i| i as f32 / 8192.0).collect();
+    let source = io::add_source(s, "Print", AudioBuffer { sample_rate, channels: vec![ramp.clone()] }, None, FileFormat::Wav);
+    let bus = s.add_bus("Mix", ChannelFormat::Mono);
+    let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Print"));
+    let clip = Clip::audio(s.new_clip_id(), "Print", source, 0, 0, 4096);
+    let track = s.track_mut(id).unwrap();
+    track.mixer.input = soundcraft_model::Route::Bus(bus);
+    track.playlist_mut().unwrap().clips.push(clip);
+    let params = json!({"track": id, "path": path, "render_pan": false, "bit_depth": "32f", "start": 317, "end": 3801});
+    e.execute("track.bounce", &params).unwrap();
+    let (_, decoded) = decode(&std::fs::read(path).unwrap(), None).unwrap();
+    assert_eq!(decoded.channels.len(), 1);
+    assert_eq!(decoded.channels[0], ramp[317..3801]);
+}
+
+#[test]
 fn render_volume_changes_only_fader_gain_not_inserts_or_mute() {
     let dir = tempfile::tempdir().unwrap();
     let mut e = Engine::default();

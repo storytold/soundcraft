@@ -420,7 +420,9 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
     }
     let mut out = planar(p.format.channels(), p.frames)?;
     let empty_busses = HashMap::new();
-    let live = LiveInput {
+    // A source-only bounce has no monitored bus delay. Use each block's own clock.
+    let live = |bus_pos| LiveInput {
+        bus_pos,
         input: &[],
         midi: &[],
         ports: None,
@@ -453,7 +455,7 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
         }
 
         let block = Block { pos, frames: n, start: Some(processing_start), soloed_out: false };
-        process_strip(s, t, &mut strip, &empty_busses, &live, block);
+        process_strip(s, t, &mut strip, &empty_busses, &live(pos), block);
         // Realtime mixing silences a failed plugin's block. File delivery must still fail,
         // rather than publish that contained silence as a successful source render.
         if strip.failures.count != 0 {
