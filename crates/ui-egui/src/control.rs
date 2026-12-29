@@ -687,6 +687,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The output cannot play until the device is reopened.
+                    "lost": player.lost(),
                     // The device has not answered yet; the silent clock runs until it does.
                     "pending": player.output_pending(),
                     "input": input,
@@ -699,6 +701,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             }
             None => err("no audio output"),
         },
+        "ui.system_usage" => ok(json!(crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open()))),
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);

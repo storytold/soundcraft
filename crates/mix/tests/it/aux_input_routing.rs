@@ -3,7 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use soundcraft_dsp::pan::PanLaw;
-use soundcraft_mix::{MAX_CHANNELS, MixEngine, main_channels};
+use soundcraft_mix::{MAX_MAIN_CHANNELS, MixEngine, main_channels};
 use soundcraft_model::{BusId, ChannelFormat, Clip, Route, Session, SourceAudio, SourceId, TrackId, TrackKind};
 use std::sync::Arc;
 
@@ -206,11 +206,11 @@ fn source_bus_and_consumer_width_edits_refresh_one_engine() {
 }
 
 #[test]
-fn formats_wider_than_the_mix_limit_keep_the_first_sixteen_channels() {
+fn a_wide_aux_keeps_its_first_sixteen_channels_in_a_sixteen_channel_main() {
     let mut fixture = fixture(ChannelFormat::Ambisonics(7), ChannelFormat::Ambisonics(7), TrackKind::Aux);
-    // Capture through a valid 16-channel output; wider output paths fall back to stereo.
+    // The main output has at most 16 channels, a track or bus has 64.
     fixture.session.outputs[0].format = ChannelFormat::Ambisonics(3);
-    check(&mut engine(), &fixture, &signal(64)[..MAX_CHANNELS]);
+    check(&mut engine(), &fixture, &signal(64)[..MAX_MAIN_CHANNELS]);
 }
 
 #[test]

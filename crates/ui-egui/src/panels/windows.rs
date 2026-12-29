@@ -15,6 +15,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     super::color_palette::show(app, ctx);
     disk_usage(app, ctx);
     system_usage(app, ctx);
+    super::tuner::show(app, ctx);
     task_manager(app, ctx);
     metadata(app, ctx);
     event_list(app, ctx);
@@ -77,7 +78,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                                     text("clip"),
                                     if issue["active"] == true { "" } else { crate::localization::text(" (alternate playlist)") }
                                 ));
-                                ui.label(text("message"));
+                                ui.label(crate::localization::text(text("message")));
                                 if let Some(path) = issue["path"].as_str() {
                                     ui.label(path);
                                 }
@@ -169,6 +170,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
     win(ctx, &mut open, "System Usage", vec2(320.0, 260.0), |ui| {
         let t = Tokens::current();
+        // The figures change without input: look again when the memory sampler has a new reading.
+        ui.ctx().request_repaint_after(crate::system_usage::SAMPLE_EVERY);
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.checkbox(&mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
         ui.label(crate::localized_format!(
@@ -210,6 +213,28 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
+        let u = crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open());
+        use crate::system_usage::mib;
+        let process =
+            u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
+        ui.label(crate::localized_format!(
+            "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB",
+            process,
+            mib(u.audio_bytes),
+            mib(u.disk_cache_bytes)
+        ));
+        let late = u.late_samples > 0 || u.failed_reads > 0;
+        let disk = crate::localized_format!(
+            "Disk: {} files played from disk; {} samples read late, {} reads failed",
+            u.streamed_files,
+            u.late_samples,
+            u.failed_reads
+        );
+        if late {
+            ui.label(egui::RichText::new(disk).color(ui.visuals().warn_fg_color));
+        } else {
+            ui.label(disk);
+        }
     });
     app.ui.show_system_usage = open;
 }
@@ -401,7 +426,7 @@ pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitc
     let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
     let s = app.engine.session();
     let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-    let _ = app.run("transport.locate", json!({"at": next, "cue": true}));
+    app.move_insertion(next);
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
@@ -591,6 +616,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.configurations = app.ui.configurations.clone();
     st.theme = app.ui.theme;
     st.custom_look = app.ui.custom_look.clone();
+    st.look_id = app.ui.look_id.clone();
+    st.kept_look = app.ui.kept_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
     // What was opened or said since, and the devices in use now, are not part of a window layout.
@@ -599,6 +626,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.midi_inputs_off = app.ui.midi_inputs_off.clone();
     st.workspace_dir = app.ui.workspace_dir.clone();
     st.status = app.ui.status.clone();
+    // The status stays, so the record of which Merge Markers warning it is stays with it.
+    st.merge_markers_warning = app.ui.merge_markers_warning.clone();
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
@@ -613,6 +642,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    st.src_quality = app.ui.src_quality.clone();
+    st.loop_record_new_playlists = app.ui.loop_record_new_playlists;
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;
@@ -624,6 +655,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.color_palette_held = app.ui.color_palette_held;
     st.color_palette_target = app.ui.color_palette_target;
     st.color_palette_item = app.ui.color_palette_item;
+    // The tuner's reference and input are preferences, and whether it is open isn't saved.
+    st.tuner_a4 = app.ui.tuner_a4;
+    st.tuner_input = app.ui.tuner_input;
+    st.show_tuner = app.ui.show_tuner;
     // The person's shortcuts are a preference like the theme, and an open Keyboard Shortcuts dialog stays open with
     // what Cancel goes back to.
     st.shortcuts = app.ui.shortcuts.clone();
@@ -758,9 +793,12 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui.weak("No audio engine, so MIDI devices are not opened.");
         return;
     };
+    // A system that does not answer keeps the ports it last listed: they and their switches stay, under the message.
     if let Some(e) = m.error() {
         ui.colored_label(ui.visuals().warn_fg_color, e);
-        return;
+        if m.ports().is_empty() {
+            return;
+        }
     }
     let ports = m.ports().to_vec();
     if ports.is_empty() {
@@ -884,6 +922,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                     // Device names belong to a system.
                     draft.output = None;
                     draft.input = None;
+                    draft.extra_outputs.clear();
                 }
             });
             system.response.labelled_by(system_label.id);
@@ -892,6 +931,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Output device"));
             device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
             ui.end_row();
+            if let Some(sys) = sys {
+                super::more_outputs::choice(app, ui, &mut draft, sys);
+            }
             ui.label(crate::localization::text("Input device"));
             device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
             ui.end_row();
@@ -937,8 +979,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         ui.separator();
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
-            ui.label(app.player().map_or(crate::localization::text("none").to_string(), |p| {
-                if p.output_pending() {
+            // A lost output keeps its name, rate and buffer, so the row must not describe it as open.
+            let lost = app.player().is_some_and(soundcraft_playback::Player::lost);
+            let output = app.player().map_or(crate::localization::text("none").to_string(), |p| {
+                if lost {
+                    let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
+                    crate::localized_format!("“{name}” is not running. Use Reconnect audio device.", name = name)
+                } else if p.output_pending() {
                     crate::localization::text("device not answering yet (silent clock)").to_string()
                 } else if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
@@ -951,10 +998,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                         (None, None) => crate::localization::text("default buffer").to_string(),
                     };
                     let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
-                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.device_channels, buf)
+                    crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.main_device_channels, buf)
                 }
-            }));
+            });
+            let output = egui::RichText::new(output);
+            ui.label(if lost { output.color(ui.visuals().warn_fg_color) } else { output });
             ui.end_row();
+            super::more_outputs::state(app, ui);
             if let Some(note) = buffer_note(app) {
                 ui.label("");
                 ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
@@ -1059,7 +1109,10 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
-/// record offset without reopening them. Always returns the choice, the open device (with its `id`, the
+/// record offset without reopening them. `extra_outputs: [{device, first, channels}]` chooses
+/// further output devices (WASAPI): each plays `channels` hardware outputs from `first` (from 0) on;
+/// the open device's `extra_outputs` says how each is doing, and its `outputs` counts all hardware
+/// outputs (`channels`: its own). Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
@@ -1093,12 +1146,16 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
             changed = true;
         }
     }
+    if let Some(v) = p.get("extra_outputs") {
+        cfg.extra_outputs = super::more_outputs::parse(v)?;
+        changed = true;
+    }
     if changed {
         app.apply_audio_config(cfg)?;
     }
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
+        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.main_device_channels, "outputs": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "lost": pl.lost(), "pending": pl.output_pending(), "extra_outputs": pl.extra_outputs()})
     });
     if let Some(offset) = record_offset {
         app.ui.record_offset = offset;
@@ -1133,7 +1190,7 @@ fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) 
     let measure = |latency: Option<std::time::Duration>, rate: u32| {
         soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
     };
-    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.recent_output_latency(), p.device_rate));
+    let output = app.player.as_ref().filter(|p| !p.silent && !p.lost()).and_then(|p| measure(p.recent_output_latency(), p.device_rate));
     let input = app.recorder.as_ref().and_then(|r| measure(r.recent_input_latency(), r.sample_rate));
     (output, input)
 }
@@ -1163,7 +1220,7 @@ fn latency_json(app: &SoundApp) -> serde_json::Value {
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
 fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
-    let player = app.player.as_ref().filter(|p| !p.silent)?;
+    let player = app.player.as_ref().filter(|p| !p.silent && !p.lost())?;
     soundcraft_playback::devices::buffer_note(
         app.ui.audio.buffer_size,
         player.device_buffer,
@@ -1209,8 +1266,9 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the
 /// chosen size (`input_buffer_note` for the open input), its sample rate, the reported output and
 /// input `latency`, the `record_offset`, and delay compensation. `applied` is true only when an
-/// audio device is open. `pending` is true while the output device has not answered yet (as in
-/// `ui.audio_device`): `applied: false` then is not final, the device is taken up when it answers.
+/// audio device is open and not lost; `lost` is true once it cannot play until it is reopened.
+/// `pending` is true while the output device has not answered yet (as in `ui.audio_device`):
+/// `applied: false` then is not final, the device is taken up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1234,7 +1292,8 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     {
         app.engine.execute("setup.playback_engine", &json!({"delay_compensation": on})).map_err(|e| e.to_string())?;
     }
-    let applied = app.player.as_ref().is_some_and(|player| !player.silent);
+    let lost = app.player.as_ref().is_some_and(soundcraft_playback::Player::lost);
+    let applied = !lost && app.player.as_ref().is_some_and(|player| !player.silent);
     let (device, buffer_size, buffer_default, sample_rate) = match app.player.as_ref() {
         Some(player) => (
             json!(player.device_name),
@@ -1246,6 +1305,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
+        "lost": lost,
         "pending": app.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending),
         "device": device,
         // Which one is open when two have that name, or when the default replaced the chosen one.
@@ -1287,7 +1347,9 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             let main_label = ui.label(crate::localization::text("Main output"));
             let format =
                 egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
+                    for f in
+                        soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
+                    {
                         if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
                             let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
                         }
@@ -1373,6 +1435,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
         let name = (1..=paths.len() + busses.len() + 1).map(|index| format!("Output {index}")).find(|name| !taken(name));
         if let Some(name) = name {
             let first = (0..channels)
+                .filter(|channel| super::more_outputs::confirmed(app, *channel, 1))
                 .find(|channel| {
                     !paths.iter().any(|path| {
                         let first = usize::from(path.first_channel);
@@ -1414,7 +1477,9 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     egui::ComboBox::from_id_salt(("output_format", index))
                         .selected_text(crate::localization::text(format.label()))
                         .show_ui(ui, |ui| {
-                            for option in ChannelFormat::ALL.into_iter().filter(|option| (1..=16).contains(&option.channels())) {
+                            for option in
+                                ChannelFormat::ALL.into_iter().filter(|option| (1..=soundcraft_mix::MAX_CHANNELS).contains(&option.channels()))
+                            {
                                 ui.selectable_value(&mut format, option, crate::localization::text(option.label()));
                             }
                         })
@@ -1422,6 +1487,9 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                         .labelled_by(format_label.id);
                 }
                 let mut first = usize::from(path.first_channel) + 1;
+                // The main mix plays on the main device.
+                let main = app.player.as_ref().map_or(0, |player| usize::from(player.main_device_channels));
+                let channels = if index == 0 { main } else { channels };
                 let max_first = if channels == 0 { 1024 } else { channels.saturating_sub(format.channels()).saturating_add(1) };
                 let upper = max_first.max(first);
                 let channel = crate::widgets::named_text_field(
@@ -1436,8 +1504,16 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     let _ = io_run(app, ui.ctx(), "setup.io", args);
                 }
                 ui.horizontal(|ui| {
-                    if channels > 0 && first - 1 + format.channels() > channels && (index != 0 || first > 1) {
+                    let fits = if index == 0 {
+                        channels == 0 || first == 1 || first - 1 + format.channels() <= channels
+                    } else {
+                        super::more_outputs::connected(app, first - 1, format.channels())
+                    };
+                    if !fits {
                         ui.label(crate::localization::text(if index == 0 { "Playing from channel 1" } else { "Unavailable" }));
+                    } else if index != 0 && !super::more_outputs::confirmed(app, first - 1, format.channels()) {
+                        // Its device was asked for but has not answered yet: it may still be refused.
+                        ui.label(crate::localization::text("Opening"));
                     }
                     if index != 0 {
                         let delete = ui.small_button(crate::localization::text("Delete"));
@@ -1654,6 +1730,42 @@ mod active_plugin_tests {
 #[allow(clippy::unwrap_used)]
 mod audio_health_tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn open_audio_health_refreshes_when_media_catalog_is_enabled() {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let id = engine.session().sources[0].id;
+        engine.session_mut().pool.remove(id);
+        engine.session_mut().sources[0].media_identity =
+            Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run("window.audio_health", json!({"value": true})).unwrap();
+        let ctx = egui::Context::default();
+        let message = |app: &mut SoundApp| {
+            ctx.run_ui(egui::RawInput::default(), |ui| audio_health(app, ui.ctx())).textures_delta.clear();
+            app.audio_health_report.as_ref().unwrap().as_ref().unwrap()["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|issue| issue["code"] == "unavailable_audio")
+                .unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+        app.run("media.configure", json!({"enabled": true, "folders": []})).unwrap();
+        let enabled = message(&mut app);
+        assert!(!enabled.contains("Enable Media Catalog") && enabled.contains("Scan Media Folders"), "{enabled}");
+        app.run("ui.set", json!({"media_catalog": {"enabled": false, "folders": []}})).unwrap();
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+        app.run("ui.set", json!({"media_catalog": {"enabled": true, "folders": []}})).unwrap();
+        let enabled = message(&mut app);
+        assert!(!enabled.contains("Enable Media Catalog") && enabled.contains("Scan Media Folders"), "{enabled}");
+        app.run("media.configure", json!({"enabled": false, "folders": []})).unwrap();
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+    }
 
     #[test]
     fn window_command_renders_report_and_close_clears_snapshot() {

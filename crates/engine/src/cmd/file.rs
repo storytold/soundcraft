@@ -41,12 +41,18 @@ pub fn specs() -> Vec<CommandSpec> {
             refuse_replacing(e, "session.save_as", &crate::io::session_file(&path), p)?;
             save(e, &path)
         }),
+        cmd!(query "session.save_copy_preview", "Preview Session Copy", [], None, "{} — audio readiness and linked audio count", always, |e, _| {
+            Ok(crate::io::session_copy_preview(e))
+        }),
         cmd!(noundo "session.save_copy", "Save Session Copy In...", ["File"], None, "{path, replace?: false}", always, |e, p| {
-            let path = str_param(p, "path").ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();
+            let path = str_param(p, "path").filter(|p| !p.trim().is_empty()).ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();
             let file = crate::io::session_file(&path);
             refuse_replacing(e, "session.save_copy", &file, p)?;
-            let (written, left_out) = crate::io::save_session_copy_to(e, file)?;
-            Ok(with_warning(json!({"path": path, "audio_files_written": written}), &left_out))
+            let (destination, written, linked, warnings) = crate::io::save_session_copy_to(e, file)?;
+            if cfg!(target_arch="wasm32"){
+                return Ok(json!({"path":destination,"delivery":"download_requested","bundled_sources":written,"full_session_portability":"not_assessed"}));
+            }
+            Ok(with_warning(json!({"path":destination, "audio_files_written":written, "linked_audio":linked, "audio_complete":linked == 0 && warnings.is_empty(), "full_session_portability":"not_assessed"}), &warnings))
         }),
         cmd!(noundo "session.save_template", "Save As Template...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_template", "`path` required"))?.to_string();
@@ -72,7 +78,13 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
+            // Reloading the saved file keeps the same session's track IDs, so copied track markers whose track
+            // ID is still the saved file's track stay. Not when the file was written over with something else,
+            // nor for an ID that Undo made free for another track since the save.
+            let markers = e.clipboard.marker_state();
+            let (replaced, floor) = (e.file_replaced, e.id_floor);
             let missing = crate::io::open_session(e, &path)?;
+            e.clipboard.restore_track_markers(markers, &e.doc, |track| !replaced && track.0 < floor);
             Ok(json!({"missing": missing}))
         }),
         cmd!(query "session.recovery.list", "List Unsaved Work", [], None, "{} → searched (folders), autosaving, autosave_error?, not_searched?, found: [{dir, name, session_file, autosaved_unix, unfinished_recording, session_file_newer}], newest first: work a SoundCraft that crashed or closed left unsaved", always, |e, _| crate::recovery::list(e)),
@@ -159,7 +171,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     crate::OfferedMovie::None => {
                         // As in `decode_for`: a session never saved has no folder here to convert a long soundtrack into.
                         let large = crate::io::LargeImport::for_session(e, None);
-                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), large.as_ref())?;
+                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), e.src_quality(), large.as_ref())?;
                         crate::io::place_movie(e, &path, movie, at)
                     }
                 }
@@ -204,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav|aiff|flac, bit_depth?: 16|24|32f} → written, and clipped: how many of the clips went over full scale and were cut off there (none in 32f)", always, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.export_clips", "`dir` required"))?.to_string();
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "file.export_clips", p)?;
             if ids.is_empty() {
                 return Err(bad("file.export_clips", "no clips selected"));
             }
@@ -268,7 +280,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.export_clip_groups", "Export Clip Groups...", [], None, "{path, clips?, replace?: false} — writes a .scgrp clip group file with its audio", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_clip_groups", "`path` required"))?.to_string();
             refuse_replacing(e, "file.export_clip_groups", &crate::io::written_file("file.export_clip_groups", &path), p)?;
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "file.export_clip_groups", p)?;
             let n = crate::clip_group_file::export(e, &ids, &path)?;
             e.wrote_other_session(&crate::clip_group_file::with_extension(&path));
             Ok(json!({"path": path, "clips": n}))
@@ -655,15 +667,15 @@ fn with_warning(mut result: Value, why: &[String]) -> Value {
 
 /// The audio of `path`, read for `to`.
 fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
-    let rate = e.session().sample_rate.hz();
+    let (rate, quality) = (e.session().sample_rate.hz(), e.src_quality());
     match to {
         // A file too long to hold in memory is converted into the saved session's folder; a
         // session never saved has none here, so such a file is refused as before.
-        ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
+        ImportTo::Session => crate::io::decode_import_into(path, rate, quality, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
-        ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
+        ImportTo::Link => crate::io::decode_link(path, rate, quality, &e.media_catalog),
         #[cfg(any(unix, windows))]
-        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, &e.media_catalog, folder),
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, quality, &e.media_catalog, folder),
         #[cfg(not(any(unix, windows)))]
         _ => Err(bad("file.import_audio", "the browser has no files to link")),
     }

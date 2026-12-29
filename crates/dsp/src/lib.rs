@@ -34,6 +34,32 @@ pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
 
+/// Sort queued events by offset without allocating, keeping arrival order at equal offsets.
+/// The caller provides scratch space for at least the length of the queue.
+pub fn sort_timed_events<T>(events: &mut [T], scratch: &mut [(u32, usize)], offset: impl Fn(&T) -> u32) {
+    if events.is_sorted_by_key(&offset) {
+        return;
+    }
+    let Some(order) = scratch.get_mut(..events.len()) else { return };
+    for (index, (slot, event)) in order.iter_mut().zip(events.iter()).enumerate() {
+        *slot = (offset(event), index);
+    }
+    order.sort_unstable();
+
+    // The sorted entries name their original positions. Walk each permutation cycle once.
+    for start in 0..order.len() {
+        let mut position = start;
+        while let Some((_, source)) = order.get_mut(position) {
+            let next = std::mem::replace(source, position);
+            if next == start {
+                break;
+            }
+            events.swap(position, next);
+            position = next;
+        }
+    }
+}
+
 /// Plugin category, used to group the insert menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Category {
@@ -280,6 +306,11 @@ pub enum ParamAdmission {
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
+    /// Whether the last `prepare` left it able to play. A hosted plugin that didn't start, or not with this many
+    /// channels, passes audio through or, as an instrument, is silent.
+    fn is_ready(&self) -> bool {
+        true
+    }
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
     /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`, Audio
     /// Unit `OfflineRender`): some use better algorithms then, or wait for what they load instead
@@ -316,6 +347,13 @@ pub trait Plugin: Send {
     /// Synchronous setters (including Audio Units) have no host queue to drain.
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
+    }
+    /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
+    /// is first given its stored parameters. A plugin may skip a value that is its own untouched
+    /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or
+    /// automation) go through `admit_param` (or `set_param`), which always apply them.
+    fn admit_restored_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        self.admit_param(id, value)
     }
     fn param(&self, id: &str) -> Option<f32>;
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
@@ -370,6 +408,18 @@ pub trait Plugin: Send {
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}
+    /// Channel-aware instrument events (MIDI channels 0–15). Built-in instruments keep their
+    /// existing single-part behavior; hosted instruments override these to preserve channels.
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        if channel < 16 {
+            self.note_on(offset, note, velocity);
+        }
+    }
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        if channel < 16 {
+            self.note_off(offset, note);
+        }
+    }
     /// Instruments: any other MIDI 1.0 channel message (control change, pitch bend, pressure,
     /// program change) at a sample offset within the next block.
     fn midi(&mut self, _offset: usize, _msg: [u8; 3]) {}
@@ -567,6 +617,11 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// Whether a plugin makes sound instead of processing its input (it ignores the input).
 pub fn is_generator(id: &str) -> bool {
     id == "signal_generator"
+}
+
+/// Whether a built-in plugin plays a file that an insert keeps as the plugin's state ([`Plugin::load_state`]).
+pub fn keeps_file(id: &str) -> bool {
+    id == plugins::captured_amp::INFO.id
 }
 
 /// Silence floor used by the dB helpers.

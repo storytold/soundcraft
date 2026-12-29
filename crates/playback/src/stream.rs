@@ -1,4 +1,5 @@
 use super::callback::{AudioState, Fault, guarded_block};
+use super::extra::Feed;
 use super::load::{LoadMeter, LoadWindow};
 use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread, mpsc};
 
@@ -77,6 +78,15 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// The buffer size `device` runs its output at now, read from a stream that is built at cpal's
+/// default buffer and dropped without starting. `None` when it cannot be read.
+pub(crate) fn buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let config = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config };
+    let stream = device.build_output_stream_raw(config, format, |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None).ok()?;
+    stream.buffer_size().ok()
+}
+
 /// What an output stream's callback shares with the player.
 pub(crate) struct Output<'a> {
     pub(crate) channels: usize,
@@ -85,6 +95,9 @@ pub(crate) struct Output<'a> {
     pub(crate) fault: &'a Arc<Fault>,
     pub(crate) shared: &'a Arc<Shared>,
     pub(crate) load: &'a Arc<LoadMeter>,
+    /// The mix's hardware outputs: the device's own, and those of the further devices.
+    pub(crate) width: usize,
+    pub(crate) feeds: Vec<Arc<Feed>>,
 }
 
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
@@ -102,11 +115,12 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
+    let (width, feeds) = (out.width.max(frame), out.feeds.clone());
     if let Some(state) = state.state() {
-        state.set_hardware_channels(frame);
+        state.set_outputs(width, frame);
     }
-    let mut scratch = vec![0.0f32; 8192 * frame];
-    let chunk = scratch.len();
+    let mut scratch = vec![0.0f32; 8192 * width];
+    let chunk = 8192 * frame;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
@@ -155,13 +169,10 @@ where
                     state.device_timing = Some(timing);
                     state.device_buffer_frames = frames;
                 }
-                let _ = frames;
                 state.chunk_offset = index * (chunk / frame);
-                let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
-                for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
-                }
+                let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
+                guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
+                share(s, width, out, frame, &feeds);
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -198,6 +209,19 @@ where
         },
         None,
     )
+}
+
+/// Hands out the rendered `mix`, frames of `width` hardware outputs: the first ones to the device's
+/// own `out`, frames of `frame` channels, the others to the further devices.
+pub(crate) fn share<T: cpal::SizedSample + cpal::FromSample<f32>>(mix: &[f32], width: usize, out: &mut [T], frame: usize, feeds: &[Arc<Feed>]) {
+    for (out, mix) in out.chunks_exact_mut(frame).zip(mix.chunks_exact(width)) {
+        for (o, x) in out.iter_mut().zip(mix) {
+            *o = T::from_sample(*x);
+        }
+    }
+    for feed in feeds {
+        feed.write(mix, width);
+    }
 }
 
 /// The output went on with another device: it is no longer known to be the one the input is on.

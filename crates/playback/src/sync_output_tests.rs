@@ -623,7 +623,7 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
     output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], true, Pulse::boxed);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, _callback) = channel();
-    output.send_transport(false, || audio.send(Cmd::Play { from: 0, end: None, looped: None }).is_ok());
+    output.send_transport(false, || audio.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).is_ok());
     let limit = Instant::now() + Duration::from_secs(4);
     while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
@@ -1362,7 +1362,7 @@ fn a_locate_behind_the_loop_end_is_presented_at_the_loop_start() {
     let (_, mut state, tx, _) = crate::tests::spike_session(0);
     let view = View::default();
     tx.send(crate::Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
-    tx.send(crate::Cmd::Play { from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
+    tx.send(crate::Cmd::Play { id: 0, from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
     let start = Instant::now();
     let frames = 256;
     state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), 0));
