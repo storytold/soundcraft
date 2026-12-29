@@ -1,4 +1,4 @@
-//! Parametric equalizers: EQ 1-Band and EQ 7-Band (HPF, low shelf, three peaks, high shelf, LPF).
+//! Parametric equalizers: EQ 1-Band and EQ 7-Band (low cut, low shelf, three peaks, high shelf, high cut).
 
 use crate::biquad::{Biquad, Coeffs, FilterType, butterworth_qs};
 use crate::params::{Params, choice, lin, log, toggle};
@@ -7,31 +7,51 @@ use crate::view::{ChoiceIs, EqBand, EqView};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 const SLOPES: &[&str] = &["6 dB/oct", "12 dB/oct", "18 dB/oct", "24 dB/oct"];
+/// What the outer filters of EQ 7-Band can be: a cut with a slope, or a notch with a Q.
+const CUT_TYPES: &[&str] = &["Filter", "Notch"];
+/// What its lowest and highest band can be.
+const SHELF_TYPES: &[&str] = &["Shelf", "Bell"];
+/// The highest Q a shelf takes; above it the shelf would ring instead of getting steeper. A higher Q, set for a bell,
+/// counts as this one while the band is a shelf.
+const SHELF_MAX_Q: f32 = 2.0;
 
-static EQ7_PARAMS: [ParamInfo; 23] = [
+/// The parameters from `invert` on came later: their defaults leave the sound of a session saved without them as it was.
+static EQ7_PARAMS: [ParamInfo; 35] = [
     lin("input_gain", "Input", -24.0, 24.0, 0.0, Unit::Db),
-    toggle("hpf_on", "HPF", false),
-    log("hpf_freq", "HPF Freq", 10.0, 2000.0, 80.0, Unit::Hz),
-    choice("hpf_slope", "HPF Slope", SLOPES, 1),
+    toggle("hpf_on", "Low Cut", false),
+    log("hpf_freq", "Low Cut Freq", 10.0, 8000.0, 80.0, Unit::Hz),
+    choice("hpf_slope", "Low Cut Slope", SLOPES, 1),
     log("low_shelf_freq", "LF Freq", 20.0, 1000.0, 100.0, Unit::Hz),
     lin("low_shelf_gain", "LF Gain", -24.0, 24.0, 0.0, Unit::Db),
-    log("low_shelf_q", "LF Q", 0.3, 2.0, 0.707, Unit::None),
+    log("low_shelf_q", "LF Q", 0.1, 10.0, 0.707, Unit::None),
     log("low_mid_freq", "LMF Freq", 20.0, 2000.0, 250.0, Unit::Hz),
     lin("low_mid_gain", "LMF Gain", -24.0, 24.0, 0.0, Unit::Db),
     log("low_mid_q", "LMF Q", 0.1, 10.0, 1.0, Unit::None),
     log("mid_freq", "MF Freq", 100.0, 8000.0, 1000.0, Unit::Hz),
     lin("mid_gain", "MF Gain", -24.0, 24.0, 0.0, Unit::Db),
     log("mid_q", "MF Q", 0.1, 10.0, 1.0, Unit::None),
-    log("high_mid_freq", "HMF Freq", 500.0, 20000.0, 4000.0, Unit::Hz),
+    log("high_mid_freq", "HMF Freq", 200.0, 20000.0, 4000.0, Unit::Hz),
     lin("high_mid_gain", "HMF Gain", -24.0, 24.0, 0.0, Unit::Db),
     log("high_mid_q", "HMF Q", 0.1, 10.0, 1.0, Unit::None),
     log("high_shelf_freq", "HF Freq", 1000.0, 20000.0, 8000.0, Unit::Hz),
     lin("high_shelf_gain", "HF Gain", -24.0, 24.0, 0.0, Unit::Db),
-    log("high_shelf_q", "HF Q", 0.3, 2.0, 0.707, Unit::None),
-    toggle("lpf_on", "LPF", false),
-    log("lpf_freq", "LPF Freq", 1000.0, 20000.0, 18000.0, Unit::Hz),
-    choice("lpf_slope", "LPF Slope", SLOPES, 1),
+    log("high_shelf_q", "HF Q", 0.1, 10.0, 0.707, Unit::None),
+    toggle("lpf_on", "High Cut", false),
+    log("lpf_freq", "High Cut Freq", 120.0, 20000.0, 18000.0, Unit::Hz),
+    choice("lpf_slope", "High Cut Slope", SLOPES, 1),
     lin("output_gain", "Output", -24.0, 24.0, 0.0, Unit::Db),
+    toggle("invert", "Phase Invert", false),
+    choice("hpf_type", "Low Cut Type", CUT_TYPES, 0),
+    log("hpf_q", "Low Cut Q", 0.1, 10.0, 1.0, Unit::None),
+    choice("lpf_type", "High Cut Type", CUT_TYPES, 0),
+    log("lpf_q", "High Cut Q", 0.1, 10.0, 1.0, Unit::None),
+    toggle("low_shelf_on", "LF On", true),
+    choice("low_shelf_type", "LF Type", SHELF_TYPES, 0),
+    toggle("low_mid_on", "LMF On", true),
+    toggle("mid_on", "MF On", true),
+    toggle("high_mid_on", "HMF On", true),
+    toggle("high_shelf_on", "HF On", true),
+    choice("high_shelf_type", "HF Type", SHELF_TYPES, 0),
 ];
 
 pub static EQ7_INFO: PluginInfo = PluginInfo {
@@ -44,16 +64,52 @@ pub static EQ7_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
-/// The bands of EQ 7-Band, low to high: each node edits its band's frequency, gain and Q; the pass
-/// filters move only across and turn on and off with their switch.
+/// The bands of EQ 7-Band, low to high: each node edits its band's frequency, gain and Q and turns the band on and off;
+/// the cuts at the ends move only across, and have a Q only as notches.
 static EQ7_BANDS: [EqBand; 7] = [
-    EqBand { label: "HPF", freq: "hpf_freq", gain: None, q: None, on: Some("hpf_on"), gain_when: None },
-    EqBand { label: "LF", freq: "low_shelf_freq", gain: Some("low_shelf_gain"), q: Some("low_shelf_q"), on: None, gain_when: None },
-    EqBand { label: "LMF", freq: "low_mid_freq", gain: Some("low_mid_gain"), q: Some("low_mid_q"), on: None, gain_when: None },
-    EqBand { label: "MF", freq: "mid_freq", gain: Some("mid_gain"), q: Some("mid_q"), on: None, gain_when: None },
-    EqBand { label: "HMF", freq: "high_mid_freq", gain: Some("high_mid_gain"), q: Some("high_mid_q"), on: None, gain_when: None },
-    EqBand { label: "HF", freq: "high_shelf_freq", gain: Some("high_shelf_gain"), q: Some("high_shelf_q"), on: None, gain_when: None },
-    EqBand { label: "LPF", freq: "lpf_freq", gain: None, q: None, on: Some("lpf_on"), gain_when: None },
+    EqBand {
+        label: "LC",
+        freq: "hpf_freq",
+        q: Some("hpf_q"),
+        q_when: Some(ChoiceIs { param: "hpf_type", any_of: &[1] }),
+        on: Some("hpf_on"),
+        kind: Some("hpf_type"),
+        slope: Some("hpf_slope"),
+        ..EqBand::NONE
+    },
+    EqBand {
+        label: "LF",
+        freq: "low_shelf_freq",
+        gain: Some("low_shelf_gain"),
+        q: Some("low_shelf_q"),
+        q_most: Some((ChoiceIs { param: "low_shelf_type", any_of: &[0] }, SHELF_MAX_Q)),
+        on: Some("low_shelf_on"),
+        kind: Some("low_shelf_type"),
+        ..EqBand::NONE
+    },
+    EqBand { label: "LMF", freq: "low_mid_freq", gain: Some("low_mid_gain"), q: Some("low_mid_q"), on: Some("low_mid_on"), ..EqBand::NONE },
+    EqBand { label: "MF", freq: "mid_freq", gain: Some("mid_gain"), q: Some("mid_q"), on: Some("mid_on"), ..EqBand::NONE },
+    EqBand { label: "HMF", freq: "high_mid_freq", gain: Some("high_mid_gain"), q: Some("high_mid_q"), on: Some("high_mid_on"), ..EqBand::NONE },
+    EqBand {
+        label: "HF",
+        freq: "high_shelf_freq",
+        gain: Some("high_shelf_gain"),
+        q: Some("high_shelf_q"),
+        q_most: Some((ChoiceIs { param: "high_shelf_type", any_of: &[0] }, SHELF_MAX_Q)),
+        on: Some("high_shelf_on"),
+        kind: Some("high_shelf_type"),
+        ..EqBand::NONE
+    },
+    EqBand {
+        label: "HC",
+        freq: "lpf_freq",
+        q: Some("lpf_q"),
+        q_when: Some(ChoiceIs { param: "lpf_type", any_of: &[1] }),
+        on: Some("lpf_on"),
+        kind: Some("lpf_type"),
+        slope: Some("lpf_slope"),
+        ..EqBand::NONE
+    },
 ];
 
 /// EQ 7-Band's window: its response with a node per band.
@@ -85,8 +141,8 @@ static EQ1_BANDS: [EqBand; 1] = [EqBand {
     freq: "freq",
     gain: Some("gain"),
     q: Some("q"),
-    on: None,
     gain_when: Some(ChoiceIs { param: "type", any_of: &[0, 1, 2] }),
+    ..EqBand::NONE
 }];
 
 /// EQ 1-Band's window: its response with one node.
@@ -113,27 +169,34 @@ fn pass_filter(slope: usize, high: bool, freq: f32, sr: f32) -> [Coeffs; 2] {
     }
 }
 
+/// The sections of a cut at the end of EQ 7-Band: none while it is off (`on`), one as a notch (`kind`), else its slope's.
+fn cut_or_notch(v: &[f32], [on, freq, slope, kind, q]: [usize; 5], high: bool, sr: f32) -> [Coeffs; 2] {
+    if val(v, on) < 0.5 {
+        [Coeffs::IDENTITY; 2]
+    } else if val(v, kind) >= 0.5 {
+        [Coeffs::design(FilterType::Notch, val(v, freq), val(v, q), 0.0, sr), Coeffs::IDENTITY]
+    } else {
+        pass_filter(val(v, slope).round() as usize, high, val(v, freq), sr)
+    }
+}
+
 fn design_eq7(v: &[f32], sr: f32) -> [Coeffs; 9] {
     let mut c = [Coeffs::IDENTITY; 9];
-    if val(v, 1) >= 0.5 {
-        let [a, b] = pass_filter(val(v, 3).round() as usize, true, val(v, 2), sr);
-        c[0] = a;
-        c[1] = b;
-    }
-    let bands = [(4, FilterType::LowShelf), (7, FilterType::Peak), (10, FilterType::Peak), (13, FilterType::Peak), (16, FilterType::HighShelf)];
-    for (k, (i, kind)) in bands.into_iter().enumerate() {
+    [c[0], c[1]] = cut_or_notch(v, [1, 2, 3, 24, 25], true, sr);
+    // Each band's frequency (its gain and Q follow), its switch and, for the outer two, its shelf and its choice.
+    let bands =
+        [(4, 28, Some((FilterType::LowShelf, 29))), (7, 30, None), (10, 31, None), (13, 32, None), (16, 33, Some((FilterType::HighShelf, 34)))];
+    for (slot, (i, on, shelf)) in c.iter_mut().skip(2).zip(bands) {
         let g = val(v, i + 1);
-        if g.abs() > 1e-4
-            && let Some(slot) = c.get_mut(2 + k)
-        {
-            *slot = Coeffs::design(kind, val(v, i), val(v, i + 2), g, sr);
+        if g.abs() > 1e-4 && val(v, on) >= 0.5 {
+            let q = val(v, i + 2);
+            *slot = match shelf {
+                Some((kind, bell)) if val(v, bell) < 0.5 => Coeffs::design(kind, val(v, i), q.min(SHELF_MAX_Q), g, sr),
+                _ => Coeffs::design(FilterType::Peak, val(v, i), q, g, sr),
+            };
         }
     }
-    if val(v, 19) >= 0.5 {
-        let [a, b] = pass_filter(val(v, 21).round() as usize, false, val(v, 20), sr);
-        c[7] = a;
-        c[8] = b;
-    }
+    [c[7], c[8]] = cut_or_notch(v, [19, 20, 21, 26, 27], false, sr);
     c
 }
 
@@ -159,11 +222,18 @@ pub struct Eq<const S: usize> {
     info: &'static PluginInfo,
     design: fn(&[f32], f32) -> [Coeffs; S],
     gain_ids: &'static [usize],
+    /// The switch that turns the signal upside down.
+    invert: Option<usize>,
     p: Params,
     sm: Vec<Smoother>,
     vals: Vec<f32>,
     coeffs: [Coeffs; S],
     filt: Vec<[Biquad; S]>,
+    /// The filters as they were before the last switch, heard for `fade` more frames while the new ones come in.
+    before: Vec<[Biquad; S]>,
+    fade: usize,
+    /// A switch was set while a fade was under way: it acts when that fade ends, with one of its own.
+    waiting: bool,
     gain: Smoother,
     sr: f32,
 }
@@ -175,7 +245,7 @@ pub type Eq1 = Eq<1>;
 
 impl Eq7 {
     pub fn new() -> Self {
-        Eq::build(&EQ7_INFO, design_eq7, &[0, 22])
+        Eq::build(&EQ7_INFO, design_eq7, &[0, 22], Some(23))
     }
 }
 
@@ -187,7 +257,7 @@ impl Default for Eq7 {
 
 impl Eq1 {
     pub fn new() -> Self {
-        Eq::build(&EQ1_INFO, design_eq1, &[4])
+        Eq::build(&EQ1_INFO, design_eq1, &[4], None)
     }
 }
 
@@ -198,12 +268,26 @@ impl Default for Eq1 {
 }
 
 impl<const S: usize> Eq<S> {
-    fn build(info: &'static PluginInfo, design: fn(&[f32], f32) -> [Coeffs; S], gain_ids: &'static [usize]) -> Self {
+    fn build(info: &'static PluginInfo, design: fn(&[f32], f32) -> [Coeffs; S], gain_ids: &'static [usize], invert: Option<usize>) -> Self {
         let p = Params::new(info.params);
         let sm = info.params.iter().map(|i| Smoother::new(i.default)).collect();
         let vals = info.params.iter().map(|i| i.default).collect();
-        let mut eq =
-            Self { info, design, gain_ids, p, sm, vals, coeffs: [Coeffs::IDENTITY; S], filt: Vec::new(), gain: Smoother::new(1.0), sr: 48_000.0 };
+        let mut eq = Self {
+            info,
+            design,
+            gain_ids,
+            invert,
+            p,
+            sm,
+            vals,
+            coeffs: [Coeffs::IDENTITY; S],
+            filt: Vec::new(),
+            before: Vec::new(),
+            fade: 0,
+            waiting: false,
+            gain: Smoother::new(1.0),
+            sr: 48_000.0,
+        };
         eq.redesign();
         eq
     }
@@ -213,20 +297,42 @@ impl<const S: usize> Eq<S> {
     }
 
     fn update(&mut self) {
-        let mut snapped = false;
+        let (mut snapped, mut switched) = (false, false);
+        // Partway through a fade the new filters are heard already, so a step in them would click.
+        let fading = self.fade > 0 && self.fade < self.fade_len();
+        self.waiting = false;
         for (i, (s, info)) in self.sm.iter_mut().zip(self.info.params).enumerate() {
+            // The switches a session could already hold keep the sound they had.
+            let fades = matches!(info.unit, Unit::Toggle | Unit::Choice) && self.invert.is_some_and(|first| i > first);
+            if fades && fading {
+                self.waiting |= self.p.v(i) != s.value();
+                continue;
+            }
             s.set(self.p.v(i));
             if matches!(info.unit, Unit::Toggle | Unit::Choice) {
                 s.snap();
-                snapped |= self.vals.get(i) != Some(&s.value());
+                let changed = self.vals.get(i) != Some(&s.value());
+                snapped |= changed;
+                switched |= changed && fades;
             }
         }
         // A snapped smoother never settles, so `process` would not redesign for it.
         if snapped {
+            if switched && self.fade == 0 {
+                // A biquad whose shape changes in one step clicks: the old filters fade out under the new ones.
+                // Switches set together (a preset) share the fade the first of them began.
+                self.before.copy_from_slice(&self.filt);
+                self.fade = self.fade_len();
+            }
             self.redesign();
         }
         let g = db_to_gain(self.total_gain_db(|i| self.p.v(i)));
-        self.gain.set(g);
+        // An inverted signal is a negative gain, so the switch glides through silence instead of clicking.
+        self.gain.set(if self.invert.is_some_and(|i| self.p.on(i)) { -g } else { g });
+    }
+
+    fn fade_len(&self) -> usize {
+        (self.sr * 0.02) as usize
     }
 
     fn redesign(&mut self) {
@@ -274,14 +380,22 @@ impl<const S: usize> Plugin for Eq<S> {
         }
         self.gain.set_time(20.0, self.sr);
         self.filt = vec![[Biquad::default(); S]; sane_channels(channels)];
+        self.before = self.filt.clone();
+        self.fade = 0;
         self.update();
         self.sm.iter_mut().for_each(Smoother::snap);
         self.gain.snap();
         self.redesign();
+        self.fade = 0;
     }
 
     fn reset(&mut self) {
         self.filt.iter_mut().flatten().for_each(Biquad::reset);
+        self.fade = 0;
+        if self.waiting {
+            self.update();
+            self.fade = 0;
+        }
         self.sm.iter_mut().for_each(Smoother::snap);
         self.gain.snap();
         self.redesign();
@@ -303,15 +417,25 @@ impl<const S: usize> Plugin for Eq<S> {
             for g in gains.iter_mut().take(n) {
                 *g = self.gain.next();
             }
-            for (buf, f) in io.iter_mut().zip(self.filt.iter_mut()) {
+            let (fade, len) = (self.fade, self.fade_len().max(1) as f32);
+            for ((buf, f), before) in io.iter_mut().zip(self.filt.iter_mut()).zip(self.before.iter_mut()) {
                 let Some(seg) = buf.get_mut(pos..pos + n) else { continue };
-                for (x, g) in seg.iter_mut().zip(&gains) {
+                for (i, (x, g)) in seg.iter_mut().zip(&gains).enumerate() {
                     let mut y = *x;
                     for b in f.iter_mut() {
                         y = b.process_sample(y);
                     }
+                    let left = fade.saturating_sub(i);
+                    if left > 0 {
+                        let old = before.iter_mut().fold(*x, |y, b| b.process_sample(y));
+                        y += (old - y) * (left as f32 / len);
+                    }
                     *x = y * g;
                 }
+            }
+            self.fade = self.fade.saturating_sub(n);
+            if self.waiting && self.fade == 0 {
+                self.update();
             }
             pos += n;
         }

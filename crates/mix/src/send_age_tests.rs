@@ -11,10 +11,10 @@ use super::*;
 #[test]
 fn known_bus_ages_accumulate_and_mixed_ages_keep_the_legacy_clock() {
     let mut bus = SignalAge::Empty;
-    assert_eq!(bus.input(), SignalAge::Known(0));
+    assert_eq!(bus.input(SignalAge::Known(48)), SignalAge::Known(48));
     bus.include(SignalAge::Known(71));
     bus.include(SignalAge::Known(71));
-    assert_eq!(bus, SignalAge::Known(71));
+    assert_eq!(bus.input(SignalAge::Known(48)), SignalAge::Known(71));
     let aux_pre = bus.delayed(23);
     let aux_post = aux_pre.delayed(48);
     assert_eq!(aux_pre, SignalAge::Known(94));
@@ -91,6 +91,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     strip.plugins = vec![Some(slot(MAX_LATENCY + 5)), Some(slot(MAX_LATENCY + 9))];
     let busses = HashMap::new();
     let live = LiveInput {
+        direct_monitor_available: false,
         input: &[],
         midi: &[],
         ports: None,
@@ -101,7 +102,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         recording: false,
         armed_input: ArmedInput::Clips,
     };
-    let blk = Block { pos: 0, frames: 16, any_solo: false };
+    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
     process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);
     let declared_sum = 2 * MAX_LATENCY as u64 + 14;
     assert_eq!(strip.latency, MAX_LATENCY, "the existing PDC cap remains unchanged");
@@ -117,7 +118,10 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     let track = source.track_mut(aux).unwrap();
     track.mixer.input = Route::Bus(bus);
     track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
-    let busses = HashMap::from([(bus, BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX) })]);
+    let busses = HashMap::from([(
+        bus,
+        BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX), resting_age: SignalAge::Empty, fed: true },
+    )]);
     let mut aux_strip = Strip::new();
     aux_strip.buf = vec![vec![0.0; 16]];
     aux_strip.plugins = vec![Some(slot(1))];
@@ -127,4 +131,27 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     assert_eq!(aux_strip.send_post_age, SignalAge::Mixed);
     assert_eq!(aux_strip.send_post_age.clock(300).at(0), 300);
     assert_eq!(aux_strip.buf, vec![vec![0.25; 16]], "overflow preserves the output instead of silencing it");
+}
+
+/// After a jump the clock stands still until the sound from there arrives. Those frames share one pan, also when the jump
+/// is to just before the grid the pan is read on; a pan matrix for every frame would keep the audio thread busy.
+#[test]
+fn frames_that_wait_for_the_sound_after_a_jump_share_one_pan() {
+    let mut s = Session::default();
+    let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let t = s.track_mut(id).unwrap();
+    t.lane_mut(&AutoParam::Pan(0)).set_point(0, -1.0);
+    let (to, frames) = (64_063, 512);
+    let segments = |start: Option<i64>, late: u64| {
+        let clock = Block { pos: to, start, frames, soloed_out: false }.clock(SignalAge::Known(late));
+        let mut starts = vec![0];
+        while let Some(end) = starts.last().map(|start| pan_segment(t, clock, *start, frames).1).filter(|end| *end < frames) {
+            starts.push(end);
+        }
+        starts.len()
+    };
+    let played = |late: u64| segments(Some(to), late);
+    assert!(played(480) <= played(0), "{} with the sound late, {} without", played(480), played(0));
+    assert_eq!(played(4_096), 1, "nothing arrives in this block");
+    assert_eq!(segments(None, 480), 1, "while stopped, all of it is at the playhead");
 }

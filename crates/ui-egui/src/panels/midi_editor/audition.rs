@@ -1,10 +1,10 @@
 //! Hearing a note from the MIDI Editor: a piano key or a fret pressed with the pointer sounds on
 //! the track's instrument until the button goes up or the pointer leaves it, and a note pressed in
-//! the roll until the button goes up or a drag begins; one played from the keyboard (Enter) sounds
+//! the roll until the button goes up, at each new pitch a drag takes it to; one played from the keyboard (Enter) sounds
 //! for [`TAP_SECS`]. Everything goes through `midi.audition`, as an agent's note would.
 //!
 //! Every note sounded is released. A pointer-held note has to be claimed again by its widget on
-//! every UI pass ([`hold`], [`keep`]); [`settle`], at the end of each pass, releases one nobody claimed, so
+//! every UI pass ([`hold`], [`follow`]); [`settle`], at the end of each pass, releases one nobody claimed, so
 //! the note also ends when its widget is no longer drawn: another view, another clip or track, the
 //! editor closed. The window losing focus ends whatever sounds; a key still held then stays silent
 //! until it is pressed again. Sounding a note releases the one
@@ -61,17 +61,23 @@ pub(super) fn hold(app: &mut SoundApp, track: TrackId, pitch: u8) {
     sound(app, track, pitch, 100, None);
 }
 
-/// The pointer went down on a note in the roll: it sounds until no pass keeps it ([`keep`]).
+/// The pointer went down on a note in the roll: it sounds until no pass claims it ([`follow`]).
 pub(super) fn press(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     sound(app, track, pitch, velocity, None);
 }
 
-/// The pointer still holds the note it pressed ([`press`]). It is never struck again here: one that
-/// ended meanwhile, or could not sound, waits for a new press.
-pub(super) fn keep(app: &mut SoundApp, track: TrackId, pitch: u8) {
+/// The pointer still holds the note it pressed ([`press`]), now at `pitch`: a new pitch sounds once.
+/// A note that ended meanwhile, or could not sound, waits for a new press. While a Play, Stop or
+/// Locate (any request but an audition) waits to go out, a new pitch is not struck: it would go
+/// out behind that request and sound after it. A pass later the request has either cut the note,
+/// which then stays silent, or is gone and the new pitch sounds.
+pub(super) fn follow(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     let pass = app.midi.audition.pass;
-    if let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.track == track && h.pitch == pitch && h.until.is_none()) {
-        h.claimed = pass;
+    let waits = app.engine.transport_requests.iter().any(|r| !matches!(r, TransportRequest::Audition { .. }));
+    let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.track == track && h.until.is_none()) else { return };
+    h.claimed = pass;
+    if h.pitch != pitch && !h.cut && !waits {
+        press(app, track, pitch, velocity);
     }
 }
 
@@ -355,6 +361,38 @@ mod tests {
         assert_eq!(app.midi.audition.sounding(a), Some(62));
         tick(&mut app, true);
         assert_eq!(app.midi.audition.sounding(a), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_timed_audition_releases_during_bounce_publication() {
+        let (mut app, a, _) = app();
+        let ctx = egui::Context::default();
+        pass(&mut app, &ctx, true, |app| tap(app, a, 60, 100));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        crate::bounce::start(&mut app, &json!({"path": path, "start": 0, "end": 1024}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+            assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+        }
+        assert!(app.run("midi.audition", json!({"track": a.0, "note": 62, "on": true})).is_err());
+        app.uptime += TAP_SECS * 2.0;
+        tick(&mut app, false);
+        assert_eq!(app.midi.audition.sounding(a), None);
+        assert_eq!(calls(&app), [(a.0, Some(60), true), (a.0, Some(60), false)]);
+        assert!(app.bounce.as_ref().unwrap().is_publishing());
+        // Keep polling the normal publication path; releasing a note must not prevent the
+        // mix from finishing successfully.
+        while app.bounce.is_some() {
+            assert!(std::time::Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.ui.status.starts_with("Bounced "), "{}", app.ui.status);
+        assert!(path.exists());
     }
 
     #[test]

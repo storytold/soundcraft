@@ -256,3 +256,26 @@ fn a_selected_master_after_other_members_gets_new_tracks_right_above_it() {
     e.execute("track.new", &json!({"name": "New"})).unwrap();
     assert_eq!(names(&e), ["M1", "F", "A", "New", "M2"]);
 }
+
+/// A master further up, away from the selected one, does not pull new tracks up to it: they go right above the
+/// selected one, at the top level and inside a folder.
+#[test]
+fn a_master_away_from_the_selected_one_does_not_move_new_tracks_up() {
+    for (in_folder, order) in [(false, &["M1", "A", "B", "New", "M2"][..]), (true, &["F", "M1", "A", "B", "New", "M2"])] {
+        let mut e = Engine::default();
+        add(&mut e, "A");
+        add(&mut e, "B");
+        for name in ["M1", "M2"] {
+            e.execute("track.new", &json!({"kind": "master", "name": name})).unwrap();
+        }
+        let (m1, m2) = (e.session().track_by_name("M1").unwrap().id, e.session().track_by_name("M2").unwrap().id);
+        e.execute("track.move", &json!({"track": m1.0, "to": 0})).unwrap();
+        if in_folder {
+            let tracks: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
+            e.execute("track.move_to_new_folder", &json!({"tracks": tracks, "name": "F"})).unwrap();
+        }
+        e.session_mut().edit.selected_tracks = vec![m2];
+        e.execute("track.new", &json!({"name": "New"})).unwrap();
+        assert_eq!(names(&e), order);
+    }
+}

@@ -137,6 +137,28 @@ fn the_list_follows_devices_that_are_plugged_in_and_removed() {
 }
 
 #[test]
+fn the_status_line_says_when_a_device_goes_away_and_when_it_is_back() {
+    let mut h = harness(&[]);
+    let rescan = |h: &mut Harness<'_, SoundApp>, list: &[&str]| {
+        let m = h.state_mut().midi_inputs.as_mut().unwrap();
+        m.set_port_names(names(list));
+        m.rescan();
+        h.run_steps(2);
+        h.state().ui.status.clone()
+    };
+    let gone = rescan(&mut h, &["Drum Pad"]);
+    assert!(gone.contains("“Keys”") && gone.contains("disconnected"), "{gone:?}");
+    assert!(!gone.contains("Drum Pad"), "a device that stays is not named: {gone:?}");
+    // Switching a device off is the user's doing: the status line stays as it was.
+    h.state_mut().set_midi_input_enabled("Drum Pad", false);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.status, gone);
+    let back = rescan(&mut h, &["Keys", "Drum Pad"]);
+    assert!(back.contains("“Keys”") && back.contains("connected again"), "{back:?}");
+    assert!(!back.contains("disconnected"), "the message about the loss is replaced: {back:?}");
+}
+
+#[test]
 fn the_monitor_shows_what_arrives_from_a_device() {
     let mut h = harness(&[]);
     h.query_all_by_label("Test").next().unwrap().click();
@@ -213,6 +235,39 @@ fn an_inactive_record_enabled_audio_track_does_not_stop_a_midi_pass() {
     assert!(h.state().recorder.is_none());
 }
 
+/// A session with a basic folder holding an instrument track, saved and reopened. A record
+/// pass with the instrument track and the folder record-enabled is a MIDI one: the folder records
+/// no audio (`plan_takes` leaves it out), so it must not send the pass down the audio path, which
+/// this app (no audio engine) would refuse.
+#[test]
+fn a_record_enabled_basic_folder_does_not_stop_a_midi_pass_after_reopening() {
+    let (mut h, synth, _) = recording_harness();
+    let s = h.state_mut().engine.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Keys Folder"));
+    s.track_mut(soundcraft_model::TrackId(synth)).unwrap().folder = Some(folder);
+    let dir = std::env::temp_dir().join(format!("soundcraft-armed-basic-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Folder.scraft");
+    let path = path.to_str().unwrap();
+    h.state_mut().run("session.save_as", serde_json::json!({"path": path})).unwrap();
+    h.state_mut().run("session.open", serde_json::json!({"path": path})).unwrap();
+    h.run_steps(2);
+    let s = h.state().engine.session();
+    let folder = s.tracks.iter().find(|t| t.name == "Keys Folder").expect("the folder comes back");
+    assert_eq!(folder.kind, soundcraft_model::TrackKind::BasicFolder);
+    let folder = folder.id;
+    assert_eq!(s.track(soundcraft_model::TrackId(synth)).and_then(|t| t.folder), Some(folder), "the instrument track is still in it");
+    arm(&mut h, synth, true);
+    // Record enable is live state, not saved: arm the folder as a session holding that state would.
+    h.state_mut().engine.session_mut().track_mut(folder).unwrap().mixer.record_arm = true;
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    assert!(h.state().recorder.is_none(), "a MIDI pass opens no audio input");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     let (mut h, synth, vox) = recording_harness();
@@ -244,6 +299,42 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+}
+
+/// With only a basic folder record-enabled there is nothing to record, whatever is connected: the
+/// refusal says so instead of blaming a missing MIDI device.
+#[test]
+fn a_pass_with_only_a_basic_folder_record_enabled_does_not_blame_the_midi_device() {
+    let (mut h, _, _) = recording_harness();
+    let s = h.state_mut().engine.session_mut();
+    let folder = s.add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, Some("Folder"));
+    s.track_mut(folder).unwrap().mixer.record_arm = true;
+    h.run_steps(2);
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    let status = &h.state().ui.status;
+    assert!(!h.state().engine.transport.recording);
+    assert!(status.starts_with("Cannot record: ") && status.contains("Basic Folder") && !status.contains("MIDI input device"), "{status}");
+}
+
+#[test]
+fn sysex_sent_after_a_pass_that_was_not_waited_for_is_not_kept() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    // This app has no audio engine: the pass starts, and at Stop nothing is waited for, so the
+    // feed is not told the pass ended (`end_pass`).
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    h.state_mut().run("transport.stop", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().engine.transport.recording);
+    // Stopped: a SysEx message the device begins and breaks off with a note is not kept, so it
+    // is not counted as dropped either.
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    feed.receive(0, &[0xF0, 0x43, 0x10]);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert_eq!(feed.take_sysex_dropped(), 0, "SysEx is still kept after the pass");
 }
 
 #[test]
