@@ -530,8 +530,12 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
         n.velocity = v.clamp(1, 127) as u8;
     }
     let edited = *n;
+    let ctrls_before = seq.ctrls.clone();
     pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
+    let (after, ctrls_after) = (seq.notes.clone(), seq.ctrls.clone());
     let new_of = sort_tracked(seq);
+    // The notes Step Swing moved are known by what they are now: the edit changes that too.
+    crate::clip_effects::follow_swing(e.session_mut(), id, (&before, &after), (&ctrls_before, &ctrls_after));
     Ok(json!({"note": edited, "index": new_of.get(idx), "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
 }
 
@@ -637,6 +641,12 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     // Copies come without aftertouch: it stays with the notes it was played on.
     let run = run.filter(|_| !copy);
     let mut run = run.filter(|run| run.continues(id, seq, &idx)).or_else(|| (with_pressure && !copy).then(|| NoteSteps::begin(id, seq)));
+    let was = seq.notes.clone();
+    // The aftertouch as it is now, in the order the move leaves it in: a run works it out from its first step.
+    let ctrls_was = match &run {
+        Some(run) => run.pressure(&seq.notes),
+        None => seq.ctrls.clone(),
+    };
     if copy {
         seq.notes.extend_from_slice(&moved);
     } else {
@@ -647,10 +657,9 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let Some(run) = &run {
-        let now: Vec<Note> = run.places.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();
-        seq.ctrls.clone_from(&run.start.ctrls);
-        pressure_follows(&mut seq.ctrls, &run.start.notes, &now, false);
+        seq.ctrls = run.pressure(&seq.notes);
     }
+    let (now, ctrls_now) = (seq.notes.clone(), seq.ctrls.clone());
     let new_of = sort_tracked(seq);
     // Where the moved notes, or their copies, ended up after sorting, so the editor can keep them
     // selected. The copies were appended, so theirs are the places past the notes there before.
@@ -668,6 +677,7 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         run.left = seq.clone();
     }
     e.note_steps = run;
+    crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&ctrls_was, &ctrls_now));
     let map = note_map(id, new_of.iter().take(before).copied().map(Some));
     Ok(json!({"moved": if copy { moved.len() } else { idx.len() }, "indices": indices, "note_map": [map]}))
 }
@@ -688,6 +698,14 @@ pub(crate) struct NoteSteps {
 impl NoteSteps {
     fn begin(clip: ClipId, seq: &Sequence) -> Self {
         NoteSteps { clip, start: seq.clone(), places: (0..seq.notes.len()).collect(), moving: Vec::new(), left: Sequence::default() }
+    }
+
+    /// The aftertouch of the clip when the notes of `start` are where `notes`, the clip's now, has them.
+    fn pressure(&self, notes: &[Note]) -> Vec<soundcraft_midi::CtrlEvent> {
+        let now: Vec<Note> = self.places.iter().filter_map(|&i| notes.get(i).copied()).collect();
+        let mut ctrls = self.start.ctrls.clone();
+        pressure_follows(&mut ctrls, &self.start.notes, &now, false);
+        ctrls
     }
 
     fn continues(&self, clip: ClipId, seq: &Sequence, moving: &[usize]) -> bool {
@@ -903,13 +921,126 @@ fn hold_back(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>],
 /// It also stays where another event left behind on that key was played over the same note ([`settle_pressure`]), and
 /// where it would go past the release that ends it, or a release past the pressure it ends ([`keep_pressure_order`]).
 pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note], trims_start: bool) {
+    pressure_follows_by(ctrls, before, after, trims_start, before);
+}
+
+/// [`pressure_follows`] for Step Swing: `keeps_end[i]` marks notes whose end stays fixed (so their untracked pressure keeps
+/// its time), and `fresh[i]` those it moves for the first time (the two slices are one argument). Only the pressure of a
+/// note moved for the first time is given to it by where it sounds; that of one it moved before is known by
+/// `tracked_owners[k]` and `target_ticks[k]`, which supply the recorded owner note index and destination tick for events
+/// already tracked by Step Swing, and any other event of it stays: the note may sound over it only since it moved.
+/// Returns, per control event, its owner note index and whether it moved with it.
+pub(super) fn pressure_follows_swing(
+    ctrls: &mut [soundcraft_midi::CtrlEvent],
+    before: &[Note],
+    after: &[Note],
+    (keeps_end, fresh): (&[bool], &[bool]),
+    tracked_owners: &[Option<usize>],
+    target_ticks: &[Option<i64>],
+) -> Vec<Option<(usize, bool)>> {
+    use soundcraft_midi::CtrlKind;
+    if !has_pressure(ctrls) {
+        return vec![None; ctrls.len()];
+    }
+    let change = |i: usize| before.get(i).zip(after.get(i));
+    let moved = |i: usize| change(i).is_some_and(|(old, new)| (old.start, old.channel, old.pitch) != (new.start, new.channel, new.pitch));
+    let has_any_move = (0..before.len()).any(moved);
+    let (were, are) = (NotesByKey::new(before), NotesByKey::new(after));
+    let inferred = were.owners(ctrls);
+    let old_ticks: Vec<i64> = ctrls.iter().map(|c| c.tick).collect();
+    let mut owners_out: Vec<Option<usize>> = vec![None; ctrls.len()];
+    let mut places: Vec<Option<Place>> = Vec::with_capacity(ctrls.len());
+    for (k, c) in ctrls.iter().enumerate() {
+        let CtrlKind::PolyPressure(key) = c.kind else {
+            places.push(None);
+            continue;
+        };
+        if let Some(Some(owner_idx)) = tracked_owners.get(k) {
+            let owner_idx = *owner_idx;
+            if let Some(slot) = owners_out.get_mut(k) {
+                *slot = Some(owner_idx);
+            }
+            let Some((old, new)) = change(owner_idx) else {
+                places.push(None);
+                continue;
+            };
+            let target = target_ticks.get(k).and_then(|t| *t).unwrap_or(c.tick);
+            let (home, spot) = ((c.channel, key, c.tick), (new.channel, new.pitch, target));
+            if spot == home || !has_any_move {
+                places.push(None);
+                continue;
+            }
+            let along = |i: usize| {
+                change(i).is_some_and(|(o, n)| {
+                    o.pitch == old.pitch
+                        && (o.channel == old.channel || new.pitch != old.pitch)
+                        && n.start.saturating_sub(o.start) == new.start.saturating_sub(old.start)
+                })
+            };
+            let release = c.value == 0;
+            let sounds = |n: &Note, tick: i64| tick < n.end() && !(release && n.start == tick);
+            let other = |n: &KeyNote| n.index != owner_idx && !along(n.index) && sounds(&n.note, target);
+            let taken =
+                if new.pitch == key { are.sounding(new.channel, key, target).any(other) } else { are.sounding_key(new.pitch, target).any(other) };
+            places.push(Some(Place { owner: Some(owner_idx), spot: if taken { home } else { spot } }));
+            continue;
+        }
+        let Some((owner, release)) = inferred.get(k).copied().flatten() else {
+            places.push(None);
+            continue;
+        };
+        if !fresh.get(owner.index).copied().unwrap_or(false) {
+            places.push(None);
+            continue;
+        }
+        if let Some(slot) = owners_out.get_mut(k) {
+            *slot = Some(owner.index);
+        }
+        if !has_any_move || !moved(owner.index) || keeps_end.get(owner.index).copied().unwrap_or(false) {
+            places.push(None);
+            continue;
+        }
+        let Some((old, new)) = change(owner.index) else {
+            places.push(None);
+            continue;
+        };
+        let by = new.start.saturating_sub(old.start);
+        let at = c.tick;
+        let tick = at.saturating_add(by);
+        let sounds = |n: &Note, tick: i64| tick < n.end() && !(release && n.start == tick);
+        let along = |i: usize| {
+            change(i).is_some_and(|(o, n)| {
+                o.pitch == old.pitch
+                    && (o.channel == old.channel || new.pitch != old.pitch)
+                    && n.start.saturating_sub(o.start) == new.start.saturating_sub(old.start)
+            })
+        };
+        let both = |n: &Note| sounds(n, at) || (release && n.end() == at && n.start < at);
+        let together = |i: usize| along(i) && change(i).is_some_and(|(_, n)| (n.channel, n.pitch) == (new.channel, new.pitch));
+        let shared = were.sounding(c.channel, key, at).any(|n| n.index != owner.index && !together(n.index) && both(&n.note));
+        let taken = || {
+            let other = |n: &KeyNote| n.index != owner.index && !along(n.index) && sounds(&n.note, tick);
+            if new.pitch == key { are.sounding(new.channel, key, tick).any(other) } else { are.sounding_key(new.pitch, tick).any(other) }
+        };
+        let (home, spot) = ((c.channel, key, at), (new.channel, new.pitch, tick));
+        places.push((spot != home).then(|| Place { owner: Some(owner.index), spot: if shared || taken() { home } else { spot } }));
+    }
+    if has_any_move {
+        keep_pressure_order(ctrls, &mut places, &were, before, after);
+        settle_pressure(ctrls, places, &are);
+    }
+    ctrls.iter().zip(old_ticks).zip(owners_out).map(|((c, was), owner)| owner.map(|idx| (idx, c.tick != was))).collect()
+}
+
+/// [`pressure_follows`], with `reach` as the notes `before` are taken to span when it is told which one an event belongs to.
+fn pressure_follows_by(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note], trims_start: bool, reach: &[Note]) {
     use soundcraft_midi::CtrlKind;
     let change = |i: usize| before.get(i).zip(after.get(i));
     let moved = |i: usize| change(i).is_some_and(|(old, new)| (old.start, old.channel, old.pitch) != (new.start, new.channel, new.pitch));
     if !has_pressure(ctrls) || !(0..before.len()).any(moved) {
         return;
     }
-    let (were, are) = (NotesByKey::new(before), NotesByKey::new(after));
+    let (were, are) = (NotesByKey::new(reach), NotesByKey::new(after));
     let place = |c: &soundcraft_midi::CtrlEvent, key: u8, owner: Option<(&KeyNote, bool)>| -> Option<Place> {
         let at = c.tick;
         let (owner, release) = owner.filter(|(n, _)| moved(n.index))?;
@@ -1035,6 +1166,8 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut seq = seq_mut_copy(e, id, CMD)?;
     let mut kept = Vec::new();
     let mut pieces = Vec::new();
+    // Each note cut, with the piece that keeps its start.
+    let mut shortened = Vec::new();
     // The pieces cuts made: a note no cut crosses is not one.
     let mut made = 0;
     let mut split = 0;
@@ -1046,6 +1179,7 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         // In `i128`: a note near the last tick can end past the largest `i64`.
         let end = i128::from(n.start) + i128::from(n.length);
         let mut from = n.start;
+        let first = pieces.len();
         // The next cut strictly after `from`: the given tick, or the next grid line.
         while let Some(cut) = match grid {
             Some(g) => from.div_euclid(g).checked_add(1).and_then(|line| line.checked_mul(g)),
@@ -1069,10 +1203,13 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         // What the cuts left of its length.
         pieces.push((i, Note { start: from, length: n.length.saturating_sub(from.saturating_sub(n.start)), ..*n }));
+        shortened.extend(pieces.get(first).map(|&(_, piece)| (*n, piece)));
     }
     let indices = if split > 0 {
         let indices = replace_notes(&mut seq, kept, pieces);
         *seq_mut(e, id, CMD)? = seq;
+        let (was, now): (Vec<_>, Vec<_>) = shortened.into_iter().unzip();
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
         indices
     } else {
         idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
@@ -1111,8 +1248,11 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let removed = before - joined.len();
     let indices = if removed > 0 {
+        // The note each joined one begins with, and what it is now.
+        let (was, now): (Vec<_>, Vec<_>) = joined.iter().filter_map(|&(i, n)| Some((*seq.notes.get(i)?, n))).unzip();
         let indices = replace_notes(&mut seq, kept, joined);
         *seq_mut(e, id, CMD)? = seq;
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
         indices
     } else {
         idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
