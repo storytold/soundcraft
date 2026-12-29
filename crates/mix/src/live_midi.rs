@@ -4,7 +4,8 @@
 //! The audio host fills [`crate::MixEngine::midi`] before each block. Notes reach the instrument
 //! at their sample offset; the sustain pedal (CC 64) holds note-offs back until it is released.
 //! Other controllers, pitch bend, aftertouch and program changes go to the instrument as they
-//! are (`Plugin::midi`), without their channel, like the ones in clips. When the track stops
+//! are (`Plugin::midi`). Live input is folded onto the instrument's first MIDI channel, whatever
+//! channel it came in on; clip notes and controllers keep their own channel. When the track stops
 //! playing live input, the instrument's controllers go back to what the clips say.
 //!
 //! Every byte comes from a device and is not trusted: data bytes are masked to 7 bits, an
@@ -13,8 +14,8 @@
 //!
 //! # Who holds a note
 //!
-//! Instruments take notes without a channel, so a track that listens to several devices or
-//! channels sends them all to one instrument. The strip still keeps the keys and the pedal of
+//! Live notes all go to the instrument's first channel, so a track that listens to several
+//! devices or channels sends them all to one instrument part. The strip still keeps the keys and the pedal of
 //! every *owner* (an input port and a channel) apart: a pitch sounds until the last owner that
 //! holds it lets go, and one owner's sustain pedal does not hold another's notes.
 //!
@@ -41,7 +42,12 @@
 //! the clips nor a source that is still there gives it a value, the instrument is sent the value
 //! MIDI names as the default (volume 100, pan in the middle): a device that turned the volume
 //! down to nothing and was unplugged does not leave the track silent. Other controllers the
-//! reset leaves alone have no default to go back to, and stay.
+//! reset leaves alone have no default to go back to, and stay. The default goes out right after
+//! the reset and before the clips' values, and only when the clips give the first channel no
+//! value: a hosted instrument that shares its controllers across channels ends on what a clip on
+//! another channel set. That is why such a restore also sends the clips' latest pitch bend,
+//! channel pressure and ordinary controllers of the other channels again (not their program
+//! changes, bank selects or channel mode messages).
 //!
 //! [`MAX_LIVE_CTRLS`] such values are kept; past that the oldest is forgotten. The strip still
 //! knows which ports and channels it forgot a value of: when one of them goes away the
@@ -53,12 +59,32 @@
 //! the port's bit in [`crate::MixEngine::midi_lost`] ([`midi_port_bit`]) for the next block: the
 //! notes and the pedal that port holds are released there, since their note-off may be among
 //! what was lost. A key that is still down stays silent until it is played again.
+//!
+//! # Auditions
+//!
+//! The editor can sound a single note on one track's instrument (a piano-roll key, a fret), with
+//! [`Audition`]s in [`crate::MixEngine::audition`]. They reach that track whether or not it is
+//! record-enabled or monitored, and whatever its input listens to. The strip keeps the auditioned
+//! pitches apart from the owners above: a device's release of the same pitch, or a clip's
+//! note-off, does not end an auditioned note, and the track no longer listening to live input does
+//! not either. Only the audition's own release does, or the instrument being silenced (a stop, a
+//! seek). While stopped, the instrument keeps rendering for [`AUDITION_TAIL_SECS`] after the last
+//! audition, so a released note rings out, and after that until it has been silent for
+//! [`AUDITION_QUIET_SECS`], so a long release is not cut off, nor the reverb it feeds: what the
+//! track's inserts and the main output still sound counts too ([`LiveNotes::hear`]). Whenever an
+//! audition's sound stops being rendered while stopped (silent long enough, or still heard
+//! [`AUDITION_RING_CAP_SECS`] after the tail), its last block is faded out and the instrument gets
+//! `all_notes_off` and a reset, so no voice is left frozen in it for the next audition to resume
+//! ([`LiveNotes::audition_rendered`]). Record-enabled and monitored tracks are watched the same
+//! way: whether a device keeps them rendering is not known here.
 
 use soundcraft_dsp::Plugin;
-use soundcraft_model::{MidiInput, Track};
+use soundcraft_model::{MidiInput, Track, TrackId};
 use std::sync::OnceLock;
 
-/// Most input ports one engine tells apart; later ones still reach tracks that listen to all.
+/// Most input ports one engine tells apart; later ones still reach tracks that listen to all,
+/// except control ports ([`soundcraft_model::is_control_port`]), which the host does
+/// not pass on.
 pub const MAX_MIDI_PORTS: usize = 32;
 
 /// A MIDI channel message from a device, for the next block.
@@ -105,14 +131,66 @@ impl MidiPorts {
         u8::MAX
     }
 
+    /// The index `name` has, if [`Self::assign`] gave it one.
+    pub fn index(&self, name: &str) -> Option<u8> {
+        self.names.iter().position(|slot| slot.get().is_some_and(|n| n == name)).and_then(|i| u8::try_from(i).ok())
+    }
+
     pub fn name(&self, port: u8) -> Option<&str> {
         self.names.get(usize::from(port)).and_then(OnceLock::get).map(String::as_str)
     }
 }
 
+/// What an [`Audition`] does to the track's instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditionEvent {
+    /// Sound `note` (0..=127; higher bits are dropped) at `velocity` (1..=127; 0 counts as 1).
+    On { note: u8, velocity: u8 },
+    /// Release `note`, if it was auditioned.
+    Off { note: u8 },
+    /// Release every note auditioned on the track.
+    AllOff,
+}
+
+/// A note the editor auditions on one track's instrument, for the next block. See "Auditions" in
+/// the module text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Audition {
+    pub track: TrackId,
+    pub event: AuditionEvent,
+}
+
+/// How long a stopped engine keeps rendering an instrument after its last audition, so the
+/// released note's tail is heard.
+pub const AUDITION_TAIL_SECS: f64 = 3.0;
+
+/// How long, after [`AUDITION_TAIL_SECS`], a stopped engine goes on rendering an auditioned
+/// instrument that is still heard before it fades it out and resets it.
+pub const AUDITION_RING_CAP_SECS: f64 = 30.0;
+
+/// The loudest sample of a block in which an instrument counts as no longer heard (-80 dBFS).
+pub const AUDITION_SILENT: f32 = 1e-4;
+
+/// How long an instrument has to stay silent, block after block, before an audition's sound
+/// counts as over: a release with gaps in it (a delay, a tremolo) goes on through them.
+pub const AUDITION_QUIET_SECS: f64 = 0.25;
+
 /// Whether a track plays live MIDI input: record-enabled or input-monitored.
 pub fn midi_thru(t: &Track) -> bool {
     !t.inactive && (t.mixer.record_arm || t.mixer.input_monitor)
+}
+
+/// Session flag behind Options > Monitor Input on Record-Enabled Tracks. On: a record-enabled audio
+/// track hears its input while stopped and while recording, without its input-monitor switch. Off
+/// (the default, and every session as it opens: the engine ignores a saved "on"): only the
+/// input-monitor switch makes the input heard, so arming a track never feeds the microphone back to
+/// the speakers (#42). With it off, an armed track is silent wherever it is recording (inside a punch, or the whole
+/// pass with no punch range): never the take it replaces.
+pub const MONITOR_ARMED_INPUT: &str = "options.monitor_record_enabled_input";
+
+/// Whether record-enabled audio tracks hear their input without the input-monitor switch.
+pub fn monitors_armed_input(s: &soundcraft_model::Session) -> bool {
+    s.edit.flag(MONITOR_ARMED_INPUT)
 }
 
 /// The bit of `port` in [`crate::MixEngine::midi_lost`]. Ports without an index of their own
@@ -298,8 +376,23 @@ pub(crate) struct LiveNotes {
     /// Which of [`KEPT_BY_RESET`] a live source that is gone had set: the next reset of the
     /// instrument's controllers does not undo that ([`Self::restore_defaults`]).
     defaults_owed: u8,
-    /// Pitches the track's clips hold on the same instrument right now ([`Self::set_clip_notes`]).
+    /// Pitches the track's clips hold on the instrument's first channel, the one live input plays,
+    /// right now ([`Self::set_clip_notes`]).
     clip: NoteSet,
+    /// Pitches the editor auditions on this track ([`Self::audition`]).
+    audition: NoteSet,
+    /// Frames the instrument still renders while stopped after the last audition.
+    audition_tail: usize,
+    /// The tail is over but the instrument was still heard in the last block it rendered: it
+    /// goes on rendering until it is silent ([`Self::audition_rendered`]).
+    audition_ringing: bool,
+    /// Frames rendered while ringing, against [`AUDITION_RING_CAP_SECS`].
+    audition_rung: usize,
+    /// Frames rendered silent in a row while ringing, against [`AUDITION_QUIET_SECS`].
+    audition_quiet: usize,
+    /// The loudest sample of the last block after the instrument: out of the track's inserts and
+    /// at the main output ([`Self::hear`]).
+    audition_heard: f32,
 }
 
 impl Default for LiveNotes {
@@ -316,6 +409,12 @@ impl Default for LiveNotes {
             clip_offs_len: 0,
             defaults_owed: 0,
             clip: NoteSet::default(),
+            audition: NoteSet::default(),
+            audition_tail: 0,
+            audition_ringing: false,
+            audition_rung: 0,
+            audition_quiet: 0,
+            audition_heard: 0.0,
         }
     }
 }
@@ -439,10 +538,12 @@ impl LiveNotes {
         }
     }
 
-    /// After the instrument's controllers were reset and set from the clips (`from_clips`: the
-    /// controllers the clips gave a value, bit `n` for CC `n`): the volume and the pan that a
-    /// live source which is gone had set go back to MIDI's defaults, unless the clips or a live
-    /// source that is still there say otherwise. See "Controllers" in the module text.
+    /// After the controllers of the instrument's first channel, where live input plays, were reset,
+    /// and before the clips' values are sent (`from_clips`: the controllers the clips give a value
+    /// on that channel, bit `n` for CC `n`): the volume and the pan that a live source which is
+    /// gone had set go back to MIDI's defaults, unless the clips or a live source that is still
+    /// there say otherwise. The clips' values follow, so a receiver that shares them across
+    /// channels ends on the clips' value. See "Controllers" in the module text.
     pub(crate) fn restore_defaults(&mut self, from_clips: u128, inst: &mut dyn Plugin) {
         let owed = std::mem::take(&mut self.defaults_owed);
         let live = self.ctrls.iter().filter(|c| c.msg.status != 0).fold(0, |m, c| m | kept_by_reset(&c.msg));
@@ -471,18 +572,140 @@ impl LiveNotes {
     }
 
     /// Whether a live owner holds `note` (a key down or the pedal). The clips ask before they end
-    /// a note of the same pitch: instruments release by pitch, so that note-off would silence
-    /// the key that is still down.
+    /// a note of the same pitch: live input shares the instrument's first channel, where a release
+    /// is by pitch, so that note-off would silence the key that is still down.
     pub(crate) fn holds(&self, note: u8) -> bool {
-        self.owners.iter().any(|o| o.holds(note))
+        self.audition.has(note) || self.owners.iter().any(|o| o.holds(note))
     }
 
-    /// The pitches the track's clips hold on the instrument, told before each block's live
-    /// events. A live release of such a pitch is not sent on: the clip's note goes on sounding
+    /// Play the editor's auditions of this track (`events`, in order), at the start of the block.
+    /// `lost`: some auditions never reached the engine, and one of them may have been a release,
+    /// so after `events` every auditioned note is released. `tail` is how many frames the
+    /// instrument goes on rendering while stopped after the last audition ([`Self::auditioning`]).
+    pub(crate) fn audition(&mut self, inst: &mut dyn Plugin, events: impl Iterator<Item = AuditionEvent>, lost: bool, frames: usize, tail: usize) {
+        let mut any = false;
+        for e in events {
+            any = true;
+            match e {
+                AuditionEvent::On { note, velocity } => {
+                    let (note, velocity) = (note & 0x7F, (velocity & 0x7F).max(1));
+                    self.audition.set(note, true);
+                    self.press_settles_clip_offs(inst, 0, note);
+                    inst.note_on(0, note, velocity);
+                }
+                AuditionEvent::Off { note } => {
+                    let note = note & 0x7F;
+                    if self.audition.has(note) {
+                        self.audition.set(note, false);
+                        self.end_note(inst, 0, note);
+                    }
+                }
+                AuditionEvent::AllOff => self.audition_all_off(inst),
+            }
+        }
+        if lost && !self.audition.is_empty() {
+            self.audition_all_off(inst);
+            any = true;
+        }
+        self.settle_clip_offs(inst);
+        if any || !self.audition.is_empty() {
+            self.audition_tail = tail;
+            self.end_ringing();
+        } else if self.audition_tail > 0 {
+            self.audition_tail = self.audition_tail.saturating_sub(frames);
+            // The tail ends in this block: whether it still rings is told once it is rendered.
+            self.audition_ringing = self.audition_tail == 0;
+        }
+    }
+
+    fn end_ringing(&mut self) {
+        self.audition_ringing = false;
+        self.audition_rung = 0;
+        self.audition_quiet = 0;
+    }
+
+    /// Whether a live key or the sustain pedal holds a note on the instrument.
+    fn live_held(&self) -> bool {
+        self.owners.iter().any(|o| o.used && !(o.down.is_empty() && o.sustained.is_empty()))
+    }
+
+    /// A block of an auditioned track came out of its inserts, or the main mix (with the auxes it
+    /// sends to) out of the masters, `peak` its loudest sample. The next block's
+    /// [`Self::audition_rendered`] counts it, as the instrument is rendered before them.
+    pub(crate) fn hear(&mut self, peak: f32) {
+        self.audition_heard = self.audition_heard.max(peak);
+    }
+
+    /// The instrument rendered a block after an audition's tail, `peak` its loudest sample; what
+    /// was heard after it in the block before ([`Self::hear`]) counts too.
+    /// While the transport plays (`playing`, which renders every block) or a live key holds a
+    /// note, the watch waits: playback that reaches its end stops without a reset, so the watch
+    /// has to go on after it. Otherwise it ends after `quiet` silent frames in a row, or `cap`
+    /// frames in all. True when it ends: the caller fades this block out, then sends
+    /// `all_notes_off` and resets the instrument, so nothing of the audition is left to sound
+    /// again later.
+    pub(crate) fn audition_rendered(&mut self, playing: bool, peak: f32, frames: usize, (quiet, cap): (usize, usize)) -> bool {
+        let peak = peak.max(std::mem::take(&mut self.audition_heard));
+        if !self.audition_ringing {
+            return false;
+        }
+        if playing || self.live_held() {
+            self.audition_rung = 0;
+            self.audition_quiet = 0;
+            return false;
+        }
+        self.audition_rung = self.audition_rung.saturating_add(frames);
+        self.audition_quiet = if peak <= AUDITION_SILENT { self.audition_quiet.saturating_add(frames) } else { 0 };
+        if self.audition_quiet >= quiet || self.audition_rung >= cap {
+            self.end_ringing();
+            return true;
+        }
+        false
+    }
+
+    /// The track renders nothing (inactive, removed, or without a working instrument), so its
+    /// auditions can neither sound nor be released in a block: forget them, and release their
+    /// notes on `inst` when there is one, so it holds none when it plays again. True when `inst`
+    /// was reset, which cleared its controllers too: they are to be set again when it next plays.
+    pub(crate) fn drop_auditions(&mut self, inst: Option<&mut dyn Plugin>) -> bool {
+        let freed = std::mem::take(&mut self.audition);
+        let rang = self.audition_tail > 0 || self.audition_ringing;
+        self.audition_tail = 0;
+        self.end_ringing();
+        if let Some(inst) = inst {
+            for note in freed.notes().filter(|n| !self.sounding(*n)) {
+                inst.note_off(0, note);
+            }
+            // It stops rendering here: a release still ringing would be frozen in it.
+            if rang || !freed.is_empty() {
+                inst.all_notes_off();
+                inst.reset();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Release every auditioned note; a pitch a device or a clip still holds keeps sounding.
+    fn audition_all_off(&mut self, inst: &mut dyn Plugin) {
+        let freed = std::mem::take(&mut self.audition);
+        for note in freed.notes() {
+            self.end_note(inst, 0, note);
+        }
+    }
+
+    /// Whether an auditioned note is held, or one was released so recently that its tail may
+    /// still ring: a stopped engine keeps rendering the instrument meanwhile.
+    pub(crate) fn auditioning(&self) -> bool {
+        !self.audition.is_empty() || self.audition_tail > 0 || self.audition_ringing
+    }
+
+    /// The pitches the track's clips hold on the instrument's first channel (the one live input
+    /// plays), told before each block's live events. A live release of such a pitch is not sent on: the clip's note goes on sounding
     /// and ends with its own note-off.
-    pub(crate) fn set_clip_notes(&mut self, held: &[u8]) {
+    pub(crate) fn set_clip_notes(&mut self, held: impl IntoIterator<Item = u8>) {
         self.clip = NoteSet::default();
-        for &note in held {
+        for note in held {
             self.clip.set(note & 0x7F, true);
         }
     }
@@ -771,6 +994,80 @@ mod tests {
     }
 
     #[test]
+    fn a_ringing_audition_ends_with_a_reset_after_a_silent_run_or_the_cap() {
+        let (mut live, mut log) = (LiveNotes::default(), Log::default());
+        let ring = |live: &mut LiveNotes, log: &mut Log, note| {
+            live.audition(log, [AuditionEvent::On { note, velocity: 100 }, AuditionEvent::Off { note }].into_iter(), false, 512, 1000);
+            live.audition(log, std::iter::empty(), false, 1200, 1000);
+            assert!(live.auditioning(), "the tail is over but the release may still ring");
+        };
+        let limits = (1800, 6000);
+        // A release with gaps: one silent block, then sound again, does not end it.
+        ring(&mut live, &mut log, 60);
+        assert!(!live.audition_rendered(false, 0.5, 600, limits));
+        assert!(!live.audition_rendered(false, 0.0, 600, limits));
+        assert!(!live.audition_rendered(false, 0.5, 600, limits));
+        assert!(live.auditioning(), "a gap shorter than the quiet run is not the end");
+        // A run of silent blocks ends it, and the instrument is reset there, once.
+        assert!(!live.audition_rendered(false, 0.0, 600, limits));
+        assert!(!live.audition_rendered(false, 0.0, 600, limits));
+        assert!(live.audition_rendered(false, 0.0, 600, limits), "silent for the quiet run: reset");
+        assert!(!live.auditioning());
+        assert!(!live.audition_rendered(false, 0.0, 600, limits), "the reset is asked for once");
+        // Still heard all the way to the cap: reset there too.
+        ring(&mut live, &mut log, 62);
+        let mut blocks = 1;
+        while !live.audition_rendered(false, 0.5, 600, limits) {
+            blocks += 1;
+            assert!(blocks < 100, "the cap ends it");
+        }
+        assert!(!live.auditioning(), "nothing is left to render after the reset");
+        // While playing, the watch waits however long, silent or not; when the playback runs
+        // to its end (no reset there), it goes on and ends with a reset.
+        ring(&mut live, &mut log, 64);
+        for _ in 0..100 {
+            assert!(!live.audition_rendered(true, 0.0, 600, limits));
+        }
+        assert!(live.auditioning(), "still watched after playback ran past the cap");
+        assert!(!live.audition_rendered(false, 0.0, 600, limits));
+        assert!(!live.audition_rendered(false, 0.0, 600, limits));
+        assert!(live.audition_rendered(false, 0.0, 600, limits), "stopped: a silent run ends it with a reset");
+    }
+
+    #[test]
+    fn a_held_audition_outlasts_the_ring_cap() {
+        let (mut live, mut log) = (LiveNotes::default(), Log::default());
+        live.audition(&mut log, [AuditionEvent::On { note: 60, velocity: 100 }].into_iter(), false, 512, 1000);
+        // Well past the tail and the cap, also through a sound that has died away.
+        for _ in 0..100 {
+            live.audition(&mut log, std::iter::empty(), false, 512, 1000);
+            assert!(!live.audition_rendered(false, 0.0, 512, (600, 5000)), "a note still held is never reset");
+        }
+        assert!(live.holds(60) && live.auditioning());
+    }
+
+    #[test]
+    fn every_auditioned_note_on_gets_its_note_off_unless_something_else_holds_the_pitch() {
+        let (mut live, mut log) = (LiveNotes::default(), Log::default());
+        let on = |note| AuditionEvent::On { note, velocity: 100 };
+        live.audition(&mut log, [on(60), on(64)].into_iter(), false, 512, 1000);
+        assert!(live.holds(60) && live.holds(64) && live.auditioning());
+        // The clips hold 64 too: its audition's release leaves the clip's note sounding.
+        live.set_clip_notes([64]);
+        live.audition(&mut log, [AuditionEvent::Off { note: 60 }, AuditionEvent::Off { note: 64 }].into_iter(), false, 512, 1000);
+        assert_eq!(log.0, [(true, 60), (true, 64), (false, 60)]);
+        assert!(!live.holds(60) && !live.holds(64), "nothing auditioned is left held");
+        // A second release changes nothing; the tail runs out over the blocks that follow.
+        live.audition(&mut log, [AuditionEvent::Off { note: 60 }].into_iter(), false, 512, 1000);
+        assert_eq!(log.0.len(), 3);
+        live.audition(&mut log, std::iter::empty(), false, 600, 1000);
+        live.audition(&mut log, std::iter::empty(), false, 600, 1000);
+        // The tail's last block is rendered silent: the instrument rang out.
+        assert!(live.audition_rendered(false, 0.0, 600, (600, 10_000)), "silent for the quiet run: the instrument is reset");
+        assert!(!live.auditioning(), "the tail is over");
+    }
+
+    #[test]
     fn changing_the_track_input_releases_the_owners_it_no_longer_takes() {
         let ports = MidiPorts::default();
         let (keys, pad) = (ports.assign("Keys"), ports.assign("Pad"));
@@ -811,7 +1108,7 @@ mod tests {
     #[test]
     fn a_live_release_leaves_a_pitch_that_a_clip_holds() {
         let mut live = LiveNotes::default();
-        live.set_clip_notes(&[60]);
+        live.set_clip_notes([60]);
         assert_eq!(play(&mut live, &[ev(0, 0x90, 60, 100), ev(0, 0x90, 64, 100)]), [(true, 60), (true, 64)]);
         assert!(live.holds(60) && !live.holds(61));
         assert_eq!(play(&mut live, &[ev(0, 0x80, 60, 0), ev(0, 0x80, 64, 0)]), [(false, 64)], "the clip's note goes on");
@@ -825,7 +1122,7 @@ mod tests {
         live.release_ports(midi_port_bit(0), &mut log);
         assert!(log.0.is_empty());
         // Once the clip's note is over, a live release ends the pitch as usual.
-        live.set_clip_notes(&[]);
+        live.set_clip_notes([]);
         assert_eq!(play(&mut live, &[ev(0, 0x90, 60, 100), ev(0, 0x80, 60, 0)]), [(true, 60), (false, 60)]);
     }
 
@@ -843,11 +1140,11 @@ mod tests {
         // sample 32, or at sample 450: the note ends at the later of the two.
         for (release, ends) in [(32, 400), (450, 450)] {
             let (mut live, mut log) = (LiveNotes::default(), Log::default());
-            live.set_clip_notes(&[60]);
+            live.set_clip_notes([60]);
             live.play(t, &mut log, &[at(0, 0x90)], None, 512);
             live.begin_block();
             live.clip_off_held_back(60, 400);
-            live.set_clip_notes(&[]);
+            live.set_clip_notes([]);
             live.play(t, &mut log, &[at(release, 0x80)], None, 512);
             assert_eq!((log.0.last(), log.2.as_slice()), (Some(&(false, 60)), &[ends][..]), "key up at {release}");
         }
@@ -855,11 +1152,11 @@ mod tests {
         // offsets of the note-offs the instrument gets.
         let block = |offs: &[usize], events: &[LiveMidi]| {
             let (mut live, mut log) = (LiveNotes::default(), Log::default());
-            live.set_clip_notes(&[60]);
+            live.set_clip_notes([60]);
             live.play(t, &mut log, &[at(0, 0x90)], None, 512);
             live.begin_block();
             offs.iter().for_each(|off| live.clip_off_held_back(60, *off));
-            live.set_clip_notes(&[]);
+            live.set_clip_notes([]);
             live.play(t, &mut log, events, None, 512);
             (log.2, live.holds(60))
         };
@@ -1124,6 +1421,22 @@ mod tests {
         assert!(!live.reconcile(s.track(id).unwrap(), 0, Some(&ports), &mut log), "the input still takes Keys");
         assert!(live.reconcile(pad_only.track(id).unwrap(), 0, Some(&ports), &mut log));
         assert!(!live.reconcile(pad_only.track(id).unwrap(), 0, Some(&ports), &mut log), "once");
+    }
+
+    #[test]
+    fn a_control_port_plays_only_on_a_track_that_chose_it() {
+        let ports = MidiPorts::default();
+        let control = ports.assign("Oxygen Pro Mini Mackie/HUI");
+        let mut s = soundcraft_model::Session::default();
+        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        // What the keyboard sent there while its controls were used: a high note, and controller 1.
+        let sent = [ev(control, 0x90, 96, 127), ev(control, 0x90, 96, 0), ev(control, 0xB0, 1, 71)];
+        let mut log = Log::default();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert!(log.0.is_empty() && log.1.is_empty(), "{:?} {:?}", log.0, log.1);
+        s.track_mut(id).unwrap().mixer.input = MidiInput { device: Some("Oxygen Pro Mini Mackie/HUI"), channel: None }.route();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert_eq!((log.0, log.1), (vec![(true, 96), (false, 96)], vec![[0xB0, 1, 71]]));
     }
 
     #[test]
