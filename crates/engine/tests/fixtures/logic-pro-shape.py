@@ -6,7 +6,9 @@ What makes it Logic's shape, and not the shape of synthetic-two-tracks.aaf:
 - the timecode slot is clocked in samples (edit rate 48000) while its Timecode says 24 fps;
 - every slot and component uses the LegacySound / LegacyTimecode data definitions;
 - every edit is a Mono Audio Gain OperationGroup around its SourceClip, with a VaryingValue
-  Level parameter (no points on the first edits, a two-point envelope on the last);
+  Level parameter: no points on the first edit, a two-point envelope on the second, one level
+  throughout on the third, and on the fourth a ramp written as Logic writes one, a step every
+  192 samples, that ends above the source's level (issue #2508);
 - a master mob's and a file source mob's slot is a Sequence: Filler(0), SourceClip, Filler(0);
 - a stereo track is two mono slots, "name -L" and "name -R", over two mono WAV files;
 - the file source mobs point at a tape source mob.
@@ -95,7 +97,16 @@ def main():
         comp = f.create.CompositionMob("Synthetic Logic scene")
         f.content.mobs.append(comp)
         # (gap before the edit, start in the source, length, level points as (time, level) over the edit)
-        edits = [(24000, 12000, 36000, []), (6000, 48000, 24000, [(0, 3 * UNITY // 4), (24000, UNITY // 4)])]
+        half = UNITY // 2
+        # 0 dB down to -24 dB over 9600 samples in 50 steps, held, then up to twice the source's level.
+        ramp = [(192 * i, round(UNITY * 10 ** (-24 * i / 50 / 20))) for i in range(51)]
+        ramp += [(192 * i, ramp[50][1]) for i in range(51, 100)] + [(19200, 2 * UNITY)]
+        edits = [
+            (24000, 12000, 36000, []),
+            (6000, 48000, 24000, [(0, 3 * UNITY // 4), (24000, UNITY // 4)]),
+            (6000, 0, 19200, [(0, half), (9600, half), (19200, half)]),
+            (4800, 24000, 19200, ramp),
+        ]
         for index, side in enumerate(("L", "R")):
             slot = comp.create_timeline_slot(RATE, slot_id=index + 1)
             slot.name = "Door -%s" % side
