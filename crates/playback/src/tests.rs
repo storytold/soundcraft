@@ -497,30 +497,7 @@ fn a_wider_main_mix_leaves_the_named_outputs_playing() {
 
 #[test]
 fn mono_listen_folds_live_stereo_and_restores_stereo_when_disabled() {
-    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
-
-    let mut s = Session::default();
-    s.edit.click = false;
-    let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    let source = SourceId(5);
-    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4800], vec![0.25; 4800]] };
-    s.pool.insert(source, Arc::new(SourceAudio::new(audio)));
-    let clip = Clip::audio(s.new_clip_id(), "Stereo source", source, 0, 0, 4800);
-    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
-    let shared = Arc::new(Shared {
-        position: AtomicI64::new(0),
-        playing: AtomicBool::new(false),
-        speed: AtomicU32::new(1000),
-        meters: Mutex::new(MeterSnapshot::default()),
-        output_latency: Default::default(),
-        one_device: AtomicBool::new(true),
-        heard: Default::default(),
-        audition: Default::default(),
-        preview: Default::default(),
-    });
-    let (tx, rx) = channel();
-    let mut state = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let (mut state, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.5; 4800], vec![0.25; 4800]]);
     let render = |state: &mut AudioState| {
         let mut out = [0.0; 64];
         state.fill(&mut out, 2);
