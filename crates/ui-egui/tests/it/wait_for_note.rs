@@ -384,3 +384,33 @@ fn a_record_that_waits_keeps_the_selection_it_was_asked_with() {
     let at = h.state().position();
     assert!((3 * RATE..3 * RATE + RATE / 2).contains(&at), "{at}");
 }
+
+/// A dialog that opens while the transport waits for a note (New Session or Open from the keys,
+/// which replace the session) disarms it and says so: a note played while the dialog is open,
+/// or after it is closed, starts no pass.
+#[test]
+fn a_dialog_opened_while_waiting_disarms_and_a_note_then_records_nothing() {
+    for letter in [Key::N, Key::O] {
+        let (mut h, _) = armed();
+        h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+        h.state_mut()
+            .run("session.save_as", json!({"path": std::env::temp_dir().join(format!("wfn-dialog-{}-{letter:?}.scraft", std::process::id()))}))
+            .ok();
+        h.run_steps(2);
+        click(&mut h, "transport.record_ready");
+        assert_eq!(state(&mut h), (true, true, false), "{letter:?}");
+        h.event(Event::Key { key: letter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+        h.run_steps(1);
+        h.event(Event::Key { key: letter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND });
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_some(), "{letter:?}: a dialog is open");
+        assert_eq!(state(&mut h), (false, false, false), "{letter:?}: disarmed: {}", h.state().ui.status);
+        assert!(h.state().ui.status.starts_with("Record Ready off"), "{letter:?}: {}", h.state().ui.status);
+        play(&mut h, "Keys", &[0x90, 60, 100]);
+        assert_eq!(state(&mut h), (false, false, false), "{letter:?}: the note starts nothing behind the dialog");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        play(&mut h, "Keys", &[0x90, 62, 100]);
+        assert_eq!(state(&mut h), (false, false, false), "{letter:?}: nor after it closed");
+    }
+}

@@ -81,6 +81,12 @@ impl SoundApp {
     /// reason, never left to wait in silence.
     pub(crate) fn service_wait_for_note(&mut self, ctx: &egui::Context) {
         self.settle_note_lead(false);
+        // A dialog needs an answer first, and New Session, Open and the like replace the session
+        // the pass would record into: the transport is disarmed, so no note starts a pass behind
+        // it. Checked before the wait goes on, so a note noted meanwhile starts nothing.
+        if self.record_ready() && self.dialogs.open.is_some() {
+            self.disarm_record_ready("Record Ready off: a dialog opened.");
+        }
         let waiting = self.waiting_for_note();
         let was = std::mem::replace(&mut self.note_wait, waiting);
         self.engine.transport.waiting_for_note = waiting;
