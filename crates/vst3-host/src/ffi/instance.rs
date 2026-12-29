@@ -284,6 +284,13 @@ impl Instance {
         self.processor().map_or(0, |p| unsafe { p.getTailSamples() })
     }
 
+    /// Hands the plugin the messages it posted to itself (Windows; see
+    /// `Bundle::deliver_messages_between_blocks`).
+    pub fn deliver_own_messages(&self) {
+        #[cfg(windows)]
+        self.bundle.deliver_messages_between_blocks();
+    }
+
     pub fn is_active(&self) -> bool {
         self.active
     }

@@ -9,14 +9,14 @@ input), and every command is reachable from:
 | Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the run's token file as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`; see [Signing in](#signing-in)) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
-| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
+| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Settings › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
 | MCP (headless, confined) | Your MCP client starts `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` (installed with `cargo install --path apps/soundcraft-cli --locked`, or the built binary's absolute path): headless, files confined to those folders ([mcp.md](mcp.md)) |
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 
 ## The agents channel
 
-While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
+While SoundCraft lets agents in (*Let AI agents use this window* on *Settings › AI Agents*; with the suite's
 `AI-MCP` flag, the ArtCraft Launcher's switch instead), the open window serves a second control channel for agents
 (loopback only, `agent-connection.json` in the settings folder, a challenge handshake with the
 token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
@@ -149,7 +149,7 @@ computer's own disks:
 | `ui.screenshot` | `{path?}` | PNG of the window (base64 in `png_base64` when no path). The file is written as exports are: checked against the agent folders on the agents channel, and never through a link that leads nowhere, into something that isn't a regular file, or into a hard-linked file. Exactly one reply per request. A request is bound to the window geometry, focus state and open session it was admitted for. A geometry or DPI change is retried within its 8 s deadline, then fails `screenshot stale`; a change of focused window or of the open document cancels it (`screenshot canceled: focus changed` / `... the session changed`) because those pixels must not be reported as a capture of the new state. It can also fail `screenshot queue full` (8 pending, 4 in flight), `screenshot too large` (64 MiB per image, 192 MiB aggregate **encoding peak**), `screenshot path longer than 4096 bytes`, or `screenshot unavailable: the window has no capturable size yet` (a first request before any window geometry is known, e.g. minimised before the first paint). Each request reserves its own worst-case encode peak — the captured RGBA image plus the raw copy, PNG buffer and base64 text built during encoding — so several small captures cannot retain or encode full-size images past the aggregate. The callback never writes a file: encoding and writing happen after collection, and a result arriving after the deadline returns `screenshot timed out` without creating the file. A native hidden/minimised window is asked for an explicit paint; browser hidden tabs cannot paint on request and time out. |
 | `app.quit` | `{discard?}` | Quit without asking to save. Unsaved work stays in the autosave, and the next launch offers to recover it; `unsaved_work_kept` in the reply says whether there is any and it could be written. With `discard: true` it is dropped, except a take still recording or not placed yet, and recovered work not saved since, which always stay. The command of the same name does the same through `engine.execute`, except that it is refused while a take is recording. An accepted quit during cancellable bounce rendering cancels the render without changing the destination. Refused while a bounce is publishing; inspect status and explicitly retry after publication finishes. |
 | `agent.folders` | `{}` | The folders an agent request may open (`read_folder`) and save (`write_folder`) files in; on `--control`, `unrestricted: true`. |
-| `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Preferences › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
+| `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Settings › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
 
 Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection.
 
@@ -377,6 +377,20 @@ A center `move` can include `before` (panel ID or null to append) for tab order.
 The equivalent `{"action": ...}` form accepts a serialized shared docking action;
 this is also the form emitted by the renderer. Protected-canvas and app-specific panel
 rules apply equally to both forms.
+
+### MIDI Editor view
+
+The MIDI Editor's zoom and scroll are UI state of the window, not of the session. These UI commands act on the clip the editor shows (the first selected MIDI clip, else a MIDI clip on a selected MIDI track) and fail when there is none. Each returns the view: `x_zoom` (1 shows the whole clip, 2 half of it), `max_x_zoom` (a quarter note 2048 points wide), `row_height` in points (4–40), `left_tick` (the first tick on screen, from the clip's start), `scroll` (points down from pitch 127's row) and `top_pitch`. Numbers must be finite, and factors and sizes positive; otherwise the command fails and the view is unchanged. Values out of range are clamped.
+
+| Command | Params |
+|---|---|
+| `ui.midi_view` | `{x_zoom?, row_height?, left_tick?, scroll?, top_pitch?}`; a new zoom keeps the middle of the view in place; with no params it only reports the view |
+| `ui.midi_zoom` | `{x?: factor, y?: factor, anchor_px?, anchor_y_px?}`; a factor above 1 zooms in (taller rows for `y`), around the point that many points from the roll's left and top edges (the middle by default) |
+| `ui.midi_fit` | `{}`: show the whole clip, with the rows centred on its notes |
+| `ui.midi_zoom_in`, `ui.midi_zoom_out` | `{}`: zoom time in or out by 2 |
+| `ui.midi_zoom_in_vertical`, `ui.midi_zoom_out_vertical` | `{}`: make the rows taller or shorter by a quarter |
+
+With the pointer over the MIDI Editor in its piano roll view, and no other window in front of it there, the keys of the Edit window's zoom commands run these instead, whatever keys those commands have (Keyboard Shortcuts, `ui.shortcut`). By default Cmd+] / Cmd+[ and T / R zoom time, Cmd+Alt+] / Cmd+Alt+[ change the row height, and Alt+A fits the clip (Ctrl for Cmd off macOS). Over the roll, Cmd/Ctrl+wheel and pinch zoom time and Alt+wheel zooms pitch, both around the pointer; Shift+wheel or a sideways swipe moves along a zoomed clip. The editor also has a Fit button in its toolbar, a vertical zoom slider right of the roll, and a time scroll bar and horizontal zoom slider under the velocity lane.
 
 The saved UI preferences and window configurations carry `docking_version`. Settings with no
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the
