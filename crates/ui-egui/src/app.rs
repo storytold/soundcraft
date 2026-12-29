@@ -13,6 +13,7 @@ mod control;
 mod files;
 mod input;
 mod midi;
+pub(crate) use midi::RetroBuffer;
 mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
@@ -94,6 +95,7 @@ impl SoundApp {
             midi_take_sysex: Default::default(),
             midi_take_lost: 0,
             midi_preview: Default::default(),
+            retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,
@@ -370,6 +372,22 @@ impl SoundApp {
     pub(crate) fn end_agent_input(&mut self) {
         if !self.agent_input_hold && !crate::control::gesture_pending(self) {
             self.agent_input_roots = None;
+        }
+    }
+
+    /// Takes the saved preferences (`ui.json`) at start, and gives the engine the ones it keeps
+    /// itself: the Sample Rate Conversion Quality.
+    pub fn set_ui_state(&mut self, ui: UiState) {
+        self.ui = ui;
+        self.sync_src_quality();
+    }
+
+    /// Gives the engine the saved Sample Rate Conversion Quality (the default for an unknown one),
+    /// when it differs. Called when the preference is loaded or changed, not every frame.
+    pub(crate) fn sync_src_quality(&mut self) {
+        let q = preferences::src_quality(&self.ui.src_quality);
+        if q != self.engine.src_quality() {
+            self.engine.set_src_quality(q);
         }
     }
 

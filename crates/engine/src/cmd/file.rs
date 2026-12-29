@@ -171,7 +171,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     crate::OfferedMovie::None => {
                         // As in `decode_for`: a session never saved has no folder here to convert a long soundtrack into.
                         let large = crate::io::LargeImport::for_session(e, None);
-                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), large.as_ref())?;
+                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), e.src_quality(), large.as_ref())?;
                         crate::io::place_movie(e, &path, movie, at)
                     }
                 }
@@ -667,15 +667,15 @@ fn with_warning(mut result: Value, why: &[String]) -> Value {
 
 /// The audio of `path`, read for `to`.
 fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
-    let rate = e.session().sample_rate.hz();
+    let (rate, quality) = (e.session().sample_rate.hz(), e.src_quality());
     match to {
         // A file too long to hold in memory is converted into the saved session's folder; a
         // session never saved has none here, so such a file is refused as before.
-        ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
+        ImportTo::Session => crate::io::decode_import_into(path, rate, quality, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
-        ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
+        ImportTo::Link => crate::io::decode_link(path, rate, quality, &e.media_catalog),
         #[cfg(any(unix, windows))]
-        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, &e.media_catalog, folder),
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, quality, &e.media_catalog, folder),
         #[cfg(not(any(unix, windows)))]
         _ => Err(bad("file.import_audio", "the browser has no files to link")),
     }

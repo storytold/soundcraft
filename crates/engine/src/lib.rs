@@ -76,6 +76,7 @@ pub(crate) fn plugin_sources(t: &Track) -> impl Iterator<Item = soundcraft_model
 
 pub use clip_effects::ClipEffects;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
+pub use soundcraft_dsp::offline::SrcQuality;
 pub use soundcraft_model as model;
 pub use soundcraft_model::{LivePlugins, LiveSlot};
 
@@ -831,6 +832,10 @@ pub struct Engine {
     /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
     pub defer_catalog: bool,
+    /// How audio at another sample rate is converted to the session's as it comes in (imports,
+    /// opened sessions, sampler loads, recorded takes): this computer's preference, not saved in
+    /// the session. See [`Engine::set_src_quality`].
+    src_quality: SrcQuality,
     /// What plugins were doing when an earlier run ended without quitting (`plugins.last_crash`). The desktop
     /// app fills it at launch.
     pub plugin_crashes: Vec<soundcraft_dsp::plugin_activity::Note>,
@@ -984,6 +989,8 @@ pub struct Engine {
     temporary_plugins: bool,
     /// Which session this is ([`Engine::session_serial`]).
     serial: u64,
+    /// [`soundcraft_mix::disk_trouble`] when this session opened ([`Engine::disk_trouble_at_open`]).
+    disk_trouble_at_open: soundcraft_mix::DiskTrouble,
     /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
     /// settings rather than in the session.
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
@@ -1141,6 +1148,7 @@ impl Engine {
             catalog_index: None,
             #[cfg(any(unix, windows))]
             defer_catalog: false,
+            src_quality: SrcQuality::default(),
             plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
             takes: Arc::default(),
@@ -1213,6 +1221,7 @@ impl Engine {
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
+            disk_trouble_at_open: soundcraft_mix::disk_trouble(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             plugin_scan: plugin_scan::PluginScan::default(),
             settings_dir: None,
@@ -1528,6 +1537,14 @@ impl Engine {
         self.file_replaced = false;
         self.id_floor = u64::MAX;
         self.serial = next_session_serial();
+        self.disk_trouble_at_open = soundcraft_mix::disk_trouble();
+    }
+
+    /// The whole run's late samples and failed reads of files played from disk
+    /// ([`soundcraft_mix::disk_trouble`]) when this session was opened or started, so a figure can
+    /// count from then rather than from the start of the run.
+    pub fn disk_trouble_at_open(&self) -> soundcraft_mix::DiskTrouble {
+        self.disk_trouble_at_open
     }
 
     /// Gives each plugin slot of a document that takes the place of another a generation not used before: an instance
@@ -1914,6 +1931,17 @@ impl Engine {
     pub(crate) fn kept_doc_arcs(&self) -> impl Iterator<Item = &Arc<Session>> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
         self.undo.iter().chain(&self.redo).chain(displaced).map(|h| &h.doc).chain(std::iter::once(&self.saved))
+    }
+
+    /// The quality audio at another sample rate is converted at as it comes in.
+    pub fn src_quality(&self) -> SrcQuality {
+        self.src_quality
+    }
+
+    /// Converts audio that comes in at another sample rate at `quality` from now on (`setup.src_quality`).
+    /// A conversion already running keeps the quality it started with. The session is not changed.
+    pub fn set_src_quality(&mut self, quality: SrcQuality) {
+        self.src_quality = quality;
     }
 
     /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
