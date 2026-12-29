@@ -767,7 +767,7 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
     let Some(dest) = &plan.dest else {
         // A track the clips can't land on: say so in the command's own words, so it reads (and
         // is translated) the same as when the command refuses it.
-        let why = plan.refusal.as_deref().unwrap_or(ops::INVALID_CLIP_DESTINATION);
+        let why = plan.refusal.as_deref().unwrap_or("the clips can't land there: past the last track, or on a track that can't hold them");
         refuse_drop(app, crate::localization::error_text(why));
         return;
     };

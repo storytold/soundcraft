@@ -1585,7 +1585,7 @@ pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             .iter()
             .find_map(|c| s.find_clip(*c))
             .and_then(|(from, _)| ops::destinations(s, &ids, from, to))
-            .ok_or_else(|| bad("edit.move_clips", ops::INVALID_CLIP_DESTINATION))?,
+            .ok_or_else(|| bad("edit.move_clips", "the clips can't land there: past the last track, or on a track that can't hold them"))?,
         None => Vec::new(),
     };
     if let Some(why) = ops::move_refusal(s, &ids, &dest) {
