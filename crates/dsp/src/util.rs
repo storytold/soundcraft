@@ -116,32 +116,43 @@ pub(crate) struct Svf {
 }
 
 impl Svf {
+    /// What [`Self::step`] needs for the corner `g` and the damping `k`.
+    #[inline]
+    pub(crate) fn coefs(g: f32, k: f32) -> [f32; 3] {
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        [a1, a2, g * a2]
+    }
+
+    /// What is below the corner.
+    #[inline]
+    pub(crate) fn step(&mut self, x: f32, coefs: [f32; 3]) -> f32 {
+        self.split(x, coefs).map_or(0.0, |(_, low)| low)
+    }
+
     #[inline]
     pub(crate) fn lowpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
-        self.split(x, g, k).0
+        self.step(x, Self::coefs(g, k))
     }
 
     #[inline]
     pub(crate) fn highpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
-        self.split(x, g, k).1
+        self.split(x, Self::coefs(g, k)).map_or(0.0, |(band, low)| x - k * band - low)
     }
 
-    /// What is below the corner, and what is above it.
+    /// What is around the corner, and what is below it. After a sample that is no number it starts again.
     #[inline]
-    fn split(&mut self, x: f32, g: f32, k: f32) -> (f32, f32) {
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
+    fn split(&mut self, x: f32, [a1, a2, a3]: [f32; 3]) -> Option<(f32, f32)> {
         let v3 = x - self.ic2;
         let v1 = a1 * self.ic1 + a2 * v3;
         let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
         self.ic1 = flush(2.0 * v1 - self.ic1);
         self.ic2 = flush(2.0 * v2 - self.ic2);
         if v2.is_finite() {
-            (v2, x - k * v1 - v2)
+            Some((v1, v2))
         } else {
             *self = Svf::default();
-            (0.0, 0.0)
+            None
         }
     }
 }
