@@ -270,11 +270,13 @@ impl SoundApp {
                     // the position it rendered up to less its age and the latency, which can be
                     // before the span's start (at most one callback): it is taken as played at the
                     // start, so a short note or a controller there is not left out as "before".
+                    // That is the span's own start, not the start of its part: a take that began in
+                    // the pre-roll of a punch pass keeps its entries before the punch range, where
+                    // the take builder treats them as pre-roll.
                     let held;
                     let events = match span.from {
                         Some(start) => {
-                            let own =
-                                events.get(start.entry..to).unwrap_or_default().iter().map(|e| MidiTakeEvent { at: e.at.max(part.start), ..*e });
+                            let own = events.get(start.entry..to).unwrap_or_default().iter().map(|e| MidiTakeEvent { at: e.at.max(start.at), ..*e });
                             held = [heard_before(&events, &span, &devices), own.collect()].concat();
                             &held[..]
                         }
@@ -1282,6 +1284,31 @@ mod tests {
             })
             .sum();
         assert_eq!(ctrls, 1, "the controller is kept");
+    }
+
+    /// A track put in record in the pre-roll of a punch pass, and a note played and released there
+    /// (before the punch range): it was not played in the range, so the track gets no note and no
+    /// clip. The entries stay where they were played, as pre-roll for the take builder.
+    #[test]
+    fn a_note_played_in_the_pre_roll_after_arming_a_track_is_not_recorded() {
+        let mut app = recording(&["A", "B"]);
+        arm(&mut app, 0, true);
+        app.run("options.pre_post_roll", serde_json::json!({"value": true})).unwrap();
+        app.run("options.pre_roll", serde_json::json!({"length": 48_000})).unwrap();
+        app.run("edit.select", serde_json::json!({"start": 96_000, "end": 192_000})).unwrap();
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.0);
+        play_to(&mut app, 60_000);
+        let armed = app.engine.transport.position;
+        assert!(armed < 96_000, "still in the pre-roll: {armed}");
+        arm(&mut app, 1, true);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        entry(&mut app, armed + 100, 0x90, 60);
+        entry(&mut app, armed + 300, 0x80, 60);
+        entry(&mut app, armed + 400, 0xB0, 64);
+        play_to(&mut app, 150_000);
+        stop(&mut app);
+        assert!(note_spans(&app, 1).is_empty(), "no clip for B: {:?}", note_spans(&app, 1));
     }
 
     /// An audio track keeps its record enable through the pass: the command refuses the change.
