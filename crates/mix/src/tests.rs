@@ -1824,17 +1824,17 @@ fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
 /// Plays `s` for 24 blocks of 512 samples on an instrument that hears what it is sent, with `change` made to the session
 /// before the block at `at`. Returns what it heard from there on.
 fn heard_after_a_change(s: Session, id: &str, at: i64, change: impl FnOnce(&mut Session)) -> Vec<(i64, [u8; 3])> {
-    heard_with_auditions(s, id, at, change, &[])
+    let mut change = Some(change);
+    heard_from(s, id, at, |pos, s, _| {
+        if pos == at {
+            change.take().unwrap()(s);
+        }
+    })
 }
 
-/// [`heard_after_a_change`], with each of `auditions` played on the track in the block at its place.
-fn heard_with_auditions(
-    mut s: Session,
-    id: &str,
-    at: i64,
-    change: impl FnOnce(&mut Session),
-    auditions: &[(i64, AuditionEvent)],
-) -> Vec<(i64, [u8; 3])> {
+/// [`heard_after_a_change`], with `before` called ahead of every block with its place: it can change the session, and
+/// play auditions and live input in that block.
+fn heard_from(mut s: Session, id: &str, at: i64, mut before: impl FnMut(i64, &mut Session, &mut MixEngine)) -> Vec<(i64, [u8; 3])> {
     let t = s.tracks[0].id;
     s.track_mut(t).unwrap().instrument = Some(Insert::new(id));
     let block = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -1843,15 +1843,14 @@ fn heard_with_auditions(
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
     eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: id.into(), ch: 2, plugin: Box::new(wire) }]);
-    let mut change = Some(change);
     for pos in (0..24).map(|b| b * 512) {
         if pos == at {
-            change.take().unwrap()(&mut s);
             heard.lock().unwrap().clear();
         }
         block.store(pos, std::sync::atomic::Ordering::Relaxed);
         eng.audition.clear();
-        eng.audition.extend(auditions.iter().filter(|a| a.0 == pos).map(|a| Audition { track: t, event: a.1 }));
+        eng.midi.clear();
+        before(pos, &mut s, &mut eng);
         render_block(&mut eng, &s, pos);
     }
     std::mem::take(&mut *heard.lock().unwrap())
@@ -1925,6 +1924,24 @@ fn a_moved_offset_ends_the_notes_before_the_pedal_of_the_new_place_goes_down() {
     assert_eq!(heard, [(3 * 512, [0x80, 60, 0]), (3 * 512, [0xB0, 64, 127]), (7500 - 2048, [0xB0, 64, 0])]);
 }
 
+/// The same in the block that gives the clips their controllers back after live input moved them.
+#[test]
+fn a_moved_offset_ends_the_notes_before_the_controllers_live_input_let_go_of_come_back() {
+    let s = one_midi_clip(&[(60, 0, 80)], &[(90, CtrlKind::Cc(64), 127), (300, CtrlKind::Cc(64), 0)]);
+    let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
+        // The mod wheel moves in the second block, and the track stops listening in the third.
+        s.tracks[0].mixer.input_monitor = pos < 2 * 512;
+        if pos == 512 {
+            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+        }
+        if pos == 3 * 512 {
+            set_offset(s, -2048.0);
+        }
+    });
+    let place = |msg| heard.iter().position(|h| *h == (3 * 512, msg)).unwrap();
+    assert!(place([0x80, 60, 0]) < place([0xB0, 64, 127]), "{heard:?}");
+}
+
 /// An audition that holds the same pitch keeps the note when the clip's end is skipped, and ends it when it is let go,
 /// also in the block of the change.
 #[test]
@@ -1932,8 +1949,18 @@ fn a_moved_offset_leaves_a_note_to_the_audition_that_holds_it_too() {
     // 60 ends at sample 2000. The change at 1536 goes on from 3584.
     for released in [3 * 512, 5 * 512] {
         let s = one_midi_clip(&[(60, 0, 80)], &[]);
-        let auditions = [(512, AuditionEvent::On { note: 60, velocity: 100 }), (released, AuditionEvent::Off { note: 60 })];
-        let heard = heard_with_auditions(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0), &auditions);
+        let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
+            let track = s.tracks[0].id;
+            if pos == 512 {
+                eng.audition.push(Audition { track, event: AuditionEvent::On { note: 60, velocity: 100 } });
+            }
+            if pos == 3 * 512 {
+                set_offset(s, -2048.0);
+            }
+            if pos == released {
+                eng.audition.push(Audition { track, event: AuditionEvent::Off { note: 60 } });
+            }
+        });
         assert_eq!(heard, [(released, [0x80, 60, 0])]);
     }
 }
