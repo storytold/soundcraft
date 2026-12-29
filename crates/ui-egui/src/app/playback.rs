@@ -7810,7 +7810,7 @@ mod tests {
 
     /// Loop Record with pre-roll keeps its own range: the plan starts one pre-roll before the
     /// loop, ending the capture early in the third round leaves the loop range as it is (no cut
-    /// at the stop), and the Stop keeps both finished rounds whole.
+    /// at the stop), and the Stop keeps both finished rounds whole, each a take of its own.
     #[test]
     fn a_loop_pass_with_pre_roll_keeps_its_rounds_whole() {
         let dir = std::env::temp_dir().join(format!("soundcraft-loop-pre-roll-stop-{}", std::process::id()));
@@ -7834,11 +7834,16 @@ mod tests {
         assert_eq!((app.punch, app.take_plan.as_ref().and_then(|p| p.punch)), (loop_range, loop_range), "no cut at the stop");
         app.finish_recording(midi_pass);
         app.stop_play();
-        let lists = &app.engine.session().track(track).unwrap().playlists;
+        // Each round is a take of its own in the Clip List and the last one is on the track; the
+        // recorded file, which its clip is cut from, is listed too.
+        let s = app.engine.session();
+        let takes: Vec<_> = s.sources.iter().filter(|x| x.name != "take").map(|x| x.frames).collect();
+        let lists = &s.track(track).unwrap().playlists;
         let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
         let kept = file.exists();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(clips, [(48_000, 48_000); 2], "both rounds whole");
+        assert_eq!(takes, [48_000; 2], "both rounds whole");
+        assert_eq!(clips, [(48_000, 48_000)], "the last whole round on the track");
         assert!(kept);
     }
 }
