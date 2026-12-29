@@ -296,7 +296,8 @@ fn send_errors_trigger_one_reconnect_and_reset_the_encoder() {
         })
     });
     tx.send(routes(&[("DIN", 0)], true)).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(700);
+    // The error is published by the worker thread, which a loaded machine may schedule late.
+    let deadline = Instant::now() + Duration::from_secs(4);
     while trouble.lock().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -1012,7 +1013,8 @@ fn a_single_client_port_is_shared_and_send_errors_trigger_reconnect() {
         })
     });
     tx.send(beats(vec![("DIN".into(), 0)], true)).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(700);
+    // The error is published by the worker thread, which a loaded machine may schedule late.
+    let deadline = Instant::now() + Duration::from_secs(4);
     while trouble.lock().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -1544,7 +1546,8 @@ fn a_failed_stop_on_route_removal_reports_and_reconnects() {
     tx.send(Update::Encoder(Some(("DIN".into(), 0)), true, Box::new(Messages(vec![])))).unwrap();
     tx.send(beats(vec![], true)).unwrap();
     while wire.recv_timeout(Duration::from_secs(1)).unwrap().1 != [STOP] {}
-    let until = Instant::now() + Duration::from_millis(200);
+    // The worker publishes the error later in the same pass that sent the Stop.
+    let until = Instant::now() + Duration::from_secs(4);
     while trouble.lock().unwrap().is_none() && Instant::now() < until {
         std::thread::yield_now();
     }
