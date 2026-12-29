@@ -1178,14 +1178,36 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        self.update_session_with(s, gens, None);
+        let _ = self.send_session(s, gens, None, false);
     }
 
     /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
     /// takes both at once, so it never plays an audition on the slot the old session had (an insert
     /// moved while it is auditioned). False when the output is gone or failed: the player then keeps the instances it
-    /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`.
+    /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`. On a thread that takes turns
+    /// ([`soundcraft_dsp::load_turn`]) it makes one third-party plugin of several, and the next calls make the others
+    /// ([`Player::waiting_plugins`]).
     pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
+        self.send_session(s, gens, auditions, true)
+    }
+
+    /// Another document is open now: its plugins take over from none of those here.
+    pub fn session_replaced(&self) {
+        self.side().replaced = true;
+    }
+
+    /// The plugins (by id, one per slot) that aren't loaded yet: being tried in a helper process, or waiting for their
+    /// turn.
+    pub fn waiting_plugins(&self) -> Vec<String> {
+        // Nothing takes a plugin any more (see `send_session`).
+        if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let side = self.side();
+        side.waiting.iter().filter_map(|k| side.shadow.get(k)).map(|(id, ..)| id.clone()).collect()
+    }
+
+    fn send_session(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, by_turns: bool) -> bool {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
@@ -1194,6 +1216,7 @@ impl Player {
             return false;
         }
         let mut side = self.side();
+        side.by_turns = by_turns;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             side.revision = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
