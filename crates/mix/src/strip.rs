@@ -2,7 +2,7 @@ use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transp
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{Chase, ChaseEvent, chase_controllers, chase_scratch, midi_offset, release_moved, schedule_notes};
+use super::midi::{Chase, ChaseEvent, chase_controllers, chase_scratch, midi_offset, release_moved, schedule_notes, tell_clip_notes};
 use super::pan::{PanSpec, apply_matrix_span, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -1303,7 +1303,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             let offset = midi_offset(s, t);
             let before = std::mem::replace(&mut strip.clips_offset, offset);
             if before != offset && !chase && strip.clips_played {
-                release_moved(s, t, pos, inst, &mut strip.held, &strip.live);
+                release_moved(s, t, pos, inst, &mut strip.held, &mut strip.live);
                 chase_controllers(s, t, pos, inst, &mut strip.chase_events, Chase::Moved(pos.saturating_sub(before)), &mut strip.live);
                 strip.live.resend_controllers(inst.plugin.as_mut());
             }
@@ -1355,8 +1355,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 }
             }
         }
-        let first_channel_notes = strip.held.first().copied().unwrap_or(0);
-        strip.live.set_clip_notes((0..128u8).filter(|note| first_channel_notes & (1u128 << note) != 0));
+        tell_clip_notes(&strip.held, &mut strip.live);
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {

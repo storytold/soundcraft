@@ -274,7 +274,7 @@ fn release_lost(inst: &mut PluginSlot, held: &mut [u128; 16], live: &LiveNotes, 
 
 /// The track's offset moved the clips under the playhead: end what no clip has sounding at the new place, before
 /// [`chase_controllers`] sends the controllers of that place. A pedal that is down there would hold those notes.
-pub(crate) fn release_moved(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot, held: &mut [u128; 16], live: &LiveNotes) {
+pub(crate) fn release_moved(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot, held: &mut [u128; 16], live: &mut LiveNotes) {
     let multichannel = is_third_party(&inst.id);
     let pos = pos.saturating_sub(midi_offset(s, t));
     let mut covered = [0u128; 16];
@@ -290,6 +290,14 @@ pub(crate) fn release_moved(s: &Session, t: &Track, pos: Samples, inst: &mut Plu
     });
     let before = *held;
     release_lost(inst, held, live, before, covered);
+    // A live key or an audition that keeps one of them may let go in this block, and ends it then.
+    tell_clip_notes(held, live);
+}
+
+/// Tell `live` which pitches the clips hold on the channel it plays.
+pub(crate) fn tell_clip_notes(held: &[u128; 16], live: &mut LiveNotes) {
+    let [first, ..] = *held;
+    live.set_clip_notes((0..128u8).filter(|note| first & (1u128 << note) != 0));
 }
 
 fn update_clip_held(latest: &mut [[usize; 128]; 16], held: &mut [u128; 16], channel: usize, pitch: u8, offset: usize, sounding: bool) {

@@ -1823,7 +1823,18 @@ fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
 
 /// Plays `s` for 24 blocks of 512 samples on an instrument that hears what it is sent, with `change` made to the session
 /// before the block at `at`. Returns what it heard from there on.
-fn heard_after_a_change(mut s: Session, id: &str, at: i64, change: impl FnOnce(&mut Session)) -> Vec<(i64, [u8; 3])> {
+fn heard_after_a_change(s: Session, id: &str, at: i64, change: impl FnOnce(&mut Session)) -> Vec<(i64, [u8; 3])> {
+    heard_with_auditions(s, id, at, change, &[])
+}
+
+/// [`heard_after_a_change`], with each of `auditions` played on the track in the block at its place.
+fn heard_with_auditions(
+    mut s: Session,
+    id: &str,
+    at: i64,
+    change: impl FnOnce(&mut Session),
+    auditions: &[(i64, AuditionEvent)],
+) -> Vec<(i64, [u8; 3])> {
     let t = s.tracks[0].id;
     s.track_mut(t).unwrap().instrument = Some(Insert::new(id));
     let block = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -1839,6 +1850,8 @@ fn heard_after_a_change(mut s: Session, id: &str, at: i64, change: impl FnOnce(&
             heard.lock().unwrap().clear();
         }
         block.store(pos, std::sync::atomic::Ordering::Relaxed);
+        eng.audition.clear();
+        eng.audition.extend(auditions.iter().filter(|a| a.0 == pos).map(|a| Audition { track: t, event: a.1 }));
         render_block(&mut eng, &s, pos);
     }
     std::mem::take(&mut *heard.lock().unwrap())
@@ -1910,6 +1923,19 @@ fn a_moved_offset_ends_the_notes_before_the_pedal_of_the_new_place_goes_down() {
     let s = one_midi_clip(&[(60, 0, 80)], &[(90, CtrlKind::Cc(64), 127), (300, CtrlKind::Cc(64), 0)]);
     let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0));
     assert_eq!(heard, [(3 * 512, [0x80, 60, 0]), (3 * 512, [0xB0, 64, 127]), (7500 - 2048, [0xB0, 64, 0])]);
+}
+
+/// An audition that holds the same pitch keeps the note when the clip's end is skipped, and ends it when it is let go,
+/// also in the block of the change.
+#[test]
+fn a_moved_offset_leaves_a_note_to_the_audition_that_holds_it_too() {
+    // 60 ends at sample 2000. The change at 1536 goes on from 3584.
+    for released in [3 * 512, 5 * 512] {
+        let s = one_midi_clip(&[(60, 0, 80)], &[]);
+        let auditions = [(512, AuditionEvent::On { note: 60, velocity: 100 }), (released, AuditionEvent::Off { note: 60 })];
+        let heard = heard_with_auditions(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0), &auditions);
+        assert_eq!(heard, [(released, [0x80, 60, 0])]);
+    }
 }
 
 /// Raising it over the first pedal-down and bend takes them back until they come again, on their own channel.
