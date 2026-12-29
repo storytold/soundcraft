@@ -334,6 +334,12 @@ impl Straight {
         };
         (note, Some(entry))
     }
+
+    /// The note, as it is without swing, that a repeat of this one from step `from` has on `step` of the same row.
+    fn repeat(&self, l: &Layout, from: i64, step: i64) -> Note {
+        let (note, entry) = self.moved(l, from, l, step);
+        entry.map_or(note, |w| Note { start: w.orig_start, length: w.orig_len, ..note })
+    }
 }
 
 /// Run `f` on a copy of the clip's notes and keep it only if it changed something, so a call that changes nothing
@@ -881,7 +887,6 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
     // What the clip's end hides of an ordinary row is no repeat of the pattern: it stays as it is.
     if existing {
         old.reach_hidden(seq.iter(), pitch);
-        new.reach_hidden(seq.iter(), pitch);
     }
     new.row = Some(length);
     let before = swing_state(e.session(), id).unwrap_or_default();
@@ -894,12 +899,11 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
         let start = remembered.get(&key(n)).map_or(n.start, |w| w.orig_start);
         if existing { old.step_at(start) } else { old.on_step(start) }
     };
-    let mut held: BTreeMap<i64, Vec<Straight>> = BTreeMap::new();
-    let mut in_row = HashSet::new();
-    for n in seq.iter().filter(|n| n.pitch == pitch) {
+    // Each with its index in the clip.
+    let mut held: BTreeMap<i64, Vec<(usize, Straight)>> = BTreeMap::new();
+    for (i, n) in seq.iter().enumerate().filter(|(_, n)| n.pitch == pitch) {
         if let Some(step) = step_of(n) {
-            held.entry(step).or_default().push(Straight::of(&old, n, remembered.get(&key(n)).copied()));
-            in_row.insert(key(n));
+            held.entry(step).or_default().push((i, Straight::of(&old, n, remembered.get(&key(n)).copied())));
         }
     }
     // For each step number of a row, the first clip step that holds a note, one the clip shows before a hidden one.
@@ -912,6 +916,25 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
             firsts.entry(cell).or_insert(*step);
         }
     }
+    // Whether the notes of `step` are those a repeat of step `from` has there.
+    let repeats = |from: i64, step: i64| match (held.get(&from), held.get(&step)) {
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|((_, a), (_, b))| a.repeat(&old, from, step) == b.note),
+        _ => false,
+    };
+    // The clip start also cuts the repeat of a note that lies before its step: the pattern is then taken from a full one.
+    let full = held.range(1..visible).map(|(step, _)| *step).find(|step| old.cell(*step) == old.cell(0));
+    if let Some(full) = full.filter(|full| firsts.get(&old.cell(0)) == Some(&0) && repeats(*full, 0)) {
+        firsts.insert(old.cell(0), full);
+    }
+    // A hidden note that is no repeat was there before the row was set up: it stays as it is.
+    let own = |step: i64| step < visible || firsts.get(&old.cell(step)).is_some_and(|from| *from == step || repeats(*from, step));
+    let foreign: Vec<i64> = held.keys().copied().filter(|step| existing && !own(*step)).collect();
+    held.retain(|step, _| !foreign.contains(step));
+    let in_row: HashSet<usize> = held.values().flatten().map(|(i, _)| *i).collect();
+    if existing {
+        new.reach_hidden(in_row.iter().filter_map(|i| seq.get(*i)), pitch);
+    }
+    let moved_keys: HashSet<_> = in_row.iter().filter_map(|i| seq.get(*i)).map(key).collect();
     // The clip step each step of the new pattern is taken from. A step number the row had keeps its content; any other
     // takes what is in the clip step where it first plays.
     let source = |cell: i64| match old.row {
@@ -929,7 +952,7 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut swung = Vec::new();
     let (_, total, note_map) = edit_notes(e, CMD, id, |notes| {
         let (row, mut rest): (Vec<Tracked>, Vec<Tracked>) =
-            std::mem::take(notes).into_iter().partition(|(_, n)| n.pitch == pitch && step_of(n).is_some());
+            std::mem::take(notes).into_iter().partition(|(was, _)| was.is_some_and(|i| in_row.contains(&i)));
         // The notes that stay, so that no repeat lands on one of them.
         let stay: HashSet<(u8, i64)> = rest.iter().filter(|(_, n)| n.pitch == pitch).map(|(_, n)| (n.channel, n.start)).collect();
         let place = |n: &Note| (n.channel, n.start, n.length, n.velocity, n.release_velocity);
@@ -939,7 +962,7 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         for step in 0..new.steps {
             let Some((from, pattern)) = pattern(step) else { continue };
-            for n in pattern {
+            for (_, n) in pattern {
                 let (note, entry) = n.moved(&old, from, &new, step);
                 if stay.contains(&(note.channel, note.start)) {
                     continue;
@@ -962,7 +985,7 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
     // The clip forgets where the notes of the row were and remembers the new ones. One that stayed keeps its entry, which its
     // aftertouch belongs to.
     let mut next_id = before.notes.iter().map(|n| n.id).max().unwrap_or(0).saturating_add(1);
-    let (mut were, mut kept): (Vec<_>, Vec<_>) = before.notes.iter().cloned().partition(|w| w.pitch == pitch && in_row.contains(&entry_key(w)));
+    let (mut were, mut kept): (Vec<_>, Vec<_>) = before.notes.iter().cloned().partition(|w| w.pitch == pitch && moved_keys.contains(&entry_key(w)));
     for n in swung {
         if let Some(i) = were.iter().position(|w| *w == SwungNote { id: w.id, ..n.clone() }) {
             kept.push(were.swap_remove(i));

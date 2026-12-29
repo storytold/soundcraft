@@ -2072,3 +2072,31 @@ fn a_repeat_the_clip_start_cuts_ends_where_the_others_do() {
     row(&mut e, clip, json!({"length": 4}));
     assert_eq!(places(&mut e, clip)[..2], [(20, 40), (4 * S + 20, 40)]);
 }
+
+#[test]
+fn a_note_played_early_keeps_its_place_and_length_when_the_row_is_set_again() {
+    let (mut e, clip) = fixture();
+    // 30 ticks before step 8, which is the row's step 0: the clip start cuts its copy there.
+    add_note(&mut e, clip, 8 * S - 30, S);
+    row(&mut e, clip, json!({"length": 8}));
+    for length in [8, 4, 8] {
+        row(&mut e, clip, json!({"length": length}));
+        let all = places(&mut e, clip);
+        assert_eq!(all[0], (0, S - 30), "length {length}");
+        assert!(all.contains(&(8 * S - 30, S)), "length {length}: {all:?}");
+    }
+}
+
+#[test]
+fn a_row_changed_again_leaves_a_hidden_note_that_was_there_before_it() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    set(&mut e, clip, 36, 13, true);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    for length in [3, 3, 4] {
+        row(&mut e, clip, json!({"length": length}));
+    }
+    trim(&mut e, clip, "end", CLIP_LEN);
+    // The new fourth step takes what is there: the second repeat of the three.
+    assert_eq!(starts(&mut e, clip, 36), [0, 3 * S, 4 * S, 7 * S, 13 * S]);
+}
