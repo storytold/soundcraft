@@ -91,14 +91,14 @@ Weights and evidence per row: [target-app-parity.md](docs/target-app-parity.md#f
 | Hindi | hi | none | 0 % |
 | Arabic | ar | none | 0 % |
 | French | fr | none (PR #143 open) | 0 % |
-| Portuguese (Brazil) | pt-BR | full — 100 % of fixed UI strings; tests pass | 100 % (native-speaker review pending) |
+| Portuguese (Brazil) | pt-BR | full — newer strings show in English until translated; tests pass | ~99 % (native-speaker review pending) |
 | Indonesian | id | none | 0 % |
 | Japanese | ja | none | 0 % |
 | German | de | none | 0 % |
 | Korean | ko | none | 0 % |
 | Vietnamese | vi | none | 0 % |
 
-Other languages shipped: 0 complete. Brazilian Portuguese covers the fixed UI strings (100 %), with native-speaker review, CJK/RTL font fallbacks and script shaping still pending. Detail: [localization-parity.md](docs/localization-parity.md).
+Other languages shipped: 0 complete. Brazilian Portuguese covers ~99 % of the fixed UI strings (newer ones show in English), with native-speaker review, CJK/RTL font fallbacks and script shaping still pending. Detail: [localization-parity.md](docs/localization-parity.md).
 
 ## Upcoming
 

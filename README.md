@@ -277,15 +277,15 @@ edit, mix and bounce work end to end, but choosing an audio interface and buffer
 recording MIDI from a controller and session interchange (AAF/OMF) are still missing, and those
 are the alpha checklist.
 
-**Translations:** the Brazilian Portuguese (`pt-BR`) catalog is **100 % complete** for every fixed
-UI string found in the current source — menus, dialogs and buttons, tooltips (including those
+**Translations:** the Brazilian Portuguese (`pt-BR`) catalog covers **~99 %** of the fixed
+UI strings (newer ones, such as the MIDI Learn texts, show in English until translated) — menus, dialogs and buttons, tooltips (including those
 localized inside buttons and toggles), accessibility names, the Edit-window status bar, the
 remove-session question, formatted messages, engine error templates and engine error text at display
-time. All these entries are covered by a test, placeholders match, keys are unique, and the
+time. Tests check that placeholders match and keys are unique, and the
 `pt-BR` catalog is chosen automatically when `ui.language` is `pt-BR` (or "Portuguese (Brazil)")
 under `Setup › Appearance`. Engine errors keep their run-time values and a decimal comma in
-`pt-BR`. The remaining localization work is a native-speaker (human) review of wording plus CJK /
-Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. The status, the stage
+`pt-BR`. The remaining localization work is translating the newer strings, a native-speaker (human)
+review of wording, and CJK / Devanagari / Arabic font fallbacks and RTL layout. The status, the stage
 and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment is in
 [`docs/target-app-parity.md`](docs/target-app-parity.md), the ranked list of what's missing in
 [`docs/gaps.md`](docs/gaps.md), and the menu-by-menu comparison in
