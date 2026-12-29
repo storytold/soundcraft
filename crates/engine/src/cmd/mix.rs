@@ -2715,11 +2715,9 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             vec![lane]
         };
         for param in params {
+            current_value_known(tr, &param, cmd)?;
             match stored_current(tr, &param) {
-                Some(v) => {
-                    current_value_known(tr, &param, cmd)?;
-                    writes.push((*t, v, param));
-                }
+                Some(v) => writes.push((*t, v, param)),
                 None => skipped += 1,
             }
         }
