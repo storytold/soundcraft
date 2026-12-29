@@ -246,3 +246,31 @@ fn a_rulers_name_makes_it_the_main_one() {
         assert_eq!(h.state().engine.session().edit.main_counter.id(), id);
     }
 }
+
+/// The ruler selector's menu stays open for the next choice, and where it was opened: hiding a ruler above the main one
+/// moves the selector's row, but a second click at the same place is still for the same ruler.
+#[test]
+fn two_clicks_at_one_place_of_the_ruler_selector_are_for_one_ruler() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(1.0, |app| {
+        app.run("view.ruler_all", json!({})).unwrap();
+        app.run("view.main_counter", json!({"format": "timecode"})).unwrap();
+    });
+    let shown = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.rulers.clone();
+    let before = shown(&h);
+    h.get_by_role_and_label(Role::ComboBox, "Rulers").click();
+    h.run_steps(4);
+    let at = h.get_by_role_and_label(Role::CheckBox, "Bars|Beats").rect().center();
+    for hidden in [true, false] {
+        h.hover_at(at);
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(4);
+        assert_eq!(!shown(&h).iter().any(|r| r == "bars_beats"), hidden);
+    }
+    assert_eq!(shown(&h), before, "Bars|Beats was hidden and shown again");
+}

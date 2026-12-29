@@ -1632,10 +1632,19 @@ fn selector_key(ui: &Ui, r: Rect, id: &str, name: &str, rest: Color32, lines: im
     })
 }
 
-/// The menu of the selector `resp`, which stays open for several choices; the selector says whether it is open.
+/// The menu of the selector `resp`, which stays open for several choices, where it was opened: a choice that moves the
+/// selector's row leaves the items under the pointer. The selector says whether it is open.
 fn selector_menu(resp: &egui::Response, items: impl FnOnce(&mut Ui)) {
-    crate::widgets::button_menu(resp, true, egui::PopupCloseBehavior::CloseOnClickOutside, items);
-    let open = egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(resp));
+    let popup = egui::Popup::default_response_id(resp);
+    let opened_at = resp.id.with("menu_opened_at");
+    let mut anchor = resp.clone();
+    if egui::Popup::is_id_open(&resp.ctx, popup) {
+        anchor.interact_rect = resp.ctx.data_mut(|d| *d.get_temp_mut_or(opened_at, resp.interact_rect));
+    } else {
+        resp.ctx.data_mut(|d| d.remove::<Rect>(opened_at));
+    }
+    crate::widgets::button_menu(&anchor, true, egui::PopupCloseBehavior::CloseOnClickOutside, items);
+    let open = egui::Popup::is_id_open(&resp.ctx, popup);
     resp.ctx.accesskit_node_builder(resp.id, |node| {
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
