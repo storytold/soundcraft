@@ -175,3 +175,43 @@ fn whole_recordings_stay_whole_when_session_import_rounds_their_ends() {
     clips.sort();
     assert_eq!(clips, ["Take 1", "Take 2", "Take 4"]);
 }
+
+#[test]
+fn a_fractional_stretch_rounded_before_import_stays_whole_but_a_shorter_piece_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Donor.scraft").to_string_lossy().into_owned();
+    let mut donor = soundcraft_engine::Engine::default();
+    donor.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
+    let s = donor.session_mut();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 1_004]] };
+    let source = soundcraft_engine::io::add_source(s, "Take", audio, None, FileFormat::Wav);
+    // round(1004 * 0.6) = 602. At 192 kHz this spans 2620 samples, three short of round(4371 * 0.6).
+    for (name, start, length) in [("Full", 10, 602), ("Cut", 1_000, 601)] {
+        let mut clip = Clip::audio(s.new_clip_id(), name, source, 0, start, length);
+        clip.stretch = 0.6;
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    soundcraft_engine::io::save_session(&mut donor, &path).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("session.new", json!({"sample_rate": 192_000})).unwrap();
+    app.run("file.import_session_data", json!({"path": path})).unwrap();
+    let saved = dir.path().join("Imported.scraft").to_string_lossy().into_owned();
+    soundcraft_engine::io::save_session(&mut app.engine, &saved).unwrap();
+    app.run("session.open", json!({"path": saved})).unwrap();
+    let full = app.engine.session().tracks.iter().flat_map(|tr| tr.clips()).find(|c| c.name == "Full").unwrap();
+    assert_eq!(full.length, 2_620);
+    assert_eq!(app.engine.session().source(full.source().unwrap()).unwrap().frames, 4_371);
+    let mut h = panel_harness(app);
+    let (_, mut clips) = rows(&h);
+    clips.sort();
+    assert_eq!(clips, ["Cut (subset)", "Full"]);
+
+    // The exception covers exactly the imported length. Even a one-sample end trim changes the row.
+    let s = h.state_mut().engine.session_mut();
+    let track = s.tracks.iter().find(|t| t.clips().iter().any(|c| c.name == "Full")).unwrap().id;
+    let clip = s.track_mut(track).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.name == "Full").unwrap();
+    clip.length -= 1;
+    h.run_steps(3);
+    assert!(rows(&h).1.contains(&"Full (subset)".to_owned()));
+}

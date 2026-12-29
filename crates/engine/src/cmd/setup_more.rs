@@ -911,6 +911,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
+    let from = other.sample_rate.hz();
+    let mut spans = std::collections::HashMap::new();
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
@@ -934,14 +936,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                 missing.push(why);
             }
         }
+        spans.insert(src.id, (crate::edit::audio_frames_at(src, from), crate::edit::audio_frames_at(&ns, sr)));
         map.insert(src.id.0, ns.id);
         s.sources.push(ns);
     }
     let (movies, gone) = import_movies(s, &mut other, Path::new(&path), &picked);
     missing.extend(gone);
     let mut out = Vec::new();
-    // Times count samples: a session at another rate has other numbers for the same places.
-    let from = other.sample_rate.hz();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
     let rate = s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0);
@@ -961,6 +962,11 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for pl in &mut tr.playlists {
             crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
             for c in &mut pl.clips {
+                // Stretch can round the donor length down before the two ends change rate.
+                // Once converted, a short whole recording looks exactly like an end trim.
+                let whole = c.source().and_then(|id| spans.get(&id)).and_then(|&(before, after)| {
+                    (c.source_offset() == 0 && c.length == crate::edit::whole_audio_length(&other, c, before)).then_some(after)
+                });
                 let effects = crate::ClipEffects::of(&other, c.id);
                 let donor_clip = std::mem::replace(&mut c.id, s.new_clip_id());
                 // The performance that Restore Performance goes back to is kept beside the clip, by its number.
@@ -978,6 +984,11 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                     *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
                 }
                 crate::edit::clip_at_rate(c, from, s);
+                if let Some(frames) = whole
+                    && c.length != crate::edit::whole_audio_length(s, c, frames)
+                {
+                    crate::edit::remember_whole(s, c);
+                }
                 c.auto_name = c.auto_name.and_then(|k| {
                     let scheme = other.auto_names.get(&k)?;
                     Some(*names.entry(k).or_insert_with(|| {

@@ -53,21 +53,14 @@ impl Label {
 // so a session with one source per clip does not take quadratic time to filter.
 fn subset_labels(s: &soundcraft_model::Session) -> std::collections::HashMap<u64, Label> {
     use soundcraft_model::ClipContent;
-    let audio: std::collections::HashMap<_, _> = s.sources.iter().map(|src| (src.id, src.frames)).collect();
+    let rate = s.sample_rate.hz();
+    let audio: std::collections::HashMap<_, _> = s.sources.iter().map(|src| (src.id, soundcraft_engine::edit::audio_frames_at(src, rate))).collect();
     let video: std::collections::HashMap<_, _> = s.videos.iter().map(|v| (v.id, s.sample_rate.samples(v.duration.clamp(0.0, 1e7)))).collect();
     let subset = |c: &soundcraft_model::Clip| match c.content {
         // As in edit::trim_source_bounds, a stretched recording occupies more timeline samples.
-        ClipContent::Audio { source, offset } => audio.get(&source).is_some_and(|&frames| {
-            let frames = i64::try_from(frames).unwrap_or(i64::MAX);
-            // Import Session Data rounds the two timeline ends independently (edit::clip_at_rate).
-            // The file rounds separately too, and stretching magnifies its half-sample error.
-            let (whole, tolerance) = if c.stretch.is_finite() && c.stretch > 0.0 && (c.stretch - 1.0).abs() >= 1e-9 {
-                ((frames as f64 * c.stretch).round() as i64, (1.0 + c.stretch / 2.0).ceil() as i64)
-            } else {
-                (frames, 1)
-            };
-            offset > 0 || c.length < whole.saturating_sub(tolerance)
-        }),
+        ClipContent::Audio { source, offset } => {
+            audio.get(&source).is_some_and(|&frames| offset > 0 || c.length < soundcraft_engine::edit::whole_audio_length(s, c, frames))
+        }
         // Video plays in timeline samples regardless of audio stretch (video_track::movie_secs).
         ClipContent::Video { source, offset } => video.get(&source).is_some_and(|&length| offset > 0 || c.length < length),
         ClipContent::Midi { .. } => false,
@@ -447,8 +440,30 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_recording_uses_its_own_rate_for_the_file_and_the_session_rate_for_the_clip() {
+        let (mut s, ids) = session_of(&["Whole", "Tail", "Head"]);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 100]] };
+        let source = soundcraft_engine::io::add_source(&mut s, "Take", audio, None, soundcraft_model::FileFormat::Wav);
+        s.pool.discard(source);
+        let file = s.sources.iter_mut().find(|src| src.id == source).unwrap();
+        file.sample_rate = 96_000;
+        file.frames = 200;
+        let track = s.tracks[0].id;
+        let clips = &mut s.track_mut(track).unwrap().playlist_mut().unwrap().clips;
+        for (c, offset) in clips.iter_mut().zip([0, 0, 1]) {
+            c.content = soundcraft_model::ClipContent::Audio { source, offset };
+        }
+        clips[1].length = 99;
+        clips[2].length = 99;
+        let labels = subset_labels(&s);
+        assert!(!labels.contains_key(&ids[0]));
+        assert!(labels.contains_key(&ids[1]));
+        assert!(labels.contains_key(&ids[2]));
+    }
+
+    #[test]
     fn a_whole_stretched_recording_keeps_its_name_but_either_trim_marks_it() {
-        let (mut s, ids) = session_of(&["Kick", "Snare", "Tom", "Missing", "Rounded"]);
+        let (mut s, ids) = session_of(&["Kick", "Snare", "Tom", "Missing", "Short"]);
         let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 50]] };
         let source = soundcraft_engine::io::add_source(&mut s, "Take", audio, None, soundcraft_model::FileFormat::Wav);
         let t = s.tracks[0].id;
@@ -458,12 +473,12 @@ mod tests {
             c.stretch = 2.0;
         }
         clips[1].length = 99;
-        clips[2].length = 97;
+        clips[2].length = 99;
+        clips[4].length = 97;
         clips[3].content = soundcraft_model::ClipContent::Audio { source: SourceId(999), offset: 1 };
-        clips[4].length = 98;
         let labels = clip_labels(&s);
         let names: Vec<_> = s.tracks[0].clips().iter().zip(&ids).map(|(c, id)| labels.get(id).copied().unwrap_or_default().shown(&c.name)).collect();
-        assert_eq!(names, ["Kick", "Snare (subset)", "Tom (subset)", "Missing", "Rounded"]);
+        assert_eq!(names, ["Kick", "Snare (subset)", "Tom (subset)", "Missing", "Short (subset)"]);
     }
 
     #[test]
