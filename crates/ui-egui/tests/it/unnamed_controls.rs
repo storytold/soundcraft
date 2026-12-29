@@ -295,3 +295,35 @@ fn the_keys_beside_the_ruler_names_work_from_the_keyboard() {
     press(&mut h, Role::Button, "Add Meter Change");
     assert!(h.state().ui.show_time_ops);
 }
+
+#[test]
+fn a_ruler_is_made_the_main_one_from_the_keyboard() {
+    let mut h = harness();
+    for (name, other, id) in [("Min:Secs", "Bars|Beats", "min_secs"), ("Bars|Beats", "Min:Secs", "bars_beats")] {
+        press(&mut h, Role::RadioButton, name);
+        assert_eq!(h.state().engine.session().edit.main_counter.id(), id);
+        assert!(on(&h, Role::RadioButton, name) && !on(&h, Role::RadioButton, other), "{name} says it is the main one");
+        assert!(h.get_by_role_and_label(Role::RadioButton, name).is_focused(), "{name} keeps the keyboard");
+    }
+}
+
+#[test]
+fn the_ruler_and_column_menus_work_from_the_keyboard() {
+    let mut h = harness();
+    let open = |h: &Harness<'_, SoundApp>, menu: &str| h.get_by_role_and_label(Role::ComboBox, menu).accesskit_node().data().is_expanded();
+    // The first item: the main ruler's is disabled, so the one after it.
+    for (menu, first) in [("Rulers", "Min:Secs"), ("Views", "Instruments")] {
+        assert_eq!(open(&h, menu), Some(false), "{menu}");
+        press(&mut h, Role::ComboBox, menu);
+        assert_eq!(open(&h, menu), Some(true), "{menu} says it is open");
+        assert!(h.get_by_role_and_label(Role::CheckBox, first).is_focused(), "{menu} gives {first} the keyboard");
+        let before = on(&h, Role::CheckBox, first);
+        h.key_press(Key::Space);
+        h.run_steps(3);
+        assert_ne!(on(&h, Role::CheckBox, first), before, "{first}");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert_eq!(open(&h, menu), Some(false), "Escape closes {menu}");
+        assert!(h.get_by_role_and_label(Role::ComboBox, menu).is_focused(), "{menu} has the keyboard back");
+    }
+}

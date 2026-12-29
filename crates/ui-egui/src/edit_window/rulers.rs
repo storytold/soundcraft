@@ -888,10 +888,10 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         let is_main = fmt == Some(s.edit.main_counter);
         ui.painter().rect_filled(lab, 0.0, t.panel_bg);
         if is_main {
-            ui.painter().rect_filled(lab.union(row), 0.0, t.ruler_bg.lerp_to_gamma(t.text, 0.12));
+            ui.painter().rect_filled(lab.union(row), 0.0, t.main_ruler().0);
         }
         let named = ui.painter().with_clip_rect(lab.with_max_x(lab.max.x - ADD_W));
-        let ink = if is_main { t.text_dim } else { t.ruler_text };
+        let ink = if is_main { t.main_ruler().1 } else { t.ruler_text };
         ruler_name(&named, pos2(lab.min.x + LABEL_X, lab.center().y), crate::localization::text(ruler_label(id)), ink);
         if fmt.is_some() {
             main_key(app, ui, id, lab.with_min_x(lab.min.x + LABEL_X - 2.0), is_main);
@@ -1481,7 +1481,7 @@ pub(super) fn first_ruler_bar(first: i64, every: i64) -> i64 {
 fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate) {
     let RulerRow { tl, row, view, bottom, main } = *place;
     let t = Tokens::current();
-    let ink = if main { t.text_dim } else { t.ruler_text };
+    let ink = if main { t.main_ruler().1 } else { t.ruler_text };
     let sr = s.sample_rate;
     let spp = s.edit.zoom.samples_per_px;
     let mut marks: Vec<(Samples, bool)> = Vec::new();
@@ -1625,6 +1625,16 @@ fn selector_key(ui: &Ui, r: Rect, id: &str, name: &str, lines: impl FnOnce(&egui
     })
 }
 
+/// The menu of the selector `resp`, which stays open for several choices; the selector says whether it is open.
+fn selector_menu(resp: &egui::Response, items: impl FnOnce(&mut Ui)) {
+    crate::widgets::button_menu(resp, true, egui::PopupCloseBehavior::CloseOnClickOutside, items);
+    let open = egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(resp));
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+    });
+}
+
 /// The ruler selector, beside the main ruler's name: which rulers are shown.
 pub(super) fn rulers_button(app: &mut SoundApp, ui: &Ui, area: Rect, rulers: &[String]) {
     let s = app.engine.session_arc();
@@ -1637,7 +1647,7 @@ pub(super) fn rulers_button(app: &mut SoundApp, ui: &Ui, area: Rect, rulers: &[S
         }
     });
     let resp = resp.on_hover_text(crate::localization::text("Show or hide rulers"));
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    selector_menu(&resp, |ui| {
         for (k, group) in RULER_GROUPS.iter().enumerate() {
             if k > 0 {
                 ui.separator();
@@ -1673,7 +1683,7 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &Ui, area: Rect) {
         }
     });
     let resp = resp.on_hover_text(crate::localization::text("Columns beside the track headers: inserts, sends, I/O…"));
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    selector_menu(&resp, |ui| {
         let shown = edit_columns(app.engine.session());
         for (id, label, _, _) in columns() {
             let mut on = shown.iter().any(|c| c.0 == id);

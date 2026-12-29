@@ -407,6 +407,11 @@ impl CleanQColours {
 }
 
 impl Tokens {
+    /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
+    pub fn main_ruler(&self) -> (Color32, Color32) {
+        (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
+    }
+
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
     /// reads best on it.
     pub fn text_on(&self, fill: Color32) -> Color32 {
@@ -1872,6 +1877,7 @@ mod tests {
                 ("the meter ruler", t.marker_text, t.meter_ruler),
                 ("a ruler's name", t.ruler_text, t.panel_bg),
                 ("a ruler's numbers", t.ruler_text, t.ruler_bg),
+                ("the main ruler's name and numbers", t.main_ruler().1, t.main_ruler().0),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
