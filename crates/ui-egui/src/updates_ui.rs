@@ -173,7 +173,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     if app.updates_rt.manual_window_open {
         let mut open = true;
-        egui::Window::new(crate::localization::text("Check for Updates"))
+        let shown = egui::Window::new(crate::localization::text("Check for Updates"))
             .id(egui::Id::unique("Check for Updates"))
             .open(&mut open)
             .resizable(false)
@@ -182,6 +182,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 ui.label(crate::localization::text("Update check is not supported in the web browser."));
             });
+        crate::panels::escape_window(ctx, &shown, &mut open);
         app.updates_rt.manual_window_open = open;
     }
 }
@@ -298,6 +299,9 @@ mod tests {
         }
         assert_eq!(app.updates_rt.updater.status(), &Status::Updated("0.2.0".into()));
         assert!(app.updates_rt.manual_window_open);
+        assert!(app.run("setup.preferences", serde_json::json!({"value": true})).is_err());
+        assert!(!app.ui.show_preferences);
+        assert!(app.run("setup.preferences", serde_json::json!({"value": false})).is_ok());
         let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         frame(&mut app, &ctx, vec![escape]);
         // The dialog closes on the Escape; the next pass reads its answer.

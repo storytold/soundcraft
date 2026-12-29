@@ -323,18 +323,20 @@ fn a_file_from_elsewhere_follows_the_rules_of_a_changed_shortcut() {
         let set = json!({"format": "craft-keymap", "version": 1, "name": "Theirs", "overrides": overrides});
         std::fs::write(&file, set.to_string()).unwrap();
     };
-    write(json!({"session.save": "F9", "edit.tool": "K", "a.later_command": "Cmd+Alt+F8", "session.save_as": "Cmd+Hyper+Q"}));
+    write(
+        json!({"session.save": "F9", "edit.tool": "K", "a.later_command": "Cmd+Alt+F8", "session.save_as": "Cmd+Hyper+Q", "session.new": "Cmd+MMB"}),
+    );
     let theirs = json!({"active": "Theirs", "sets": {"Theirs": {"session.save": ["F9"], "a.later_command": ["Cmd+Alt+F8"]}}});
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, picking(&file));
     let added = set(&mut app, json!({"import": file.to_str().unwrap()}));
-    assert_eq!(added["left_out"], json!(["Cmd+Hyper+Q"]));
+    assert_eq!(added["left_out"], json!(["Cmd+MMB", "Cmd+Hyper+Q"]));
     assert_eq!(serde_json::to_value(&app.ui.shortcut_sets).unwrap(), theirs);
     set(&mut app, json!({"delete": true}));
 
     let mut h = dialog(app, "window.shortcuts");
     click(&mut h, "Import…");
     assert_eq!(serde_json::to_value(&h.state().ui.shortcut_sets).unwrap(), theirs);
-    assert!(says(&h, "cannot be pressed here: Cmd+Hyper+Q"), "the dialog names what it left out");
+    assert!(says(&h, "cannot be pressed here: Cmd+MMB, Cmd+Hyper+Q"), "the dialog names what it left out");
 
     // Keys given to two commands, and a file that is no set: nothing changes, and the dialog says why.
     write(json!({"session.save": "F9", "window.shortcuts": "F9"}));

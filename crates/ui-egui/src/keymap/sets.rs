@@ -10,7 +10,7 @@
 //! [`Sets::follow`] takes the edited ones back. The names, how many sets there can be and the form of a set in a file are
 //! the shared library's.
 
-use super::{Rebinds, chord_here, default_of, known, on_mac, registry_form, takes_keys};
+use super::{Rebinds, chord_here, default_of, known, on_mac, on_platform, registry_form, takes_keys};
 use crate::SoundApp;
 use craft_keymap::{Builtins, Overrides, ProfileError, Profiles};
 use serde_json::{Value, json};
@@ -163,7 +163,7 @@ fn no_set(name: &str) -> String {
 pub(crate) fn checked_file(file: &str, mac: bool) -> Result<(String, Vec<String>), String> {
     let mut read = Profiles::default();
     let Ok(name) = read.import(file, &[]) else { return Ok((file.to_owned(), Vec::new())) };
-    let (set, left_out) = from_file(read.active_overrides(&[]), mac)?;
+    let (set, left_out) = on_platform(mac, || from_file(read.active_overrides(&[]), mac))?;
     let mut checked = Profiles::default();
     let file = checked.save_as(&name, set.overrides(mac), &[]).and_then(|name| checked.export(&name, &[]));
     Ok((file.map_err(|e| e.to_string())?, left_out))
@@ -341,6 +341,28 @@ mod tests {
             profiles.rename("Film", "Sound", &builtins()).unwrap();
             sets.follow(&profiles, &Rebinds::default(), mac);
             assert_eq!(sets, Sets { active: "Sound".into(), sets: [("Sound".into(), film), (" odd ".into(), odd)].into() });
+        }
+    }
+
+    /// Cmd+, is Preferences on a Mac and another command elsewhere. A set that gives it away takes it from the command that
+    /// has it on the system the set is for, whichever system this is, and still does after a way through a file.
+    #[test]
+    fn a_set_takes_keys_from_the_command_that_has_them_on_its_system() {
+        for (mac, holder) in [(true, "setup.preferences"), (false, "clip.identify_sync_point")] {
+            let film = set(json!({"session.save": ["Cmd+,"]}));
+            let mut sets = Sets { active: "Film".into(), sets: [("Film".into(), film.clone())].into() };
+            assert!(!sets.is_modified(&film, mac));
+            let file = sets.profiles(mac).export("Film", &builtins()).unwrap();
+            let (file, left_out) = checked_file(&file, mac).unwrap();
+            assert!(left_out.is_empty(), "{left_out:?}");
+            sets.edit(&film, mac, |profiles, builtins| profiles.import(&file, builtins)).unwrap();
+            let read = sets.get("Film 2").unwrap();
+            for set in [&film, &read] {
+                assert_eq!((set.shortcut_on("session.save", mac).as_deref(), set.shortcut_on(holder, mac)), (Some("Cmd+,"), None));
+            }
+            assert_eq!(read.overrides(mac), film.overrides(mac));
+            let kept = read.overrides(mac).iter().map(|(id, _)| id.to_owned()).collect::<Vec<_>>();
+            assert!(kept.iter().any(|id| id == holder), "{mac}: {kept:?}");
         }
     }
 }

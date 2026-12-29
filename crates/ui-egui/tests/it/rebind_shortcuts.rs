@@ -76,6 +76,22 @@ fn a_key_with_a_meaning_of_its_own_can_be_given_to_a_command() {
     assert!(!h.state().is_playing(), "and does not play");
 }
 
+/// While the Clip List has the Keyboard Focus a letter is the list's, also one that was given to a command.
+#[test]
+fn a_letter_given_to_a_command_types_into_the_list_that_has_the_keyboard_focus() {
+    let mut app = demo();
+    app.ui.show_clip_list = true;
+    app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "K"})).unwrap();
+    app.run("options.keyboard_focus", json!({"focus": "clips"})).unwrap();
+    let mut h = harness(app);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(!h.state().ui.show_shortcuts, "K is typed into the list");
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
+    h.run_steps(3);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(h.state().ui.show_shortcuts, "and runs its command once the list lets go");
+}
+
 #[test]
 fn a_cleared_shortcut_runs_nothing() {
     let mut app = demo();
@@ -599,7 +615,8 @@ fn a_cleared_command_does_not_run_by_its_second_keys_either() {
         ctx.set_os(os);
         let ran = |cleared: bool| {
             let mut app = demo();
-            app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 96_000})).unwrap();
+            let start = app.engine.session().track_by_name("Kick").unwrap().clips()[0].start;
+            app.run("edit.select", json!({"tracks": ["Kick"], "start": start, "end": start + 96_000})).unwrap();
             if id == "edit.paste" {
                 app.run("edit.copy", json!({})).unwrap();
             }
@@ -669,12 +686,41 @@ fn holding_shifted_punctuation_given_to_a_zoom_repeats_it() {
     }
 }
 
+/// German, Spanish and Italian keyboards type + in the place of ], and Cmd+] is meant there (#1441). The key runs the
+/// command that has Cmd+] now, but one that was given Cmd++ itself comes first.
+#[test]
+fn the_bracket_key_that_types_plus_runs_the_command_that_has_it() {
+    // Pressed and held: the loops it turned on or off, and whether it zoomed.
+    let hold = |command: &str, shortcut: &str| {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        app.run("ui.shortcut", json!({"command": command, "shortcut": shortcut})).unwrap();
+        let state = |app: &SoundApp| (app.engine.session().edit.loop_playback, app.engine.session().edit.zoom.samples_per_px);
+        let before = state(&app);
+        for _ in ["first", "repeated"] {
+            let modifiers = Modifiers::COMMAND;
+            let key = egui::Event::Key { key: Key::Plus, physical_key: Some(Key::CloseBracket), pressed: true, repeat: false, modifiers };
+            let events = vec![egui::Event::ModifiersChanged(modifiers), key];
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
+                .textures_delta
+                .clear();
+        }
+        let after = state(&app);
+        (before.0 != after.0, before.1 / after.1)
+    };
+    assert_eq!(hold("options.loop_playback", "Cmd+Alt+J"), (false, 4.0), "Zoom In has the key and repeats");
+    assert_eq!(hold("options.loop_playback", "Cmd+]"), (true, 1.0), "given to another command");
+    assert_eq!(hold("options.loop_playback", "Cmd+Plus"), (true, 1.0), "Cmd++ itself given to another command");
+    assert_eq!(hold("view.zoom_in", "Cmd+Alt+J"), (false, 1.0), "let go by Zoom In");
+}
+
 /// Delete is more than Clear's second key: over the piano roll it deletes the notes. It stays when Clear gets other keys.
 #[test]
 fn delete_still_clears_when_clear_has_other_keys() {
     let mut app = demo();
     app.run("ui.shortcut", json!({"command": "edit.clear", "shortcut": "Cmd+Alt+K"})).unwrap();
-    app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 96_000})).unwrap();
+    let start = app.engine.session().track_by_name("Kick").unwrap().clips()[0].start;
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": start, "end": start + 96_000})).unwrap();
     assert!(!app.engine.can_undo());
     let mut h = harness(app);
     press(&mut h, Modifiers::NONE, Key::Delete);
@@ -702,7 +748,8 @@ fn a_command_that_needs_a_choice_is_refused_and_keeps_its_keys() {
 #[test]
 fn a_command_that_needs_a_value_is_refused() {
     let mut app = demo();
-    for id in ["view.zoom_by", "mix.send_level", "window.plugin"] {
+    // Also those whose registry text writes a required parameter as a bare name, or as a choice of two.
+    for id in ["view.zoom_by", "mix.send_level", "window.plugin", "track.rename", "session.comments", "event.tempo", "markers.delete"] {
         let refused = app.run("ui.shortcut", json!({"command": id, "shortcut": "Cmd+Alt+K"})).unwrap_err();
         assert!(refused.contains("needs a value"), "{id}: {refused}");
     }
@@ -779,7 +826,40 @@ fn the_row_of_a_command_with_several_keys_follows_the_one_taken_from_it() {
     h.get_all_by_role_and_label(Role::Button, "Undo").last().unwrap().click();
     h.run_steps(4);
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
-    assert!(h.query_by_label(&all).is_some(), "it has F8 again");
+    assert!(h.query_by_label(&all).is_some() && h.query_by_label(&left).is_none(), "it has F8 again");
+    // With the row in sight, Redo takes F8 from it once more.
+    h.get_all_by_role_and_label(Role::Button, "Redo").last().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label(&left).is_some() && h.query_by_label(&all).is_none(), "the row is \"{left}\" at once");
+}
+
+/// A key taken from a command that keeps its keys leaves the dialog as it is: its search, and each step of its undo.
+#[test]
+fn taking_a_fixed_key_keeps_the_search_and_the_undo_of_the_dialog() {
+    let mut h = dialog(demo(), "window.shortcuts");
+    let ranks = |h: &Harness<'_, SoundApp>| h.state().ui.shortcuts.shortcut_of("window.shortcuts");
+    let searching =
+        |h: &Harness<'_, SoundApp>| h.query_by_label(&cell(h, "window.shortcuts")).is_some() && h.query_by_label(&cell(h, "session.save")).is_none();
+    let undo = |h: &mut Harness<'_, SoundApp>| {
+        h.query_all_by_label("Undo").last().expect("the dialog's Undo").click();
+        h.run_steps(4);
+    };
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, CMD_ALT, Key::K);
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, Modifiers::NONE, Key::F8);
+    click(&mut h, "Take It");
+    assert_eq!(ranks(&h).as_deref(), Some("F8"));
+    assert!(searching(&h), "the search is still there");
+    assert!(!h.state().ui.shortcuts.shortcut_of("edit.tool").is_some_and(|keys| keys.contains("F8")), "F8 left Edit Tool");
+
+    undo(&mut h);
+    assert_eq!(ranks(&h).as_deref(), Some("Cmd+Alt+K"), "the take goes back");
+    assert!(h.state().ui.shortcuts.shortcut_of("edit.tool").is_some_and(|keys| keys.contains("F8")), "and Edit Tool has F8 again");
+    assert!(searching(&h));
+    undo(&mut h);
+    assert_eq!(ranks(&h), None, "so does the first change");
+    assert!(searching(&h));
 }
 
 /// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
@@ -930,9 +1010,11 @@ pub(crate) fn agent_sends(
     let scope = std::sync::Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
     tx.send(ControlRequest::for_agent(method.into(), params, reply, scope)).unwrap();
     for _ in 0..20 {
-        // (queued input comes in here in the desktop app)
+        // (queued input comes in here in the desktop app) Then `before_input`, as the host does: it ends the agent's
+        // folders at the start of the next frame, so the person's keys after the agent's are the person's again.
         let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
         h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
         *h.input_mut() = raw;
         h.step();
     }
@@ -985,6 +1067,9 @@ fn an_agent_does_not_answer_the_dialog_for_the_person() {
     for way in ["Escape", "Cancel", "OK", "engine.execute", "ui.menu.invoke"] {
         let mut h = by_agent(way, true);
         assert!(h.state().ui.show_shortcuts, "{way}: the dialog stays");
+        if matches!(way, "Escape" | "Cancel" | "OK") {
+            assert!(h.state().ui.status.contains("tried to close Keyboard Shortcuts"), "{way}: {}", h.state().ui.status);
+        }
         click(&mut h, "Cancel");
         assert!(!h.state().ui.show_shortcuts);
         assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "{way}: the person's Cancel undoes their change");
@@ -1024,4 +1109,22 @@ fn a_dialog_that_waits_for_the_take_does_not_open_from_the_keys_it_was_given() {
     assert!(h.state().dialogs.open.is_none(), "no dialog opens over the take");
     assert!(h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("record"), "the status line says why: {}", h.state().ui.status);
+}
+
+/// Cut and Clear from the keys they were given keep to the MIDI editor under the pointer, as from their own.
+#[test]
+fn given_keys_of_cut_and_clear_keep_to_the_midi_editor_under_the_pointer() {
+    for command in ["edit.cut", "edit.clear"] {
+        let mut app = demo();
+        app.run("ui.shortcut", json!({"command": command, "shortcut": "Cmd+Alt+K"})).unwrap();
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        app.run("window.event_list", json!({})).unwrap();
+        let mut h = harness(app);
+        let over = h.get_by_label("Select a MIDI clip.").rect().center();
+        h.event(egui::Event::PointerMoved(over));
+        h.run_steps(2);
+        press(&mut h, CMD_ALT, Key::K);
+        assert!(h.state().engine.session().find_clip(clip).is_some(), "{command}: no MIDI clip is open, so nothing goes");
+    }
 }

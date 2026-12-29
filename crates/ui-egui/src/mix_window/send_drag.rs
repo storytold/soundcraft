@@ -56,14 +56,14 @@ fn picked_up(app: &SoundApp, slot: SendDrag) -> String {
 /// happened; `run` has put it on the status line, translated.
 pub(crate) fn drop_send(app: &mut SoundApp, from: SendDrag, to: SendDrag, copy: bool) -> Result<(), String> {
     let params = json!({"track": from.track.0, "slot": from.slot, "to_track": to.track.0, "to_slot": to.slot, "copy": copy});
-    app.run("mix.send_transfer", params)?;
+    app.run_quietly("mix.send_transfer", params)?;
     let track = app.engine.session().track(to.track).map(|t| t.name.clone()).unwrap_or_default();
     let place = crate::localized_format!("{track} · Send {letter}", track = track, letter = letter(to.slot));
-    app.ui.status = if copy {
+    app.ui.say(if copy {
         crate::localized_format!("Copied the send to {place}", place = place)
     } else {
         crate::localized_format!("Moved the send to {place}", place = place)
-    };
+    });
     if !copy && app.ui.send_window == Some((from.track, from.slot)) {
         app.ui.send_window = Some((to.track, to.slot));
     }
@@ -87,10 +87,11 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, s
         ui.menu_button(label, |ui| {
             // Built only while the submenu is open, from the tracks the Mix window shows.
             let s = app.engine.session();
+            let shown = super::find::shown(s, &app.mix_find);
             let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = s
                 .tracks
                 .iter()
-                .filter(|t| super::in_mix(s, t) && soundcraft_mix::has_pan_and_sends(t.kind))
+                .filter(|t| (super::in_mix(s, t) || shown.contains(&t.id)) && soundcraft_mix::has_pan_and_sends(t.kind))
                 .map(|t| {
                     (t.id, t.name.clone(), t.mixer.sends.iter().map(|x| x.as_ref().map(|x| super::routing::route_name(app, &x.target))).collect())
                 })

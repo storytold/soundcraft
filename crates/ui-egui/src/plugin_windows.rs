@@ -165,6 +165,23 @@ impl SoundApp {
         self.open_editor_now(at);
     }
 
+    /// A loaded preset gives its slots new instances, whose editors start closed: those open now open again.
+    pub(crate) fn reopen_loaded_editors(&mut self, id: &str, params: &Value) {
+        for at in self.engine.plugin_slots_moved(id, params) {
+            if self.player.as_ref().is_some_and(|p| p.editor_open(at.0, at.1)) {
+                self.reopening.push(self.deferred(at, false, false));
+            }
+        }
+    }
+
+    pub(crate) fn reopen_editors(&mut self) {
+        for d in std::mem::take(&mut self.reopening) {
+            if self.still_holds(&d) {
+                self.open_editor_now(d.key);
+            }
+        }
+    }
+
     /// Opens the editors that waited for the player to take the session, each only if its slot
     /// still has a window.
     pub(crate) fn open_pending_editors(&mut self) {
@@ -200,7 +217,7 @@ impl SoundApp {
 
     fn open_editor_now(&mut self, at: Slot) {
         let Some(p) = &self.player else { return };
-        // Opening it would let a save replace a stored state the plugin refused: that waits for the user to ask.
+        // A change in it would let a save replace a stored state the plugin refused: that waits for the user to ask.
         if !p.has_editor(at.0, at.1) || p.state_refused(at.0, at.1) {
             return;
         }
@@ -209,7 +226,7 @@ impl SoundApp {
         let plugin = slot_plugin(self, at).unwrap_or_default();
         let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |info| info.name);
         let status = format!("{name}: {reason}");
-        self.ui.status = status;
+        self.ui.say(status);
     }
 
     /// Closes `at`'s plugin window, if open, and sends focus back to the slot it was opened from.
@@ -286,6 +303,7 @@ impl SoundApp {
     /// `at` no longer has a window: forget where it was opened from, and close the plugin's own
     /// editor, which belongs to that window.
     fn slot_left_window(&mut self, at: Slot) {
+        self.reopening.retain(|d| d.key != at);
         let focus = &mut self.ui.plugin_window_focus;
         focus.openers.retain(|(s, _)| *s != at);
         if focus.announce.as_ref().is_some_and(|(s, ..)| *s == at) {
@@ -313,7 +331,7 @@ pub(crate) fn slot_click(app: &mut SoundApp, at: Slot, keep: bool, opener: egui:
         app.run("window.plugin", p)
     };
     if let Err(e) = r {
-        app.ui.status = crate::localization::error_text(&e);
+        app.ui.say(crate::localization::error_text(&e));
     }
 }
 
@@ -393,8 +411,19 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             };
             let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
             // A window shows the plugin's parameters: without the plugin there is nothing to show.
-            if crate::mix_window::plugin_info(&plugin).is_none() {
-                return Err(format!("{id}: `{plugin}` is not installed, so it has no window to show"));
+            // A script waits here for its try, as for its other commands on a slot; the window's own thread doesn't.
+            // Asked twice, as its try can end between the first answer and the reason for it.
+            let mut again = true;
+            while soundcraft_engine::cmd::plugin_info(&plugin).is_none() {
+                if soundcraft_mix::plugin_trying(&plugin) {
+                    return Err(format!("{id}: `{plugin}` has no window yet: it is still being tried or loaded before its first use"));
+                }
+                if let Some(why) = crate::mix_window::plugin_failure(&plugin) {
+                    return Err(format!("{id}: `{plugin}` has no window to show: {why}"));
+                }
+                if !std::mem::take(&mut again) {
+                    return Err(format!("{id}: `{plugin}` is not installed, so it has no window to show"));
+                }
             }
             let (role, replaced) = app.show_plugin_window(at, keep);
             let mut v = reply(app, at, Some(role));
