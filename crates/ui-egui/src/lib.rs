@@ -97,7 +97,7 @@ mod exit_hook_tests;
 #[cfg(test)]
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
-pub use services::Services;
+pub use services::{MidiStudioError, OpenMidiStudioFn, Services};
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
@@ -837,6 +837,17 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// When the audio devices were last reopened automatically after a device reset, so a device
+    /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
+    /// a user's open (Apply, Reconnect).
+    auto_reopened: Option<std::time::Instant>,
+    /// A reopen pending after a device reset, done on the next frame: what to report once it is
+    /// done (the cause, which side asked, and what the transport was doing).
+    reopen_pending: Option<app::PendingReopen>,
+    /// What the transport was doing (recording, playing) when a clock failure, stall or lost
+    /// device stopped it, and when, for the idle recovery's status to keep saying so (see
+    /// `SoundApp::watch_output`).
+    clock_stop: Option<(bool, bool, std::time::Instant)>,
     /// How many channels the audio input of the open player has, probed off the UI thread only when
     /// `track.new` (or the New Tracks dialog) asks for audio tracks with no recorder open.
     input_width: app::InputWidth,

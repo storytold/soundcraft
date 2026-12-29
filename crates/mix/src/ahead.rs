@@ -1048,7 +1048,7 @@ impl MixEngine {
                 st.got = frames;
             }
             if st.away && std::mem::take(&mut st.listening) {
-                st.forget_delay();
+                st.forget_all_delay();
             }
             if st.away {
                 // No frame of it is live input now, whatever its last block here was.
