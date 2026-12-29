@@ -48,20 +48,22 @@ fn tab(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     s.edit.selection = r;
     s.edit.selected_clips.clear();
+    // The playhead goes with the timeline selection: unlinked, both stay.
     if s.edit.link_timeline_edit {
         s.edit.timeline_selection = r;
-    }
-    if !extend {
-        s.edit.playhead = r.start;
-        e.transport_requests.push(TransportRequest::Locate(r.start));
+        if !extend {
+            s.edit.playhead = r.start;
+            e.transport_requests.push(TransportRequest::Cue(r.start));
+        }
     }
     Ok(json!({"selection": r}))
 }
 
-/// Whether Tab has a stop after the insertion point or the selection's start. Every stop of a clip lies at or before
-/// its end, which is a stop itself.
-pub fn tab_stop_ahead(s: &Session) -> bool {
-    let from = s.edit.selection.start;
+/// Whether Tab has a stop after the insertion point or the selection's start, or, to `extend` the selection, after its
+/// end. Every stop of a clip lies at or before its end, which is a stop itself.
+pub fn tab_stop_ahead(s: &Session, extend: bool) -> bool {
+    let sel = s.edit.selection;
+    let from = if extend { sel.end } else { sel.start };
     s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).flat_map(|t| t.clips()).any(|c| c.start.max(c.end()) > from)
 }
 
@@ -144,7 +146,9 @@ fn transient(
 
 /// The transients of track `t` in `around`, from the cache when nothing there has changed.
 fn analysed(s: &Session, t: TrackId, around: Range) -> Vec<Samples> {
-    let clips: Vec<Clip> = s.track(t).map_or_else(Vec::new, |tr| tr.clips().iter().filter(|c| c.range().overlaps(&around)).cloned().collect());
+    // As they are heard, so that bypassing a clip gain counts as a change.
+    let heard = |c: &Clip| soundcraft_mix::without_bypassed_gain(s, c).unwrap_or_else(|| c.clone());
+    let clips: Vec<Clip> = s.track(t).map_or_else(Vec::new, |tr| tr.clips().iter().filter(|c| c.range().overlaps(&around)).map(heard).collect());
     let audio: Vec<Weak<SourceAudio>> = clips
         .iter()
         .filter_map(|c| if let ClipContent::Audio { source, .. } = c.content { s.pool.get(source).map(Arc::downgrade) } else { None })
@@ -247,7 +251,7 @@ mod tests {
         e.execute("edit.select", &json!({"tracks": [t.0], "start": 0})).unwrap();
         assert_eq!(walk(&mut e, false), [1.0, 3.0, 5.0, 6.0, 8.0].map(at));
         assert_eq!(walk(&mut e, true), [6.0, 5.0, 3.0, 1.0].map(at));
-        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Locate(at(1.0))));
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Cue(at(1.0))));
 
         assert_eq!(tab(&mut e, false, true), (at(1.0), at(3.0)));
         assert_eq!(tab(&mut e, false, true), (at(1.0), at(5.0)));
@@ -255,6 +259,21 @@ mod tests {
         e.execute("edit.select", &json!({"start": at(5.5), "end": at(7.0)})).unwrap();
         assert_eq!(tab(&mut e, true, true), (at(5.5), at(6.0)));
         assert_eq!(tab(&mut e, true, true), (at(5.0), at(6.0)));
+    }
+
+    /// Unlinked, Tab moves the edit insertion alone: Play still starts where it did, and what plays goes on (#1925).
+    #[test]
+    fn unlinked_tab_leaves_the_playhead() {
+        let mut s = Session::new("t", SampleRate::HZ_48000);
+        let t = audio_track(&mut s, "A", &[(1.0, 2.0)], vec![0.0; at(2.0) as usize]);
+        let mut e = Engine::new(s);
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 7})).unwrap();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        let before = e.session().edit.clone();
+        assert_eq!(walk(&mut e, false), [1.0, 3.0].map(at));
+        let edit = &e.session().edit;
+        assert_eq!((edit.timeline_selection, edit.playhead), (before.timeline_selection, before.playhead));
+        assert_eq!(e.transport_requests, []);
     }
 
     #[test]

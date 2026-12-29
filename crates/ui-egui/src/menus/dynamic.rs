@@ -139,8 +139,8 @@ pub fn run(app: &mut SoundApp, action: &Action) {
 /// Which plugin scans the native menu bar started and that have not finished yet.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MenuScans {
-    clap: bool,
-    vst3: bool,
+    pub(crate) clap: bool,
+    pub(crate) vst3: bool,
 }
 
 /// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,
@@ -402,6 +402,7 @@ mod tests {
         assert!(enabled);
         assert!(matches!(entries.as_slice(), [Entry::Item { enabled: false, action: None, .. }]), "only a disabled note");
         app.ui.recent_sessions = vec!["/nowhere/Song.scraft".into()];
+        app.finish_recent_check();
         let [Contents { entries, .. }, _] = submenus(&mut app);
         assert!(
             entries
@@ -421,6 +422,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
         let enabled = |app: &mut SoundApp| {
+            app.finish_recent_check();
             let [Contents { entries, .. }, _] = submenus(app);
             entries.iter().any(|e| matches!(e, Entry::Item { action: Some(Action::OpenRecent(_)), enabled: true, .. }))
         };
@@ -430,6 +432,42 @@ mod tests {
         // The app's clock moves on its own: egui's input time stands still while the window is hidden.
         app.advance_test_clock(std::time::Duration::from_secs(60));
         assert!(enabled(&mut app), "re-checked once the app clock has moved past the check's lifetime");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recent session can't be opened during a pass: its entry is greyed out, and a pick from a menu one refresh
+    /// behind says why and leaves the take running. After Stop the same pick asks about the unsaved changes.
+    #[test]
+    fn a_recent_session_waits_for_the_take_being_recorded() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("sc-recent-pass-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Other.scraft");
+        std::fs::write(&path, b"").unwrap();
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
+        let entry = |app: &mut SoundApp| {
+            let [Contents { entries, .. }, _] = submenus(app);
+            entries
+                .into_iter()
+                .find_map(|e| match e {
+                    Entry::Item { action: Some(action @ Action::OpenRecent(_)), enabled, .. } => Some((action, enabled)),
+                    _ => None,
+                })
+                .expect("the session is listed")
+        };
+        let (action, enabled) = entry(&mut app);
+        assert!(enabled);
+        app.engine.transport.recording = true;
+        assert!(!entry(&mut app).1, "greyed out during the pass");
+        run(&mut app, &action);
+        assert!(app.engine.transport.recording, "the take goes on");
+        assert!(app.dialogs.open.is_none(), "no save question");
+        assert_eq!(app.ui.status, "Stop recording first");
+        app.engine.transport.recording = false;
+        assert!(entry(&mut app).1);
+        run(&mut app, &action);
+        assert!(app.dialogs.open.is_some(), "the save question");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -486,7 +524,7 @@ mod tests {
         app.run("edit.select", json!({"tracks": [first]})).unwrap();
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).unwrap();
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         let second = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         assert_eq!(second, first, "the new session reuses the id, so only the session tells them apart");
         app.run("edit.select", json!({"tracks": [second]})).unwrap();

@@ -7,7 +7,10 @@ use egui::{DroppedFile, Event, Modifiers, PointerButton, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
-use soundcraft_model::TrackId;
+use soundcraft_engine::Engine;
+use soundcraft_model::{ChannelFormat, Insert, TrackId, TrackKind};
+use soundcraft_playback::Player;
+use soundcraft_ui_egui::sampler_window::SampleRead;
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,6 +140,29 @@ fn dropping_audio_without_a_path_reads_its_bytes() {
     assert_eq!(h.state().engine.session().sources.len(), before);
 }
 
+/// A sample whose bytes the shell reads replaces a hosted instrument as one with a path does: Undo brings the
+/// instrument back with the settings it played with, not those the session last stored.
+#[test]
+fn undo_of_a_sample_dropped_without_a_path_brings_the_instrument_back_as_it_was() {
+    crate::track_preset_state::install_clap_fixture();
+    let mut engine = Engine::default();
+    let track = engine.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+    engine.session_mut().track_mut(track).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    let player = Player::new(engine.session_arc());
+    let live = player.capture_states().remove(0).2;
+    let stale: Vec<u8> = [0.25_f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    assert_ne!(live, stale);
+    engine.session_mut().track_mut(track).unwrap().instrument.as_mut().unwrap().set_state_bytes(&stale);
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    let file = Arc::new(Dropped { path: PathBuf::from("web drop.wav"), bytes: wav(0.25) });
+    app.load_sample_bytes(&SampleRead { track, file: file.clone() }, file.bytes());
+    let instrument = |app: &SoundApp| app.engine.session().track(track).unwrap().instrument.clone().unwrap();
+    assert_eq!(instrument(&app).plugin, "sampler");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(instrument(&app).plugin, "clap:org.soundcraft.test.gain");
+    assert_eq!(instrument(&app).state_bytes(), Some(live));
+}
+
 /// With Loop on, the loop's start "L" is drawn over the sample's start "S" as long as both are at the beginning, and
 /// over a part of it when "S" is a little further on: a press right behind the line of "S" is one on the flag "L". The
 /// drag is a quick one: it counts as a drag only when the pointer is well past the flag. A second button pressed
@@ -212,4 +238,29 @@ fn a_built_in_instruments_menu_opens_its_parameters() {
     h.get_by_label("Edit Parameters…").click();
     h.step();
     assert_eq!(h.state().ui.plugin_windows, vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
+}
+
+/// What a drop did is published in the pass that handled it, before another message can take its place.
+#[test]
+fn a_dropped_file_is_announced_in_the_same_pass() {
+    let path = std::env::temp_dir().join(format!("sc-sampler-announced-{}.wav", std::process::id()));
+    std::fs::write(&path, wav(0.1)).unwrap();
+    let (mut h, keys) = harness();
+    let r = h.state().sample_drop_targets.iter().rev().find(|(_, t)| *t == keys).map(|(r, _)| *r).unwrap();
+    h.state_mut().synthetic.push(Event::PointerMoved(r.center()));
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    let said = h.state().ui.announcements;
+    h.input_mut().dropped_files.push(Arc::new(Dropped { path: path.clone(), bytes: Vec::new() }));
+    for _ in 0..4 {
+        step(&mut h);
+        if h.state().ui.announcements > said {
+            break;
+        }
+    }
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("loaded into the sampler"), "{status}");
+    assert!(h.query_by_role_and_label(Role::Status, &status).is_some(), "{status}");
+    std::fs::remove_file(&path).unwrap();
 }
