@@ -28,6 +28,7 @@ fn is_control_method(method: &str) -> bool {
             | "ui.text"
             | "ui.screenshot"
             | "audio.health"
+            | "ui.system_usage"
             | "app.quit"
     )
 }
@@ -44,7 +45,7 @@ fn app_request(method: &str, params: Value) -> (String, Value) {
 pub(crate) fn app(args: &AppArgs, out: &mut dyn Write) -> Result<(), CliError> {
     let method = &args.method;
     let params = args.json.clone().unwrap_or_else(|| json!({}));
-    let mut r = Remote::new(&args.control.port);
+    let mut r = Remote::control(&args.control.port, args.control.token_file.clone());
     // A bare command id is shorthand for engine.execute. Control-channel methods stay methods.
     let (m, p) = app_request(method, params);
     let v = r.request(&m, p)?;
@@ -68,7 +69,7 @@ mod tests {
         assert_eq!(m, "engine.execute");
         let (m, _) = app_request("track.new", json!({}));
         assert_eq!(m, "engine.execute");
-        for method in ["session.inspect", "engine.commands", "engine.parity", "ui.screenshot", "audio.health", "app.quit"] {
+        for method in ["session.inspect", "engine.commands", "engine.parity", "ui.screenshot", "audio.health", "ui.system_usage", "app.quit"] {
             assert_eq!(app_request(method, json!({})).0, method);
         }
         for (method, params) in [

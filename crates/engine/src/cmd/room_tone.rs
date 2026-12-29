@@ -73,7 +73,7 @@ fn describe(s: &Session, t: RoomTone) -> Value {
 
 fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     let explicit = p.get("clip").is_some() || p.get("clips").is_some();
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, SET, p)?;
     let s = e.session();
     let id = match ids.as_slice() {
         [id] => *id,
@@ -97,8 +97,9 @@ fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     let offset = clip.source_offset().saturating_add(window.start - clip.start);
     let stored = s.source(source).map(|f| f.frames).ok_or_else(|| bad(SET, format!("the audio file of “{}” is missing", clip.name)))?;
     // The stored count isn't refreshed when a session reopens; the decoded audio is what plays.
-    let frames = s.pool.get(source).map_or(stored, |a| a.frames() as u64);
-    let tone = RoomTone { source, offset, length: window.len(), gain_db: clip.gain_db }
+    let frames = s.pool.get(source).map_or(stored, |a| soundcraft_mix::source_frames(a) as u64);
+    let gain_db = if soundcraft_mix::clip_gain_bypassed(s, id) { 0.0 } else { clip.gain_db };
+    let tone = RoomTone { source, offset, length: window.len(), gain_db }
         .sanitized(frames)
         .ok_or_else(|| bad(SET, format!("“{}” plays no audio from its file", clip.name)))?;
     if tone.length < s.sample_rate.samples(MIN_TONE_SECONDS) {
@@ -189,7 +190,7 @@ fn fill(e: &mut Engine, p: &Value) -> Result<Value> {
     // The window was checked against the session file's frame count, which can be stale when the
     // file was replaced by a shorter one: tile only audio that decoded.
     let tone = tone
-        .sanitized(audio.frames() as u64)
+        .sanitized(soundcraft_mix::source_frames(audio) as u64)
         .filter(|t| t.length >= s.sample_rate.samples(MIN_TONE_SECONDS))
         .ok_or_else(|| bad(FILL, format!("{name} is now shorter than the room tone; set the room tone again")))?;
     let ms = |k: &str, d: f64| s.sample_rate.samples(f64_or(p, k, d).clamp(0.0, 10_000.0) / 1000.0);
@@ -254,6 +255,9 @@ mod tests {
             frames: frames as u64,
             sample_rate: 48_000,
             format: FileFormat::Wav,
+            media_identity: None,
+            original_media_identity: None,
+            reference: Default::default(),
             time_reference: 0,
             unsaved: false,
         });
