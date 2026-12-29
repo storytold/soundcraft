@@ -1,7 +1,7 @@
 //! File menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, clip_ids_param, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
-    tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, clip_ids_param, flag_param, has_selection, has_tracks, i64_or, position_param, range_param, str_param,
+    track_param, tracks_param, tracks_required,
 };
 
 use crate::io::ImportTo;
@@ -177,8 +177,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them", always, bounce),
-        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning, failed_plugins and missing_audio as file.bounce_mix gives them, each plugin with the files it is missing from", has_tracks, |e, p| {
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, realtime?: false (true renders no faster than playback, for a sample player that drops notes in a normal bounce; twice with normalize or target_lufs), replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them", always, bounce),
+        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo, realtime?: false (as in file.bounce_mix, one stem after another; a muted track with an active pre-fader send then gets a stem even if it is silent)} → files; a warning, failed_plugins and missing_audio as file.bounce_mix gives them, each plugin with the files it is missing from", has_tracks, |e, p| {
             let mut stems = stems_job(e, p)?;
             while let Some(job) = stems.next_stem()? {
                 let path = job.path().to_path_buf();
@@ -864,11 +864,38 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
 
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     let job = bounce_job(e, p)?;
-    let path = job.path().to_string_lossy().into_owned();
-    let (sample_rate, frames) = (job.sample_rate(), job.frames());
+    let reply = BounceReply::new(&job, p)?;
+    Ok(reply.of(&job.run()?))
+}
+
+/// What `file.bounce_mix` answers, for a host that renders its [`bounce_job`] over many frames.
+pub struct BounceReply {
+    path: String,
+    sample_rate: SampleRate,
+    frames: usize,
+    target: Option<crate::io::LoudnessTarget>,
+}
+
+impl BounceReply {
+    /// For the `job` made of `p`.
+    pub fn new(job: &crate::io::Bounce, p: &Value) -> Result<Self> {
+        Ok(Self {
+            path: job.path().to_string_lossy().into_owned(),
+            sample_rate: job.sample_rate(),
+            frames: job.frames(),
+            target: loudness_target(p)?,
+        })
+    }
+
+    /// The answer once the job is `done`.
+    pub fn of(&self, done: &crate::io::Bounced) -> Value {
+        bounce_reply(self, done)
+    }
+}
+
+fn bounce_reply(job: &BounceReply, done: &crate::io::Bounced) -> Value {
+    let &BounceReply { ref path, sample_rate, frames, target } = job;
     let seconds = frames as f64 / sample_rate.as_f64();
-    let target = loudness_target(p)?;
-    let done = job.run()?;
     let mut out = json!({
         "path": path,
         "bytes": done.bytes,
@@ -914,7 +941,7 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     crate::io::report_missing_audio(&mut out, &done.missing_audio);
     crate::io::report_failed_plugins(&mut out, &done.failed_plugins);
-    Ok(out)
+    out
 }
 
 /// The warning for a bounce whose loudness could not be measured: not normalized, but lowered to the
@@ -978,6 +1005,15 @@ fn bounce_bit_depth(name: &str, p: &Value) -> Result<craft_audio::BitDepth> {
     }
 }
 
+/// `realtime`. The browser has no clock to go by, and no hosted plugins that need it.
+fn real_time_param(p: &Value, id: &str) -> Result<bool> {
+    let on = flag_param(p, id, "realtime")?;
+    if on && cfg!(target_arch = "wasm32") {
+        return Err(bad(id, "`realtime` is not available in the browser"));
+    }
+    Ok(on)
+}
+
 /// The stems `file.bounce_stems` writes for `p`, none of them rendered yet.
 pub fn stems_job(e: &Engine, p: &Value) -> Result<crate::io::StemBounce> {
     let id = crate::io::BOUNCE_STEMS_ID;
@@ -987,7 +1023,8 @@ pub fn stems_job(e: &Engine, p: &Value) -> Result<crate::io::StemBounce> {
     let r = bounce_range(e, id, p)?;
     let opts = encode_options(id, p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
     let fold = fold_down_param(p, id)?;
-    crate::io::StemBounce::new(e, dir, r, &opts, fold)
+    let real_time = real_time_param(p, id)?;
+    Ok(crate::io::StemBounce::new(e, dir, r, &opts, fold)?.with_real_time(real_time))
 }
 
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.
@@ -1006,6 +1043,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let fold = fold_down_param(p, "file.bounce_mix")?;
     let bus = bounce_bus(e, p)?;
     let target = loudness_target(p)?;
+    let real_time = real_time_param(p, "file.bounce_mix")?;
     let path = std::path::Path::new(&path);
     let replace = bool_or(p, "replace", false);
     crate::io::preflight_bounce_destination(e, path, replace)?;
@@ -1027,7 +1065,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
             )?
         }
     };
-    let job = job.with_replace(replace);
+    let job = job.with_replace(replace).with_real_time(real_time);
     Ok(match target {
         Some(t) => job.with_loudness(t),
         None => job,

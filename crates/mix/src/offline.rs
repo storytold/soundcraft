@@ -70,7 +70,17 @@ pub struct Alignment {
 impl Alignment {
     /// Of the main mix of `s` where `range` starts. Makes every plugin of `s` once and renders one block.
     pub fn of(s: &Session, range: Range) -> Self {
+        Self::of_render(s, RangeRender::new(s, None, range, 1024))
+    }
+
+    /// The same for a render in real time ([`RangeRender::set_real_time`]): a plugin may have another latency offline.
+    pub fn in_real_time(s: &Session, range: Range) -> Self {
         let mut render = RangeRender::new(s, None, range, 1024);
+        render.set_real_time();
+        Self::of_render(s, render)
+    }
+
+    fn of_render(s: &Session, mut render: RangeRender) -> Self {
         // Nobody hears this block, so no instrument has to have its sounds.
         render.wait.for_files = false;
         while render.done == 0 && render.next_block(s).is_some() {}
@@ -141,6 +151,36 @@ pub struct RangeRender {
     /// The start of the render while it goes on, see [`RangeRender::render_first`].
     starting: Option<Starting>,
     wait: Wait,
+    /// Set for a render that goes no faster than playback.
+    pace: Option<Pace>,
+}
+
+/// Holds a render back to the speed of playback.
+#[derive(Default)]
+struct Pace {
+    /// When the next block may be rendered; `None` before the first.
+    next: Option<std::time::Instant>,
+}
+
+impl Pace {
+    /// How long one call waits at most, so its caller can draw or cancel in between.
+    const STEP: std::time::Duration = std::time::Duration::from_millis(5);
+    /// How much of a delay is made up for. After a longer one the render is late rather than in a hurry.
+    const CATCH_UP: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// Whether the next block may be rendered now. If not, it has waited a moment.
+    fn is_due(&self) -> bool {
+        let wait = self.next.map_or(std::time::Duration::ZERO, |next| next.saturating_duration_since(std::time::Instant::now()));
+        std::thread::sleep(wait.min(Self::STEP));
+        wait.is_zero()
+    }
+
+    /// A block that plays for `seconds` was started.
+    fn started(&mut self, seconds: f64) {
+        let now = std::time::Instant::now();
+        let due = self.next.map_or(now, |next| next.max(now.checked_sub(Self::CATCH_UP).unwrap_or(next)));
+        self.next = Some(due + std::time::Duration::from_secs_f64(seconds));
+    }
 }
 
 /// One try to render the first block of a [`RangeRender`].
@@ -207,7 +247,17 @@ impl RangeRender {
             latency: 0,
             starting: None,
             wait: Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_QUIET, INSTRUMENT_WAIT_LIMIT),
+            pace: None,
         }
+    }
+
+    /// Renders no faster than playback, and tells the plugins that they play. For a sample player that streams from
+    /// disk and drops notes when it is asked for audio faster than that. Call before the first block. Not in the
+    /// browser, which has no clock here (and no hosted plugins).
+    pub fn set_real_time(&mut self) {
+        // Plugins are only made with the first block.
+        self.eng.set_offline(false);
+        self.pace = Some(Pace::default());
     }
 
     /// Delay compensation waits at least as long as `a` says, so a session with some tracks left out plays the
@@ -313,7 +363,8 @@ impl RangeRender {
 
     /// Renders one more block of the mix of `s` (the session given to [`RangeRender::new`]) and
     /// returns it as `(channels, n)`: the next `n` samples of the range lead each channel (none
-    /// while the mix's latency is still being skipped, or the start takes longer). `None` once the
+    /// while the mix's latency is still being skipped, the start takes longer, or a render in real
+    /// time has to wait). `None` once the
     /// range is done.
     pub fn next_block(&mut self, s: &Session) -> Option<(&[Vec<f32>], usize)> {
         self.next_block_inner(s, None)
@@ -329,7 +380,13 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
+        if self.pace.as_ref().is_some_and(|pace| !pace.is_due()) {
+            return Some((&self.tmp, 0));
+        }
         if self.done > 0 {
+            if let Some(pace) = &mut self.pace {
+                pace.started(n as f64 / s.sample_rate.as_f64());
+            }
             self.render(s, self.start + self.done as i64, n, prepared);
             // Main-thread time after every block, the last included, see `render_first`.
             self.eng.idle_plugins();
@@ -337,6 +394,9 @@ impl RangeRender {
             return Some((&self.tmp, 0));
         }
         if self.done == 0 {
+            if let Some(pace) = &mut self.pace {
+                pace.started(n as f64 / s.sample_rate.as_f64());
+            }
             // The first block tells the mix's latency: render that much more and drop the head.
             self.latency = match self.tap {
                 Tap::Bus(b) => self.eng.bus_latency(b),

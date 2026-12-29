@@ -79,6 +79,7 @@ fn a_list_in_a_dialog_can_be_used_from_the_keyboard() {
         sample_rate: 48_000,
         normalize: false,
         dither: false,
+        real_time: false,
     };
     h.state_mut().dialogs.open = Some(bounce);
     h.run_steps(4);

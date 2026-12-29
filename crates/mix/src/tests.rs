@@ -5825,6 +5825,62 @@ fn with_reloads<T>(make: impl Fn() -> Reloads + 'static, f: impl FnOnce(&dyn Fn(
     out
 }
 
+/// A sample player that streams: a sound is only there as long after its first block as it is into the render. It plays
+/// silence where it is asked for one earlier, and when it is told that it renders offline.
+struct Streams {
+    inner: Box<dyn Plugin>,
+    offline: bool,
+    /// When it was asked for the first block after a reset, and the frames it was asked for since.
+    began: Option<std::time::Instant>,
+    asked: usize,
+}
+
+impl Plugin for Streams {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
+    }
+    fn reset(&mut self) {
+        (self.began, self.asked) = (None, 0);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], n: usize) {
+        let there = self.began.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64() * 48_000.0;
+        // It has a block and a half in hand, as a real one has its preload.
+        let level = if !self.offline && self.asked as f64 <= there + 768.0 { 0.5 } else { 0.0 };
+        self.asked += n;
+        for c in io.iter_mut() {
+            c[..n].fill(level);
+        }
+    }
+}
+
+/// #4354: a render in real time gives a sample player that streams the time it has in playback.
+#[test]
+fn a_render_in_real_time_waits_for_an_instrument_that_streams() {
+    let (s, _) = session_that_reloads();
+    instances::register_test_plugin("clap:test.reloads", || {
+        Box::new(Streams { inner: soundcraft_dsp::create("gain").unwrap(), offline: false, began: None, asked: 0 })
+    });
+    let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
+    r.set_real_time();
+    let mut out = Vec::new();
+    while let Some((chunk, n)) = r.next_block(&s) {
+        out.extend_from_slice(&chunk[0][..n]);
+    }
+    instances::unregister_test_plugin("clap:test.reloads");
+    assert_eq!(out.len(), 9600);
+    assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where a sound is missing");
+}
+
 /// The timing the stems of a mix are rendered with is that of the mix once its instruments found their
 /// latencies, also when they still load where it is measured.
 #[test]

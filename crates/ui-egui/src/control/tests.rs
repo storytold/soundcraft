@@ -1628,6 +1628,34 @@ fn step_stems(a: &mut SoundApp, ctx: &egui::Context, reply: &Receiver<Value>, do
     }
 }
 
+/// #4354: a mix bounced in real time lasts as long as the audio, so it runs over many frames too, and is answered when
+/// its file is there, or when it is cancelled.
+#[test]
+fn a_mix_bounce_in_real_time_runs_over_frames_and_answers_at_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    for cancel in [false, true] {
+        let (mut a, _, _) = stems_request(dir.path());
+        let mix = dir.path().join(format!("Mix {cancel}.wav"));
+        let params = json!({"path": mix, "start": 0, "end": 4_800, "realtime": true});
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "file.bounce_mix", "params": params}));
+        assert!(handle(&mut a, &ctx, &req).is_none(), "{}", a.ui.status);
+        assert!(crate::bounce::defer_close(&mut a), "somebody waits for the file");
+        if cancel {
+            a.quit_requested = true;
+            crate::bounce::step(&mut a, &ctx);
+        } else {
+            step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+        }
+        let answer = reply.try_recv().unwrap();
+        assert_eq!((answer["ok"] == true, mix.exists()), (!cancel, !cancel), "{answer}");
+        assert!(a.bounce.is_none() && a.mix_export.is_none());
+        if !cancel {
+            assert_eq!(answer["result"]["frames"], 4_800);
+        }
+    }
+}
+
 /// #3701: the stems are rendered over several frames, and the request is answered, as it is for a caller that waits
 /// inside one frame, when the last file is there. A request sent after it waits for it.
 #[test]

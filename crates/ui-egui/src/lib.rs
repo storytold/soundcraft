@@ -1268,6 +1268,8 @@ pub struct SoundApp {
     pub(crate) freeze_storing: bool,
     /// The stems bounce that [`Self::bounce`] renders one stem of.
     pub(crate) stems: Option<bounce::StemsExport>,
+    /// Who waits for the answer of the mix bounce in [`Self::bounce`], when it was asked for over a control channel.
+    pub(crate) mix_export: Option<bounce::MixExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     /// The session being read in the background, to open next.

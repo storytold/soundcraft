@@ -65,6 +65,7 @@ pub enum Dialog {
         sample_rate: u32,
         normalize: bool,
         dither: bool,
+        real_time: bool,
     },
     ClipGain {
         id: ClipId,
@@ -817,6 +818,7 @@ impl Dialogs {
                     sample_rate: e.session().sample_rate.hz(),
                     normalize: false,
                     dither: false,
+                    real_time: false,
                 }
             }
             "file.import_audio" => {
@@ -1596,7 +1598,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         match &mut d {
             form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
             Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
-            Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
+            Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither, real_time } => {
                 bounce_file_row(app, ui, path, format);
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
@@ -1625,6 +1627,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers.",
                     ),
                 );
+                if !cfg!(target_arch = "wasm32") {
+                    crate::widgets::checkbox(ui, real_time, crate::localization::text("Render at playback speed")).on_hover_text(
+                        crate::localization::text(
+                            "For sample players that drop notes in a normal bounce. Takes as long as the audio plays, and twice that with Normalize.",
+                        ),
+                    );
+                }
                 ui.label(
                     egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
                         .small()
@@ -1650,7 +1659,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 // Enter never replaces a file by itself, so the focus doesn't start on Replace.
                 let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
                 if buttons_with_focus(ui, ok, enter && !replace, true, focus) {
-                    let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
+                    let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "realtime": real_time, "replace": replace});
                     if *sample_rate != app.engine.session().sample_rate.hz() {
                         params["sample_rate"] = json!(sample_rate);
                     }

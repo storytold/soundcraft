@@ -160,6 +160,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 768000, "description": "Delivery rate in Hz; defaults to the session rate."},
                 "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
+                "realtime": {"type": "boolean", "description": "Render no faster than playback (default: false), for a sample player that drops notes in a normal bounce. Takes as long as the audio plays, twice that with normalize or target_lufs. In the open window a long one outlasts the reply (an error that starts with timeout) and goes on."},
                 "replace": {"type": "boolean", "description": "Explicitly replace an existing mix file (default: false)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
             }),
