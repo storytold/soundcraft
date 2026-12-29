@@ -545,3 +545,26 @@ fn each_swatch_describes_its_colour() {
         assert_eq!(description.as_deref(), Some(format!("#{r:02X}{g:02X}{b:02X}").as_str()), "{label}");
     }
 }
+
+#[test]
+fn space_plays_after_picking_a_color_target_with_the_mouse() {
+    let (mut h, _) = palette_open_on("Keys");
+    choose(&mut h, "Apply to", "Markers");
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    press(&mut h, Key::Space);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space reopened Apply to");
+    assert!(h.state().is_playing());
+}
+
+#[test]
+fn space_plays_after_escaping_a_list_opened_with_the_mouse() {
+    let (mut h, _) = palette_open_on("Keys");
+    h.get_by_role_and_label(Role::ComboBox, "Apply to").click();
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    press(&mut h, Key::Escape);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    press(&mut h, Key::Space);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Space reopened Apply to");
+    assert!(h.state().is_playing());
+}

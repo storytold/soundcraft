@@ -498,8 +498,14 @@ impl Picker {
         // The first popup pass can be invisible while it measures the list.
         // Defer the focus handoff until an enabled row has registered.
         let focus_pending = list.with("focus_pending");
+        let return_focus = list.with("return_focus");
         if activated && !egui::Popup::is_id_open(ui.ctx(), list) {
-            ui.data_mut(|d| d.insert_temp(focus_pending, true));
+            // A mouse click must leave Space for playback and Enter for the dialog when the list closes.
+            let from_pointer = response.clicked_by(egui::PointerButton::Primary);
+            ui.data_mut(|d| {
+                d.insert_temp(focus_pending, true);
+                d.insert_temp(return_focus, !from_pointer);
+            });
         }
         let height = ui.spacing().combo_height;
         let inner = egui::Popup::menu(&response)
@@ -522,7 +528,9 @@ impl Picker {
                         // to dismiss it, and focus must leave the disappearing row on either exit.
                         if rows.iter().any(|(row, _)| row.clicked()) || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                             ui.close();
-                            response.request_focus();
+                            if ui.data_mut(|d| d.remove_temp::<bool>(return_focus)).unwrap_or(false) {
+                                response.request_focus();
+                            }
                             return result;
                         }
                         let target = if !rows.is_empty() && ui.data_mut(|d| d.remove_temp::<bool>(focus_pending)).unwrap_or(false) {
