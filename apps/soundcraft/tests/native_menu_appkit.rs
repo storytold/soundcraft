@@ -137,7 +137,8 @@ fn main() {
                 check(&item.submenu().expect("a submenu"), child, aliases, shown);
                 continue;
             }
-            let shortcut = menus::command_for_path(&child.path, aliases).as_deref().and_then(menus::shortcut_for);
+            // The Mac's keys: ⌘, is Preferences', so Identify Sync Point shows none.
+            let shortcut = menus::command_for_path(&child.path, aliases).as_deref().and_then(|id| soundcraft_ui_egui::keymap::shortcut_on(id, true));
             let (key, modifiers) = given_key(&item);
             match shortcut.as_deref().and_then(shortcuts::menu_key_equivalent) {
                 Some(want) => {
