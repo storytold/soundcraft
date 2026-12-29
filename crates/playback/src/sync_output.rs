@@ -879,6 +879,28 @@ fn drive<C: SyncPort>(
 struct Held {
     on: bool,
     answer: Option<Sender<()>>,
+    /// Released before a port being opened when the hold came had settled (the hold's wait ran
+    /// out): the worker stays held until that open has ended and what it opened is closed, so
+    /// that it is never taken, then says so ([`outputs_settled_late`]).
+    draining: bool,
+    /// After that: still held, until the hold of the inputs that open again because of it comes
+    /// and goes (so a slow open does not race them again), or until this time at the latest.
+    parked_until: Option<Instant>,
+}
+
+/// How long a worker that settled a hold late stays held at most, waiting for the inputs' next
+/// hold ([`Held::parked_until`]).
+const PARKED: Duration = Duration::from_secs(2);
+
+/// Set when an output worker let go of a hold only after the MIDI inputs had stopped waiting for
+/// it ([`Held`]): an output handle may have been open while they opened again.
+static SETTLED_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an output worker settled a hold late since the last call: the MIDI inputs are then to
+/// be opened again, now that no output handle older than them is open.
+#[cfg(any(windows, test))]
+pub(crate) fn outputs_settled_late() -> bool {
+    SETTLED_LATE.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 impl Held {
@@ -891,6 +913,10 @@ impl Held {
         now: Instant,
     ) {
         self.on = true;
+        // A hold of its own covers what an earlier one left: its answer waits for an open under
+        // way, and its release lets go.
+        self.draining = false;
+        self.parked_until = None;
         close_for_hold(ports, stats, open, now);
         if open.opening() {
             self.answer = Some(ack);
@@ -900,8 +926,19 @@ impl Held {
     }
 
     fn end<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, now: Instant) {
+        if self.answer.take().is_some() {
+            // Still waiting for a port being opened: what it opens is closed when it comes,
+            // never taken (the reap wants nothing while held).
+            self.draining = true;
+            return;
+        }
+        self.let_go(ports, now);
+    }
+
+    fn let_go<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, now: Instant) {
         self.on = false;
-        self.answer = None;
+        self.draining = false;
+        self.parked_until = None;
         for p in ports.values_mut().filter(|p| p.link.is_none()) {
             p.retry = now;
         }
@@ -909,14 +946,30 @@ impl Held {
 
     /// Answer the hold once no port is being opened any more; until then, look again shortly
     /// (`soon`): the open's end does not wake the worker.
-    fn settle<C>(&mut self, open: &impl ports::Connect<C>, now: Instant, soon: &mut impl FnMut(Instant)) {
-        if !self.on || self.answer.is_none() {
+    fn settle<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, open: &impl ports::Connect<C>, now: Instant, soon: &mut impl FnMut(Instant)) {
+        if let Some(until) = self.parked_until {
+            if now >= until {
+                self.let_go(ports, now);
+                soon(now);
+            } else {
+                soon(until);
+            }
+            return;
+        }
+        if !self.on || (self.answer.is_none() && !self.draining) {
             return;
         }
         if open.opening() {
             soon(now + OPENING_POLL);
         } else if let Some(answer) = self.answer.take() {
             let _ = answer.send(());
+        } else if self.draining {
+            self.draining = false;
+            log::info!("MIDI output: a port being opened settled after the MIDI inputs opened again; they are opened again");
+            SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
+            // Held on until the inputs, told so, have opened again under a hold of their own.
+            self.parked_until = Some(now + PARKED);
+            soon(now + PARKED);
         }
     }
 }
@@ -1064,7 +1117,7 @@ fn drive_ports<C: SyncPort>(
             }
         }
         drop_unrouted(&mut ports, hold.on, &stats, &mut open, now, &mut soon);
-        hold.settle(&open, now, &mut soon);
+        hold.settle(&mut ports, &open, now, &mut soon);
         let connected = ports.values().any(|p| p.link.is_some());
         if let Some((previous, deadline, stop)) = transition {
             if !connected || observed_state != previous {
@@ -1098,6 +1151,10 @@ fn drive_ports<C: SyncPort>(
             Ok(next_update) => update = next_update,
             Err(()) => break,
         }
+    }
+    // Ended while a late open was being waited for: the inputs are told all the same.
+    if hold.draining {
+        SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
     }
     view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_waiters();
     for (name, p) in &mut ports {

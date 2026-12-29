@@ -1586,3 +1586,131 @@ fn a_hold_waits_for_a_port_being_opened_and_closes_what_it_opened() {
     drop(worker);
     handle.thread().unpark();
 }
+
+/// A hold that runs out while a port is being opened (the inputs stopped waiting): the worker
+/// stays held until that open has ended, closes what it opened instead of taking it, says that
+/// it settled late (so the inputs open again), and only then opens the port afresh.
+#[test]
+fn a_hold_that_ran_out_closes_the_late_open_and_says_so() {
+    struct Link(Arc<AtomicUsize>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
+            Ok(at)
+        }
+    }
+    impl Drop for Link {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let (opens, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let opener = {
+        let (opens, closes) = (opens.clone(), closes.clone());
+        ports::Opener::new(move |_: &str| {
+            if opens.fetch_add(1, Relaxed) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok((Link(closes.clone()), None))
+        })
+    };
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let stats = stats.clone();
+        std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), stats, opener))
+    };
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let workers = list_of(vec![worker.clone()]);
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    // The inputs stop waiting and let go; the open ends after that.
+    drop(held);
+    std::thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while closes.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(closes.load(Relaxed), 1, "the late open's connection was closed, not taken");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(outputs_settled_late(), "the inputs are told to open again");
+    // Still held: VOUT is not opened before the inputs' own hold has come and gone, so a slow
+    // open does not race them again.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(opens.load(Relaxed), 1);
+    // A hold comes while nothing is being opened, and has a second one queued behind it before
+    // the first is let go of: VOUT opens only after the last release.
+    let (first, all) = hold(workers, Duration::from_secs(2));
+    assert!(all, "answered at once: nothing is being opened");
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !stats.connected().contains("VOUT") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opens.load(Relaxed), 2, "VOUT opened afresh after the inputs' hold");
+    assert!(stats.connected().contains("VOUT"));
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}
+
+/// A hold released while its answer still waits for an open, then held again before that open
+/// ends: the worker stays held until the second release.
+#[test]
+fn a_second_hold_before_a_late_open_ends_keeps_the_ports_closed_until_it_is_let_go_of() {
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opener = {
+        let opens = opens.clone();
+        ports::Opener::new(move |_: &str| {
+            if opens.fetch_add(1, Relaxed) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok((FakePort::default(), None))
+        })
+    };
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let stats = stats.clone();
+        std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), stats, opener))
+    };
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let workers = list_of(vec![worker.clone()]);
+    let (first, _) = hold(workers, Duration::from_millis(50));
+    drop(first);
+    let (second, all) = hold(workers, Duration::from_millis(50));
+    assert!(!all, "the open is still under way");
+    release.send(()).unwrap();
+    // Longer than a worker that settled late stays parked: the second hold is what holds it.
+    std::thread::sleep(PARKED + Duration::from_millis(300));
+    assert!(!stats.connected().contains("VOUT"), "held by the second hold");
+    assert_eq!(opens.load(Relaxed), 1);
+    drop(second);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !stats.connected().contains("VOUT") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stats.connected().contains("VOUT"), "opened once let go of");
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}
