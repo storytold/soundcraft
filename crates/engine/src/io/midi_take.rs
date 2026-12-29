@@ -468,6 +468,11 @@ impl MidiRecordInput {
     pub fn track(&self) -> TrackId {
         self.track
     }
+
+    /// The input it records from.
+    pub fn route(&self) -> &Route {
+        &self.route
+    }
 }
 
 /// The MIDI inputs of the record-enabled MIDI and instrument tracks, to keep from the start of a
@@ -572,15 +577,15 @@ fn keep_repeats_apart(played: &[Note], notes: &mut [Note], key: &[usize]) {
     }
 }
 
-/// [`add_midi_recording`] for the tracks that were in record when the pass started, with the MIDI
-/// inputs they had then (`inputs`, from [`midi_record_inputs`]), and for a pass that went over
-/// `range` as `pass` says. What a pass records is settled when it starts: a track listed takes
-/// the events of that input for the whole pass, so changing the filter, device or channel while recording
-/// does not throw away what it already recorded, and neither does taking it out of record. Input
-/// Quantize applies as it was then too, and keeps the notes as played for Restore Performance. A
-/// track that is not listed gets nothing, also when it was record-enabled during the pass: it
-/// would get what was played before that, and the caller that waits for the end of the take
-/// decides whether to wait by this same list.
+/// [`add_midi_recording`] for the tracks listed in `inputs`, each with the MIDI input it recorded
+/// from (as [`midi_record_inputs`] gives them), over `range` of a pass that went as `pass` says.
+/// A track listed takes the events of its input in `range`, whatever its input, filter or record
+/// enable is now: changing the filter, device or channel while recording does not throw away what
+/// it already recorded, and neither does taking it out of record. Input Quantize applies as it was
+/// then too, and keeps the notes as played for Restore Performance. A track not listed gets
+/// nothing. The caller lists the tracks that recorded over `range`: those in record from the start
+/// of a pass to its end over the pass, and a track whose take started or ended during the pass over
+/// its own part of it, in a call of its own.
 pub fn add_midi_recording_from(
     e: &mut Engine,
     range: Range,
@@ -605,23 +610,49 @@ pub fn add_midi_take(
     inputs: &[MidiRecordInput],
     same_pass: bool,
 ) -> MidiTake {
-    let events = take.events;
+    let parts: Vec<MidiTakePart<'_>> = inputs.iter().map(|input| MidiTakePart { input: input.clone(), pass, take }).collect();
+    add_midi_recording_parts(e, range, &parts, devices, same_pass)
+}
+
+/// What one track recorded over part of a record pass: the MIDI input it recorded from (with its
+/// filter), the entries of that part, and how the part ended (`pass`).
+pub struct MidiTakePart<'a> {
+    pub input: MidiRecordInput,
+    pub pass: MidiPass,
+    pub take: MidiTakeData<'a>,
+}
+
+/// [`add_midi_take`] with each track's part given on its own. The parts of one track (a loop pass
+/// in which it went out of record and back in: each part goes round the whole loop) are one clip
+/// over `range` with the notes of all of them, so that no part takes the place of another. Input
+/// Quantize is the one of the track's first part.
+pub fn add_midi_recording_parts(e: &mut Engine, range: Range, parts: &[MidiTakePart<'_>], devices: &[String], same_pass: bool) -> MidiTake {
     let before = e.session_arc();
     let mut out = MidiTake::default();
     if range.len() <= 0 {
         return out;
     }
-    out.gaps =
+    let gaps = |events: &[MidiTakeEvent]| {
         events.iter().take(MAX_MIDI_TAKE_EVENTS).filter(|ev| ev.status == MidiTakeEvent::LOST && ev.at >= range.start && ev.at < range.end).count()
-            + usize::from(events.len() > MAX_MIDI_TAKE_EVENTS);
+            + usize::from(events.len() > MAX_MIDI_TAKE_EVENTS)
+    };
+    out.gaps = parts.iter().map(|p| gaps(p.take.events)).max().unwrap_or(0);
     let takes: Vec<(TrackId, String, Sequence, Option<Sequence>)> = {
         let s = e.session();
         s.tracks
             .iter()
             .filter_map(|t| {
-                let input = inputs.iter().find(|i| i.track == t.id)?;
-                let mut seq = recorded_sequence(s, input, range, pass, take, devices);
-                let played = input.quantize.as_ref().and_then(|opts| input_quantized(s, range, opts, &mut seq));
+                let mut mine = parts.iter().filter(|p| p.input.track == t.id).peekable();
+                let first = mine.peek()?.input.clone();
+                let mut seq = Sequence::default();
+                for part in mine {
+                    let got = recorded_sequence(s, &part.input, range, part.pass, part.take, devices);
+                    seq.notes.extend(got.notes);
+                    seq.ctrls.extend(got.ctrls);
+                    seq.sysex.extend(got.sysex);
+                }
+                seq.sort();
+                let played = first.quantize.as_ref().and_then(|opts| input_quantized(s, range, opts, &mut seq));
                 Some((t.id, t.name.clone(), seq, played))
             })
             .filter(|(_, _, seq, _)| !seq.notes.is_empty() || !seq.ctrls.is_empty() || !seq.sysex.is_empty())
