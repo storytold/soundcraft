@@ -827,6 +827,125 @@ fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
     assert_eq!(app.edit_layout.zoom_back, Some(120.0));
 }
 
+/// #1250: each track header has a track height button that lists the presets and sets the height.
+#[test]
+fn the_track_height_button_sets_the_tracks_height() {
+    let mut h = harness(2);
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    let before = h.state().engine.session().tracks[1].height;
+    assert_ne!(before, TrackHeight::Large);
+    let id = h.state().engine.session().tracks[0].id;
+    let name = h.state().engine.session().tracks[0].name.clone();
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    assert!(h.query_by_label("extreme").is_some(), "the presets are listed");
+    assert!(h.query_by_label("Fit to Window").is_some(), "Fit to Window is listed");
+    h.get_by_label("large").click();
+    h.run_steps(8);
+    let s = h.state().engine.session();
+    assert_eq!(s.track(id).map(|t| t.height), Some(TrackHeight::Large));
+    assert_eq!(s.tracks[1].height, before, "only the clicked track changes");
+}
+
+/// The height button's menu takes the selection and the modifiers held over it: a selected track
+/// brings the selection, Alt every shown track, Alt+Shift every selected one.
+#[test]
+fn the_track_height_menu_reaches_the_selection_and_modifier_targets() {
+    let alt_shift = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    // (modifiers, selected tracks, tracks that change), clicking track 0's button; track 3 is hidden.
+    let cases: [(egui::Modifiers, &[usize], &[usize]); 3] =
+        [(egui::Modifiers::NONE, &[0, 1], &[0, 1]), (egui::Modifiers::ALT, &[], &[0, 1, 2]), (alt_shift, &[1, 3], &[0, 1, 3])];
+    for (mods, selected, changed) in cases {
+        let mut h = harness(4);
+        let s = h.state_mut().engine.session_mut();
+        s.tracks[3].hidden = true;
+        s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
+        let name = s.tracks[0].name.clone();
+        h.run_steps(4);
+        h.get_by_label(&format!("Track height for {name}")).click();
+        h.run_steps(8);
+        h.get_by_label("large").click_modifiers(mods);
+        h.run_steps(8);
+        let large: Vec<usize> = (0..4).filter(|&i| h.state().engine.session().tracks[i].height == TrackHeight::Large).collect();
+        assert_eq!(large, changed, "{mods:?} with {selected:?} selected");
+    }
+}
+
+/// #1250: Fit to Window sizes the targeted track(s) to the Edit window's track area, and the menu
+/// marks Fit to Window when Zoom Toggle is showing the track at a fitted height.
+#[test]
+fn the_track_height_button_fits_tracks_to_the_window() {
+    let cases: [(egui::Modifiers, &[usize], &[usize]); 3] =
+        [(egui::Modifiers::NONE, &[], &[0]), (egui::Modifiers::NONE, &[0, 1], &[0, 1]), (egui::Modifiers::ALT, &[], &[0, 1, 2])];
+    for (mods, selected, changed) in cases {
+        let mut h = harness(4);
+        let s = h.state_mut().engine.session_mut();
+        s.tracks[3].hidden = true;
+        let before: Vec<TrackHeight> = s.tracks.iter().map(|t| t.height).collect();
+        s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
+        let name = s.tracks[0].name.clone();
+        h.run_steps(4);
+        let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+        let want = ((view_h - changed.len() as f32 * super::layout::GUTTER) / changed.len() as f32).floor();
+        h.get_by_label(&format!("Track height for {name}")).click();
+        h.run_steps(8);
+        h.get_by_label("Fit to Window").click_modifiers(mods);
+        h.run_steps(8);
+        let s = h.state().engine.session();
+        for (i, &prev) in before.iter().enumerate() {
+            if changed.contains(&i) {
+                assert_eq!(s.tracks[i].height, TrackHeight::Fit(want as u16), "track {i} fits with {mods:?} and {selected:?} selected");
+            } else {
+                assert_eq!(s.tracks[i].height, prev, "track {i} unchanged with {mods:?} and {selected:?} selected");
+            }
+        }
+        if mods.is_none() && selected.is_empty() {
+            h.get_by_label(&format!("Track height for {name}")).click();
+            h.run_steps(8);
+            assert_eq!(h.get_by_label("Fit to Window").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        }
+    }
+
+    let mut h = harness(2);
+    let id = h.state().engine.session().tracks[0].id;
+    let name = h.state().engine.session().tracks[0].name.clone();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![id];
+    h.run_steps(4);
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": 1000.0, "height_px": 500.0})).unwrap();
+    h.run_steps(4);
+    assert!(matches!(h.state().engine.shown_height(&h.state().engine.session().tracks[0]), TrackHeight::Fit(_)));
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    assert_eq!(h.get_by_label("Fit to Window").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_ne!(h.get_by_label("medium").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+}
+
+/// Fit to Window with a row left out between two targets leaves room for that row, and the view
+/// scrolls to the first fitted track, so both targets fit the track area together.
+#[test]
+fn fit_to_window_with_a_row_between_the_targets_fits_them_in_the_view() {
+    let mut h = harness(4);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.selected_tracks = vec![s.tracks[1].id, s.tracks[3].id];
+    let (ids, name) = ([s.tracks[0].id, s.tracks[1].id, s.tracks[2].id, s.tracks[3].id], s.tracks[1].name.clone());
+    h.run_steps(4);
+    let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    h.get_by_label("Fit to Window").click();
+    h.run_steps(8);
+    let e = &h.state().engine;
+    let s = e.session();
+    for id in [ids[1], ids[3]] {
+        assert!(matches!(s.track(id).map(|t| t.height), Some(TrackHeight::Fit(_))), "{id:?} is fitted");
+    }
+    let row = |i: usize| super::layout::track_height(e, s.track(ids[i]).unwrap());
+    let span = row(1) + row(2) + row(3) + 2.0 * super::layout::GUTTER;
+    assert!(span <= view_h, "both targets and the row between take {span} of the {view_h} the track area has");
+    assert!(span > view_h - 3.0 * super::layout::GUTTER, "and fill it: {span} of {view_h}");
+    assert_eq!(h.state().edit_layout.scroll_y, row(0) + super::layout::GUTTER, "the first fitted track is at the top of the view");
+}
+
 fn harness(n: usize) -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"count": n})).unwrap();
@@ -1262,6 +1381,45 @@ fn shift_and_cmd_click_on_track_names_extend_the_selection() {
         let want: Vec<TrackId> = want.into_iter().map(|k| ids[k]).collect();
         assert_eq!(h.state().engine.session().edit.selected_tracks, want, "row {i} clicked with {mods:?}");
     }
+}
+
+/// #1493: Alt-click on a track name selects every track, and on a selected track's name none, as in Pro Tools.
+#[test]
+fn alt_click_on_a_track_name_selects_or_deselects_every_track() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let alt = egui::Modifiers::ALT;
+    let name = |h: &Harness<SoundApp>, i: usize| row(h, i).min + vec2(60.0, 10.0);
+    let at = name(&h, 1);
+    click_with(&mut h, at, egui::Modifiers::NONE);
+    let at = name(&h, 2);
+    click_with(&mut h, at, alt);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, ids, "Alt-click on an unselected name selects every track");
+    let at = name(&h, 0);
+    click_with(&mut h, at, alt);
+    assert!(h.state().engine.session().edit.selected_tracks.is_empty(), "Alt-click on a selected name deselects every track");
+}
+
+/// Alt-click selects the tracks the window shows only: a hidden member of an active edit group stays unselected,
+/// while a plain click still selects the whole group.
+#[test]
+fn alt_click_on_a_track_name_leaves_hidden_edit_group_members_unselected() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 3})).unwrap();
+    let all: Vec<u64> = engine.session().tracks.iter().map(|t| t.id.0).collect();
+    engine.execute("track.group", &json!({"tracks": [all[0], all[2]], "name": "Pair", "edit": true})).unwrap();
+    engine.execute("track.hide", &json!({"tracks": [all[2]], "hidden": true})).unwrap();
+    let mut h = harness_with(engine);
+    let shown = row_ids(&h);
+    assert_eq!(shown, [TrackId(all[0]), TrackId(all[1])], "the grouped third track is hidden");
+    let first = row(&h, 0).min + vec2(60.0, 10.0);
+    let second = row(&h, 1).min + vec2(60.0, 10.0);
+    click_with(&mut h, first, egui::Modifiers::NONE);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [TrackId(all[0]), TrackId(all[2])], "a plain click still selects the edit group");
+    click_with(&mut h, second, egui::Modifiers::ALT);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, shown, "Alt-click selects the shown tracks only");
+    click_with(&mut h, first, egui::Modifiers::ALT);
+    assert!(h.state().engine.session().edit.selected_tracks.is_empty(), "Alt-click on a selected name deselects every track");
 }
 
 /// #1254: double-clicking a track's colour strip selects the track and opens the Color Palette;
@@ -1995,6 +2153,133 @@ fn two_fingers_on_the_timeline_zoom_it_and_edit_nothing() {
             assert!(beside.iter().zip(alone).all(|(a, b)| (a / b - 1.0).abs() < 1e-6), "{what}, in a browser: {browser}: {beside:?}, not {alone:?}");
         }
     }
+}
+
+/// A slow frame brings the last move, the end of the pinch and the next tap together.
+#[test]
+fn a_pinch_that_ends_in_one_input_zooms_as_far_and_leaves_the_next_tap_alone() {
+    use egui::TouchPhase::{End, Move, Start};
+    // How many of these inputs come in frames of their own, before the others come together. The tap can come a frame later.
+    let after = |what: &str, apart: usize, tap: Option<usize>| {
+        let (mut h, at, _) = drag_for(what);
+        let made = |h: &Harness<SoundApp>| (samples_per_px(h), selection(h));
+        let before = made(&h);
+        let first = |phase, x: f32| finger(false, 1, phase, at + vec2(x, 0.0));
+        let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
+        let pinch = [first(Start, 0.0), second(Start, 60.0), second(Move, 140.0), second(End, 140.0), first(End, 0.0)].concat();
+        let mut inputs = pinch.clone();
+        let mut together = vec![inputs.split_off(apart.min(inputs.len())).concat()];
+        if let Some(later) = tap {
+            together.resize(1 + later, Vec::new());
+            together[later].append(&mut finger(false, 3, Start, at).concat());
+        }
+        feed(&mut h, inputs);
+        feed(&mut h, together);
+        if tap.is_some() {
+            feed(&mut h, [finger(false, 3, End, at), pinch].concat());
+        }
+        let now = made(&h);
+        assert!(now.0 < before.0, "{what}, {apart}: it zooms in");
+        assert_eq!(now.1 != before.1, tap.is_some(), "{what}, {apart}: only a tap selects: {now:?}");
+        let edit = &h.state().engine.session().edit;
+        json!([edit.zoom, edit.selected_clips])
+    };
+    for (what, tap) in [("a clip", Some(0)), ("a clip", Some(1)), ("a clip", None), ("a selection", Some(1)), ("a selection", None)] {
+        let slowly = after(what, usize::MAX, tap);
+        for apart in 0..3 {
+            assert_eq!(after(what, apart, tap), slowly, "{what}, {apart}, then a tap: {tap:?}");
+        }
+    }
+}
+
+fn selection(h: &Harness<SoundApp>) -> serde_json::Value {
+    let edit = &h.state().engine.session().edit;
+    json!([edit.selected_clips, edit.selection.start, edit.selection.end])
+}
+
+#[test]
+fn a_finger_that_lands_as_a_long_drag_ends_does_not_zoom() {
+    use egui::TouchPhase::{End, Move, Start};
+    let after = |together: bool| {
+        let (mut h, from, to) = drag_for("a selection");
+        feed(&mut h, [finger(false, 1, Start, from), finger(false, 1, Move, to)].concat());
+        h.run_steps(60);
+        let further = to + vec2(30.0, 0.0);
+        let last = [next_finger(false, 2, from, Start, from + vec2(60.0, 90.0)), finger(false, 1, Move, further), finger(false, 1, End, further)];
+        feed(&mut h, if together { vec![last.concat().concat()] } else { last.concat() });
+        (selection(&h), samples_per_px(&h))
+    };
+    assert_eq!(after(true), after(false));
+}
+
+/// The Mix window, with a selection of an agent, or another session can come up before egui lets go of the press.
+#[test]
+fn a_pinch_takes_its_press_back_in_the_mix_window_too_but_not_in_another_session() {
+    use egui::TouchPhase::{End, Move, Start};
+    let tracks = |h: &Harness<SoundApp>| json!(h.state().engine.session().tracks);
+    let select = json!({"start": 100, "end": 200});
+    for another_session in [false, true] {
+        let (mut h, at, _) = drag_for("a clip's gain");
+        let before = tracks(&h);
+        feed(&mut h, [finger(false, 1, Start, at), finger(false, 1, Move, at + vec2(0.0, 12.0))].concat());
+        h.input_mut().events.append(&mut next_finger(false, 2, at, Start, at + vec2(60.0, 90.0)).concat());
+        h.step();
+        if another_session {
+            h.state_mut().run("edit.select", select.clone()).unwrap();
+            h.state_mut().document_replaced();
+        } else {
+            h.state_mut().ui.window = MainWindow::Mix;
+            send(&mut h, &select);
+        }
+        let now = tracks(&h);
+        assert_ne!(now, before);
+        feed(&mut h, vec![]);
+        let wide = samples_per_px(&h);
+        let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
+        let lift = [second(End, 140.0), finger(false, 1, End, at + vec2(0.0, 12.0))].concat();
+        for inputs in [vec![], second(Move, 140.0), lift, vec![]] {
+            feed(&mut h, inputs);
+            assert!(!another_session || samples_per_px(&h) == wide, "the fingers of the old session zoom the new one");
+            assert_eq!(tracks(&h), if another_session { now.clone() } else { before.clone() }, "another session: {another_session}");
+            let selection = &h.state().engine.session().edit.selection;
+            assert_eq!((selection.start, selection.end), (100, 200), "another session: {another_session}");
+            h.state_mut().ui.window = MainWindow::Edit;
+        }
+    }
+}
+
+#[test]
+fn a_pinch_keeps_what_an_agent_selects_while_it_goes_on() {
+    use egui::TouchPhase::{End, Move, Start};
+    let select = json!({"start": 100, "end": 200});
+    // How many inputs of the pinch come before the frame of the command, which brings the others.
+    for (what, apart) in [("a clip", 1), ("a selection", 1), ("a selection", 2), ("a selection", 3)] {
+        let (mut h, at, _) = drag_for(what);
+        let tracks = |h: &Harness<SoundApp>| h.state().engine.session().edit.selected_tracks.clone();
+        let last = h.state().engine.session().tracks.last().unwrap().id.0;
+        h.state_mut().engine.execute("edit.select", &json!({"tracks": [last], "exact": true})).unwrap();
+        let before = tracks(&h);
+        let wide = samples_per_px(&h);
+        let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
+        let mut pinch =
+            [finger(false, 1, Start, at), second(Start, 60.0), second(Move, 140.0), second(End, 140.0), finger(false, 1, End, at)].concat();
+        let together = pinch.split_off(apart).concat();
+        feed(&mut h, pinch);
+        assert_eq!(tracks(&h) != before, (what, apart) == ("a selection", 1), "{what}, {apart}: the press selects its track");
+        send(&mut h, &select);
+        feed(&mut h, vec![together]);
+        assert!(samples_per_px(&h) < wide, "{what}, {apart}: it zooms in");
+        assert_eq!(tracks(&h), before, "{what}, {apart}");
+        let selection = &h.state().engine.session().edit.selection;
+        assert_eq!((selection.start, selection.end), (100, 200), "{what}, {apart}");
+    }
+}
+
+/// An agent's `edit.select`, which runs in the next frame.
+fn send(h: &mut Harness<SoundApp>, select: &serde_json::Value) {
+    let (to_app, requests) = std::sync::mpsc::channel();
+    to_app.send(crate::control::ControlRequest::new("engine.execute", json!({"id": "edit.select", "params": select})).0).unwrap();
+    h.state_mut().control_rx = Some(requests);
 }
 
 #[test]
@@ -6082,6 +6367,22 @@ fn a_session_replaced_during_a_drag_along_a_timebase_ruler_ends_the_drag() {
     assert_eq!(h.state().engine.session().edit.selection, Range::point(0), "the old anchor writes nothing in the new session");
 }
 
+/// Unlinked, a click on a timebase ruler moves where Play starts, and leaves what is selected for editing alone (#1925).
+#[test]
+fn an_unlinked_click_on_a_timebase_ruler_moves_only_the_timeline_selection() {
+    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let commands =
+        [("edit.select", json!({"start": 0})), ("options.link_timeline_edit", json!({"value": false})), ("edit.select", json!({"clips": [clip.0]}))];
+    let mut h = harness_with_ruler("min_secs", &commands);
+    let before = h.state().engine.session().edit.clone();
+    let p = ruler_point(&h, 110.0);
+    let at = sample_at(h.state().engine.session(), timeline(&h), p.x);
+    click_with(&mut h, p, egui::Modifiers::NONE);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!((edit.timeline_selection, h.state().position()), (Range::point(at), at));
+    assert_eq!((edit.selection, &edit.selected_clips), (before.selection, &before.selected_clips), "the edit selection stays");
+}
+
 /// Unlinked, a drag along a ruler leaves what is selected for editing alone, and the ruler marks the range it set (#1925).
 #[test]
 fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {
@@ -9768,6 +10069,45 @@ fn track_lane_adds_and_shows_track_markers() {
     let at_text = s.format_position(m.start, TimeFormat::Samples);
     let a11y = h.get_by_role_and_label(Role::Image, &label);
     assert_eq!(a11y.accesskit_node().description().as_deref(), Some(format!("{} at {at_text}.", m.name).as_str()));
+}
+
+/// #2894: a marker added in a track's marker lane starts on the grid in Grid mode, and where it was clicked in Slip.
+#[test]
+fn a_track_marker_follows_the_edit_mode() {
+    let start = |mode: &str| {
+        let mut h = track_lane_harness(|e, _| {
+            e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        });
+        let at = pos2(timeline(&h).min.x + 203.0, marker_lane_rect(&h, 0).center().y);
+        click(&mut h, at);
+        click(&mut h, at);
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        assert_eq!(s.markers.len(), 1, "{mode}");
+        (s.markers[0].start, s.snap_to_grid(s.markers[0].start))
+    };
+    let (slip, nearest) = start("slip");
+    assert_ne!(slip, nearest, "this spot is between two grid lines");
+    assert_eq!(start("grid").0, nearest);
+}
+
+/// A click on a band whose marker starts left of the view recalls it without scrolling, so a
+/// double-click there edits that marker rather than whatever a scroll brought under the pointer.
+#[test]
+fn double_clicking_a_marker_that_starts_out_of_view_edits_it() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Verse"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 100.0;
+        e.session_mut().edit.zoom.scroll = 60_000;
+    });
+    let at = pos2(timeline(&h).min.x + 60.0, marker_lane_rect(&h, 0).center().y);
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selection.start, 48_000, "the first press recalls it");
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, 60_000, "and the view stays");
+    click(&mut h, at);
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"));
+    assert_eq!(h.state().engine.session().markers.len(), 1, "nothing is added");
 }
 
 /// The whole band up to the next marker belongs to its marker: it lies inside its own track's lane,

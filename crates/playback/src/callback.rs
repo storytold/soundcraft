@@ -57,6 +57,11 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    /// Whether the output still plays: the engine runs, the device is there, and it has not stalled.
+    pub(crate) fn works(&self) -> bool {
+        !self.lost()
+    }
+
     /// True while the output cannot play: a block panicked, the stream was lost, or the device
     /// stopped asking for audio. Unlike [`Fault::trouble`], it keeps answering after the UI has
     /// been told.
@@ -1351,6 +1356,13 @@ impl AudioState {
         self.pending_len = waiting + n;
     }
 
+    /// Like [`Self::set_hardware_channels`], for `channels` outputs of which only the first `main` are
+    /// the main device's.
+    pub(crate) fn set_outputs(&mut self, channels: usize, main: usize) {
+        self.set_hardware_channels(channels);
+        self.mix.set_main_device_outputs(main);
+    }
+
     /// Tell the mix how many output channels the device has, before it plays or when it changes.
     pub(crate) fn set_hardware_channels(&mut self, channels: usize) {
         self.mix.set_hardware_channels(channels);
@@ -1642,7 +1654,8 @@ impl AudioState {
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
         self.fill_session(out, channels, device_frames);
-        self.preview.mix(&self.shared.preview, out, channels);
+        let main = self.mix.main_device_outputs(channels.max(1));
+        self.preview.mix(&self.shared.preview, out, channels, main);
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.
@@ -1802,10 +1815,11 @@ impl AudioState {
             self.stamp_heard(next, self.waiting_latency());
             return;
         }
+        let main = self.mix.main_device_outputs(channels);
         // Session frames the whole device callback takes, of which this may be a part, and what the
         // filter reads ahead.
         let demand = (device_frames as f64 * step).ceil() as usize + ahead;
-        let first = main_first_channel(&self.session, channels);
+        let first = main_first_channel(&self.session, main);
         if !midi_live {
             self.drop_midi();
         }
@@ -1821,7 +1835,7 @@ impl AudioState {
             }
             // The output paths' channels wait behind the main mix's in the same line.
             let nch = self.pending.len();
-            write_frame(frame, first..channels, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
+            write_frame(frame, first..main, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
         }
         if self.playing {
             self.move_playhead();
@@ -2282,7 +2296,7 @@ fn write_frame(
             let main = match c.checked_sub(first) {
                 Some(0) if channels == 1 => 0.5 * l + 0.5 * r,
                 Some(0) => l,
-                Some(1) => r,
+                Some(1) if channels > 1 => r,
                 _ => 0.0,
             };
             *o = out_sample(main + physical(c));

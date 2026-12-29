@@ -64,6 +64,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
+    ("window.tuner", "Tuner", "Window > Tuner", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
     ("window.event_list", "MIDI Event List", "Window > MIDI Event List", Some("Alt+=")),
@@ -104,6 +105,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("ui.tuner", "Tuner Input, Reference and Reading", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
@@ -315,6 +317,7 @@ pub fn tree() -> Vec<MenuNode> {
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
+    insert_path(&mut roots, "Window > Tuner");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -368,6 +371,9 @@ pub fn tree() -> Vec<MenuNode> {
             }
         }
     }
+    // Not in the incumbent catalog either: hopping from marker to marker (#2893).
+    insert_path(&mut roots, "Event > Go to Next Marker");
+    insert_path(&mut roots, "Event > Go to Previous Marker");
     add_insert_sections(&mut roots);
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -465,7 +471,17 @@ const UNUSED: &str = "nothing uses this setting yet";
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
 /// `ui.menu.invoke` refuses them. Search leaves them out too. (The Solo Mode leaves for AFL, PFL and
 /// Momentary are refused the same way, by `unavailable_solo_mode`.)
-pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[
+    ("View > Mix Window Views > Object", "object routing isn't implemented"),
+    ("Options > Markers Follow Edit", "edits don't move markers yet"),
+    ("View > Marker Displays > Folder Lines", "folder tracks don't show marker lines yet"),
+    ("View > Marker Displays > Ruler Lane Color", "marker rulers have no lane color yet"),
+];
+
+/// Whether the menu leaf at `path` is kept for a feature that isn't implemented yet.
+pub(crate) fn is_not_available_yet(path: &str) -> bool {
+    NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
 /// available yet." on hover.
@@ -483,7 +499,11 @@ pub fn unavailable(id: &str, path: &str) -> Option<String> {
 fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
     let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
     command
-        .or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+        .or_else(|| {
+            // `ui.menu.invoke` may name only the command. Mix Window Views share one, which works for the others.
+            let named = |leaf: &str| path.is_empty() && id != "view.mix_section" && catalog::implemented_by(leaf, &[]).as_deref() == Some(id);
+            NOT_AVAILABLE_YET.iter().find(|(leaf, _)| *leaf == path || named(leaf)).map(|(leaf, why)| (*leaf, *why))
+        })
         .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
 }
 
@@ -511,6 +531,10 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
+    // Not checked either, even when an older session has the switch on: it does nothing.
+    if is_not_available_yet(path) {
+        return (false, false);
+    }
     let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
         false
     } else {
@@ -1011,6 +1035,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
     }
+    if id == "ui.tuner" {
+        return Some(crate::panels::tuner::command(app, p));
+    }
     if id == "ui.audio_load" {
         return Some(crate::windows::audio_load_command(app, p));
     }
@@ -1160,6 +1187,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             r
         }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
+        "window.tuner" => toggle(&mut app.ui.show_tuner),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
         "window.metadata" => toggle(&mut app.ui.show_metadata),
@@ -1230,6 +1258,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_plugin_slot = false;
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
+            app.ui.show_tuner = false;
             app.ui.show_preferences = false;
             crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
@@ -1382,6 +1411,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         crate::docking::cancel_replaced_state(app, &ns);
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
+                        // So is whether the tuner is open.
+                        let tuner = app.ui.show_tuner;
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         // Not a setting, so not in `cur`: the command whose error the status line shows.
                         let status_error = app.ui.status_error.take();
@@ -1392,6 +1423,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             app.ui.media_catalog = app.engine.media_catalog.clone();
                         }
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
+                        app.ui.show_tuner = tuner;
                         crate::panels::workspace::after_command(app);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
@@ -1978,6 +2010,39 @@ mod tests {
         let listed: BTreeSet<&str> = NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED).map(|(id, _)| *id).collect();
         let said: BTreeSet<&str> = soundcraft_engine::command_specs().iter().filter(|c| c.params.contains(UNUSED)).map(|c| c.id).collect();
         assert_eq!(listed, said);
+    }
+
+    /// Next and Previous Marker would end a take, so their menu items are off while one is recorded.
+    #[test]
+    fn marker_steps_are_off_while_recording() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for path in ["Event > Go to Next Marker", "Event > Go to Previous Marker"] {
+            let id = command_for_path(path, &ui_aliases());
+            app.engine.transport.recording = false;
+            assert!(item_state(&app, path, id.as_deref()).0, "{path}");
+            app.engine.transport.recording = true;
+            assert!(!item_state(&app, path, id.as_deref()).0, "{path}");
+        }
+    }
+
+    /// #2895: three marker switches changed nothing you see, so their menu items are off and say so.
+    #[test]
+    fn marker_options_that_do_nothing_are_not_available() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("options.markers_follow_edit", &json!({"value": true})).unwrap();
+        let app = SoundApp::new(engine, None, Services::default());
+        let state = |path: &str| item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref());
+        for path in ["Options > Markers Follow Edit", "View > Marker Displays > Folder Lines", "View > Marker Displays > Ruler Lane Color"] {
+            let id = command_for_path(path, &ui_aliases()).expect(path);
+            assert_eq!(state(path), (false, false), "{path}");
+            assert!(says_not_available_yet(path, Some(&id)), "{path} says why on hover");
+            assert!(unavailable(&id, path).is_some(), "`ui.menu.invoke` refuses {path}");
+            assert!(unavailable(&id, "").is_some(), "and by its command alone");
+        }
+        for path in ["View > Marker Displays > Track Lane", "View > Marker Displays > Track Lane Color"] {
+            assert!(state(path).0, "{path} works, so it stays available");
+        }
+        assert_eq!(unavailable("view.mix_section", ""), None, "the other Mix views work");
     }
 
     /// There is no Disk Allocation window, and the bare command only reads the folders: the menu

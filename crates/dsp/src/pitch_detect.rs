@@ -157,6 +157,39 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
     None
 }
 
+/// The lowest and highest pitch the tuner hears, in Hz: below a five-string bass's low B, above a guitar's highest fret.
+const LOWEST: f32 = 27.0;
+const HIGHEST: f32 = 1_500.0;
+
+/// Samples [`note_pitch`] needs at `rate`: three of the longest period.
+pub fn note_window(rate: u32) -> usize {
+    (3.0 * rate as f32 / LOWEST).ceil() as usize
+}
+
+/// The pitch in Hz of the one note in `samples`, or None when it is too quiet to be played or no clear note.
+pub fn note_pitch(samples: &[f32], rate: u32) -> Option<f64> {
+    if samples.is_empty() || samples.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    // The work grows with the square of the rate, and 44.1 kHz is precise enough.
+    let group = (rate as usize + 24_000) / 48_000;
+    let group = group.max(1);
+    let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+    let x: Vec<f32> = samples.chunks_exact(group).map(|c| c.iter().sum::<f32>() / group as f32 - mean).collect();
+    let rms = (x.iter().map(|x| x * x).sum::<f32>() / x.len().max(1) as f32).sqrt();
+    if rms < 0.001 {
+        return None;
+    }
+    yin(&x, rate as f32 / group as f32, LOWEST, HIGHEST, 0.15).map(f64::from)
+}
+
+/// The note nearest `hz` as a MIDI number, and how far above it `hz` is in cents (-50 to 50), with A4 at `a4` Hz.
+pub fn nearest_note(hz: f64, a4: f64) -> (i32, f64) {
+    let note = 69.0 + 12.0 * (hz / a4).log2();
+    let nearest = note.round();
+    (nearest as i32, (note - nearest) * 100.0)
+}
+
 /// Check for a weak fundamental beneath a strong low-order harmonic.
 fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
     // Above the old 1600 Hz ceiling, YIN can accept a strong harmonic before finding
@@ -604,5 +637,65 @@ mod tests {
     #[test]
     fn audio_to_notes_survives_huge_finite_rate() {
         assert!(audio_to_notes(&[0.5; 8192], 1.0e30).is_empty());
+    }
+
+    /// A string's overtones, the second stronger than the first as a guitar's low strings often have it, with hiss.
+    fn string(hz: f64, rate: u32) -> Vec<f32> {
+        let mut noise = 1u64;
+        (0..note_window(rate))
+            .map(|i| {
+                let t = i as f64 / f64::from(rate);
+                noise = noise.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let hiss = ((noise >> 40) as f64 / 16_777_216.0 - 0.5) * 0.004;
+                let tone: f64 = (1..)
+                    .zip([0.5, 0.8, 0.4, 0.2, 0.1])
+                    .map(|(k, level)| level * (std::f64::consts::TAU * hz * f64::from(k) * t + f64::from(k)).sin())
+                    .sum();
+                (tone * 0.2 * (-2.0 * t).exp() + hiss) as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_tuner_hears_every_string_within_a_cent() {
+        for rate in [44_100, 48_000, 96_000] {
+            // A five-string bass's low B to a guitar's highest E, a little out of tune.
+            for note in (23..=88).step_by(5) {
+                for cents in [-37.0, 4.0] {
+                    let hz = 440.0 * 2f64.powf((f64::from(note) - 69.0 + cents / 100.0) / 12.0);
+                    let heard = note_pitch(&string(hz, rate), rate).unwrap_or_else(|| panic!("{hz} Hz at {rate} not heard"));
+                    let (n, c) = nearest_note(heard, 440.0);
+                    assert!(n == note && (c - cents).abs() < 1.0, "{hz:.2} Hz at {rate}: heard {heard:.2}, note {n} {c:+.2} cents");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tuner_hears_no_note_in_silence_noise_or_broken_input() {
+        let n = note_window(48_000);
+        for flat in [0.0, 0.7, f32::NAN] {
+            assert_eq!(note_pitch(&vec![flat; n], 48_000), None, "{flat}");
+        }
+        assert_eq!(note_pitch(&[], 48_000), None);
+        assert_eq!(note_pitch(&string(110.0, 48_000), 0), None);
+        let mut state = 1u64;
+        let noise: Vec<f32> = (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 40) as f32 / 16_777_216.0 - 0.5
+            })
+            .collect();
+        assert_eq!(note_pitch(&noise, 48_000), None);
+        let quiet: Vec<f32> = string(110.0, 48_000).iter().map(|x| x * 0.001).collect();
+        assert_eq!(note_pitch(&quiet, 48_000), None);
+    }
+
+    #[test]
+    fn the_nearest_note_follows_the_reference() {
+        assert_eq!(nearest_note(440.0, 440.0), (69, 0.0));
+        let (note, cents) = nearest_note(440.0, 442.0);
+        assert!(note == 69 && (cents + 7.85).abs() < 0.01, "{cents}");
+        assert_eq!(nearest_note(82.41, 440.0).0, 40);
     }
 }

@@ -119,13 +119,16 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
-/// Pro Tools' track-name click: Shift adds the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
+/// Pro Tools' track-name click: Alt selects every shown track, or none when the clicked one is selected; Shift adds
+/// the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
 pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers, shown: impl Fn(&Session, &Track) -> bool) {
     let s = app.engine.session();
     let order: Vec<TrackId> = s.tracks.iter().filter(|t| shown(s, t)).map(|t| t.id).collect();
     let row = |t: &TrackId| order.iter().position(|o| o == t);
     let mut tracks = s.edit.selected_tracks.clone();
-    if mods.command {
+    if mods.alt {
+        tracks = if tracks.contains(&id) { Vec::new() } else { order.clone() };
+    } else if mods.command {
         if tracks.contains(&id) {
             tracks.retain(|t| *t != id);
         } else {
@@ -141,7 +144,8 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
         tracks = vec![id];
     }
     let ids: Vec<u64> = tracks.iter().map(|t| t.0).collect();
-    let _ = app.run("edit.select", json!({"tracks": ids}));
+    // Alt names the shown tracks outright; the other clicks widen through active edit groups.
+    let _ = app.run("edit.select", json!({"tracks": ids, "exact": mods.alt}));
 }
 
 // ---- track rows ------------------------------------------------------------------------------
@@ -755,6 +759,70 @@ fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
+/// Height in points for each track in `targets` to fill the Edit window's track area, leaving
+/// room for gutters, marker lanes, alternate playlists and the rows left out between targets (falling back to Zoom Toggle's default
+/// height before the Edit window has been laid out).
+fn fit_track_height(app: &SoundApp, targets: &[u64]) -> f32 {
+    let e = &app.engine;
+    let s = e.session();
+    let l = &app.edit_layout;
+    let view_h = if l.body != [0.0; 4] {
+        super::track_area(s, super::layout::rect(l.body)).height()
+    } else if l.timeline != [0.0; 4] {
+        l.timeline[3] - l.timeline[1]
+    } else {
+        600.0
+    };
+    let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
+    let (above, below) = super::layout::gutters(s, &shown);
+    let rows: Vec<(&Track, f32)> = shown.into_iter().zip(below).collect();
+    let targeted = |t: &Track| targets.contains(&t.id.0);
+    let (Some(first), Some(last)) = (rows.iter().position(|(t, _)| targeted(t)), rows.iter().rposition(|(t, _)| targeted(t))) else {
+        return (view_h - super::layout::GUTTER).floor().clamp(16.0, f32::from(u16::MAX));
+    };
+    // The fit view starts at the first targeted row (see `height_menu`), so the gutter above the
+    // first shown row counts only when that row is targeted. A row left out between two targets
+    // keeps its height and its gutter, and the targets share what is left.
+    let top = if first == 0 { above } else { 0.0 };
+    let span = &rows[first..=last];
+    let picked = span.iter().filter(|(t, _)| targeted(t)).count();
+    let overhead: f32 = top
+        + span
+            .iter()
+            .map(|(t, g)| {
+                if targeted(t) { g + (super::layout::track_height(e, t) - e.shown_height(t).points()) } else { super::layout::track_height(e, t) + g }
+            })
+            .sum::<f32>();
+    ((view_h - overhead) / picked as f32).floor().clamp(16.0, f32::from(u16::MAX))
+}
+
+/// The track height presets with the track's shown height marked, plus Fit to Window, for `id`
+/// (and the rest of `selected` when `id` is selected); Alt adds every shown track, Alt+Shift
+/// every selected one.
+pub(crate) fn height_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, selected: &[TrackId]) {
+    let current = app.engine.session().track(id).map(|t| app.engine.shown_height(t));
+    let own: Vec<TrackId> = if selected.contains(&id) { selected.to_vec() } else { vec![id] };
+    for h in TrackHeight::ALL {
+        if ui.selectable_label(current == Some(h), crate::localization::text(h.label())).clicked() {
+            let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
+            let _ = app.run("track.height", json!({"tracks": tracks, "height": h.label()}));
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.selectable_label(matches!(current, Some(TrackHeight::Fit(_))), crate::localization::text("Fit to Window")).clicked() {
+        let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
+        let height = fit_track_height(app, &tracks);
+        let s = app.engine.session();
+        let first = s.tracks.iter().find(|t| in_edit_window(s, t) && tracks.contains(&t.id.0)).map(|t| t.id);
+        // The fitted tracks are brought to the top of the view, which is what the height counts on.
+        if app.run("track.height", json!({"tracks": tracks, "height": height, "fit": true})).is_ok() {
+            app.edit_scroll_into_view = first.or(app.edit_scroll_into_view);
+        }
+        ui.close();
+    }
+}
+
 /// The VCA Master that the tracks in `selection` follow: its fader, mute and solo act on them. The mixer asks no VCA for
 /// a Master, a VCA or a Video track, so for those alone, and without a VCA Master, there is no menu.
 fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
@@ -903,15 +971,7 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
     }
     ui.separator();
-    ui.menu_button(crate::localization::text("Track Height"), |ui| {
-        for h in TrackHeight::ALL {
-            if ui.button(crate::localization::text(h.label())).clicked() {
-                let own: Vec<TrackId> = selection.iter().map(|&t| TrackId(t)).collect();
-                let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
-                let _ = app.run("track.height", json!({"tracks": tracks, "height": h.label()}));
-            }
-        }
-    });
+    ui.menu_button(crate::localization::text("Track Height"), |ui| height_menu(app, ui, id, selected));
     ui.menu_button(crate::localization::text("Track Color"), |ui| {
         for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());

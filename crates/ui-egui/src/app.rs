@@ -17,7 +17,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{LowLatency, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -56,6 +56,10 @@ impl SoundApp {
             engine,
             player: None,
             recorder: None,
+            tuner: Default::default(),
+            tuner_opened_input: false,
+            tuner_only_input: false,
+            window_hidden: false,
             record_start: 0,
             drawing_separate_mix: false,
             record_heard_lag: 0,
@@ -68,6 +72,7 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
             lost_refusal: None,
@@ -147,6 +152,7 @@ impl SoundApp {
             pending_send_pre_fader: HashMap::new(),
             song_start_warning_doc: None,
             edit_scroll_into_view: None,
+            marker_shown: None,
             mix_scroll_into_view: None,
             mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
@@ -313,6 +319,8 @@ impl SoundApp {
         self.retire_player();
         self.audio_problem = None;
         self.player = None;
+        // The next player's input may be another device.
+        self.input_width.reset();
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
             player.set_auditions(self.engine.auditions());
@@ -405,6 +413,7 @@ impl SoundApp {
             self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
         };
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -421,7 +430,9 @@ impl SoundApp {
         crate::control::expire_gestures(self, ctx);
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
-        crate::control::drain(self, ctx);
+        // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
+        edit_window::scroll::undo_pinched_press(self, ctx);
+        edit_window::scroll::drain(self, ctx);
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.
@@ -508,7 +519,12 @@ impl SoundApp {
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
         let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
-        if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        // Here too and not only where the window is drawn: a hidden SoundCraft draws nothing, and an agent can close it.
+        if !self.ui.show_tuner {
+            self.release_tuner_input();
+        }
+        // Tracks ask even with an input open or failed: one that only the tuner asked for may have to be opened anew.
+        if !output_pending && (audio::wants_audio_input(self.engine.session()) || (self.ui.show_tuner && self.recorder.is_none())) {
             self.ensure_input();
         }
         self.tell_plugin_trouble();
