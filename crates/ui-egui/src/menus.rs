@@ -54,6 +54,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
+    // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
+    // these instead (`shortcuts::roll_zoom`), so they have none of their own.
+    ("ui.midi_view", "Set MIDI Editor View", "", None),
+    ("ui.midi_zoom", "Zoom MIDI Editor", "", None),
+    ("ui.midi_fit", "Fit Clip in MIDI Editor", "", None),
+    ("ui.midi_zoom_in", "MIDI Editor Zoom In", "", None),
+    ("ui.midi_zoom_out", "MIDI Editor Zoom Out", "", None),
+    ("ui.midi_zoom_in_vertical", "MIDI Editor Taller Rows", "", None),
+    ("ui.midi_zoom_out_vertical", "MIDI Editor Shorter Rows", "", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
     ("window.video_separate", "Video in Separate Window", "", None),
@@ -1138,7 +1147,10 @@ fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<R
         "setup.playback_engine" | "setup.hardware" => return Some(crate::windows::setup_audio_command(app, id, p)),
         _ => {}
     }
-    midi_input_command(app, id, p)
+    if let Some(r) = midi_input_command(app, id, p) {
+        return Some(r);
+    }
+    crate::midi_editor::command(app, id, p)
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
