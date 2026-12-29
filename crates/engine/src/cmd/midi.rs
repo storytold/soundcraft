@@ -1628,7 +1628,8 @@ mod tests {
     fn following_uses_the_key_in_effect_and_ignores_unreadable_keys() {
         let mut e = Engine::default();
         e.execute("event.add_key_change", &json!({"key": "D minor", "at": 0})).unwrap();
-        e.execute("event.add_key_change", &json!({"key": "my own key", "at": 48000})).unwrap();
+        // `event.add_key_change` rejects unknown key names, but an older or hand-edited session file may still hold one.
+        e.session_mut().key_signatures.push((48000, "my own key".to_owned()));
         e.execute("event.add_key_change", &json!({"key": "Bb major", "at": 96000})).unwrap();
         let s = e.session();
         assert_eq!(session_key_at(s, 47999), Some(KeyScale::new(2, Scale::NaturalMinor)));
