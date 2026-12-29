@@ -36,8 +36,8 @@ fn text(s: &str) -> String {
 }
 
 fn chord(id: &str, mac: bool) -> Option<Chord> {
-    let s = menus::shortcut_for(id)?;
-    Chord::parse(&crate::shortcuts::shortcut_label(&s, mac)).ok()
+    let s = crate::keymap::shown(id, mac);
+    (!s.is_empty()).then(|| Chord::parse(&s).ok()).flatten()
 }
 
 fn leaf(app: &SoundApp, n: &MenuNode, extra: &[(&str, &str)], mac: bool) -> Node {
@@ -251,13 +251,18 @@ fn instrument_body(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.data_mut(|d| d.insert_temp(id, (frame, query)));
 }
 
-/// The SoundCraft menu: About, Preferences, updates, session info and Quit.
-fn app_menu(app: &SoundApp) -> Menu {
+/// The SoundCraft menu: About, Settings (macOS), updates, session info and Quit.
+fn app_menu(app: &SoundApp, mac: bool) -> Menu {
     let on = !app.ui.show_preferences;
-    let mut rows = vec![
-        Node::Item(Item::new(app_row("about", Value::Null), text("About SoundCraft")).enabled(on)),
-        Node::Item(Item::new(app_row("preferences", Value::Null), text("Preferences...")).enabled(on && menus::preferences_menu_enabled(app))),
-    ];
+    let mut rows = vec![Node::Item(Item::new(app_row("about", Value::Null), text("About SoundCraft")).enabled(on))];
+    if mac {
+        let mut item =
+            Item::new(app_row("preferences", Value::Null), text(menus::SETTINGS_MENU_LABEL)).enabled(on && menus::preferences_menu_enabled(app));
+        if let Some(c) = chord("setup.preferences", true) {
+            item = item.shortcut(c);
+        }
+        rows.push(Node::Item(item));
+    }
     // Nightly has no in-app updater: ArtCraft Launcher installs and updates it.
     if app.update_services_allowed() {
         rows.push(Node::Item(Item::new(app_row("check_updates", Value::Null), text("Check for Updates…")).enabled(on)));
@@ -276,8 +281,8 @@ fn app_menu(app: &SoundApp) -> Menu {
 pub fn model(app: &SoundApp, mac: bool, exists: &[bool]) -> MenuBar {
     let extra = menus::ui_aliases();
     let on = !app.ui.show_preferences;
-    let mut out = vec![app_menu(app)];
-    for root in menus::tree() {
+    let mut out = vec![app_menu(app, mac)];
+    for root in menus::menu_tree(mac) {
         let mut children = Vec::new();
         for c in &root.children {
             children.push(node(app, c, &extra, mac));
