@@ -189,6 +189,9 @@ impl SoundApp {
         let (recording, was_playing) = (self.engine.transport.recording, self.is_playing());
         let mut said = input_failure_status(&e.message, e.rebuild_output, was_playing);
         if e.rebuild_output {
+            // The failure took the device down, whoever asked: the tuner doesn't forget it on closing, nor a track on
+            // arming, or the next one would take the output down again. Only Reconnect audio device tries it again.
+            (self.tuner_opened_input, self.tuner_only_input) = (false, false);
             let at = self.position();
             self.capture_plugin_states();
             if was_playing {
@@ -1715,6 +1718,27 @@ mod audio_input_tests {
         assert!(!app.is_playing(), "the transport stops");
         assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
         app.player.as_ref().unwrap().stop();
+    }
+
+    /// A failed shared ASIO capture that only the tuner asked for still waits for Reconnect audio device: closing the
+    /// tuner doesn't forget it, so opening the tuner again or arming a track doesn't take the output down again.
+    #[test]
+    fn a_failed_shared_capture_the_tuner_asked_for_waits_for_reconnect() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        (app.tuner_opened_input, app.tuner_only_input) = (true, true);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true }, crate::SoundApp::reopen_player);
+        assert!(app.recorder_failed);
+        app.release_tuner_input();
+        assert!(app.recorder_failed, "closing the tuner keeps the failure");
+        assert!(!app.tuner_only_input, "and a track that arms later doesn't forget it either");
+        // A failure that took nothing down stays the tuner's own, as before.
+        app.recorder_failed = false;
+        app.tuner_only_input = true;
+        app.input_open_failed(&InputOpenError { message: "no input".into(), rebuild_output: false }, crate::SoundApp::reopen_player);
+        app.release_tuner_input();
+        assert!(!app.recorder_failed);
     }
 
     /// Shows frames until the output that had not answered has, or can't be opened.

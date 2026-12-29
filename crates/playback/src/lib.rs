@@ -590,7 +590,9 @@ impl Player {
     pub fn open_input(&self, cfg: &AudioConfig) -> Result<record::Recorder, record::InputOpenError> {
         #[cfg(all(windows, feature = "asio"))]
         if let Some(device) = self.shared_input_device(cfg) {
-            let buffer = self.device_buffer.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
+            // The size the output runs at: one opened at the device's own size by number reports
+            // `Default`, and asking the driver for its default could then ask for another size.
+            let buffer = self.device_buffer.or(self.device_buffer_running).map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
             return record::Recorder::open_on_device(device, cfg, (self.device_rate, buffer));
         }
         record::Recorder::open_with(cfg).map_err(Into::into)
