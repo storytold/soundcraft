@@ -662,7 +662,6 @@ fn input_config_at_rate(
     Ok(preferred_rate.and_then(|rate| pick_input_config(configs, rate)))
 }
 
-#[cfg(any(test, not(target_os = "freebsd")))]
 /// The width of the input [`Recorder::open_on_device`] opens on `device` at the output's `rate`, for
 /// the input menus: 0 when it cannot open there.
 #[cfg(all(windows, feature = "asio"))]
@@ -672,6 +671,7 @@ pub(crate) fn shared_input_channels(device: &cpal::Device, audio: &crate::AudioC
     input_config_at_rate(&configs, audio.sample_rate, Some(rate)).ok().flatten().map_or(0, |config| usize::from(config.channels()))
 }
 
+#[cfg(any(test, not(target_os = "freebsd")))]
 fn start_capture<S, E: std::fmt::Display>(
     mut config: cpal::StreamConfig,
     shared_asio: bool,

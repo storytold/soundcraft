@@ -104,10 +104,16 @@ impl SoundApp {
         if let Some(recorder) = &self.recorder {
             return recorder.channels;
         }
-        let Some(player) = self.player.as_ref().filter(|player| !player.output_pending()) else { return 0 };
-        // An input on the open ASIO device is read from that driver: a probe of its own would list
-        // the drivers, and finds none while one is loaded.
+        // Nor while an idle ASIO recovery waits for its device: the width read then would be kept.
+        let Some(player) = self.player.as_ref().filter(|player| !player.output_pending() && !player.awaiting_asio_output()) else { return 0 };
+        // An input on the open ASIO device is read from that driver, once for this player (a new
+        // player resets the cache): a probe of its own would list the drivers, and finds none while
+        // one is loaded.
+        if let Some(known) = self.input_width.poll() {
+            return known;
+        }
         if let Some(channels) = player.shared_input_channels(&self.ui.audio) {
+            self.input_width.known = Some(channels);
             return channels;
         }
         self.input_width.get_or_probe(&self.ui.audio, soundcraft_playback::input_channels).unwrap_or(0)

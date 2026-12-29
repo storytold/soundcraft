@@ -629,7 +629,10 @@ impl Player {
     /// The ASIO device the output plays on, when the input `cfg` chooses is that device too.
     #[cfg(all(windows, feature = "asio"))]
     fn shared_input_device(&self, cfg: &AudioConfig) -> Option<&cpal::Device> {
-        self.asio_device.as_ref().filter(|_| reuses_output_device(cfg.input.as_deref(), &self.device_name, &self.device_id))
+        // While an idle recovery waits for the device, the old one may be gone: nothing to read yet.
+        self.asio_device
+            .as_ref()
+            .filter(|_| !self.awaiting_asio_output() && reuses_output_device(cfg.input.as_deref(), &self.device_name, &self.device_id))
     }
 
     /// The further output devices ([`AudioConfig::extra_outputs`]) and how each is doing.
