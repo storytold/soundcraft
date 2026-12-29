@@ -303,7 +303,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |ui| dialogs::show(app, ui.ctx()));
+            let mut out = ctx.run_ui(raw, |ui| dialogs::show(app, ui));
             out.textures_delta.clear();
         }
         assert!(app.dialogs.open.is_none());

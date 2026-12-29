@@ -551,7 +551,7 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
     app.run("session.save_as", json!({"path":dir.path().join("Song.scraft")})).unwrap();
     assert!(!app.has_unsaved_changes());
     let track = app.engine.session().tracks[0].id;
-    let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1 };
+    let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1, bus: false };
     app.take_plan = Some(Recording {
         start: 0,
         pass: None,

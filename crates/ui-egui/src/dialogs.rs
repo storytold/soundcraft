@@ -1482,6 +1482,45 @@ fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<cr
     }
 }
 
+fn prepare_first_dialog_frame(app: &mut SoundApp, ctx: &egui::Context, d: &Dialog) -> bool {
+    let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
+    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
+        app.dialogs.bounce_replace_announced = None;
+    }
+    if first_frame {
+        app.dialogs.remember_focus(ctx, d);
+        ctx.memory_mut(|m| {
+            m.stop_text_input();
+            m.data.remove::<bool>(name_field_focused_id());
+            // A preset save's outcome belongs to the dialog that made it, however that one closed
+            // (Cancel, OK, or a replaced session).
+            m.data.remove::<String>(attribute_preset_outcome_key());
+        });
+    }
+    first_frame
+}
+
+fn show_shared_form(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    d: &mut Dialog,
+    title: &str,
+    keep: &mut bool,
+    action: &mut Option<(String, Value)>,
+) -> bool {
+    let shared = value_forms::handles(d) || setup_forms::handles(d);
+    if shared {
+        let outcome = if setup_forms::handles(d) { setup_forms::show(app, ctx, d, title) } else { value_forms::show(ui, d, title) };
+        match outcome {
+            value_forms::Outcome::Open => {}
+            value_forms::Outcome::Cancelled => *keep = false,
+            value_forms::Outcome::Accepted(cmd, params) => *action = Some((cmd, params)),
+        }
+    }
+    shared
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -1503,20 +1542,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     };
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
-    let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
-    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
-        app.dialogs.bounce_replace_announced = None;
-    }
-    if first_frame {
-        app.dialogs.remember_focus(ctx, &d);
-        ctx.memory_mut(|m| {
-            m.stop_text_input();
-            m.data.remove::<bool>(name_field_focused_id());
-            // A preset save's outcome belongs to the dialog that made it, however that one closed
-            // (Cancel, OK, or a replaced session).
-            m.data.remove::<String>(attribute_preset_outcome_key());
-        });
-    }
+    let first_frame = prepare_first_dialog_frame(app, ctx, &d);
     if let Dialog::BatchRenameTracks(dialog) = d {
         show_batch_rename(app, ctx, dialog, first_frame);
         return;
@@ -1550,15 +1576,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut esc = false;
     // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
     // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
-    let shared = value_forms::handles(&d) || setup_forms::handles(&d);
-    if shared {
-        let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
-        match outcome {
-            value_forms::Outcome::Open => {}
-            value_forms::Outcome::Cancelled => keep = false,
-            value_forms::Outcome::Accepted(cmd, params) => action = Some((cmd, params)),
-        }
-    }
+    let shared = show_shared_form(app, ui, ctx, &mut d, &title, &mut keep, &mut action);
     let mut hidden = false;
     let window = egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
         .id(egui::Id::unique(&title))
