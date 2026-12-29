@@ -2118,6 +2118,7 @@ mod device_label_tests {
             buffer_min: None,
             buffer_max: None,
             server: false,
+            name_only: false,
         };
         AudioSystem { name: name.into(), is_default: true, outputs: vec![device("Speakers")], inputs: vec![device("Microphone")] }
     }
