@@ -45,8 +45,8 @@ use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 /// The window's app, its logger, the environment, the settings notice that a file still loading at
-/// launch may have replaced on the status line (put back once it is done), on macOS the menu and the
-/// queue of Apple events, and on Windows what sends for overdue frames.
+/// launch may have replaced on the status line (put back once it is done), on macOS the menu, the
+/// queue of Apple events and the held window, and on Windows what sends for overdue frames.
 struct App(
     SoundApp,
     Option<&'static logging::AppLogger>,
@@ -54,6 +54,7 @@ struct App(
     Option<String>,
     #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>,
     #[cfg(target_os = "macos")] apple_events::AppleEvents,
+    #[cfg(target_os = "macos")] Option<HeldWindow>,
     #[cfg(windows)] Option<overdue::Overdue>,
 );
 
@@ -86,6 +87,36 @@ fn set_title(ctx: &egui::Context, title: String) {
     if ctx.data(|d| d.get_temp::<String>(id)).as_deref() != Some(title.as_str()) {
         ctx.data_mut(|d| d.insert_temp(id, title.clone()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+}
+
+#[cfg(target_os = "macos")]
+type HeldWindow = (objc2::rc::Weak<objc2_app_kit::NSWindow>, bool);
+
+/// A title change can still be queued when the modal opens. Match the root's content view instead.
+#[cfg(target_os = "macos")]
+fn hold_still(held: &mut Option<HeldWindow>, blocked: bool, frame: &eframe::Frame) {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    if !blocked {
+        if let Some((window, movable)) = held.take()
+            && let Some(window) = window.load()
+        {
+            window.setMovable(movable);
+        }
+        return;
+    }
+    if held.is_some() {
+        return;
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(root) = handle.as_raw() else { return };
+    for window in objc2_app_kit::NSApplication::sharedApplication(mtm).windows() {
+        if window.contentView().is_some_and(|view| std::ptr::eq(objc2::rc::Retained::as_ptr(&view).cast(), root.ns_view.as_ptr())) {
+            *held = Some((objc2::rc::Weak::from_retained(&window), window.isMovable()));
+            window.setMovable(false);
+            break;
+        }
     }
 }
 
@@ -215,6 +246,8 @@ impl eframe::App for App {
         #[cfg(windows)]
         watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        #[cfg(target_os = "macos")]
+        hold_still(&mut self.6, soundcraft_ui_egui::main_window_blocked(ui.ctx()), frame);
         #[cfg(target_os = "macos")]
         let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
@@ -767,7 +800,7 @@ fn main() -> eframe::Result {
             menu,
             #[cfg(target_os = "macos")]
             apple_events,
-            #[cfg(windows)]
+            #[cfg(any(target_os = "macos", windows))]
             None,
         )))
     };

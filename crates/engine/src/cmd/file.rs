@@ -653,8 +653,17 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
 
 /// Saves the session at `path`. `warning` says what could not be saved with it.
 fn save(e: &mut Engine, path: &str) -> Result<Value> {
+    let folder = match &e.recovered {
+        Some(crate::autosave::Recovery::MissingAudio(left)) if crate::file_access::current().is_none() => Some(left.dir.clone()),
+        _ => None,
+    };
     let (written, why) = crate::io::save_session_warned(e, path)?;
-    Ok(with_warning(json!({"path": path, "audio_files_written": written}), &why))
+    let mut result = json!({"path": path, "audio_files_written": written});
+    if let Some(folder) = folder {
+        result["recovery_folder"] = json!(folder.to_string_lossy());
+        result["recovery_acknowledged"] = json!(e.recovered.is_none());
+    }
+    Ok(with_warning(result, &why))
 }
 
 /// `result` of a save, with what it could not do as its `warning`.
