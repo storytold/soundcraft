@@ -6008,8 +6008,9 @@ fn a_linked_send_rides_from_the_level_its_curve_plays() {
         app.run("transport.locate", json!({"at": sec})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 40);
-        // Grabbed twice: the second ride goes on from where the first one left a send in Latch.
-        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-3.0, -4.0], if mode == "latch" { -34.0 } else { -32.0 })] {
+        // Grabbed twice, from 0 dB: let go, the held send is back on its curve. The second ride goes on from where the
+        // first one left a send in Latch.
+        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-1.0, -2.0], if mode == "latch" { -34.0 } else { -32.0 })] {
             app.pointer_down = true;
             for db in dbs {
                 crate::mix_window::move_send_fader(&mut app, kick, 5, db);
@@ -6172,7 +6173,8 @@ fn undo_of_a_stopped_group_move_returns_the_members_to_their_curves() {
         let_go(app);
         app.pointer_down = true;
         crate::mix_window::move_track_fader(app, kick, -10.0, -12.0);
-        crate::mix_window::move_send_fader(app, kick, 5, -5.0);
+        // Its curve holds the send at -30 dB, so this too is a move of a few dB.
+        crate::mix_window::move_send_fader(app, kick, 5, -35.0);
         let_go(app);
     };
 
