@@ -300,7 +300,7 @@ mod tests {
         let path = movie.to_string_lossy().into_owned();
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        let prepared = crate::io::prepare_movie(&path, rate, None).unwrap();
+        let prepared = crate::io::prepare_movie(&path, rate, crate::SrcQuality::Better, None).unwrap();
         assert!(!prepared.is_empty());
         // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
         // import a picture.
@@ -399,8 +399,14 @@ mod tests {
         assert!(r["video"].is_object() && r["audio"].is_null(), "{r}");
         assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("too large")), "{r}");
         assert!(e.execute("file.import_video", &json!({"path": talk})).is_err());
-        let why =
-            |path: &str| crate::io::prepare_movie(path, 48_000, None).unwrap().without_a_folder("the disk is full").audio.unwrap_err().to_string();
+        let why = |path: &str| {
+            crate::io::prepare_movie(path, 48_000, crate::SrcQuality::Better, None)
+                .unwrap()
+                .without_a_folder("the disk is full")
+                .audio
+                .unwrap_err()
+                .to_string()
+        };
         assert!(why(&movie).contains("the disk is full"));
         let silent = dir.path().join("silent.mp4");
         std::fs::write(&silent, soundcraft_video::synth::h264_mp4(3, 3).unwrap()).unwrap();
@@ -426,7 +432,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let before = read_so_far();
-        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, None).unwrap();
+        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, crate::SrcQuality::Better, None).unwrap();
         let read = read_so_far() - before;
         assert!(movie.picture.is_ok() && movie.audio.is_err());
         assert!(read < u64::from(EXTRA), "{read} bytes were read to find no soundtrack");
@@ -441,7 +447,7 @@ mod tests {
         let audio = dir.path().join("Audio Files");
         let large = crate::io::LargeImport { dir: audio.clone(), owner_only: false, cancel: Default::default(), named: Default::default() };
         let files = || std::fs::read_dir(&audio).map_or(0, |d| d.flatten().count());
-        let prepared = crate::io::prepare_movie(&movie, 48_000, Some(&large)).unwrap();
+        let prepared = crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, Some(&large)).unwrap();
         assert_eq!(files(), 1);
         let mut e = Engine::default();
         std::fs::write(&movie, b"another file by now").unwrap();
@@ -452,7 +458,7 @@ mod tests {
 
         let (movie, _) = movie_and_talk(dir.path());
         large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(crate::io::prepare_movie(&movie, 48_000, Some(&large)).is_err());
+        assert!(crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, Some(&large)).is_err());
         assert_eq!(files(), 0);
     }
 
@@ -472,7 +478,7 @@ mod tests {
         let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        e.offer_movie(crate::io::prepare_movie(&read, rate, None).unwrap());
+        e.offer_movie(crate::io::prepare_movie(&read, rate, crate::SrcQuality::Better, None).unwrap());
         let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");

@@ -12,6 +12,8 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(target_os = "macos")]
+mod apple_events;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
@@ -43,17 +45,29 @@ use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 /// The window's app, its logger, the environment, the settings notice that a file still loading at
-/// launch may have replaced on the status line (put back once it is done), on macOS the menu and the held window, and on Windows what
-/// sends for overdue frames.
+/// launch may have replaced on the status line (put back once it is done), on macOS the menu, the
+/// queue of Apple events and the held window, and on Windows what sends for overdue frames.
 struct App(
     SoundApp,
     Option<&'static logging::AppLogger>,
     Env,
     Option<String>,
     #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>,
+    #[cfg(target_os = "macos")] apple_events::AppleEvents,
     #[cfg(target_os = "macos")] Option<HeldWindow>,
     #[cfg(windows)] Option<overdue::Overdue>,
 );
+
+/// eframe's hook for the Mix window's input, where macOS has its own, in its menu code.
+#[cfg(not(target_os = "macos"))]
+struct MixWindowInput;
+
+#[cfg(not(target_os = "macos"))]
+impl eframe::ViewportHooks for MixWindowInput {
+    fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        soundcraft_ui_egui::mix_window::separate_raw_input(ctx, raw);
+    }
+}
 
 /// Adds `notice` after what the status line says and has screen readers hear the whole line.
 fn say_notice(ui: &mut UiState, notice: &str) {
@@ -183,6 +197,9 @@ impl eframe::App for App {
                 dialogs::open_path(&mut self.0, f.path());
             }
         }
+        // Files opened from Finder and the Dock's Quit (see `apple_events`).
+        #[cfg(target_os = "macos")]
+        apple_events::apply(&mut self.0, ctx, self.5.pending());
         if self.0.quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -197,7 +214,8 @@ impl eframe::App for App {
         let app_name = os_window::name_for(os_window::identity());
         let document = (self.0.engine.session().name.as_str(), self.0.engine.is_dirty());
         let title = if self.0.native_menu_bar {
-            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit { "Edit" } else { "Mix" };
+            // With Mix in its own window, the main window shows Edit whatever `ui.window` holds.
+            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit || self.0.ui.mix_separate { "Edit" } else { "Mix" };
             soundcraft_ui_egui::os_title_with_section(app_name, Some(document), section)
         } else {
             soundcraft_ui_egui::os_title(app_name, Some(document.0))
@@ -229,8 +247,16 @@ impl eframe::App for App {
         watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         #[cfg(target_os = "macos")]
-        hold_still(&mut self.5, soundcraft_ui_egui::main_window_blocked(ui.ctx()), frame);
+        hold_still(&mut self.6, soundcraft_ui_egui::main_window_blocked(ui.ctx()), frame);
+        #[cfg(target_os = "macos")]
+        let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
+        // The system menu bar syncs in `logic`, before this pass: ask for another pass when the
+        // Mix window was opened or closed here, so the menu's tick follows at once.
+        #[cfg(target_os = "macos")]
+        if self.0.ui.mix_separate != mix_separate {
+            ui.ctx().request_repaint();
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.4 {
             menu.after_ui(&mut self.0);
@@ -558,6 +584,10 @@ fn main() -> eframe::Result {
         Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
     }
 
+    // Before the event loop starts: the Finder double-click that launched the app arrives as an
+    // Apple event while it finishes launching, before the first frame.
+    #[cfg(target_os = "macos")]
+    let apple_events = apple_events::AppleEvents::install();
     let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     // Plugin favorites and hidden plugins are kept per user, beside `ui.json`; with saved
     // preferences turned off they last for this run only.
@@ -593,6 +623,11 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     {
         options.viewport_hooks = Some(other_viewports.clone());
+    }
+    // Elsewhere the Mix window's input has the app's say about a finger that the system takes back (Wayland).
+    #[cfg(not(target_os = "macos"))]
+    {
+        options.viewport_hooks = Some(std::sync::Arc::new(MixWindowInput));
     }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
@@ -680,7 +715,7 @@ fn main() -> eframe::Result {
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
         app.extra.ui_scale = prefs.ui_scale;
-        app.ui = prefs;
+        app.set_ui_state(prefs);
         // The Nightly window has no control server: no inherited port, no stable token file.
         if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
             let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
@@ -727,6 +762,8 @@ fn main() -> eframe::Result {
                 settings_notice = None;
             }
         }
+        #[cfg(target_os = "macos")]
+        apple_events.connect(&cc.egui_ctx);
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
         let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx, other_viewports) {
@@ -746,6 +783,8 @@ fn main() -> eframe::Result {
             settings_notice,
             #[cfg(target_os = "macos")]
             menu,
+            #[cfg(target_os = "macos")]
+            apple_events,
             #[cfg(any(target_os = "macos", windows))]
             None,
         )))
