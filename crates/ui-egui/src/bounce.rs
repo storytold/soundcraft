@@ -10,41 +10,53 @@ use soundcraft_engine::io::{BOUNCE_STEMS_ID, Bounce, Bounced, StemBounce};
 /// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it. False when something
 /// else has to finish first, so the Bounce dialog can stay open with its settings.
 pub fn start(app: &mut SoundApp, params: &Value) -> bool {
+    make(app, params).is_some()
+}
+
+/// [`start`], with the engine's own words for what is wrong with `params`: the answer to a control request is in English
+/// whatever the interface's language. `None` when something else has to finish first.
+fn make(app: &mut SoundApp, params: &Value) -> Option<Result<(), String>> {
     if app.bounce.is_some() {
         app.ui.say(crate::localization::text("A bounce is already running").into());
-        return false;
+        return None;
     }
     // The session being read couldn't take over while the bounce runs. The menu bar of macOS still gets here.
     if app.opening.busy() {
         app.ui.say(crate::opening::wait_for_it().into());
-        return false;
+        return None;
     }
     // Once the mix is being published no command runs, and a freeze that finished then could not
     // be stored.
     if app.freeze.is_some() {
         app.ui.say(crate::localization::text("Finish or cancel the freeze first").to_owned());
-        return false;
+        return None;
     }
     // Publication refuses to run during a take.
     if app.engine.transport.recording {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
-        return false;
+        return None;
     }
     // Imports and Media Folder searches can run beside a bounce, which holds their results back until
     // it ends. A file an import is still to read, or may be writing, can't be bounced over.
     if params.get("path").and_then(Value::as_str).is_some_and(|path| app.imports.uses(std::path::Path::new(path))) {
         app.ui.say(crate::localization::text("An import is using that file: wait for it to finish, or cancel it").to_owned());
-        return false;
+        return None;
     }
     // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
     // without `run`, which does the same for the command).
     app.settle_take_tail();
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
-        Ok(job) => app.bounce = Some(job.with_background_publication()),
-        Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
+        Ok(job) => {
+            app.bounce = Some(job.with_background_publication());
+            Some(Ok(()))
+        }
+        Err(e) => {
+            let error = e.to_string();
+            app.ui.say(crate::localization::error_text(&error));
+            Some(Err(error))
+        }
     }
-    true
 }
 
 /// Who asked for the running mix bounce over a control channel, and gets its answer when it ends.
@@ -61,9 +73,7 @@ pub(crate) fn start_mix(app: &mut SoundApp, params: &Value, reply: std::sync::mp
         app.ui.say(crate::opening::wait_for_it().into());
         return Err(app.ui.status.clone());
     }
-    if !start(app, params) {
-        return Err(app.ui.status.clone());
-    }
+    make(app, params).unwrap_or_else(|| Err(app.ui.status.clone()))?;
     let Some(job) = &app.bounce else { return Err(app.ui.status.clone()) };
     match soundcraft_engine::cmd::BounceReply::new(job, params) {
         Ok(answer) => app.mix_export = Some(MixExport { answer, reply }),

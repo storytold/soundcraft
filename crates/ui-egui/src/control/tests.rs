@@ -1656,6 +1656,24 @@ fn a_mix_bounce_in_real_time_runs_over_frames_and_answers_at_its_end() {
     }
 }
 
+/// A bounce that can't be made says so in the engine's words, with `realtime` too, whatever the interface's language.
+#[test]
+fn a_mix_bounce_that_is_refused_answers_in_english_with_and_without_real_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _, _) = stems_request(dir.path());
+    a.ui.language = crate::localization::Language::German;
+    let _language = crate::localization::enter(a.ui.language);
+    let [plain, real_time] = [false, true].map(|realtime| {
+        let params = json!({"path": dir.path().join("Mix.wav"), "start": 0, "end": 4_800, "source": "Nope", "realtime": realtime});
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "file.bounce_mix", "params": params}));
+        run_request(&mut a, &egui::Context::default(), &req);
+        reply.try_recv().expect("one reply")
+    });
+    assert_eq!(plain["error"], "bad parameters for `file.bounce_mix`: unknown bus `Nope`");
+    assert_eq!(real_time, plain);
+    assert!(a.bounce.is_none() && a.mix_export.is_none());
+}
+
 /// #3701: the stems are rendered over several frames, and the request is answered, as it is for a caller that waits
 /// inside one frame, when the last file is there. A request sent after it waits for it.
 #[test]
