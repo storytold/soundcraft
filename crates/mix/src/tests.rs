@@ -1903,6 +1903,42 @@ fn a_lowered_offset_lifts_the_pedal_whose_end_it_skips() {
     assert_eq!(heard, [(3 * 512, [0xB0, 64, 0])]);
 }
 
+/// Raising it over the first pedal-down and bend takes them back until they come again, on their own channel.
+#[test]
+fn a_raised_offset_takes_back_the_controllers_that_are_ahead_again() {
+    let mut s = one_midi_clip(&[], &[(10, CtrlKind::Cc(64), 127), (20, CtrlKind::PitchBend, 4096)]);
+    let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+    sequence.ctrls[1].channel = 2;
+    let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, 2048.0));
+    let (back, again): (Vec<_>, Vec<_>) = heard.into_iter().partition(|(at, _)| *at == 3 * 512);
+    let mut back: Vec<_> = back.into_iter().map(|(_, message)| message).collect();
+    back.sort_unstable();
+    assert_eq!(back, [[0xB0, 64, 0], [0xE2, 0, 64]]);
+    assert_eq!(again.iter().map(|(at, message)| (*at, message[0])).collect::<Vec<_>>(), [(250 + 2048, 0xB0), (500 + 2048, 0xE2)]);
+}
+
+/// An All Notes Off from before a note that sounds is not sent again when the offset moves: it would end the note. The
+/// built-in synth obeys one.
+#[test]
+fn a_moved_offset_does_not_send_an_old_all_notes_off_again() {
+    let play = |ctrls: &[(i64, CtrlKind, i32)]| {
+        let mut s = one_midi_clip(&[(60, 10, 1024)], ctrls);
+        s.tracks[0].instrument = Some(Insert::new("subtractive_synth"));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = Vec::new();
+        for pos in (0..40).map(|b| b * 512) {
+            if pos == 3 * 512 {
+                set_offset(&mut s, -1.0);
+            }
+            out.push(render_block(&mut eng, &s, pos));
+        }
+        out
+    };
+    let plain = play(&[]);
+    assert!(plain[30..].iter().any(|x| x.abs() > 1e-3), "the note still sounds");
+    assert_eq!(play(&[(0, CtrlKind::Cc(123), 0)]), plain);
+}
+
 /// A clip deleted while its note sounds takes the note's end with it.
 #[test]
 fn a_clip_deleted_while_its_note_sounds_ends_the_note() {

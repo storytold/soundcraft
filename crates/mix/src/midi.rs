@@ -259,14 +259,13 @@ pub(crate) fn schedule_notes(
 
 /// End the notes held `before` the block that no clip has sounding at its start (`covered`). The
 /// track's offset, or an edit, moved the block past their note-off, which will not be played.
-fn release_lost(inst: &mut PluginSlot, held: &mut [u128; 16], live: &mut LiveNotes, before: [u128; 16], covered: [u128; 16]) {
+fn release_lost(inst: &mut PluginSlot, held: &mut [u128; 16], live: &LiveNotes, before: [u128; 16], covered: [u128; 16]) {
     for (channel, ((held, before), covered)) in (0u8..).zip(held.iter_mut().zip(before).zip(covered)) {
         let lost = before & !covered;
         *held &= !lost;
         for pitch in (0..128u8).filter(|pitch| lost & (1u128 << pitch) != 0) {
-            if channel == 0 && live.holds(pitch) {
-                live.clip_off_held_back(pitch, 0);
-            } else {
+            // A live key that holds the pitch keeps it, and ends it where it goes up.
+            if channel != 0 || !live.holds(pitch) {
                 inst.plugin.note_off_channel(0, channel, pitch);
             }
         }
@@ -417,6 +416,36 @@ fn cleared_by_reset(slot: usize) -> bool {
     matches!(slot, BEND | PRESSURE | 1 | 11 | 64..=69)
 }
 
+/// The value Reset All Controllers gives a slot that it clears ([`cleared_by_reset`]).
+fn default_message(slot: usize) -> Option<[u8; 3]> {
+    cleared_by_reset(slot).then_some(match slot {
+        BEND => [0xE0, 0, 64],
+        PRESSURE => [0xD0, 0, 0],
+        11 => [0xB0, 11, 127],
+        cc => [0xB0, cc as u8, 0],
+    })
+}
+
+fn chase_slot(kind: CtrlKind) -> Option<usize> {
+    match kind {
+        CtrlKind::Cc(n) => Some(usize::from(n & 0x7F)),
+        CtrlKind::PitchBend => Some(BEND),
+        CtrlKind::ChannelPressure => Some(PRESSURE),
+        CtrlKind::Program => Some(PROGRAM),
+        CtrlKind::PolyPressure(_) => None,
+    }
+}
+
+/// Why [`chase_controllers`] sends the controllers again.
+pub(crate) enum Chase {
+    /// These channels start anew, bit `n` for channel `n + 1`.
+    Reset(u16),
+    /// The clips moved under the notes that sound, and were played up to this clip-time position before. No channel
+    /// is reset, and nothing that ends notes or changes a patch is sent again. A controller that got its first
+    /// value between the new position and this one goes back to its default.
+    Moved(Samples),
+}
+
 /// Reset the controllers of the channels in `channels` (bit `n` for channel `n + 1`), then replay
 /// the latest values and recorded resets in playback order. Shared or omni receivers therefore
 /// hear the latest event regardless of its MIDI channel.
@@ -436,13 +465,17 @@ pub(crate) fn chase_controllers(
     pos: Samples,
     inst: &mut PluginSlot,
     last: &mut Vec<ChaseEvent>,
-    channels: u16,
+    why: Chase,
     live: &mut LiveNotes,
 ) {
     let multichannel = is_third_party(&inst.id);
+    let (channels, played_to) = match why {
+        Chase::Reset(channels) => (channels, None),
+        Chase::Moved(played_to) => (0, Some(played_to)),
+    };
     let reset = if multichannel { channels } else { channels & 1 };
-    // Channels of a hosted instrument that keep their state.
-    let kept = if multichannel { !channels } else { 0 };
+    // Channels that keep their state: a hosted instrument's others, and all of them after a move.
+    let kept = if multichannel || played_to.is_some() { !channels } else { 0 };
     for channel in (0..16u8).filter(|channel| reset & (1 << channel) != 0) {
         inst.plugin.midi(0, [0xB0 | channel, 121, 0]);
     }
@@ -479,13 +512,7 @@ pub(crate) fn chase_controllers(
             .enumerate()
     };
     for (order, (c, at)) in candidates() {
-        let slot = match c.kind {
-            CtrlKind::Cc(n) => usize::from(n & 0x7F),
-            CtrlKind::PitchBend => BEND,
-            CtrlKind::ChannelPressure => PRESSURE,
-            CtrlKind::Program => PROGRAM,
-            CtrlKind::PolyPressure(_) => continue,
-        };
+        let Some(slot) = chase_slot(c.kind) else { continue };
         let index = usize::from(c.channel) * CHASE_PER_CHANNEL + slot;
         if let Some(event) = last.get_mut(index)
             && (event.order == 0 || at >= event.time)
@@ -506,6 +533,22 @@ pub(crate) fn chase_controllers(
                 if (event.time, event.order) < (reset.time, reset.order) {
                     event.order = 0;
                 }
+            }
+        }
+    }
+    // The first value of a controller may be ahead again. Its default goes out before the values of other channels, as
+    // a receiver can share them.
+    for clip in played_to.iter().flat_map(|_| t.clips()).filter(|clip| !clip.muted) {
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        let ahead = pos..played_to.unwrap_or(pos).min(clip.end());
+        let base = s.tempo.samples_to_ticks(clip.start, sr);
+        for c in sequence.ctrls.iter().filter(|c| c.tick >= 0 && c.channel < 16) {
+            let Some((slot, message)) = chase_slot(c.kind).and_then(|slot| Some((slot, default_message(slot)?))) else { continue };
+            if let Some(event) = last.get_mut(usize::from(c.channel) * CHASE_PER_CHANNEL + slot)
+                && event.order == 0
+                && ahead.contains(&event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay))))
+            {
+                *event = ChaseEvent { time: i64::MIN, order: 1, message: on_channel(message, c.channel) };
             }
         }
     }
