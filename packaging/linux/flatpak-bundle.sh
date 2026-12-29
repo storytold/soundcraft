@@ -133,12 +133,17 @@ GPG_KEYS=()
 if [[ -n "${SIGNING_FPR:-}" ]]; then
   flatpak build-sign "$WORK/repo" "$FLATPAK_ID" "$FLATPAK_BRANCH" --gpg-sign="$SIGNING_FPR" --gpg-homedir="${GNUPGHOME:?}"
   GPG_KEYS=(--gpg-keys="${SIGNING_PUBKEY:?}")
+  # A signed bundle's origin verifies updates, which needs the signature service to be live: until
+  # the `release` environment variable LINUX_OCI_SIGNATURES_READY is 1, the bundle has no update
+  # source, so `flatpak update` has nothing to fail on.
+  if [[ "${LINUX_OCI_SIGNATURES_READY:-}" != 1 ]]; then OCI_REPO=""; fi
 else
   warn "SIGNING_FPR is not set: $BASENAME.flatpak is unsigned"
 fi
 # --runtime-repo lets `flatpak install` fetch the freedesktop runtime from Flathub if missing.
 # --repo-url sets the installed origin's update source: the ArtCraft OCI repository, or for a
-# prerelease an explicitly empty one, so installing it over a stable bundle clears that source.
+# prerelease, or a signed bundle while LINUX_OCI_SIGNATURES_READY isn't 1, an explicitly empty
+# one, so installing it over a stable bundle clears that source.
 # build-bundle can't set the origin's signature lookaside; docs/releasing.md has the one-time
 # `flatpak remote-modify --signature-lookaside` step for a stable bundle installed by hand.
 flatpak build-bundle --runtime-repo="$FLATHUB" --repo-url="$OCI_REPO" "${GPG_KEYS[@]}" "$WORK/repo" "$OUT" "$FLATPAK_ID" "$FLATPAK_BRANCH"

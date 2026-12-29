@@ -36,9 +36,11 @@ After the draft is published, the workflow refuses to touch that version again, 
 **Test runs:** *Actions → Release → Run workflow* runs the whole pipeline by hand. The optional
 `version` input (such as `0.2.0-rc.1`) overrides `Cargo.toml` for that run only. The jobs apply it
 with `cargo xtask version set` before building, so the binaries report it too. Only the signing
-jobs (macOS, Windows) and the draft-release job use the `release` environment, which only the
-`release` branch can use. On any other branch the run is a dry run: Linux, Flatpak, FreeBSD and
-web build and are checked, the signing jobs are refused, and no release is drafted.
+jobs (macOS, Windows), the Flatpak job (it signs the bundle) and the draft-release job use the
+`release` environment, which only the `release` branch can use. On any other branch the run is a
+dry run: Linux, Flatpak, FreeBSD and web build and are checked, the signing jobs are refused, no
+Flatpak signing key is available (the bundle is built unsigned, with a warning) and no release is
+drafted.
 
 ## What gets built
 
@@ -161,18 +163,27 @@ Debian's zsh reads instead.
 - **.tar.gz** for people who manage their own `/opt` or `~/.local`.
 - **Flatpak**: the `flatpak` job runs `packaging/linux/flatpak-bundle.sh` on the Linux job's
   tarball (no Rust build) with `flatpak/ai.storyteller.soundcraft.bundle.yml`, then installs the
-  bundle and runs `soundcraft-cli --version` in the sandbox. Install with
-  `flatpak install --user soundcraft-<v>-linux-<arch>.flatpak`. A bundle can't give its origin
-  the ArtCraft OCI signature lookaside, so a stable bundle installed by hand fails its first update
-  with `no valid signatures` until it is set once (the Launcher does this itself). The lookaside
+  bundle and runs `soundcraft-cli --version` in the sandbox. A release build signs the bundle's
+  commit with the ArtCraft Linux release key and embeds the public key. A new installation (no
+  earlier SoundCraft Flatpak) is installed with
+  `flatpak install --user soundcraft-<v>-linux-<arch>.flatpak`; if `ai.storyteller.soundcraft` is
+  already installed from an earlier, unsigned bundle, do the verification steps below **first**.
+
+  A stable bundle's origin updates from the ArtCraft OCI repository, but a signed one only when
+  the `release` environment variable `LINUX_OCI_SIGNATURES_READY` is `1` (set it once the
+  signature service is live); otherwise the bundle has no update source, as a prerelease never
+  has. A bundle can't give its origin the signature lookaside, so a stable bundle with the update
+  source, installed by hand, fails its first update with `no valid signatures` until the lookaside
+  is set once. The Launcher will do this itself once it sets the working address; until then set
+  it by hand. The lookaside
   needs Flatpak 1.18 or newer (older releases such as Ubuntu 24.04's 1.14 don't accept the option;
   upgrade Flatpak first):
-  `flatpak remote-modify --user --signature-lookaside=https://getartcraft.com/signatures "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
+  `flatpak remote-modify --user --signature-lookaside=https://getartcraft.com/oci-signatures "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
 
   An installation of `ai.storyteller.soundcraft` whose origin came from an unsigned bundle keeps
   signature verification off, even when a signed bundle is installed over it. Turn verification on
-  once, **before** installing the first signed bundle. Enabling it after that upgrade is not enough,
-  because the upgrade itself was not verified:
+  once, **before** installing the first signed bundle over it. Enabling it after that upgrade is
+  not enough, because the upgrade itself was not verified:
 
   1. Download the ArtCraft Linux release key from <https://getartcraft.com/keys/artcraft.asc>.
   2. Run `gpg --show-keys artcraft.asc` and check that the primary fingerprint is
@@ -217,8 +228,8 @@ through WebAudio.
 ## Secrets
 
 All secrets live in the repository's **`release` environment** (*Settings → Environments →
-release*), restricted to the `release` branch. Only the jobs that sign (macOS, Windows) and the
-draft-release job declare `environment: release`; the others get no secrets. Each secret is optional: if one is missing, that platform's artifacts
+release*), restricted to the `release` branch. Only the jobs that sign (macOS, Windows, Flatpak)
+and the draft-release job declare `environment: release`; the others get no secrets. Each secret is optional: if one is missing, that platform's artifacts
 are unsigned and the run shows a `::warning::`. Scripts never echo secret values; certificates
 are written with `umask 077` and deleted in `always()`/`finally` steps.
 
