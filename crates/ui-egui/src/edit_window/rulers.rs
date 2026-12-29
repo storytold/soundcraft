@@ -1,5 +1,5 @@
 use super::input::{snap, snapping};
-use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, sample_at, track_header_width, x_of};
+use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, is_insert_column, sample_at, track_header_width, x_of};
 use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
@@ -265,11 +265,6 @@ fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, shown: &MarkerRow, 
     ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
     let x = x_of(s, tl, at);
     ui.painter().with_clip_rect(row).line_segment([pos2(x, row.min.y + 1.0), pos2(x, row.max.y - 1.0)], Stroke::new(2.0, Tokens::current().accent));
-}
-
-/// The timeline selection, which is the edit selection while the two are linked.
-fn timeline_selection(s: &Session) -> Range {
-    if s.edit.link_timeline_edit { s.edit.selection } else { s.edit.timeline_selection }
 }
 
 /// A primary-button drag along a timebase ruler: the sample under the press, where that was, and whether the pointer has
@@ -739,7 +734,7 @@ fn pin(x: f32, top: f32, bottom: f32) -> Vec<egui::Pos2> {
     ]
 }
 
-/// A timebase or key ruler, for the pointer only: a key did nothing on it, so it is no Tab stop. Screen readers get the name
+/// A timebase ruler, for the pointer only: a key did nothing on it, so it is no Tab stop. Screen readers get the name
 /// drawn beside it.
 fn named_ruler(ui: &Ui, row: Rect, at: egui::Id, id: &str) -> egui::Response {
     let resp = ui.interact(row, at, Sense::CLICK | Sense::DRAG);
@@ -795,28 +790,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 tempo_editor(app, ui, &painter, &s, tl, row);
             }
             "key" => {
-                painter.rect_filled(row, 0.0, Color32::from_rgb(64, 52, 88));
-                if s.key_signatures.is_empty() {
-                    painter.text(
-                        pos2(tl.min.x + 6.0, row.center().y),
-                        Align2::LEFT_CENTER,
-                        crate::localization::text("C major"),
-                        bold(11.0),
-                        Color32::from_rgb(220, 214, 236),
-                    );
-                }
-                for (at, k) in &s.key_signatures {
-                    let x = x_of(&s, tl, *at);
-                    painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, Color32::from_rgb(200, 180, 240)));
-                    painter.text(pos2(x + 5.0, row.center().y), Align2::LEFT_CENTER, k, bold(11.0), Color32::from_rgb(236, 230, 250));
-                }
-                let resp = named_ruler(ui, row, ui.scope_id().with("key_ruler"), id);
-                if resp.double_clicked()
-                    && let Some(p) = resp.interact_pointer_pos()
-                {
-                    let at = snap(&s, sample_at(&s, tl, p.x).max(0));
-                    let _ = app.run("event.add_key_change", json!({"at": at, "key": "G major"}));
-                }
+                super::key_ruler::key_ruler(app, ui, &painter, &s, &RulerRow { tl, row, view, bottom: false });
             }
             "timecode2" => {
                 // A second timecode ruler at 25 fps when the session runs at another rate (or 30 otherwise).
@@ -841,7 +815,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             }
         }
         if i == main {
-            let sel = timeline_selection(&s);
+            let sel = soundcraft_engine::playback_range(&s);
             let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
             // The start's left half reaches out to the left of the timeline when the start is at its
             // edge (a new session: insertion at 0, scroll 0), so the clip widens by that much, over
@@ -950,8 +924,10 @@ fn stop_name(stop: &MarkerStop) -> String {
 
 /// Recall marker `m`, and pick it for the Color Palette. The sample it went to, as the engine
 /// resolved the marker's id (it may have moved since `m` was read); `None` when the recall was refused.
-fn go_to(app: &mut SoundApp, m: &MemoryLocation) -> Option<Samples> {
-    let went = app.run("markers.recall", json!({"id": m.id.0})).ok()?;
+/// A marker `clicked` in the ruler keeps the view, see [`SoundApp::recall_clicked_marker`].
+fn go_to(app: &mut SoundApp, m: &MemoryLocation, clicked: bool) -> Option<Samples> {
+    let marker = json!({"id": m.id.0});
+    let went = if clicked { app.recall_clicked_marker(marker) } else { app.run("markers.recall", marker) }.ok()?;
     crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
     Some(went["at"].as_i64().unwrap_or(m.start))
 }
@@ -1107,7 +1083,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 Some(m) => {
                     let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
                 }
-                None => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(sample_at(s, tl, p.x).max(0)), lane),
+                None => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(snap(s, sample_at(s, tl, p.x).max(0))), lane),
             }
         } else if resp.clicked()
             && let Some(m) = hit
@@ -1116,7 +1092,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 let _ = app.run("markers.delete", json!({"id": m.id.0}));
             } else {
                 // Only a recall picks the marker for the palette; a deleted one is nothing to colour.
-                go_to(app, m);
+                go_to(app, m, true);
             }
         }
     }
@@ -1134,7 +1110,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// went (where the engine recalled it, not where `m` was painted), or, when the recall was refused
 /// (the marker is gone), the refusal the command put on the status line.
 pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation) {
-    if let Some(at) = go_to(app, m) {
+    if let Some(at) = go_to(app, m, false) {
         app.ui.status = super::track_markers::position_line(s, &MemoryLocation { start: at, ..m.clone() });
     }
     app.ui.announce_status();
@@ -1334,7 +1310,7 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
         if by_key(&go) {
             go_to_and_say(app, s, m);
         } else {
-            go_to(app, m);
+            go_to(app, m, false);
         }
         ui.close();
     }
@@ -1360,9 +1336,9 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
 
 /// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler.
 #[derive(Clone, Copy)]
-struct RulerRow {
-    tl: Rect,
-    row: Rect,
+pub(super) struct RulerRow {
+    pub(super) tl: Rect,
+    pub(super) row: Rect,
     view: Range,
     bottom: bool,
 }
@@ -1476,7 +1452,8 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
 }
 
 /// Captions over the header columns, boxed in their own row under the rulers.
-pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column]) {
+/// The titles over the optional columns; with `list` the insert columns hold one scrolling list.
+pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column], list: bool) {
     if cols.is_empty() {
         return;
     }
@@ -1489,7 +1466,9 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column])
     ui.painter().hline(rulers.min.x..=end, row.min.y + 0.5, line);
     ui.painter().hline(rulers.min.x..=end, row.max.y - 0.5, line);
     ui.painter().vline(end - 0.5, row.y_range(), line);
-    for &(_, _, title, w) in cols {
+    for &(id, _, title, w) in cols {
+        // The lists under it scroll per track, so the title can't name their slots.
+        let title = if list && is_insert_column(id) { "INSERTS" } else { title };
         ui.painter().vline(x + 0.5, row.y_range(), line);
         ui.painter().text(pos2(x + w / 2.0, row.center().y), Align2::CENTER_CENTER, crate::localization::text(title), bold(10.0), t.section_label);
         x += w;
