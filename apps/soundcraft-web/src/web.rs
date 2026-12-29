@@ -1,8 +1,9 @@
 //! The browser shell: the eframe web runner around [`SoundApp`].
 
-use soundcraft_audio_io::FileFormat;
 use soundcraft_engine::{Engine, io};
 use soundcraft_ui_egui::dialogs::Dialog;
+use soundcraft_ui_egui::localization::{self, Language};
+use soundcraft_ui_egui::localized_format;
 use soundcraft_ui_egui::sampler_window::SampleRead;
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::cell::RefCell;
@@ -13,10 +14,19 @@ use wasm_bindgen::JsCast as _;
 const CANVAS_ID: &str = "soundcraft_canvas";
 const LOADING_ID: &str = "soundcraft_loading";
 
+/// The language the browser asks for, for text shown before or outside a running app.
+fn browser_language() -> Language {
+    web_sys::window().and_then(|w| w.navigator().language()).and_then(|tag| Language::parse(&tag)).unwrap_or_default()
+}
+
 pub fn start() {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
     io::set_deliver(download);
     wasm_bindgen_futures::spawn_local(async {
+        let _language = localization::enter(browser_language());
+        if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(LOADING_ID)) {
+            el.set_text_content(Some(localization::text("Loading SoundCraft…")));
+        }
         let Some(document) = web_sys::window().and_then(|w| w.document()) else {
             log::error!("no document");
             return;
@@ -39,9 +49,10 @@ pub fn start() {
                     if let Some(rs) = &cc.wgpu_render_state {
                         log::info!("soundcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                     }
+                    soundcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                     let engine = if query().contains("empty") { Engine::default() } else { soundcraft_engine::demo::demo_engine() };
                     let player = soundcraft_playback::Player::new(Arc::new(engine.session().clone()));
-                    let app = SoundApp::new(engine, Some(player), Services::default());
+                    let app = SoundApp::new(engine, Some(player), Services::default()).with_control(crate::api::install(cc.egui_ctx.clone()));
                     Ok(Box::new(WebShell { app, inbox: Rc::default(), samples: Rc::default() }))
                 }),
             )
@@ -49,7 +60,11 @@ pub fn start() {
         if let Some(el) = document.get_element_by_id(LOADING_ID) {
             match result {
                 Ok(()) => el.remove(),
-                Err(e) => el.set_inner_html(&format!("<p>SoundCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>")),
+                Err(e) => el.set_text_content(Some(&format!(
+                    "{} {}",
+                    localized_format!("SoundCraft failed to start: {}", format!("{e:?}")),
+                    localization::text("A browser with WebGPU or WebGL2 is required.")
+                ))),
             }
         }
     });
@@ -93,11 +108,11 @@ impl Purpose {
         }
     }
 
-    fn filter(self) -> (&'static str, Vec<&'static str>) {
+    fn filter(self) -> (String, Vec<&'static str>) {
         match self {
-            Self::Session => ("SoundCraft Session", SESSION_EXTS.to_vec()),
-            Self::Audio => ("Audio", FileFormat::readable_extensions()),
-            Self::Midi => ("MIDI", MIDI_EXTS.to_vec()),
+            Self::Session => (localization::text("SoundCraft Session").to_owned(), SESSION_EXTS.to_vec()),
+            Self::Audio => (localization::text("Audio").to_owned(), craft_audio::DECODE_EXTENSIONS.to_vec()),
+            Self::Midi => (localization::text("MIDI").to_owned(), MIDI_EXTS.to_vec()),
         }
     }
 }
@@ -127,9 +142,12 @@ impl WebShell {
         let Some(purpose) = purpose else { return };
         self.app.dialogs.open = None;
         let (inbox, ctx) = (self.inbox.clone(), ctx.clone());
+        let (label, exts) = {
+            let _language = localization::enter(self.app.ui.language);
+            purpose.filter()
+        };
         wasm_bindgen_futures::spawn_local(async move {
-            let (label, exts) = purpose.filter();
-            let Some(file) = rfd::AsyncFileDialog::new().add_filter(label, &exts).pick_file().await else { return };
+            let Some(file) = rfd::AsyncFileDialog::new().add_filter(&label, &exts).pick_file().await else { return };
             let bytes = file.read().await;
             inbox.borrow_mut().push((purpose, file.file_name(), bytes));
             ctx.request_repaint();
@@ -165,29 +183,46 @@ impl WebShell {
         }
     }
 
-    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {
+    /// Imports one file; true when it was MIDI whose tempo or meter replaced the session's. What an audio import could
+    /// not do is added to `warnings`, for the caller to say once the whole batch is in.
+    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>, warnings: &mut Vec<String>) -> bool {
+        let _language = localization::enter(self.app.ui.language);
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
+        let mut tempo_replaced = false;
         let result = match purpose {
             // Asks first when the open session has changes: the bytes wait for the answer.
-            Purpose::Session => return soundcraft_ui_egui::dialogs::open_session_bytes(&mut self.app, name, bytes),
+            Purpose::Session => {
+                soundcraft_ui_egui::dialogs::open_session_bytes(&mut self.app, name, bytes);
+                return false;
+            }
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
-                    e.push_undo("Import Audio", before);
-                    format!("Imported {name}")
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|placed| {
+                    e.push_undo(localization::text("Import Audio"), before);
+                    // What the import could not do, as the desktop app says it.
+                    placed["warning"].as_str().map_or_else(
+                        || localized_format!("Imported {name}", name = name),
+                        |why| {
+                            let why = localization::error_text(why);
+                            warnings.push(why.clone());
+                            why
+                        },
+                    )
                 })
             }
             Purpose::Midi => {
                 let before = e.session_arc();
                 io::import_midi_bytes(e, &bytes, at, true).map(|_| {
-                    e.push_undo("Import MIDI", before);
-                    format!("Imported {name}")
+                    tempo_replaced = e.session().tempo != before.tempo;
+                    e.push_undo(localization::text("Import MIDI"), before);
+                    localized_format!("Imported {name}", name = name)
                 })
             }
         };
         self.app.ui.status = result.unwrap_or_else(|err| err.to_string());
+        tempo_replaced
     }
 }
 
@@ -196,8 +231,33 @@ impl eframe::App for WebShell {
         self.take_drops(ctx);
         self.take_path_prompt(ctx);
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
+        let mut tempo_replaced = false;
+        let mut warnings = Vec::new();
         for (purpose, name, bytes) in pending {
-            self.handle(purpose, name, bytes);
+            tempo_replaced |= self.handle(purpose, name, bytes, &mut warnings);
+        }
+        if !warnings.is_empty() {
+            // A later file of the batch must not hide what an earlier one could not do: the status line has the latest
+            // file's, then the earlier warnings (compared whole: the name of one file can end like another's). It is said
+            // as it now reads, for screen readers.
+            let mut line = self.app.ui.status.clone();
+            let mut said: Vec<&str> = Vec::new();
+            for w in &warnings {
+                if *w != self.app.ui.status && !said.contains(&w.as_str()) {
+                    said.push(w);
+                    line = format!("{line} · {w}");
+                }
+            }
+            self.app.ui.say(line);
+        }
+        if tempo_replaced {
+            // #1702: say so when a MIDI file's tempo or meter replaced the session's, as the desktop app does.
+            // The notice goes first, so a long file name can't push it off the status bar, and once per batch,
+            // so a later file in the same drop can't overwrite it.
+            let _language = localization::enter(self.app.ui.language);
+            // It is also announced through the status line's live region, for screen readers.
+            let notice = format!("{} {}", soundcraft_ui_egui::import::midi_tempo_replaced(), self.app.ui.status);
+            self.app.ui.say(notice);
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());
         for (read, bytes) in samples {
@@ -206,12 +266,14 @@ impl eframe::App for WebShell {
         self.app.logic(ctx);
         // A prompt opened during this frame becomes a picker on the next one.
         self.take_path_prompt(ctx);
+        self.app.close_path(ctx);
     }
 
     /// Forward raw input to the shared app hook so scripted gestures and host-key protection behave like the desktop
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.app.raw_input_hook(ctx, raw);
+        self.app.before_input(ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -222,7 +284,8 @@ impl eframe::App for WebShell {
 /// Hand a saved or exported file to the person as a download named `name` (the engine's delivery
 /// hook on the web).
 fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
-    let js = |e: wasm_bindgen::JsValue| format!("download failed: {e:?}");
+    let _language = localization::enter(browser_language());
+    let js = |e: wasm_bindgen::JsValue| localized_format!("Download failed: {}", format!("{e:?}"));
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
@@ -235,7 +298,7 @@ fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
         Some("txt") => "text/plain",
         Some("json" | "scraft") => "application/json",
         Some("musicxml") => "application/vnd.recordare.musicxml+xml",
-        ext => ext.and_then(FileFormat::from_extension).map_or("application/octet-stream", FileFormat::mime_type),
+        ext => ext.and_then(craft_audio::encode_format_for).map_or("application/octet-stream", craft_audio::EncodeFormat::mime_type),
     });
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(js)?;
     let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js)?;

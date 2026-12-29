@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 soundcraft-time.workspace = true
-soundcraft-audio-io.workspace = true
+craft-audio.workspace = true
 soundcraft-midi.workspace = true
 soundcraft-dsp.workspace = true
 soundcraft-clap-host.workspace = true
@@ -20,6 +20,18 @@ log.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon.workspace = true
+# How much memory the computer has, for the cache of files played from disk. craft-platform
+# already builds it with the same features.
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }
+thread-priority.workspace = true
+
+# Needs the main thread, where the standard harness runs no test.
+[[test]]
+name = "instrument_loads_on_the_main_thread"
+harness = false
 
 [lints]
 workspace = true

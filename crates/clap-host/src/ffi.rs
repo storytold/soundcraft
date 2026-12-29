@@ -20,14 +20,20 @@ use clap_sys::events::{
     clap_event_transport, clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
-use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle};
+use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window};
 use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency};
 use clap_sys::ext::log::{CLAP_EXT_LOG, CLAP_LOG_ERROR, CLAP_LOG_FATAL, CLAP_LOG_WARNING, clap_host_log, clap_log_severity};
 use clap_sys::ext::note_ports::{CLAP_EXT_NOTE_PORTS, clap_note_port_info, clap_plugin_note_ports};
 use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, clap_host_params, clap_param_clear_flags, clap_param_info, clap_param_rescan_flags, clap_plugin_params,
 };
+use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
+#[cfg(all(unix, not(target_os = "macos")))]
+use clap_sys::ext::{
+    posix_fd_support::{CLAP_EXT_POSIX_FD_SUPPORT, clap_host_posix_fd_support, clap_plugin_posix_fd_support},
+    timer_support::{CLAP_EXT_TIMER_SUPPORT, clap_host_timer_support, clap_plugin_timer_support},
+};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
 use clap_sys::host::clap_host;
@@ -40,34 +46,47 @@ use soundcraft_dsp::Transport;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+mod activation;
 mod bundle;
 mod events;
 mod gui;
+pub(crate) use gui::on_main_thread;
 mod host;
 mod instance;
+/// The timers and descriptors a plugin registered through `clap.timer-support` and
+/// `clap.posix-fd-support`. X11 editors have no event loop of their own: they register their
+/// display connection's descriptor and their repaint timers, and the host calls them back on the
+/// main thread. SoundCraft does that from the editor's `idle`, once per UI frame (the UI repaints
+/// at least every 30 ms while an editor is open).
+#[cfg(all(unix, not(target_os = "macos")))]
+mod run_loop;
+/// Negotiates embedded editors' host-window resizes with the plugin.
+mod sizer;
 
 pub(crate) use bundle::Bundle;
 pub(crate) use events::Event;
 #[cfg(test)]
 use events::transport_event;
 pub(crate) use gui::GuiLink;
-pub(crate) use instance::{Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam};
+pub(crate) use instance::{Hosted, Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam, release_dropped};
 
 /// Most plugins one factory may report (hostile-input cap).
 const MAX_PLUGINS_PER_FACTORY: u32 = 1024;
 /// Most parameters read from one plugin.
 pub(crate) const MAX_PARAMS: u32 = 4096;
 /// Most audio ports per direction we provide buffers for.
-pub(crate) const MAX_PORTS: u32 = 16;
+pub(crate) const MAX_PORTS: u32 = 64;
 /// Most channels per audio port.
 pub(crate) const MAX_PORT_CHANNELS: u32 = 64;
 /// Most feature strings read from a descriptor.
 const MAX_FEATURES: usize = 64;
 /// Capacity of the per-block event list (preallocated: `process` never allocates).
-pub(crate) const EVENT_CAP: usize = 1024;
+// A seek can restore 16 channels of CCs, bend, pressure, program and bank state
+// before current-block events arrive. Leave space for that chase and note-offs.
+pub(crate) const EVENT_CAP: usize = 8192;
 /// Largest plugin state we accept from `clap_plugin_state.save` (hostile-input cap).
 pub(crate) const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
@@ -104,10 +123,38 @@ fn read_name(buf: &[c_char]) -> String {
 #[path = "ffi/hostwin/windows.rs"]
 mod hostwin;
 
+/// The X11 host window for embedded editors (Linux and the BSDs): a top-level window on our own
+/// connection to the X server (XWayland on Wayland desktops) that the plugin parents its GUI in.
+/// The close button only hides it (`WM_DELETE_WINDOW`); the editor link notices in `idle`,
+/// destroys the plugin's GUI, then the window. Our connection's events are read whenever a
+/// window's visibility is asked, which the UI does every frame while an editor is open.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "ffi/hostwin/x11.rs"]
+mod hostwin;
+
 /// Other platforms: embedded editors are not hosted (floating ones still are).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
+
+/// Ends this process at once. Not with `exit`: that would run the exit code of the plugin, which may hang.
+pub(crate) fn end_now() -> ! {
+    // `abort` counts as a crash on Windows, which then writes a report, and holds the process for as long as that takes.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: no pointers are passed, and the pseudo handle of this process is always valid and is not closed.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    }
+    // So does it on macOS. `_exit` runs no exit code either.
+    #[cfg(unix)]
+    // SAFETY: ends the process without returning, and takes no pointers.
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
+}
 
 #[cfg(test)]
 mod tests {

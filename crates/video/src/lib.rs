@@ -1,37 +1,32 @@
-//! SoundCraft video: open a movie (MP4 / QuickTime MOV) from bytes, report its picture format, and
-//! decode the frame at a time to RGBA for the Video window and the Video track's thumbnails.
+//! SoundCraft video opens MP4, QuickTime MOV and supported H.264 Matroska pictures from bytes.
+//! It reports the format and decodes pictures to RGBA for the Video window and track thumbnails.
 //!
 //! - [`Movie::open`] (bytes) / [`Movie::open_source`] (any random-access [`ByteSource`]).
 //! - [`Movie::info`]: size, duration, frame rate, codec, whether it can be decoded.
 //! - [`Movie::frame_at`]: the frame shown at a time, decoded forward from the previous keyframe,
 //!   with a small LRU of decoded frames (sequential playback keeps decoding forward).
 //! - [`Movie::thumbnail_at`] / [`Movie::thumbnails`]: low-resolution timeline pictures (keyframes).
-//! - Unsupported codecs open fine (so the timeline can show the clip) but frame requests return
-//!   [`VideoError::Unsupported`]. Malformed files return errors; nothing here panics.
+//! - Unsupported MP4 and MOV codecs still open so the timeline can show the clip. Unsupported
+//!   Matroska pictures return [`VideoError::Unsupported`] at open.
 //!
 //! Picture codecs: H.264 / AVC (Baseline, Main, High; progressive 8-bit 4:2:0; CAVLC and CABAC),
 //! Apple ProRes (422 Proxy/LT/Standard/HQ, 4444/XQ) and Motion JPEG (`jpeg`/`mjpa`).
 //!
 //! ## Origin
 //!
-//! [`bitstream`] and [`isobmff`] are re-exports of `craft_media::bitstream` and
-//! `craft_media::isobmff` from craft-libs (`storytold/craft-libs`, the shared crate FilmCraft uses
-//! too). The H.264 and ProRes code is a copy of the clean-room crates of our sibling app FilmCraft
-//! (`storytold/filmcraft`, same organisation, MIT OR Apache-2.0): `filmcraft-h264` → [`h264`]
-//! (without its test-only synthetic stream module), `filmcraft-prores` → [`prores`]. Only the
-//! module paths were changed; fixes found here should be offered back upstream. [`Movie`], the
-//! pixel conversion and the frame caches are SoundCraft's own.
+//! [`bitstream`] and [`isobmff`] are re-exports of `craft_media` from craft-libs. H.264 and ProRes
+//! are re-exports of the shared `craft_video` decoders. [`Movie`], Motion JPEG decoding, pixel
+//! conversion and frame caches are SoundCraft's own.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 // Codec code indexes fixed-size blocks; index loops read more clearly than iterator chains there.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 pub mod convert;
-pub mod h264;
 mod movie;
-pub mod prores;
 pub mod synth;
 
 pub use craft_media::{bitstream, isobmff};
+pub use craft_video::{h264::decode as h264, prores};
 
 pub use isobmff::ByteSource;
 pub use movie::{Frame, Movie, MovieInfo, SharedSource, fit_size};

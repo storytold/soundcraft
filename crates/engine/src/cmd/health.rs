@@ -3,7 +3,7 @@ use super::{CommandSpec, always};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::ClipContent;
+use soundcraft_model::{ClipContent, TrackKind};
 use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -17,6 +17,32 @@ struct ClipContext<'a> {
     playlist: &'a soundcraft_model::Playlist,
     active: bool,
     session_sample_rate: u32,
+    catalog_enabled: bool,
+}
+
+fn unavailable_audio_advice(metadata: Option<&soundcraft_model::Source>, session_rate: u32, desktop: bool, catalog_enabled: bool) -> &'static str {
+    match metadata {
+        None => "Audio is not loaded; this clip will be silent. Reimport the audio and replace this clip.",
+        // Managed loading checks the channel count even after resampling, and
+        // checks the saved frame count at the same rate. A scan cannot repair
+        // these invalid dimensions, but a different rate can be converted.
+        Some(src) if desktop && src.media_identity.is_some() && (src.channels == 0 || (src.frames == 0 && src.sample_rate == session_rate)) => {
+            "Audio is not loaded; this clip will be silent. Reimport the audio and replace this clip."
+        }
+        Some(src) if desktop && src.media_identity.is_some() && !catalog_enabled => {
+            "Audio is not loaded; this clip will be silent. Reconnect its drive if needed. In Preferences, turn on Enable Media Catalog, add the recording folder to Media Folders and apply, then use Scan Media Folders in the Clips panel."
+        }
+        Some(src) if desktop && src.media_identity.is_some() => {
+            "Audio is not loaded; this clip will be silent. Reconnect its drive if needed. Check that the recording folder is listed under Media Folders in Preferences and apply any changes, then use Scan Media Folders in the Clips panel."
+        }
+        Some(src) if desktop && session_rate > 0 && src.sample_rate == session_rate && src.frames > 0 && src.channels > 0 => {
+            "Audio is not loaded; this clip will be silent. Use Relink Audio in Session Audio Health, or restore the original file and reopen the session."
+        }
+        Some(_) if desktop => {
+            "Audio is not loaded; this clip will be silent. Restore the original file and reopen the session, or reimport the audio and replace this clip."
+        }
+        Some(_) => "Audio is not loaded; this clip will be silent. Reimport the audio and replace this clip.",
+    }
 }
 
 fn check_audio_clip(
@@ -37,18 +63,26 @@ fn check_audio_clip(
         add("missing_source", "Source metadata is missing. Reimport the audio and replace this clip.");
     }
     let Some(audio) = audio else {
-        add("unavailable_audio", "Audio is not loaded; this clip will be silent. Restore the media and reopen the session, or reimport it.");
+        let message = unavailable_audio_advice(metadata, ctx.session_sample_rate, cfg!(any(unix, windows)), ctx.catalog_enabled);
+        add("unavailable_audio", message);
         return;
     };
     if audio.buffer.sample_rate != ctx.session_sample_rate {
         add("sample_rate_mismatch", "Loaded audio differs from the session sample rate. Reimport it to convert to the session rate.");
     }
-    if audio.buffer.channels.is_empty() || audio.frames() == 0 {
+    let frames = soundcraft_mix::source_frames(audio);
+    if audio.buffer.channels.is_empty() || frames == 0 {
         add("empty_audio", "Loaded audio has no playable frames. Reimport a valid audio file.");
         return;
     }
-    if audio.buffer.channels.iter().any(|channel| channel.len() != audio.frames()) {
+    if soundcraft_mix::streamed(audio).is_none() && audio.buffer.channels.iter().any(|channel| channel.len() != frames) {
         add("uneven_channels", "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel.");
+    }
+    let (channels, width) = (audio.buffer.channels.len(), ctx.track.channels());
+    if ctx.track.kind == TrackKind::Audio && width < channels {
+        let message =
+            format!("The file has {channels} channels, but the track plays {width}. Move the clip to a wider track or change the track's width.");
+        add("channels_not_played", &message);
     }
     if !clip.stretch.is_finite() || clip.stretch <= 0.0 || clip.length <= 0 {
         add("invalid_clip", "Clip length or stretch is invalid. Replace this clip.");
@@ -56,12 +90,16 @@ fn check_audio_clip(
     let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
     // Match the mixer's last requested source sample, including elastic playback.
     let last = offset as f64 + clip.length.saturating_sub(1).max(0) as f64 / stretch;
-    if offset < 0 || last >= audio.frames() as f64 {
+    if offset < 0 || last >= frames as f64 {
         add("source_bounds", "Clip extends outside the loaded audio; part will be silent. Trim the clip or replace its source.");
     }
 }
 
 fn report(e: &mut Engine, _: &Value) -> Result<Value> {
+    #[cfg(any(unix, windows))]
+    let catalog_enabled = e.media_catalog.enabled;
+    #[cfg(not(any(unix, windows)))]
+    let catalog_enabled = false;
     let s = e.session();
     let sources: BTreeMap<_, _> = s.sources.iter().map(|source| (source.id, source)).collect();
     let mut issues = Vec::new();
@@ -73,7 +111,7 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
     for track in &s.tracks {
         for (index, playlist) in track.playlists.iter().enumerate() {
             let active = index == track.active_playlist;
-            let ctx = ClipContext { track, playlist, active, session_sample_rate: s.sample_rate.hz() };
+            let ctx = ClipContext { track, playlist, active, session_sample_rate: s.sample_rate.hz(), catalog_enabled };
             for clip in &playlist.clips {
                 let ClipContent::Audio { source, offset } = clip.content else { continue };
                 clips += 1;
@@ -89,14 +127,14 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
     Ok(json!({"audio_clips": clips, "active_audio_end_samples": active_end,
         "active_audio_end_seconds": (s.sample_rate.hz() != 0).then(|| active_end as f64 / f64::from(s.sample_rate.hz())),
         "issue_count": issues.len(), "healthy": issues.is_empty(), "issues": issues,
-        "scope": "All playlists; loaded audio availability and clip bounds only. Does not check files on disk, signal levels, plugins or routing."}))
+        "scope": "All playlists; loaded audio availability, clip bounds and track widths only. Does not check files on disk, signal levels, plugins or routing."}))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_audio_io::AudioBuffer;
+    use craft_audio::AudioBuffer;
     use soundcraft_model::{Clip, ClipId, SourceAudio, SourceId};
     use std::sync::Arc;
 
@@ -131,6 +169,80 @@ mod tests {
         assert_eq!(r["issues"][0]["code"], "missing_source");
         assert_eq!(r["issues"][1]["code"], "unavailable_audio");
         assert_eq!(r["issues"][0]["active"], false);
+        let message = r["issues"][1]["message"].as_str().unwrap();
+        assert!(message.contains("Reimport") && !message.contains("Relink"), "{message}");
+    }
+
+    #[test]
+    fn missing_audio_advice_matches_the_recovery_path() {
+        let mut e = crate::demo::demo_engine();
+        let id = e.session().sources.first().unwrap().id;
+        e.session_mut().pool.remove(id);
+        let advice = |e: &mut Engine| {
+            check(e)["issues"].as_array().unwrap().iter().find(|i| i["code"] == "unavailable_audio").unwrap()["message"].as_str().unwrap().to_owned()
+        };
+        let ordinary = advice(&mut e);
+        assert_eq!(ordinary.contains("Relink Audio"), cfg!(any(unix, windows)), "{ordinary}");
+        assert_eq!(ordinary.contains("reopen the session"), cfg!(any(unix, windows)), "{ordinary}");
+        let web_advice =
+            |e: &Engine, catalog_enabled| unavailable_audio_advice(e.session().sources.first(), e.session().sample_rate.hz(), false, catalog_enabled);
+        let web = web_advice(&e, false);
+        assert!(!web.contains("Relink Audio") && !web.contains("reopen the session") && web.contains("Reimport"), "{web}");
+
+        e.session_mut().sources[0].media_identity =
+            Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+        let managed = advice(&mut e);
+        assert!(!managed.contains("Relink Audio"), "{managed}");
+        #[cfg(any(unix, windows))]
+        {
+            assert!(!e.media_catalog.enabled);
+            assert!(managed.contains("Enable Media Catalog") && managed.contains("add the recording folder"), "{managed}");
+            assert!(managed.contains("Scan Media Folders") && !managed.contains("reopen the session"), "{managed}");
+            assert!(managed.find("Reconnect").unwrap() < managed.find("add the recording folder").unwrap(), "{managed}");
+            e.execute("media.configure", &json!({"enabled": true, "folders": []})).unwrap();
+            let enabled = advice(&mut e);
+            assert!(enabled.contains("recording folder is listed") && enabled.contains("Scan Media Folders"), "{enabled}");
+            assert!(!enabled.contains("Enable Media Catalog") && !enabled.contains("Relink Audio"), "{enabled}");
+        }
+        #[cfg(not(any(unix, windows)))]
+        assert!(managed.contains("Reimport") && !managed.contains("Scan Media Folders"), "{managed}");
+        // Even a managed source with a catalog-capable host setting must not
+        // advertise the native commands when the desktop capability is absent.
+        for catalog_enabled in [false, true] {
+            let web = web_advice(&e, catalog_enabled);
+            assert!(!web.contains("Relink Audio") && !web.contains("Scan Media Folders") && !web.contains("Enable Media Catalog"), "{web}");
+            assert!(!web.contains("reopen the session") && web.contains("Reimport"), "{web}");
+        }
+
+        e.session_mut().sources[0].media_identity = None;
+        e.session_mut().sources[0].frames = 0;
+        let invalid = advice(&mut e);
+        assert!(!invalid.contains("Relink Audio"), "{invalid}");
+        assert_eq!(invalid.contains("reopen the session"), cfg!(any(unix, windows)), "{invalid}");
+    }
+
+    #[test]
+    fn managed_audio_advice_checks_unrecoverable_dimensions_without_blocking_resampling() {
+        let mut e = crate::demo::demo_engine();
+        let session_rate = e.session().sample_rate.hz();
+        let src = &mut e.session_mut().sources[0];
+        src.media_identity = Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+        src.sample_rate = session_rate;
+        src.frames = 0;
+        for enabled in [false, true] {
+            let advice = unavailable_audio_advice(Some(src), session_rate, true, enabled);
+            assert!(advice.contains("Reimport") && !advice.contains("Scan Media Folders"), "{advice}");
+        }
+        src.sample_rate = session_rate / 2;
+        for enabled in [false, true] {
+            let advice = unavailable_audio_advice(Some(src), session_rate, true, enabled);
+            assert!(advice.contains("Scan Media Folders"), "{advice}");
+        }
+        src.channels = 0;
+        for enabled in [false, true] {
+            let advice = unavailable_audio_advice(Some(src), session_rate, true, enabled);
+            assert!(advice.contains("Reimport") && !advice.contains("Scan Media Folders"), "{advice}");
+        }
     }
 
     #[test]
@@ -183,5 +295,30 @@ mod tests {
         let r = check(&mut e);
         assert!(r["active_audio_end_seconds"].is_null());
         assert_eq!(r["issues"][0]["code"], "invalid_sample_rate");
+    }
+
+    /// #3302: such clips stay as they are (a session from before the check opens and plays the same), so the report
+    /// has to name them, on every playlist.
+    #[test]
+    fn names_clips_whose_track_plays_fewer_channels() {
+        use soundcraft_model::{ChannelFormat, FileFormat, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("FX"));
+        for (name, channels) in [("Wide", 2), ("Narrow", 1)] {
+            let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]; channels] };
+            let src = crate::io::add_source(&mut s, name, buf, None, FileFormat::Wav);
+            let mut take = soundcraft_model::Playlist::new(name);
+            take.clips.push(Clip::audio(s.new_clip_id(), name, src, 0, 0, 100));
+            s.track_mut(t).unwrap().playlists.push(take);
+        }
+        let mut e = Engine::new(s);
+        assert_eq!(check(&mut e)["healthy"], true, "a mono clip on a stereo track loses nothing");
+        e.execute("track.change_width", &json!({"tracks": [t.0], "format": "mono"})).unwrap();
+        let r = check(&mut e);
+        assert_eq!(r["issue_count"], 1, "{r}");
+        let issue = &r["issues"][0];
+        assert_eq!((&issue["code"], &issue["clip"], &issue["active"]), (&json!("channels_not_played"), &json!("Wide"), &json!(false)));
+        let message = issue["message"].as_str().unwrap();
+        assert!(message.contains("2 channels") && message.contains("plays 1"), "both widths are named: {message}");
     }
 }

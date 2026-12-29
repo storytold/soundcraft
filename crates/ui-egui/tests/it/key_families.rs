@@ -71,14 +71,14 @@ fn repeated_zoom_shortcuts_cycle_the_zoom_mode_on_every_platform() {
 
         press(&ctx, &mut app, Key::F5, Modifiers::NONE);
         assert_eq!(app.engine.session().edit.tool, soundcraft_model::Tool::Zoom, "{os:?}");
-        assert_eq!(app.engine.session().edit.zoom_mode, soundcraft_model::ZoomMode::Normal, "{os:?}");
+        assert_eq!(app.engine.zoom_mode(), soundcraft_engine::ZoomMode::Normal, "{os:?}");
         press(&ctx, &mut app, Key::F5, Modifiers::NONE);
-        assert_eq!(app.engine.session().edit.zoom_mode, soundcraft_model::ZoomMode::Single, "{os:?}");
+        assert_eq!(app.engine.zoom_mode(), soundcraft_engine::ZoomMode::Single, "{os:?}");
         press(&ctx, &mut app, Key::F5, Modifiers::NONE);
-        assert_eq!(app.engine.session().edit.zoom_mode, soundcraft_model::ZoomMode::Normal, "{os:?}");
+        assert_eq!(app.engine.zoom_mode(), soundcraft_engine::ZoomMode::Normal, "{os:?}");
 
         press(&ctx, &mut app, Key::F5, Modifiers::NONE);
-        assert_eq!(app.engine.session().edit.zoom_mode, soundcraft_model::ZoomMode::Single, "{os:?}");
+        assert_eq!(app.engine.zoom_mode(), soundcraft_engine::ZoomMode::Single, "{os:?}");
     }
 }
 
@@ -90,7 +90,7 @@ fn tool_mode_keyboard_lock_stops_the_zoom_shortcut_cycle() {
     app.engine.execute("options.keyboard_lock", &json!({"value": true})).unwrap();
 
     press(&ctx, &mut app, Key::F5, Modifiers::NONE);
-    assert_eq!(app.engine.session().edit.zoom_mode, soundcraft_model::ZoomMode::Normal);
+    assert_eq!(app.engine.zoom_mode(), soundcraft_engine::ZoomMode::Normal);
 
     app.engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
     press(&ctx, &mut app, Key::F5, Modifiers::NONE);
