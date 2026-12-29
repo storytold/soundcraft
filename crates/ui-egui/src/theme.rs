@@ -999,6 +999,36 @@ pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
+/// The size of the `|` between the numbers of a position, of the digits' size: Inter's bar is far taller than its digits,
+/// and at this size about as tall as they are.
+const BAR_SCALE: f32 = 0.75;
+
+/// Lays `text` out in the interface face with digits of one width, so a running counter does not shift, and with the
+/// `|` between numbers about as tall as the digits.
+pub fn numerals(painter: &egui::Painter, text: impl Into<String>, size: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut format = egui::TextFormat::simple(regular(size), color);
+    format.font_features = egui::epaint::text::FontFeatures::new([(b"tnum", 1)]);
+    let bar = egui::TextFormat { font_id: regular(size * BAR_SCALE), valign: egui::Align::Center, ..format.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    for part in text.into().split_inclusive('|') {
+        let digits = part.trim_end_matches('|');
+        if !digits.is_empty() {
+            job.append(digits, 0.0, format.clone());
+        }
+        if digits.len() < part.len() {
+            job.append(&part[digits.len()..], 0.0, bar.clone());
+        }
+    }
+    painter.layout_job(job)
+}
+
+/// Paints `text` as [`numerals`], its right edge and vertical centre at `at`.
+pub fn paint_numerals(painter: &egui::Painter, at: egui::Pos2, text: impl Into<String>, size: f32, color: Color32) {
+    let galley = numerals(painter, text, size, color);
+    let rect = egui::Align2::RIGHT_CENTER.anchor_size(at, galley.size());
+    painter.galley(rect.min, galley, color);
+}
+
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }

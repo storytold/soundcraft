@@ -392,7 +392,8 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, 
                 let dispatch = req.dispatch.clone();
                 match tx.try_send(req) {
                     Ok(()) => {
-                        ctx.request_repaint();
+                        // The root logic tick drains this queue, even during a separate Mix or video pass.
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
                         let mut r = rrx
                             .recv_timeout(limits.reply)
                             .unwrap_or_else(|why| json!({"ok": false, "error": no_reply(&dispatch, why, limits.reply)}));
@@ -661,6 +662,44 @@ mod tests {
         BufReader::new(&mut c).read_line(&mut line).unwrap();
         assert!(line.contains("\"authenticated\":true"), "{line}");
         c
+    }
+
+    #[test]
+    fn a_request_during_a_secondary_pass_wakes_the_root_and_needs_no_paint() {
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = sync_channel(MAX_QUEUED_REQUESTS);
+        let server = ctx.clone();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, tx, server, TOKEN, LIMITS);
+        });
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default()).with_control(rx);
+        let mut client = signed_in(addr);
+        let child = egui::ViewportId::from_hash_of("mix");
+        let mut input = egui::RawInput { viewport_id: child, ..Default::default() };
+        input.viewports.insert(child, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() });
+        let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        ctx.begin_pass(egui::RawInput::default());
+        let _ = ctx.run_logic(&input, |_| {});
+        ctx.begin_pass(input);
+        let (wake, targets) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| {
+            let _ = wake.send(info.viewport_id);
+        });
+        writeln!(client, "{}", json!({"id": 1, "method": "ui.inspect", "params": {}})).unwrap();
+        assert_eq!(targets.recv_timeout(Duration::from_secs(5)).unwrap(), egui::ViewportId::ROOT);
+        ctx.end_pass().textures_delta.clear();
+        ctx.end_pass().textures_delta.clear();
+        // A covered window may get only the framework's logic tick.
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["ok"], true, "{reply}");
     }
 
     /// Is the connection closed (end of stream or reset) after what was read?
