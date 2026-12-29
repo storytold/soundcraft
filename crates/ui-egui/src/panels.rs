@@ -18,6 +18,7 @@ pub(crate) mod io_listen_paths;
 pub(crate) mod keyboard_shortcuts;
 pub(crate) mod list_focus;
 mod list_search;
+pub(crate) mod lost_output;
 mod memory;
 mod plugin_view;
 mod plugins;

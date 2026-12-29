@@ -3,7 +3,7 @@
 //! The roll is one stop in the Tab order: the note the keyboard is on (the roll itself while the clip has no notes).
 //! egui's focus moves from note to note, so each one is spoken as it is reached. Only the notes near that one are
 //! published, each with its place in the whole clip, so a clip of thousands of notes costs no more than a short one.
-use super::{MidiEditorState, ROW_H, Roll, announce};
+use super::{MidiEditorState, Roll, announce};
 use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::accesskit::{self, Action};
@@ -298,7 +298,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, clip: ClipId, 
     // Also when another note took the focused one's place, or its pitch changed.
     let revealed = resp.has_focus().then_some(n.pitch);
     if resp.gained_focus() || (revealed.is_some() && revealed != app.midi.revealed) {
-        reveal(&mut app.midi.scroll, g, n.pitch);
+        reveal(&mut app.midi.view.scroll, g, n.pitch);
         ui.ctx().request_repaint();
     }
     app.midi.revealed = revealed;
@@ -322,14 +322,14 @@ fn set_place(node: &mut accesskit::Node, note: Rect, roll: Rect) {
 /// among many small notes, between dark lines that part it from the notes beside it. The roll is dark in every theme.
 fn outline(p: &egui::Painter, r: Rect) {
     let t = Tokens::current();
-    p.rect_stroke(r.expand(1.0), 3.0, Stroke::new(4.5, super::ROW_BLACK), StrokeKind::Outside);
+    p.rect_stroke(r.expand(1.0), 3.0, Stroke::new(4.5, t.midi.row_black), StrokeKind::Outside);
     p.rect_stroke(r.expand(2.0), 3.0, Stroke::new(2.5, t.fret_cursor), StrokeKind::Outside);
 }
 
 /// Move `scroll` so `pitch`'s row is whole.
 fn reveal(scroll: &mut f32, g: &Roll<'_>, pitch: u8) {
-    let top = f32::from(127 - pitch.min(127)) * ROW_H;
-    *scroll = scroll.min(top).max(top + ROW_H - g.roll.height());
+    let top = f32::from(127 - pitch.min(127)) * g.row_h;
+    *scroll = scroll.min(top).max(top + g.row_h - g.roll.height());
 }
 
 /// Which note a key goes to from `current`, and whether Shift was held with it: Cmd (Ctrl) with Left or Right the one
@@ -401,7 +401,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
         let words = {
             let s = app.engine.session();
             super::clip_notes(s, clip).and_then(|now| now.get(app.midi.note_cursor)).map(|n| {
-                reveal(&mut app.midi.scroll, g, n.pitch);
+                reveal(&mut app.midi.view.scroll, g, n.pitch);
                 note_words(s, base_tick, n)
             })
         };
