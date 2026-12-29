@@ -94,7 +94,9 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
 
 - every catalog entry parses, keys are unique and translations keep the English placeholders;
 - every string passed to `localization::text` / `localized_format!` in `crates/ui-egui/src` has an
-  entry in every shipped catalog, and every reference menu label is translated;
+  entry in the pt-BR and zh-Hans catalogs (the other catalogs fall back to English for a missing
+  string), and every reference menu label is translated in the pt-BR, Spanish, Italian and zh-Hans
+  catalogs;
 - the bundled web face draws the whole zh-Hans catalog in every family and stays inside its 2 MiB
   budget;
 - with a system Han font installed, every family draws Chinese text.
