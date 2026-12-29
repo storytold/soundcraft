@@ -57,6 +57,9 @@ fn main() {
         } else {
             b.flag("-mavx2").flag("-mfma");
         }
+    } else if env("CARGO_CFG_TARGET_ARCH") == "x86_64" && !msvc {
+        // Its Fourier transform takes what every 64-bit processor since 2005 has.
+        b.flag("-msse3");
     }
     b.compile("orion_guitar");
 }

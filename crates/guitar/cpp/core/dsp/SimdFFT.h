@@ -373,7 +373,7 @@ class SimdFFT
 
     static float* AllocateAligned(size_t count)
     {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
         return static_cast<float*>(_aligned_malloc(count * sizeof(float), SIMD_ALIGN));
 #else
         void* ptr = nullptr;
@@ -391,7 +391,7 @@ class SimdFFT
     {
         if (ptr)
         {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
             _aligned_free(ptr);
 #else
             free(ptr);
