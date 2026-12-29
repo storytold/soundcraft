@@ -55,6 +55,8 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
 /// Each stem has plugins of its own to make and let go of, so the frames in between keep them from piling up.
 pub(crate) struct StemsExport {
     stems: StemBounce,
+    /// Share the render's snapshot so Undo cannot change the names in the reply.
+    session: std::sync::Arc<soundcraft_model::Session>,
     unread: Vec<(soundcraft_model::TrackId, usize)>,
     /// Answered once every stem is written, or the bounce stopped.
     reply: std::sync::mpsc::Sender<Value>,
@@ -87,7 +89,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
     match first {
         Ok((Some(job), stems)) => {
             app.bounce = Some(job.with_background_publication());
-            app.stems = Some(StemsExport { stems, unread, reply, roots: file_access::current() });
+            app.stems = Some(StemsExport { stems, session: engine.session_arc(), unread, reply, roots: file_access::current() });
         }
         // Every track is inactive, or muted and sends nothing the mix still plays.
         Ok((None, stems)) => {
@@ -132,7 +134,7 @@ fn stem_done(app: &mut SoundApp, mut export: StemsExport, path: std::path::PathB
         Ok(None) => {
             let mut reply = export.stems.reply();
             explain_what_is_missing(app, &reply);
-            app.report_settings_not_saved(BOUNCE_STEMS_ID, &export.unread, &mut reply);
+            app.report_settings_from(BOUNCE_STEMS_ID, &export.session, &export.unread, &mut reply);
             let _ = export.reply.send(crate::control::ok(reply));
             Ok(true)
         }

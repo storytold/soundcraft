@@ -765,11 +765,25 @@ impl SoundApp {
         if !super::commands::stores_plugin_settings(id) {
             return;
         }
+        self.report_settings_from(id, &self.engine.session_arc(), unread, reply);
+    }
+
+    /// Resolve unread slots against the session used by the save or render.
+    pub(crate) fn report_settings_from(
+        &mut self,
+        id: &str,
+        session: &soundcraft_model::Session,
+        unread: &[(soundcraft_model::TrackId, usize)],
+        reply: &mut serde_json::Value,
+    ) {
+        let stems = id == soundcraft_engine::io::BOUNCE_STEMS_ID;
+        if stems && self.stems_note.take().is_some_and(|(number, note)| number == self.ui.announcements && note == self.ui.status) {
+            self.ui.status.clear();
+        }
         // The note of a save before this one is out of date once the session file has the settings.
         if matches!(id, "session.save" | "session.save_as") && self.save_note.take().is_some_and(|note| note == self.ui.status) {
             self.ui.status.clear();
         }
-        let session = self.engine.session();
         let Some(said) = unread_settings_status(session, unread) else { return };
         let plugins = plugins_in(session, unread).into_iter().map(|(plugin, track)| serde_json::json!({"plugin": plugin, "track": track}));
         reply["unread_plugins"] = plugins.collect();
@@ -786,6 +800,9 @@ impl SoundApp {
             self.save_note = Some(said.clone());
         }
         self.ui.say(said);
+        if stems {
+            self.stems_note = Some((self.ui.announcements, self.ui.status.clone()));
+        }
     }
 
     /// Resolve names while the session being bounced is still current.

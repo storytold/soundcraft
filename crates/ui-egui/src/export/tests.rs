@@ -623,20 +623,24 @@ fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
     }
 }
 
+fn finish_background_bounce(app: &mut SoundApp) {
+    let ctx = egui::Context::default();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.bounce.is_some() {
+        assert!(std::time::Instant::now() < until);
+        crate::bounce::step(app, &ctx);
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn a_refused_capture_is_reported_after_background_bounces() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
     let before = Before::new(&app);
     app.captured_states_for_test = Some(vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])]);
-    let ctx = egui::Context::default();
     let finish = |app: &mut SoundApp| {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.bounce.is_some() {
-            assert!(std::time::Instant::now() < until);
-            crate::bounce::step(app, &ctx);
-            std::thread::yield_now();
-        }
+        finish_background_bounce(app);
         assert!(app.ui.status.contains("as last saved"), "{}", app.ui.status);
         before.check(app);
     };
@@ -644,9 +648,63 @@ fn a_refused_capture_is_reported_after_background_bounces() {
     assert!(crate::bounce::start(&mut app, &json!({"path":path,"start":0,"end":32})));
     finish(&mut app);
     assert!(path.is_file());
+    app.ui.status.clear();
     let (reply, answer) = std::sync::mpsc::channel();
     crate::bounce::start_stems(&mut app, &json!({"dir":dir.path("stems"),"start":0,"end":32}), reply).unwrap();
     finish(&mut app);
     let reply = answer.try_recv().unwrap();
     assert_eq!(reply["result"]["unread_plugins"][0]["plugin"], "clap:owned.export-state", "{reply}");
+}
+
+#[test]
+fn stems_report_the_track_name_at_start_even_after_undo() {
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    app.run("track.rename", json!({"track":track.0,"name":"Voice Print"})).unwrap();
+    app.captured_states_for_test = Some(vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])]);
+    let (reply, answer) = std::sync::mpsc::channel();
+    crate::bounce::start_stems(&mut app, &json!({"dir":dir.path("stems"),"start":0,"end":32}), reply).unwrap();
+    assert!(app.bounce.is_some());
+    app.run("edit.undo", json!({})).unwrap();
+    assert_ne!(app.engine.session().track(track).unwrap().name, "Voice Print");
+    finish_background_bounce(&mut app);
+    let reply = answer.try_recv().unwrap();
+    let result = &reply["result"];
+    assert_eq!(result["unread_plugins"][0]["track"], "Voice Print", "{reply}");
+    assert!(result["warning"].as_str().unwrap().contains("Voice Print"));
+    assert!(app.ui.status.contains("Voice Print"), "{}", app.ui.status);
+}
+
+#[test]
+fn a_clean_stems_export_clears_only_the_previous_stems_warning() {
+    let dir = Folder::new();
+    let export = |app: &mut SoundApp, name: &str| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        crate::bounce::start_stems(app, &json!({"dir":dir.path(name),"start":0,"end":32}), reply).unwrap();
+        finish_background_bounce(app);
+        answer.try_recv().unwrap()
+    };
+    for (empty, other) in [(false, false), (true, false), (false, true)] {
+        let (mut app, track) = fixture();
+        app.captured_states_for_test = Some(vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])]);
+        let prefix = format!("stems-{empty}-{other}");
+        let first = export(&mut app, &format!("{prefix}-first"));
+        assert!(first["result"]["unread_plugins"].is_array(), "{first}");
+        assert!(app.ui.status.contains("as last saved"), "{}", app.ui.status);
+        app.captured_states_for_test = None;
+        app.engine.execute("track.make_inactive", &json!({"tracks":[track.0],"inactive":true})).unwrap();
+        if !empty {
+            app.engine.execute("track.new", &json!({"name":"No inserts"})).unwrap();
+        }
+        if other {
+            app.ui.say("Another operation".into());
+        }
+        let second = export(&mut app, &format!("{prefix}-second"));
+        let result = &second["result"];
+        assert!(result.is_object() && result["unread_plugins"].is_null(), "{second}");
+        assert_eq!(result["files"].as_array().unwrap().is_empty(), empty, "{second}");
+        assert!(result["missing_audio"].as_array().is_none_or(Vec::is_empty), "{second}");
+        assert!(result["failed_plugins"].as_array().is_none_or(Vec::is_empty), "{second}");
+        assert_eq!(app.ui.status, if other { "Another operation" } else { "" }, "{second}");
+    }
 }
