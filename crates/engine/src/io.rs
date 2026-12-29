@@ -64,12 +64,12 @@ pub use record::{
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
-    FailedPlugin, LateTrack, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
-    render_clip_gain, render_limit, sanitize_name,
+    FailedPlugin, LateTrack, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part,
+    refuse_longer, render_clip_gain, render_limit, sanitize_name,
 };
 pub(crate) use render::{
-    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, note_late_tracks, refuse_missing_clip, render_track_checked,
-    report_failed_plugins, report_late_tracks, report_missing_audio, with_ending,
+    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, note_late_tracks, note_missing_plugins, refuse_missing_clip,
+    render_track_checked, report_failed_plugins, report_late_tracks, report_missing_audio, report_missing_plugins, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -1042,6 +1042,8 @@ pub struct Bounced {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The tracks that are late in it.
     pub late_tracks: Vec<LateTrack>,
+    /// The plugins that could not be loaded: the file is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
     /// The audio it was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
 }
@@ -1187,6 +1189,11 @@ impl Bounce {
 
     pub fn range(&self) -> Range {
         self.range
+    }
+
+    /// The session as it was when the bounce started.
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     /// How far along the bounce is, from 0 to 1.
@@ -1434,6 +1441,8 @@ impl Bounce {
     }
 
     fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
+        let mut missing_plugins = Vec::new();
+        note_missing_plugins(&mut missing_plugins, &self.session, &self.render.missing_plugins(&self.session));
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -1458,6 +1467,7 @@ impl Bounce {
             loudness: self.outcome,
             failed_plugins: std::mem::take(&mut self.failed_plugins),
             late_tracks: std::mem::take(&mut self.late_tracks),
+            missing_plugins,
             missing_audio: std::mem::take(&mut self.missing_audio),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
@@ -1911,6 +1921,7 @@ mod bounce_publication_tests {
                 loudness: None,
                 failed_plugins: Vec::new(),
                 late_tracks: Vec::new(),
+                missing_plugins: Vec::new(),
                 missing_audio: Vec::new(),
             })
         }));
@@ -2132,8 +2143,8 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 
 /// Whether the main mix of `s`, in time with `alignment`, plays anything at all over `r`. Renders it up to the first
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
-/// Silence for want of a missing file or of a plugin that dropped out, or with a track too late to be heard, is noted in
-/// `out`, as there is no stem to name them with.
+/// Silence for want of a missing file or of a plugin that could not be loaded or dropped out, or with a track too late to
+/// be heard, is noted in `out`, as there is no stem to name them with.
 fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem: &str, out: &mut Stems) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
     let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
@@ -2148,6 +2159,7 @@ fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
     note_late_tracks(&mut out.late_tracks, s, &render.late_tracks(s));
+    note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
     out.note_missing_audio(missing_audio(s, &render.tracks_heard(s), r));
     Ok(false)
 }
@@ -2220,6 +2232,8 @@ pub struct Stems {
     pub late_tracks: Vec<LateTrack>,
     /// The audio a stem was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The plugins that could not be loaded: a stem is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
 }
 
 impl Stems {
@@ -2378,6 +2392,11 @@ impl StemBounce {
                 }
             }
         }
+        for m in done.missing_plugins {
+            if !self.out.missing_plugins.contains(&m) {
+                self.out.missing_plugins.push(m);
+            }
+        }
         self.out.note_missing_audio(done.missing_audio);
         self.out.files.push(path.to_string_lossy().into_owned());
         self.written.push(path);
@@ -2394,6 +2413,7 @@ impl StemBounce {
         report_missing_audio(&mut reply, &self.out.missing_audio);
         report_failed_plugins(&mut reply, &self.out.failed_plugins);
         report_late_tracks(&mut reply, &self.out.late_tracks);
+        report_missing_plugins(&mut reply, &self.out.missing_plugins);
         reply
     }
 }

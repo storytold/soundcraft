@@ -410,6 +410,8 @@ pub struct Player {
     #[cfg(all(windows, feature = "asio"))]
     asio_recovery: Option<asio_recovery::native::Recovery>,
     pub device_name: String,
+    /// The audio system (cpal host name) the device was opened on (`None` for the silent clock).
+    pub audio_system: Option<String>,
     /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
     /// (empty for the silent clock, and when the system gives none).
     pub device_id: String,
@@ -524,6 +526,8 @@ struct OpenOutput {
     fault: Arc<Fault>,
     load: Arc<load::LoadMeter>,
     name: String,
+    /// For [`Player::audio_system`].
+    audio_system: Option<String>,
     /// For [`Player::device_id`].
     id: String,
     config: cpal::StreamConfig,
@@ -871,6 +875,7 @@ impl Player {
                 fault,
                 load,
                 name,
+                audio_system: None,
                 id,
                 config,
                 extras: extra::Extras::default(),
@@ -984,6 +989,7 @@ impl Player {
                     fault,
                     load,
                     name,
+                    audio_system,
                     id,
                     config,
                     extras,
@@ -1020,6 +1026,7 @@ impl Player {
                     #[cfg(all(windows, feature = "asio"))]
                     asio_recovery: recovery,
                     device_name: name,
+                    audio_system,
                     device_id: id,
                     device_rate: config.sample_rate,
                     device_channels: u16::try_from(extras.width(usize::from(config.channels))).unwrap_or(config.channels),
@@ -1126,6 +1133,7 @@ impl Player {
             #[cfg(all(windows, feature = "asio"))]
             asio_watch: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
+            audio_system: None,
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
@@ -1161,6 +1169,7 @@ impl Player {
             returned: mpsc::channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
+            audio_system: None,
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
@@ -1178,14 +1187,36 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        self.update_session_with(s, gens, None);
+        let _ = self.send_session(s, gens, None, false);
     }
 
     /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
     /// takes both at once, so it never plays an audition on the slot the old session had (an insert
     /// moved while it is auditioned). False when the output is gone or failed: the player then keeps the instances it
-    /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`.
+    /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`. On a thread that takes turns
+    /// ([`soundcraft_dsp::load_turn`]) it makes one third-party plugin of several, and the next calls make the others
+    /// ([`Player::waiting_plugins`]).
     pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
+        self.send_session(s, gens, auditions, true)
+    }
+
+    /// Another document is open now: its plugins take over from none of those here.
+    pub fn session_replaced(&self) {
+        self.side().replaced = true;
+    }
+
+    /// The plugins (by id, one per slot) that aren't loaded yet: being tried in a helper process, or waiting for their
+    /// turn.
+    pub fn waiting_plugins(&self) -> Vec<String> {
+        // Nothing takes a plugin any more (see `send_session`).
+        if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let side = self.side();
+        side.waiting.iter().filter_map(|k| side.shadow.get(k)).map(|(id, ..)| id.clone()).collect()
+    }
+
+    fn send_session(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, by_turns: bool) -> bool {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
@@ -1194,6 +1225,7 @@ impl Player {
             return false;
         }
         let mut side = self.side();
+        side.by_turns = by_turns;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             side.revision = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
@@ -2056,6 +2088,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
     } = opened;
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
+    devices::keep_opened(&device, true, is_default && i < expected);
+    let audio_system = devices::system_of(&device);
     let id = devices::device_id(&device);
     if !devices::one_device(&device) {
         shared.one_device.store(false, Ordering::Relaxed);
@@ -2072,6 +2106,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         fault,
         load,
         name,
+        audio_system,
         id,
         config,
         extras,
