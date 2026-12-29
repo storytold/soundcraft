@@ -272,23 +272,34 @@ fn pre_post_fader_send_level_and_direct_output_are_preserved() {
     }
 }
 #[test]
-fn track_solo_and_vca_suppression_cannot_be_unmuted_by_send_lane() {
-    for suppression in [0, 1, 2] {
-        let (mut s, t, _) = automated();
-        s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = true;
-        match suppression {
-            0 => s.track_mut(t).unwrap().mixer.mute = true,
-            1 => {
-                let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-                s.track_mut(other).unwrap().mixer.solo = true;
+fn track_solo_and_vca_suppression_silence_post_fader_sends_but_not_pre_fader_ones() {
+    for pre in [false, true] {
+        for suppression in [0, 1, 2] {
+            let (mut s, t, bus) = automated();
+            s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = pre;
+            let open = render_bus(&s, bus, Range::new(0, LEN as i64), 100);
+            assert!(open.iter().flatten().any(|v| *v != 0.0));
+            match suppression {
+                0 => s.track_mut(t).unwrap().mixer.mute = true,
+                1 => {
+                    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                    s.track_mut(other).unwrap().mixer.solo = true;
+                }
+                _ => {
+                    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+                    s.track_mut(vca).unwrap().mixer.mute = true;
+                    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+                }
             }
-            _ => {
-                let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
-                s.track_mut(vca).unwrap().mixer.mute = true;
-                s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+            let sent = render_bus(&s, bus, Range::new(0, LEN as i64), 100);
+            if pre {
+                // The pre-fader send still follows its own send lanes, untouched by the suppression.
+                assert_eq!(sent, open, "pre-fader, suppression {suppression}");
+            } else {
+                // The send lane cannot reopen a post-fader send the suppression silenced.
+                assert!(sent.iter().flatten().all(|v| *v == 0.0), "post-fader, suppression {suppression}");
             }
         }
-        assert!(render_range(&s, Range::new(0, LEN as i64), 100).iter().flatten().all(|v| *v == 0.0));
     }
 }
 #[test]
@@ -432,4 +443,77 @@ fn inactive_mono_send_lanes_match_independent_static_controls() {
             }
         }
     }
+}
+
+fn prepared_pcm(prepared: &soundcraft_mix::PreparedSendSession, sizes: &[usize]) -> Vec<Vec<f32>> {
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![], vec![]];
+    let mut offset = 0;
+    let mut k = 0;
+    while offset < LEN {
+        let n = sizes[k % sizes.len()].min(LEN - offset);
+        let mut block = vec![vec![0.0; n]; 2];
+        eng.render_prepared(prepared, offset as i64, n, &mut block);
+        for (out, block) in out.iter_mut().zip(block) {
+            out.extend(block);
+        }
+        offset += n;
+        k += 1;
+    }
+    out
+}
+
+#[test]
+fn prepared_send_validation_matches_independent_pcm_and_budget_fallback() {
+    use soundcraft_mix::PreparedSendSession;
+    let (s, _, _) = automated();
+    let sizes = [37, 128, 31, 512];
+    let expected = chunks(&mut MixEngine::new(48_000.0, 512), &s, 0, LEN, &sizes);
+    check(&expected, 0, LEN, PanLaw::Minus3, 1.0);
+    for prepared in [
+        PreparedSendSession::owned(Arc::new(s.clone())),
+        PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 0),
+        PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 1),
+    ] {
+        assert_eq!(prepared_pcm(&prepared, &sizes), expected);
+    }
+    assert!(PreparedSendSession::owned(Arc::new(s.clone())).is_prepared());
+    assert!(!PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 1).is_prepared());
+    assert!(!PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 0).is_prepared());
+}
+
+#[test]
+fn prepared_send_validation_preserves_first_invalid_duplicate_and_snapshot_identity() {
+    use soundcraft_mix::PreparedSendSession;
+    let (mut s, t, _) = automated();
+    let mut malformed = AutomationLane::new(AutoParam::SendPan(0));
+    malformed.points.push(AutomationPoint { at: 20, value: f32::NAN });
+    s.track_mut(t).unwrap().automation.insert(0, malformed);
+    let initial = Arc::new(s);
+    let prepared = PreparedSendSession::owned(Arc::clone(&initial));
+    let sizes = [32, 512];
+    let ordinary_invalid = chunks(&mut MixEngine::new(48_000.0, 512), &initial, 0, LEN, &sizes);
+    assert_eq!(prepared_pcm(&prepared, &sizes), ordinary_invalid);
+
+    let mut next = (*initial).clone();
+    next.track_mut(t).unwrap().automation.remove(0);
+    let replacement = PreparedSendSession::owned(Arc::new(next));
+    let ordinary_valid = chunks(&mut MixEngine::new(48_000.0, 512), replacement.source(), 0, LEN, &sizes);
+    assert_ne!(ordinary_invalid, ordinary_valid);
+    assert_eq!(prepared_pcm(&replacement, &sizes), ordinary_valid);
+    assert_eq!(prepared_pcm(&prepared, &sizes), ordinary_invalid);
+}
+
+#[test]
+fn prepared_send_validation_matches_extreme_and_unsorted_knots() {
+    use soundcraft_mix::PreparedSendSession;
+    let (mut s, t, _) = automated();
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::SendPan(0));
+    lane.points = vec![AutomationPoint { at: i64::MIN, value: -f32::MAX }, AutomationPoint { at: i64::MAX, value: f32::MAX }];
+    let sizes = [16, 233, 512];
+    let expected = chunks(&mut MixEngine::new(48_000.0, 512), &s, 0, LEN, &sizes);
+    assert_eq!(prepared_pcm(&PreparedSendSession::owned(Arc::new(s.clone())), &sizes), expected);
+    s.track_mut(t).unwrap().lane_mut(&AutoParam::SendPan(0)).points.reverse();
+    let expected = chunks(&mut MixEngine::new(48_000.0, 512), &s, 0, LEN, &sizes);
+    assert_eq!(prepared_pcm(&PreparedSendSession::owned(Arc::new(s.clone())), &sizes), expected);
 }
