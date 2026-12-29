@@ -281,6 +281,8 @@ enum Cmd {
     /// The range a recording punches into ([`Player::set_punch`]).
     Punch(Option<Range>),
     Play {
+        /// The number of this Play ([`Player::play`]), handed on to Retrospective Record.
+        id: u64,
         from: Samples,
         end: Option<Samples>,
         looped: Option<Range>,
@@ -360,6 +362,8 @@ pub struct Player {
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
+    /// Play commands sent so far: the number of the last one ([`Player::play`]).
+    plays: AtomicU64,
     side: Arc<Mutex<Side>>,
     _stream: Option<Held>,
     /// The output device's answer when it had not come within [`OPEN_LIMIT`] (see
@@ -821,6 +825,7 @@ impl Player {
                     #[cfg(not(target_arch = "wasm32"))]
                     watch: Mutex::new(None),
                     tx,
+                    plays: AtomicU64::new(0),
                     side: Arc::new(Mutex::new(new_side(grx).with_device_channels(usize::from(config.channels)))),
                     _stream: Some(stream),
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -920,6 +925,7 @@ impl Player {
             load: Arc::default(),
             watch: Mutex::new(None),
             tx,
+            plays: AtomicU64::new(0),
             side,
             _stream: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -956,6 +962,7 @@ impl Player {
             fault: Arc::default(),
             load: Arc::default(),
             tx,
+            plays: AtomicU64::new(0),
             side,
             _stream: None,
             clock: None,
@@ -1350,15 +1357,23 @@ impl Player {
     /// Returns false, and does nothing, while the output is [lost](Player::lost): nothing would
     /// advance the playhead.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> bool {
+        self.play_numbered(from, end, looped).is_some()
+    }
+
+    /// [`Player::play`], returning the number of this Play: once the audio thread has applied it,
+    /// a mark with that number follows what was played before it in the queue for Retrospective
+    /// Record ([`midi::RetroMidi::PLAY`]). None, and nothing done, while the output is lost.
+    pub fn play_numbered(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> Option<u64> {
         if self.lost() {
-            return false;
+            return None;
         }
         self.stop_preview();
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped }));
-        true
+        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { id, from, end, looped }));
+        Some(id)
     }
 
     /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
