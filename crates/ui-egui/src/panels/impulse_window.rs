@@ -41,7 +41,8 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
 pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
-        let load = ui.add_enabled(can_pick, crate::controls::Action::new(crate::localization::text("Load Impulse Response…")));
+        // Like Bypass, leave Space for the transport before the focused button can act.
+        let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Impulse Response…")));
         let load = if can_pick {
             load
         } else {
@@ -58,7 +59,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
                 Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
-        if ins.sample.is_some() && ui.action(crate::localization::text("Clear Impulse Response")).clicked() {
+        if ins.sample.is_some() && ui.button(crate::localization::text("Clear Impulse Response")).clicked() {
             let _ = app.run("mix.impulse_clear", json!({"track": tid.0, "slot": slot}));
         }
     });

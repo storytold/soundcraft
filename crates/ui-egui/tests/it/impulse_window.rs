@@ -59,6 +59,17 @@ fn loaded(h: &Harness<'_, SoundApp>, t: TrackId) -> Option<String> {
 }
 
 #[test]
+fn space_with_load_focused_plays_without_opening_the_file_chooser() {
+    let services = Services { pick_open: Some(Box::new(|_, _| panic!("Space opened the file chooser"))), ..Services::default() };
+    let (mut h, _) = harness_with(services);
+    h.get_by_label("Load Impulse Response…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+}
+
+#[test]
 fn the_window_loads_a_picked_response_names_it_and_clears_it() {
     let dir = std::env::temp_dir().join(format!("sc-impulse-window-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -76,6 +87,17 @@ fn the_window_loads_a_picked_response_names_it_and_clears_it() {
     let _ = h.get_by_label("stone hall · 0.50 s · stereo · 48.0 kHz");
     // The reverb's own controls are below it.
     assert!(h.query_all_by_label("Pre-Delay").next().is_some());
+
+    // Space is playback even on a focused Clear. A click still clears the response.
+    h.get_by_label("Clear Impulse Response").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().is_playing());
+    assert_eq!(loaded(&h, kick).as_deref(), Some("stone hall"));
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(!h.state().is_playing());
 
     h.get_by_label("Clear Impulse Response").click();
     h.run_steps(3);
