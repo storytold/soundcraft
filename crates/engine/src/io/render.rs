@@ -104,7 +104,7 @@ pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, s
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LateTrack {
     pub track: String,
-    /// How late it is, in samples at the session's rate.
+    /// How late it is at most, in samples at the session's rate.
     pub samples: usize,
     /// The stems it is late in, by file name (none for a bounce to one file).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -114,12 +114,13 @@ pub struct LateTrack {
     pub place: TrackId,
 }
 
-/// Adds the tracks of `s` in `tracks`, each with how many samples late it is, to `late`: each once.
+/// Adds the tracks of `s` in `tracks`, each with how many samples late it is, to `late`: each once, with the most it was late.
 pub(crate) fn note_late_tracks(late: &mut Vec<LateTrack>, s: &Session, tracks: &[(TrackId, usize)]) {
     for (track, samples) in tracks {
         let Some(t) = s.track(*track) else { continue };
-        if !late.iter().any(|known| known.place == *track) {
-            late.push(LateTrack { track: t.name.clone(), samples: *samples, files: Vec::new(), place: *track });
+        match late.iter_mut().find(|known| known.place == *track) {
+            Some(known) => known.samples = known.samples.max(*samples),
+            None => late.push(LateTrack { track: t.name.clone(), samples: *samples, files: Vec::new(), place: *track }),
         }
     }
 }

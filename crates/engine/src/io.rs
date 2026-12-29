@@ -2385,7 +2385,10 @@ impl StemBounce {
         }
         for mut l in done.late_tracks {
             match self.out.late_tracks.iter_mut().find(|known| known.place == l.place) {
-                Some(known) => known.files.push(file.to_string()),
+                Some(known) => {
+                    known.samples = known.samples.max(l.samples);
+                    known.files.push(file.to_string());
+                }
                 None => {
                     l.files.push(file.to_string());
                     self.out.late_tracks.push(l);
