@@ -1544,7 +1544,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
     let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
-    let esc = crate::framework::escape_pressed(ctx);
+    // A Craft text or number field can take Escape before the window sees it.
+    // The file dialogs cancel on the first press, including while editing a field.
+    let esc = crate::framework::escape_pressed(ctx)
+        || !first_frame
+            && matches!(&d, Dialog::PathPrompt { .. } | Dialog::Bounce { .. })
+            && !egui::Popup::is_any_open(ctx)
+            && crate::widgets::fresh_press(ctx, |key, mods| key == egui::Key::Escape && mods.is_none());
     // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
     // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
     let shared = value_forms::handles(&d) || setup_forms::handles(&d);
