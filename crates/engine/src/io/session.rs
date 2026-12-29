@@ -8,6 +8,7 @@ use super::{
     Arc, Engine, EngineError, LeftOut, NewFile, NewFiles, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file,
     read_session_text, stored_path, write_session, write_session_at,
 };
+use crate::SrcQuality;
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
 /// as 32-bit float WAV into `Audio Files/` next to it. Returns how many audio files were written.
@@ -44,7 +45,8 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     let overviews = Overviews::of_session(&p, e);
-    let (moved, stuck) = rebind_streams(e.session_mut(), &p, &left_out.links, overviews.as_ref());
+    let quality = e.src_quality();
+    let (moved, stuck) = rebind_streams(e.session_mut(), &p, quality, &left_out.links, overviews.as_ref());
     // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
     let copy_of = |s: &Session, src: &Source| {
         let audio = s.pool.get(src.id)?;
@@ -285,10 +287,16 @@ fn mark_unsaved(doc: &mut Arc<Session>, ids: &[soundcraft_model::SourceId]) {
 /// Audio replaced, with what plays instead.
 type Moved = Vec<(Arc<SourceAudio>, Arc<SourceAudio>)>;
 
-/// Makes the streamed sources of `s` play the files the save at `saved` names. Returns the audio
-/// replaced, and what to say about the files saved that can't be opened, so that the ones they were
-/// copied from still play. The sources in `left_out` were not saved.
-fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)], overviews: Option<&Overviews>) -> (Moved, Vec<String>) {
+/// Makes the streamed sources of `s` play the files the save at `saved` names (converted at `quality`).
+/// Returns the audio replaced, and what to say about the files saved that can't be opened, so that the
+/// ones they were copied from still play. The sources in `left_out` were not saved.
+fn rebind_streams(
+    s: &mut Session,
+    saved: &Path,
+    quality: SrcQuality,
+    left_out: &[(usize, Source)],
+    overviews: Option<&Overviews>,
+) -> (Moved, Vec<String>) {
     let (mut moved, mut stuck) = (Moved::new(), Vec::new());
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
@@ -306,7 +314,7 @@ fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)], o
         }
         #[cfg(not(target_arch = "wasm32"))]
         let before = super::stamp(&abs);
-        match decode_file(&mut files, &abs, rate, false, overviews) {
+        match decode_file(&mut files, &abs, rate, quality, false, overviews) {
             Ok(audio) => {
                 s.pool.insert(src.id, Arc::clone(&audio));
                 #[cfg(not(target_arch = "wasm32"))]
@@ -547,10 +555,10 @@ pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'
     origin.filter(|o| Path::new(stored).is_absolute() && stored_path(stored, links).is_err() && stored_path(stored, o).is_ok()).unwrap_or(links)
 }
 
-/// Decode one source's audio file at the session rate.
-pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::result::Result<Arc<SourceAudio>, String> {
+/// Decode one source's audio file at the session rate, converting at `quality`.
+pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32, quality: SrcQuality) -> std::result::Result<Arc<SourceAudio>, String> {
     let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
-    let buf = at_rate(buf, rate, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
+    let buf = at_rate(buf, rate, quality, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
     Ok(Arc::new(SourceAudio::new(buf)))
 }
 
@@ -597,6 +605,8 @@ pub(crate) fn linked(src: &Source) -> bool {
 /// Reads the audio files a session names.
 pub(crate) struct SourceReader {
     rate: u32,
+    /// What a file at another rate is converted at ([`Engine::src_quality`]).
+    quality: SrcQuality,
     files: DecodedFiles,
     /// Where the overviews of takes played from disk are kept; `None` builds them each time.
     pub(super) overviews: Option<Overviews>,
@@ -616,9 +626,9 @@ type Found = std::result::Result<(PathBuf, Arc<SourceAudio>, Option<[u8; 32]>), 
 impl SourceReader {
     /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
     pub(crate) fn new(e: &Engine, rate: u32) -> Self {
-        let _ = e;
         Self {
             rate,
+            quality: e.src_quality(),
             files: DecodedFiles::new(),
             overviews: None,
             #[cfg(any(unix, windows))]
@@ -659,7 +669,7 @@ impl SourceReader {
         }
         // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
-        let audio = decode_file(&mut self.files, &path, self.rate, whole, self.overviews.as_ref())?;
+        let audio = decode_file(&mut self.files, &path, self.rate, self.quality, whole, self.overviews.as_ref())?;
         Ok((path, audio, None))
     }
 
@@ -667,7 +677,7 @@ impl SourceReader {
     #[cfg(any(unix, windows))]
     fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
         use super::managed::{Want, load_source};
-        let want = Want { rate: self.rate, whole, overviews: self.overviews.as_ref() };
+        let want = Want { rate: self.rate, quality: self.quality, whole, overviews: self.overviews.as_ref() };
         // A digestless AAF path is only a hint. Import may have refused it
         // because copies disagreed. Never grant it a digest by reopening.
         let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
@@ -700,7 +710,7 @@ impl SourceReader {
 
 type DecodedFiles = std::collections::HashMap<PathBuf, std::result::Result<Arc<SourceAudio>, String>>;
 
-/// The audio of the file at `p` at `rate`, decoded the first time it is asked for. The error
+/// The audio of the file at `p` at `rate` (converted at `quality`), decoded the first time it is asked for. The error
 /// names the file.
 /// With `whole` the file is always decoded into memory (a sampler reads its sample directly); a file
 /// first asked for that way stays in memory for every source sharing it, so ask for those first.
@@ -709,6 +719,7 @@ fn decode_file(
     files: &mut DecodedFiles,
     p: &Path,
     rate: u32,
+    quality: SrcQuality,
     whole: bool,
     overviews: Option<&Overviews>,
 ) -> std::result::Result<Arc<SourceAudio>, String> {
@@ -720,7 +731,7 @@ fn decode_file(
                 return Ok(audio);
             }
             let bytes = read_file(p).map_err(|_| p.display().to_string())?;
-            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate).map_err(|err| format!("{}: {err}", p.display()))
+            decode_source(&bytes, p.extension().and_then(OsStr::to_str), rate, quality).map_err(|err| format!("{}: {err}", p.display()))
         })
         .clone()
 }

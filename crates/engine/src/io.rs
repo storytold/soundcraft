@@ -34,6 +34,8 @@ mod record;
 mod render;
 mod session;
 mod strip;
+#[cfg(test)]
+mod tests_src_quality;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
@@ -3735,8 +3737,9 @@ fn store_stand_in(to: &mut Storing, src: &Source, audio: &Arc<SourceAudio>, rate
         }
     };
     #[cfg(any(unix, windows))]
-    if let Some(stored) =
-        managed::load(Path::new(&src.path), None, src.reference.digest, managed::Want::streamed(rate)).ok().and_then(|l| store(l.audio))
+    if let Some(stored) = managed::load(Path::new(&src.path), None, src.reference.digest, managed::Want::streamed(rate, crate::SrcQuality::Better))
+        .ok()
+        .and_then(|l| store(l.audio))
     {
         return Some(stored);
     }
