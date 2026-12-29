@@ -93,6 +93,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   buffer duration, average and peak) and counts late callbacks (dropouts) and the
   dropouts the device reported (xruns), or says that the audio system does not report them (WASAPI
   playback); `ui.audio_load` for agents.
+- **Done (2026-12-29):** playback uses several processor cores: helper threads render audio and instrument
+  tracks a few blocks ahead, and the audio thread mixes them (#3679). Tracks with VST3 or Audio Unit plugins, monitored
+  inputs, aux tracks, folders and the master stay on the audio thread. The Playback Engine has a switch for it. Window ›
+  System Usage lists the tracks by how much processing they take, as does `tracks` in `ui.audio_load`.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close
@@ -409,6 +413,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-29 | trivial | G-01: playback uses several processor cores for tracks without VST3 or Audio Unit plugins; System Usage and `ui.audio_load` list the load of each track; estimates unchanged |
 | 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
 | 2026-12-24 | minor | G-02 shrunk: MIDI and instrument tracks play to external MIDI ports (macOS and Windows checked, Linux to an ALSA sequencer client); thru, note chasing, default programs, clock and loop/merge recording remain; estimate 8–15 h |
 | 2026-12-23 | minor | G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; estimates unchanged |

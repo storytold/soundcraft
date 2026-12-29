@@ -243,8 +243,36 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             ui.label(disk);
         }
+        ui.separator();
+        track_loads(app, ui);
     });
     app.ui.show_system_usage = open;
+}
+
+/// The tracks by how much processing they take.
+fn track_loads(app: &SoundApp, ui: &mut egui::Ui) {
+    ui.strong(crate::localization::text("Tracks by load"));
+    let loads = app.track_loads.heaviest(app.engine.session());
+    if loads.is_empty() {
+        ui.label(crate::localization::text("Play the session to measure its tracks."));
+        return;
+    }
+    ui.label(crate::localization::text("Shares of one processor core. Together they can pass 100% when several cores play."));
+    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+        egui::Grid::new("track-loads").num_columns(4).striped(true).show(ui, |ui| {
+            for heading in ["Track", "Average", "Peak", "Core"] {
+                ui.strong(crate::localization::text(heading));
+            }
+            ui.end_row();
+            for t in loads {
+                ui.label(&t.name);
+                ui.label(load_pct(t.average));
+                ui.label(load_pct(t.peak));
+                ui.label(crate::localization::text(if t.helper { "helper" } else { "audio thread" }));
+                ui.end_row();
+            }
+        });
+    });
 }
 
 /// Why System Usage has no audio load to show. `player` is the running player's silent flag, if
@@ -1175,13 +1203,20 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
 /// dropout can count in both, so don't add them up. `reset: true` returns the current values, then
 /// clears them; `audio.health` keeps its own counts.
 /// Without an audio device `measured` is false.
+/// `tracks` lists what each active track's clips, instrument and inserts take, the heaviest first: `average` and `peak`
+/// over the last seconds played, as shares of one core's time (together they can pass 1), and whether a `helper` core
+/// renders it ahead of the audio thread. Muted tracks are rendered too. Empty until something was played.
 pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let Some(player) = &app.player else {
-        return serde_json::to_value(soundcraft_playback::AudioLoad::default()).map_err(|e| e.to_string());
-    };
     let reset = p.get("reset").and_then(serde_json::Value::as_bool) == Some(true);
-    let load = if reset { player.take_audio_load() } else { player.audio_load() };
-    serde_json::to_value(load).map_err(|e| e.to_string())
+    let load = app.player.as_ref().map(|p| if reset { p.take_audio_load() } else { p.audio_load() }).unwrap_or_default();
+    let mut reply = serde_json::to_value(load).map_err(|e| e.to_string())?;
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("tracks".into(), app.track_loads.json(app.engine.session()));
+    }
+    if reset {
+        app.track_loads.clear();
+    }
+    Ok(reply)
 }
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices (`systems` is

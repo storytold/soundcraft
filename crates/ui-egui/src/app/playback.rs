@@ -2407,6 +2407,7 @@ impl SoundApp {
                     self.write_pass = crate::WritePass::default();
                     self.last_write_at = i64::MIN;
                     self.edit_layout.follow_hold = false;
+                    self.track_loads.clear();
                     self.meters.clear();
                     self.main_meter = MeterDisplay::default();
                 }
@@ -2548,6 +2549,7 @@ impl SoundApp {
             let meter_interval = if self.ui.window == MainWindow::Mix { 1.0 / 60.0 } else { 1.0 / 20.0 };
             if now - self.last_meter_poll >= meter_interval {
                 let fresh = p.take_meters(&mut self.meter_snapshot);
+                self.track_loads.note(fresh, &self.meter_snapshot);
                 age_meters(&mut self.meter_snapshot, fresh, now, &mut self.last_meter_block);
                 self.last_meter_poll = now;
             }

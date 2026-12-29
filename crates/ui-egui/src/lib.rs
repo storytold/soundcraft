@@ -56,6 +56,7 @@ pub mod shortcuts;
 pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
+mod track_load;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
@@ -1228,6 +1229,8 @@ pub struct SoundApp {
     /// Plugin scans started from the native menu bar that have not finished (#2632).
     menu_scans: crate::menus::dynamic::MenuScans,
     last_meter_poll: f64,
+    /// Which tracks take the most processing (Window › System Usage).
+    track_loads: track_load::TrackLoads,
     /// When a meter take last brought new audio blocks (uptime, seconds).
     last_meter_block: f64,
     /// Movies for the Video window and Video track (decoded in the background).
