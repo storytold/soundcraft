@@ -742,6 +742,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ => "",
                     };
                     let label = format!("{}{arrow}", crate::localization::text(c.label()).to_uppercase());
+                    // The frameless sort label starts at the same cell edge as the values below it.
+                    ui.spacing_mut().button_padding.x = 0.;
                     let resp = ui.add(crate::controls::Action::new(egui::RichText::new(label).font(bold(10.5)).color(t.text_dim)).frame(false));
                     // Named from the column, as shown, then its order: pressing a header sorts by it.
                     let order = match (c == sort, descending) {
@@ -945,6 +947,36 @@ mod tests {
         let mut versions = ["10.2", "1.10", "9.1", "1.9", "1.9.1", "2"];
         versions.sort_by_key(|v| super::version_key(v));
         assert_eq!(versions, ["1.9", "1.9.1", "1.10", "2", "9.1", "10.2"]);
+    }
+
+    #[test]
+    fn sortable_headings_line_up_with_the_plugins_below() {
+        let row = Row::from_value(&json!({"id":"test", "vendor":"Studio", "name":"Delay", "status":"new"})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_size(egui::vec2(1000., 400.))
+            .build_ui(|ui| {
+                let view = super::TableView { shown: &[&row], new_here: &[row.id.clone()].into(), sort: Column::Format, descending: false };
+                super::table(ui, &crate::theme::Tokens::current(), &view, 200., &mut Vec::new());
+            });
+        h.run_steps(3);
+        let left = |name: &str| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos.x),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        for (header, value) in [("MAKER", "Studio"), ("NAME", "Delay")] {
+            let (title, cell) = (left(header), left(value));
+            assert!((title - cell).abs() < 0.5, "{header} starts at {title}, {value} at {cell}");
+        }
     }
 
     /// While a scan runs, its count is drawn and not read out at every file, a second press starts no other scan, and
