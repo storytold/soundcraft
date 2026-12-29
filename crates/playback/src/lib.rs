@@ -359,6 +359,8 @@ struct Shared {
     audition: audition::AuditionQueue,
     /// The file being listened to ([`Player::preview`]).
     preview: Arc<preview::PreviewRing>,
+    /// The hardware outputs no device can play now, for the mix ([`Player::refresh_unplayable_outputs`]).
+    unplayable: [AtomicU64; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64],
 }
 
 impl Shared {
@@ -373,6 +375,7 @@ impl Shared {
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
+            unplayable: Default::default(),
         })
     }
 }
@@ -653,6 +656,34 @@ impl Player {
     /// a further device that was removed stay free.
     pub fn has_outputs(&self, outputs: std::ops::Range<usize>) -> bool {
         self.extras.have(usize::from(self.main_device_channels), outputs)
+    }
+
+    /// Tell the mix which hardware outputs no device can play now ([`Player::has_outputs`]), so it
+    /// hears the AFL/PFL path only where all of it plays, as the solo status says. Cheap; called
+    /// once a frame, as further devices come and go on their own.
+    pub fn refresh_unplayable_outputs(&self) {
+        let main = usize::from(self.main_device_channels);
+        let end = usize::from(self.device_channels).min(soundcraft_mix::MAX_HARDWARE_CHANNELS);
+        let mut mask: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
+        for c in main..end {
+            if !self.extras.have(main, c..c + 1)
+                && let Some(w) = mask.get_mut(c / 64)
+            {
+                *w |= 1 << (c % 64);
+            }
+        }
+        for (word, bits) in self.shared.unplayable.iter().zip(mask) {
+            word.store(bits, Ordering::Relaxed);
+        }
+    }
+
+    /// What [`Player::refresh_unplayable_outputs`] last told the mix.
+    pub fn unplayable_outputs(&self) -> soundcraft_mix::OutputMask {
+        let mut mask: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
+        for (bits, word) in mask.iter_mut().zip(&self.shared.unplayable) {
+            *bits = word.load(Ordering::Relaxed);
+        }
+        mask
     }
 
     /// [`Player::has_outputs`], but only for outputs whose device has already asked for audio: one
@@ -1026,7 +1057,7 @@ impl Player {
                     #[cfg(all(windows, feature = "asio"))]
                     recovery,
                 } = *output;
-                Player {
+                let player = Player {
                     keeps_device_rate: false,
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -1064,7 +1095,11 @@ impl Player {
                     device_buffer_range: buffer_range,
                     device_buffer_running: running,
                     silent: false,
-                }
+                };
+                // The mix knows from its first blocks which outputs no device plays (the numbers
+                // of a removed device stay free), not only from the UI's next frame.
+                player.refresh_unplayable_outputs();
+                player
             }
             Tried::NoStream => {
                 let (tx, rx) = channel();

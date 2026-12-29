@@ -362,6 +362,11 @@ impl SoundApp {
     /// session recovered. Said after a line said since the last frame (the device's, the
     /// recovery's), which is about the same news, rather than in its place.
     pub(crate) fn follow_solo_frame(&mut self) {
+        // The mix hears the AFL/PFL path only where all of it plays, as [`path_plays`] says: it
+        // learns which outputs can't, as further devices come and go.
+        if let Some(player) = &self.player {
+            player.refresh_unplayable_outputs();
+        }
         self.follow_solo_mode(true, false);
         self.solo_frame_mark = self.ui.announcements;
     }
@@ -1096,5 +1101,19 @@ mod tests {
             .build_ui_state(|ui, app: &mut SoundApp| afl_pfl_path_row(app, ui, 4), app);
         harness.run_steps(2);
         let _ = harness.get_by_label("Unavailable");
+    }
+
+    /// A stereo path on the main device's last output and the next, which no device plays: the
+    /// status says its solos aren't heard, and the frame tells the mix those outputs don't play,
+    /// so it doesn't hear them there either.
+    #[test]
+    fn a_path_partly_on_an_output_no_device_plays_is_unavailable_to_the_mix_too() {
+        let mut app = on_device(2);
+        app.run("setup.io", json!({"action": "set_output", "name": "Phones", "first_channel": 1})).unwrap();
+        app.player.as_mut().unwrap().device_channels = 4;
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        app.follow_solo_frame();
+        assert_eq!(app.player.as_ref().unwrap().unplayable_outputs()[0], 0b1100, "outputs 3 and 4 (from 1) play nowhere");
     }
 }

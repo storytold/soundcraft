@@ -1697,3 +1697,294 @@ fn ambisonics_past_the_panned_channels_reach_the_bus() {
         }
     }
 }
+
+/// A session without the path plan (a monitored input and a mono path on the main mix's second
+/// channel) listening on `path` in `mode`, with an aux whose look-ahead (240 frames) the others line
+/// up with, and a mono track hearing "In 1", routed to the main mix directly or through a subgroup
+/// (a bus to an aux without latency). With `punch`, armed and punched in over it while recording,
+/// its clip carrying impulses before and after it, else monitored.
+fn kept_session(path: &str, mode: &str, via_subgroup: bool, punch: Option<Range>) -> (Session, TrackId, MixEngine) {
+    let mut s = phones_session(mode);
+    s.outputs[1] = OutputPath { name: "Phones".into(), first_channel: 1, format: ChannelFormat::Mono };
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}={path}"));
+    s.edit.delay_compensation = true;
+    let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(slow).unwrap().mixer.inserts[0] = Some(lookahead());
+    let bus = s.add_bus("Sub", ChannelFormat::Stereo);
+    let sub = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(sub).unwrap().mixer.input = Route::Bus(bus);
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    if punch.is_some() {
+        let src = SourceId(3000 + live.0);
+        let mut audio = vec![0.0; 16_384];
+        (audio[2 * BLOCK + 100], audio[6 * BLOCK + 100]) = (1.0, 1.0);
+        s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![audio] })));
+        let id = s.new_clip_id();
+        s.track_mut(live).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "imp", src, 0, 0, 16_384));
+    }
+    let m = &mut s.track_mut(live).unwrap().mixer;
+    m.input = Route::Hardware("In 1".into());
+    m.output = if via_subgroup { Route::Bus(bus) } else { Route::Main };
+    let mut eng = device(4);
+    match punch {
+        None => s.track_mut(live).unwrap().mixer.input_monitor = true,
+        Some(range) => {
+            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+            s.track_mut(live).unwrap().mixer.record_arm = true;
+            eng.recording = true;
+            eng.punch = Some(range);
+        }
+    }
+    (s, live, eng)
+}
+
+/// Renders `blocks` blocks of `s` from 0, the input `input(frame)`: the main mix's second channel,
+/// and the device's second channel.
+fn hear_input(eng: &mut MixEngine, s: &Session, blocks: usize, input: impl Fn(usize) -> f32) -> (Vec<f32>, Vec<f32>) {
+    let mut out = vec![vec![0.0; BLOCK]; 2];
+    let (mut main, mut cue) = (Vec::new(), Vec::new());
+    for b in 0..blocks {
+        eng.input = vec![(0..BLOCK).map(|i| input(b * BLOCK + i)).collect()];
+        eng.clear_hardware_output(BLOCK);
+        eng.render(s, (b * BLOCK) as i64, BLOCK, &mut out);
+        main.extend_from_slice(&out[1][..BLOCK]);
+        cue.extend_from_slice(&eng.hardware_output()[1][..BLOCK]);
+    }
+    (main, cue)
+}
+
+/// Where `c` is above 0.1.
+fn impulses_at(c: &[f32]) -> Vec<usize> {
+    c.iter().enumerate().filter(|(_, x)| x.abs() > 0.1).map(|(i, _)| i).collect()
+}
+
+/// Without the path plan, a monitored input soloed in AFL or PFL is heard on the bus when its own
+/// copy reaches the main mix: at once when it plays there directly, and behind the other aux
+/// returns when it reaches it through a subgroup, as it does on a cue path that shares the main
+/// mix's channels. Both on the main path, which it replaces, and on a mono path on the main mix's
+/// second channel. Also for an input punched in and out inside blocks: each impulse once.
+#[test]
+fn a_monitored_input_is_heard_on_the_listen_bus_as_its_copy_on_the_main_mix() {
+    let punch = Range { start: (3 * BLOCK + 50) as Samples, end: (5 * BLOCK + 300) as Samples };
+    for path in ["out 1-2", "Phones"] {
+        for mode in ["afl", "pfl"] {
+            for via_subgroup in [false, true] {
+                for (punch, impulses) in [(None, vec![3 * BLOCK + 100]), (Some(punch), vec![3 * BLOCK + 100, 4 * BLOCK + 70, 5 * BLOCK + 200])] {
+                    let case = format!("{path}, {mode}, subgroup: {via_subgroup}, punch: {}", punch.is_some());
+                    let input = |at: usize| if impulses.contains(&at) { 1.0 } else { 0.0 };
+                    let (mut s, live, mut eng) = kept_session(path, mode, via_subgroup, punch);
+                    let (main, _) = hear_input(&mut eng, &s, 8, input);
+                    let late = if via_subgroup { 240 } else { 0 };
+                    let mut want: Vec<usize> = impulses.iter().map(|at| at + late).collect();
+                    let clips = impulses_at(&main).into_iter().filter(|i| !want.contains(i)).count();
+                    assert_eq!(clips, if punch.is_some() { 2 } else { 0 }, "{case}: the clip's impulses on the main mix");
+                    want = impulses_at(&main);
+                    assert!(impulses.iter().all(|at| want.contains(&(at + late))), "{case}: its copy on the main mix, {want:?}");
+                    s.track_mut(live).unwrap().mixer.solo = true;
+                    let mut eng = kept_session(path, mode, via_subgroup, punch).2;
+                    let (main, cue) = hear_input(&mut eng, &s, 8, input);
+                    let bus = if path == "Phones" { &cue } else { &main };
+                    assert_eq!(impulses_at(bus), want, "{case}: the listen bus");
+                    // Each impulse, input or clip, at one level: none twice.
+                    assert!(want.iter().all(|&i| close(bus[i], bus[want[0]])), "{case}: {:?}", want.iter().map(|&i| bus[i]).collect::<Vec<_>>());
+                    let quiet = bus.iter().enumerate().filter(|(i, _)| !want.contains(i)).fold(0.0f32, |m, (_, x)| m.max(x.abs()));
+                    assert!(quiet < 1e-4, "{case}: nothing else, {quiet}");
+                }
+            }
+        }
+    }
+}
+
+/// Soloing and unsoloing a monitored input heard through a subgroup on the main path, while it
+/// plays, with the AFL/PFL level at -6 dB: the main mix crosses over to the bus and back with the
+/// input's two copies in step, so the level only moves between the two, never dips or doubles, and
+/// a solo again later replays nothing the bus held.
+#[test]
+fn soloing_a_monitored_input_through_a_subgroup_on_the_main_path_keeps_it_steady() {
+    for mode in ["afl", "pfl"] {
+        let (mut s, live, mut eng) = kept_session("out 1-2", mode, true, None);
+        let key = if mode == "afl" { AFL_LEVEL_KEY } else { PFL_LEVEL_KEY };
+        s.edit.values.insert(key.into(), -6.0);
+        let mut out = vec![vec![0.0; BLOCK]; 2];
+        let mut heard = Vec::new();
+        for b in 0..16 {
+            s.track_mut(live).unwrap().mixer.solo = (4..8).contains(&b) || b >= 12;
+            eng.input = vec![vec![0.25; BLOCK]];
+            eng.render(&s, (b * BLOCK) as i64, BLOCK, &mut out);
+            heard.extend_from_slice(&out[1][..BLOCK]);
+        }
+        let full = heard[3 * BLOCK];
+        let half = full * db_to_gain(-6.0);
+        assert!(full > 0.1, "{mode}: {full}");
+        assert!((heard[7 * BLOCK] - half).abs() < 1e-3 * full, "{mode}: the bus alone at its level, {} against {half}", heard[7 * BLOCK]);
+        assert!((heard[11 * BLOCK] - full).abs() < 1e-3 * full, "{mode}: the main mix back, {}", heard[11 * BLOCK]);
+        let (lo, hi) = heard[2 * BLOCK..].iter().fold((f32::MAX, 0.0f32), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+        assert!(lo > half - 1e-3 * full && hi < full + 1e-3 * full, "{mode}: from {lo} to {hi}, between {half} and {full}");
+    }
+}
+
+/// Muting a monitored input soloed in PFL, which hears it before its mute, while it reaches the main
+/// mix through a subgroup: its wait on the bus stays, so nothing is heard twice or left out.
+#[test]
+fn muting_a_monitored_input_in_pfl_keeps_its_wait_on_the_listen_bus() {
+    let (mut s, live, mut eng) = kept_session("out 1-2", "pfl", true, None);
+    s.track_mut(live).unwrap().mixer.solo = true;
+    let mut out = vec![vec![0.0; BLOCK]; 2];
+    let mut heard = Vec::new();
+    for b in 0..10 {
+        s.track_mut(live).unwrap().mixer.mute = (4..7).contains(&b);
+        let mut input = vec![0.0; BLOCK];
+        input[BLOCK - 20] = 1.0;
+        eng.input = vec![input];
+        eng.render(&s, (b * BLOCK) as i64, BLOCK, &mut out);
+        heard.extend_from_slice(&out[1][..BLOCK]);
+    }
+    let want: Vec<usize> = (0..10).map(|b| (b + 1) * BLOCK - 20 + 240).filter(|&i| i < 10 * BLOCK).collect();
+    assert_eq!(impulses_at(&heard), want);
+    assert!(want.iter().all(|&i| close(heard[i], heard[want[0]])), "each once: {:?}", want.iter().map(|&i| heard[i]).collect::<Vec<_>>());
+}
+
+/// On a path apart from the main mix's channels the input it plays on need not line up with its
+/// copy there: a monitored input soloed through a subgroup is heard on it at once.
+#[test]
+fn a_monitored_input_is_heard_at_once_on_a_path_apart_from_the_main_mix() {
+    for mode in ["afl", "pfl"] {
+        let (mut s, live, mut eng) = kept_session("Phones", mode, true, None);
+        // Phones on channels 3-4; "Mono R" on the main mix's second channel keeps the plan off.
+        s.outputs[1] = OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo };
+        s.outputs.push(OutputPath { name: "Mono R".into(), first_channel: 1, format: ChannelFormat::Mono });
+        s.track_mut(live).unwrap().mixer.solo = true;
+        let mut out = vec![vec![0.0; BLOCK]; 2];
+        let mut heard = Vec::new();
+        for b in 0..6 {
+            let mut input = vec![0.0; BLOCK];
+            if b == 3 {
+                input[100] = 1.0;
+            }
+            eng.input = vec![input];
+            eng.clear_hardware_output(BLOCK);
+            eng.render(&s, (b * BLOCK) as i64, BLOCK, &mut out);
+            heard.extend_from_slice(&eng.hardware_output()[2][..BLOCK]);
+        }
+        assert_eq!(impulses_at(&heard), [3 * BLOCK + 100], "{mode}");
+    }
+}
+
+/// A monitored input that would wait on the bus, in AFL with nothing soloed: its lines hold
+/// nothing, so a block costs nothing for it.
+#[test]
+fn an_unsoloed_monitored_input_leaves_its_listen_lines_empty() {
+    let (s, live, mut eng) = kept_session("out 1-2", "afl", true, None);
+    let mut out = vec![vec![0.0; BLOCK]; 2];
+    for b in 0..4 {
+        eng.input = vec![vec![0.25; BLOCK]];
+        eng.render(&s, (b * BLOCK) as i64, BLOCK, &mut out);
+    }
+    let strip = eng.strips.get(&live).expect("strip");
+    assert!(strip.listen_kept.is_empty() && strip.listen_kept_pre.is_empty());
+}
+
+/// Monitoring switched off while a soloed input still waits on the bus (through a subgroup, without
+/// the path plan): what waits is dropped, as on the main mix, not played after the input stopped.
+/// Both where another monitored input keeps the session off the path plan and where the plan then
+/// takes over.
+#[test]
+fn switching_monitoring_off_drops_the_input_waiting_on_the_listen_bus() {
+    for mode in ["afl", "pfl"] {
+        for plan_after in [false, true] {
+            let (mut s, live, mut eng) = kept_session("out 1-2", mode, true, None);
+            s.track_mut(live).unwrap().mixer.solo = true;
+            if !plan_after {
+                // Another monitored input, muted.
+                let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let m = &mut s.track_mut(other).unwrap().mixer;
+                (m.input, m.input_monitor, m.mute) = (Route::Hardware("In 1".into()), true, true);
+            }
+            let mut out = vec![vec![0.0; BLOCK]; 2];
+            let mut heard = Vec::new();
+            for b in 0..8 {
+                s.track_mut(live).unwrap().mixer.input_monitor = b < 4;
+                let mut input = vec![0.0; BLOCK];
+                input[BLOCK - 20] = 1.0;
+                eng.input = vec![input];
+                eng.render(&s, (b * BLOCK) as i64, BLOCK, &mut out);
+                heard.extend_from_slice(&out[1][..BLOCK]);
+            }
+            // Block 3's impulse would come 240 frames later, in block 4.
+            assert!(heard[3 * BLOCK - 20 + 240].abs() > 0.1, "{mode}, plan after: {plan_after}: block 2's impulse is heard");
+            let late = heard[4 * BLOCK..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(late < 1e-4, "{mode}, plan after: {plan_after}: {late} after monitoring went off");
+        }
+    }
+}
+
+/// The path plan taking over (the path sharing the main mix's channels removed) while a soloed
+/// input still waits on the bus through a subgroup: what waited plays out, once, and the input
+/// after it is heard as the plan lines it up.
+#[test]
+fn the_path_plan_taking_over_plays_out_the_input_waiting_on_the_listen_bus() {
+    for mode in ["afl", "pfl"] {
+        let (mut s, live, mut eng) = kept_session("out 1-2", mode, true, None);
+        s.track_mut(live).unwrap().mixer.solo = true;
+        let mut out = vec![vec![0.0; BLOCK]; 2];
+        let mut heard = Vec::new();
+        for b in 0..8 {
+            if b == 4 {
+                s.outputs.truncate(1);
+            }
+            let mut input = vec![0.0; BLOCK];
+            input[BLOCK - 20] = 1.0;
+            eng.input = vec![input];
+            eng.render(&s, (b * BLOCK) as i64, BLOCK, &mut out);
+            heard.extend_from_slice(&out[1][..BLOCK]);
+        }
+        // Waiting 240 frames up to block 3, at once from block 4 under the plan.
+        let want: Vec<usize> = (0..8).map(|b| (b + 1) * BLOCK - 20 + if b < 4 { 240 } else { 0 }).filter(|&i| i < 8 * BLOCK).collect();
+        assert_eq!(impulses_at(&heard), want, "{mode}");
+        assert!(want.iter().all(|&i| close(heard[i], heard[want[0]])), "{mode}: each once");
+    }
+}
+
+/// A stereo path on the main device's last output and an added device's first, which no device
+/// plays now: nothing is listened there and the main mix plays on, as on a path the device lacks.
+/// Once that output plays, the path takes the main mix's place.
+#[test]
+fn a_path_partly_on_an_output_no_device_plays_leaves_the_main_mix() {
+    let mut s = phones_session("afl");
+    s.outputs[1] = OutputPath { name: "Phones".into(), first_channel: 1, format: ChannelFormat::Stereo };
+    let a = dc_track(&mut s, 0.5, 0.0);
+    dc_track(&mut s, 0.25, 0.0);
+    let on_device = |unplayable: u64| {
+        let mut eng = device(4);
+        eng.set_main_device_outputs(2);
+        let mut mask = [0; MAX_HARDWARE_CHANNELS / 64];
+        mask[0] = unplayable;
+        eng.set_unplayable_outputs(mask);
+        eng
+    };
+    let (full, _) = render(&mut on_device(0b1100), &s, 0, 4);
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let (main, physical) = render(&mut on_device(0b1100), &s, 0, 4);
+    assert_eq!(main, full, "the main mix plays on");
+    assert!(physical.iter().flatten().all(|x| *x == 0.0), "nothing listened");
+    // Output 3 (from 1) plays: the path shares the main mix's right side and replaces it.
+    let (main, physical) = render(&mut on_device(0b1000), &s, 0, 4);
+    assert!(settled(&main[0]).abs() < 1e-6, "the main mix muted: {}", settled(&main[0]));
+    assert!(settled(&physical[2]).abs() > 0.1, "the solo on the path: {}", settled(&physical[2]));
+}
+
+/// Monitoring only (the transport stopped, without the path plan) with no other path sharing the
+/// main mix's channels: a monitored input soloed through a subgroup still waits on the main path
+/// as its copy on the main mix does.
+#[test]
+fn monitoring_only_a_monitored_input_waits_on_the_main_path_as_its_copy() {
+    for solo in [false, true] {
+        let (mut s, live, mut eng) = kept_session("out 1-2", "afl", true, None);
+        s.outputs[1] = OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo };
+        s.track_mut(live).unwrap().mixer.solo = solo;
+        eng.monitor_only = true;
+        let (main, _) = hear_input(&mut eng, &s, 6, |at| if at == 3 * BLOCK + 100 { 1.0 } else { 0.0 });
+        assert_eq!(impulses_at(&main), [3 * BLOCK + 100 + 240], "soloed: {solo}");
+    }
+}

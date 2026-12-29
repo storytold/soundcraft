@@ -382,6 +382,14 @@ pub(crate) struct Strip {
     pub(crate) listen_pre: DelayLine,
     pub(crate) listen_buf: Vec<Vec<f32>>,
     pub(crate) listen_wait: Option<usize>,
+    /// Without the path plan, for a track that may hear its input: its input frames wait here, written
+    /// ahead as in `out_kept`, as long as its copy on the main mix does (`Listen::tap`), the post-fader
+    /// signal in `listen_kept` and the pre-fader one in `listen_kept_pre`, each already at its tap's fade.
+    pub(crate) listen_kept: AheadLine,
+    pub(crate) listen_kept_pre: AheadLine,
+    /// When its input would reach the main mix's sum, silenced or not (`listen_on_main`), as of the
+    /// last block without the path plan.
+    pub(crate) listen_on_main: Option<usize>,
     /// How loud the solo leaves the strip (1 heard, 0 muted by it), and the fade it is on.
     pub(crate) solo_gain: f32,
     pub(crate) solo_ramp: Option<(f32, f32)>,
@@ -731,6 +739,32 @@ impl AheadLine {
         self.now = (self.now + frames) % cap;
         self.reach = reach.saturating_sub(frames);
     }
+    /// As [`AheadLine::process`] with only the frames in `live` written, `kept` frames later; every
+    /// frame of `io` becomes what the line plays then (silence where nothing landed). For a tap that
+    /// takes the other frames elsewhere.
+    pub(crate) fn process_only(&mut self, io: &mut [Vec<f32>], frames: usize, live: std::ops::Range<usize>, kept: usize) {
+        let kept = kept.min(MAX_LATENCY);
+        self.make_room(kept + 1, io.len());
+        let mut reach = self.reach;
+        for (ring, ch) in self.bufs.iter_mut().zip(io.iter_mut()) {
+            let cap = ring.len();
+            if cap == 0 {
+                continue;
+            }
+            for (i, x) in ch.iter_mut().take(frames).enumerate() {
+                if live.contains(&i) {
+                    if let Some(w) = ring.get_mut((self.now + i + kept) % cap) {
+                        *w = *x;
+                    }
+                    reach = reach.max(i + kept + 1);
+                }
+                *x = ring.get_mut((self.now + i) % cap).map_or(0.0, std::mem::take);
+            }
+        }
+        let cap = self.bufs.first().map_or(0, Vec::len).max(1);
+        self.now = (self.now + frames) % cap;
+        self.reach = reach.saturating_sub(frames);
+    }
     /// Empty it: nothing written plays. Costs what it holds, at most its delay.
     pub(crate) fn clear(&mut self) {
         for ring in &mut self.bufs {
@@ -843,6 +877,8 @@ impl Strip {
         self.forget_delay();
         self.out_kept.clear();
         self.send_kept.iter_mut().for_each(AheadLine::clear);
+        self.listen_kept.clear();
+        self.listen_kept_pre.clear();
     }
 
     /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation
@@ -860,6 +896,8 @@ impl Strip {
             line.reserve(ch);
         }
         self.out_kept.reserve(ch);
+        self.listen_kept.reserve(ch);
+        self.listen_kept_pre.reserve(ch);
     }
 
     /// A pair of delay lines (`send_extra`, `send_kept`) for each send of `t`, with room where the send may wait
@@ -924,6 +962,8 @@ impl Strip {
         self.listen_pre.move_to(&mut room.listen_pre);
         std::mem::swap(&mut self.listen_buf, &mut room.listen_buf);
         self.out_kept.move_to(&mut room.out_kept);
+        self.listen_kept.move_to(&mut room.listen_kept);
+        self.listen_kept_pre.move_to(&mut room.listen_kept_pre);
         self.lfe.move_to(&mut room.lfe);
     }
 
@@ -979,6 +1019,9 @@ impl Strip {
             listen_pre: DelayLine::default(),
             listen_buf: Vec::new(),
             listen_wait: None,
+            listen_kept: AheadLine::default(),
+            listen_kept_pre: AheadLine::default(),
+            listen_on_main: None,
             listen_mode: None,
             listen_old: None,
             solo_gain: 1.0,
@@ -1013,6 +1056,8 @@ impl Strip {
             &self.align_pre.bufs,
             &self.out_extra.bufs,
             &self.out_kept.bufs,
+            &self.listen_kept.bufs,
+            &self.listen_kept_pre.bufs,
             &self.listen_align.bufs,
             &self.listen_post.bufs,
             &self.listen_pre.bufs,

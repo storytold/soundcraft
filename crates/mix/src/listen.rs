@@ -12,12 +12,17 @@
 //!   directly has no software signal and adds nothing.
 //! - **Delay compensation.** The bus lines up as an output path that shares the main mix's
 //!   channels: track taps wait for the slowest aux return, as tracks routed to the main mix do;
-//!   aux returns and monitored inputs (and the input frames of a block a punch edge splits) go in
-//!   at once; the whole bus then waits for the master faders' inserts.
+//!   aux returns go in at once, and so do monitored inputs (and the input frames of a block a punch
+//!   edge splits), but for the wait that lines them up with their own copy on the main mix (one that
+//!   reaches it only through a subgroup or another aux comes as late as that copy, never later than
+//!   the other tracks); the whole bus then waits for the master faders' inserts. Under the path plan
+//!   ([`super::path_pdc`]) each strip waits for the main mix on its own lines instead.
 //! - **Level.** AFL and PFL each have a level ([`AFL_LEVEL_KEY`], [`PFL_LEVEL_KEY`], 0 dB when
 //!   absent), reached through a short glide. A solo switched on or off fades its track in or out
 //!   over [`FADE`] samples.
-//! - **Output.** The bus is added to its path's device channels. When those channels overlap the
+//! - **Output.** The bus is added to its path's device channels; a path not wholly on outputs a
+//!   device plays ([`super::MixEngine::set_unplayable_outputs`]) plays nothing, and the main mix plays
+//!   on. When those channels overlap the
 //!   ones the main mix plays on, the main mix (and anything else on the path's channels) is muted
 //!   while a track is listened, crossfading over [`FADE`] samples. When the path is the main path
 //!   itself, the bus takes the main mix's place before playback places and folds it, so the main
@@ -153,11 +158,16 @@ fn sums(t: &Track) -> bool {
 /// the device channels it plays on (none when it doesn't fit), and its format (the main path's is the
 /// main mix's). Another of any of them is another place for the bus. The main mix moving on or off
 /// its channels is not: the main mix's mute crosses over then, and the bus plays on.
-fn path_key(s: &Session, i: usize, channels: usize, main_device: usize) -> Option<PathKey> {
+fn path_key(s: &Session, i: usize, channels: usize, main_device: usize, unplayable: &super::OutputMask) -> Option<PathKey> {
     let p = s.outputs.get(i)?;
-    let lanes =
-        if i == 0 { Some(main_device_channels(s, main_device)) } else { super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)) };
+    let lanes = if i == 0 { Some(main_device_channels(s, main_device)) } else { playable_lanes(p, channels, unplayable) };
     Some((i == 0, lanes, if i == 0 { s.main_format() } else { p.format }))
+}
+
+/// The device channels a named path (not the main path) plays on: none when it doesn't fit the
+/// device's `channels`, or when a device can't play one of them now.
+fn playable_lanes(p: &soundcraft_model::OutputPath, channels: usize, unplayable: &super::OutputMask) -> Option<Range<usize>> {
+    super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)).filter(|l| super::all_playable(unplayable, l.clone()))
 }
 
 /// See [`path_key`].
@@ -355,6 +365,10 @@ pub(crate) struct Listen {
     /// it: the solos and the main mix's mute take their targets at once.
     fresh: bool,
     fresh_block: bool,
+    /// The bus's path shares the main mix's channels (or is its own path), as of [`Listen::begin`].
+    shares_main: bool,
+    /// The hardware outputs no device can play now ([`super::MixEngine::set_unplayable_outputs`]).
+    pub(crate) unplayable: super::OutputMask,
     /// The muting of the main mix for each kind of tap as the last block left it (0: heard, 1: muted).
     mute: f32,
     mute_now: f32,
@@ -489,7 +503,7 @@ impl Listen {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
-        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels, main_device));
+        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels, main_device, &self.unplayable));
         (self.any, self.any_now, self.any_input) = (false, false, false);
         self.fresh_block = std::mem::take(&mut self.fresh);
         if self.fresh_block && self.mode.is_some() && (mode.is_none() || key != self.path_key) {
@@ -514,6 +528,9 @@ impl Listen {
         self.mode = mode;
         self.path = mode.and_then(|_| afl_pfl_path_index(s));
         self.path_key = key;
+        let main = main_device_channels(s, main_device);
+        self.shares_main =
+            self.path_key.as_ref().is_some_and(|(own, lanes, _)| *own || lanes.as_ref().is_some_and(|l| l.start < main.end && main.start < l.end));
         if self.path.is_some() {
             self.find_heard(s, folders);
         }
@@ -573,8 +590,9 @@ impl Listen {
     }
 
     /// Adds `t`'s strip to the bus when it is listened (or still fading out), after the strip's
-    /// alignment. `law` is the session's pan law.
-    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, planned: Option<usize>) {
+    /// alignment. `law` is the session's pan law; `planned` how long the strip waits for the main mix
+    /// under the path plan, and `kept` how long its input frames wait without it.
+    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, (planned, kept): (Option<usize>, usize)) {
         let Some(mode) = self.mode() else {
             strip.listen_gain = 0.0;
             strip.listen_old = None;
@@ -583,12 +601,16 @@ impl Listen {
             strip.listen_align.clear();
             strip.listen_post.clear();
             strip.listen_pre.clear();
+            strip.listen_kept.clear();
+            strip.listen_kept_pre.clear();
             return;
         };
         // The interface monitors it: it has no software signal, so nothing goes on the bus, not even a fade
         // out (that would be its raw input, or an older block).
         if strip.direct_monitor {
             strip.forget_listen();
+            strip.listen_kept.clear();
+            strip.listen_kept_pre.clear();
             return;
         }
         let listened = self.leaving.is_none() && self.heard.binary_search(&t.id).is_ok();
@@ -609,21 +631,49 @@ impl Listen {
         let start = strip.listen_gain;
         strip.listen_gain = ramp_end(start, target, frames);
         let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
-        // The main mix's mute goes with the taps: those that wait for the aux returns, or not.
+        // Without the path plan a track's input frames wait `kept` in its own lines, at their tap's fade,
+        // on a path that shares the main mix's channels; on one apart from it they need not.
+        let ch = strip.buf.len();
+        let room = |b: &[Vec<f32>]| b.len() == ch && b.first().is_some_and(|c| c.capacity() >= frames);
+        let fits = room(&strip.listen_buf) && room(&strip.outbuf);
+        let kept = if aux || planned.is_some() || !self.shares_main || !fits { 0 } else { kept };
+        let old = strip.listen_old.take();
+        let heard_now = start > 0.0 || target > 0.0 || old.is_some();
+        // Lines that still hold input (the path plan took over, or the input no longer waits) play it
+        // out, while new input goes the usual way. Nothing to write and nothing held: nothing to do.
+        let held = !strip.listen_kept.is_empty() || !strip.listen_kept_pre.is_empty();
+        // (Without room for its buffers, which a strip in the blocks always has, nothing is fed.)
+        let keeping = fits && ((kept > 0 && heard_now) || held);
+        // The main mix's mute goes with the taps: those that wait for the aux returns, or not. An
+        // input that waits mutes it as the waiting taps do.
         if target > 0.0 {
             if aux {
                 self.any_now = true;
+            } else if strip.heard_whole_block() && kept > 0 {
+                (self.any, self.any_input) = (true, true);
             } else if strip.heard_whole_block() {
                 (self.any_now, self.any_input) = (true, true);
             } else {
                 self.any = true;
             }
         }
-        let old = strip.listen_old.take();
+        let part = if kept > 0 { Part::Waiting } else { Part::All };
+        if keeping {
+            // Before the path plan's lines fill the same buffers. Each tap's fade, AFL's and PFL's,
+            // goes into its line with the input.
+            let fade = |m: ListenMode| match old {
+                _ if m == mode => (start, target),
+                Some((was, gain)) if was == m => (gain, 0.0),
+                _ => (0.0, 0.0),
+            };
+            feed_kept(strip, frames, kept, fade(ListenMode::Afl), fade(ListenMode::Pfl));
+            for m in [ListenMode::Afl, ListenMode::Pfl] {
+                self.add_tap(t, strip, blk, law, m, (1.0, 1.0), Part::Kept(kept));
+            }
+        }
         // An aux's pre-fader signal waits in its own line, fed in every block of AFL and PFL, soloed
         // or not, as a track's pre-fader alignment is: a solo, or a switch to PFL, finds it lined up
         // however long the wait.
-        let room = |b: &[Vec<f32>]| b.len() == strip.buf.len() && b.first().is_some_and(|c| c.capacity() >= frames);
         // Under the path plan, how long the strip waits for the main mix on the bus (its own lines don't).
         let planned = planned.filter(|_| room(&strip.listen_buf) && room(&strip.outbuf));
         strip.listen_wait = planned;
@@ -634,23 +684,27 @@ impl Listen {
         }
         feed_planned(strip, aux, planned, frames);
         if let Some((was, gain)) = old {
-            self.add_tap(t, strip, blk, law, was, (gain, 0.0));
+            self.add_tap(t, strip, blk, law, was, (gain, 0.0), part);
             let left = ramp_end(gain, 0.0, frames);
             strip.listen_old = (left > 0.0).then_some((was, left));
         }
         if start == 0.0 && target == 0.0 {
             return;
         }
-        self.add_tap(t, strip, blk, law, mode, (start, target));
+        self.add_tap(t, strip, blk, law, mode, (start, target), part);
     }
 
-    /// Adds `t`'s strip tapped as `mode` to the bus, its gain going from `start` towards `target`
-    /// over the block.
-    fn add_tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, mode: ListenMode, (start, target): (f32, f32)) {
+    /// Adds `part` of `t`'s strip tapped as `mode` to the bus, its gain going from `start` towards
+    /// `target` over the block.
+    #[allow(clippy::too_many_arguments)]
+    fn add_tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, mode: ListenMode, (start, target): (f32, f32), part: Part) {
         let frames = blk.frames;
         let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         let planned = strip.listen_wait;
         let src: &[Vec<f32>] = match mode {
+            // What its line plays of the input, faded already ([`feed_kept`]).
+            ListenMode::Afl if matches!(part, Part::Kept(_)) => &strip.listen_buf,
+            ListenMode::Pfl if matches!(part, Part::Kept(_)) => &strip.outbuf,
             ListenMode::Afl if planned.is_some() => &strip.listen_buf,
             ListenMode::Afl => &strip.buf,
             // Filled in every block of AFL and PFL; a block where it is not has nothing to fade.
@@ -669,7 +723,19 @@ impl Listen {
         // A whole block of monitored input plays without the wait.
         let lined_up = blk.clock(planned.filter(|_| !whole).map_or(strip.send_post_age, |w| strip.send_post_age.delayed(w)));
         let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len));
-        for (span, live) in [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)] {
+        let spans = match part {
+            // The line's whole block, input that waited.
+            Part::Kept(_) => [(0..frames, true), (0..0, false), (0..0, false)],
+            // Its input is in the line: only the frames that aren't.
+            Part::Waiting if whole => [(0..0, false), (0..0, false), (0..0, false)],
+            Part::Waiting => [(0..heard.start, false), (0..0, true), (heard.end..frames, false)],
+            Part::All => [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)],
+        };
+        let heard_clock = match part {
+            Part::Kept(kept) => blk.clock(strip.send_post_age.sooner(strip.align.len).delayed(kept)),
+            _ => heard_clock,
+        };
+        for (span, live) in spans {
             if span.is_empty() {
                 continue;
             }
@@ -788,7 +854,7 @@ impl Listen {
             let lanes = if path == 0 {
                 (!main.is_empty()).then(|| main.clone())
             } else {
-                s.outputs.get(path).and_then(|p| super::fitted_channels(p, physical.len()))
+                s.outputs.get(path).and_then(|p| playable_lanes(p, physical.len(), &self.unplayable))
             };
             let overlap = lanes.as_ref().is_some_and(|l| l.start < main.end && main.start < l.end);
             (lanes, overlap)
@@ -867,6 +933,43 @@ impl Listen {
             }
         }
     }
+}
+
+/// Which of a strip's frames [`Listen::add_tap`] adds.
+#[derive(Clone, Copy)]
+enum Part {
+    /// All of them, its input at once.
+    All,
+    /// All but its input, which waits in its own lines.
+    Waiting,
+    /// What those lines play, its input `kept` frames later.
+    Kept(usize),
+}
+
+/// Without the path plan, feeds the input frames of `strip`'s block of `frames` into its kept lines,
+/// `kept` frames ahead and at their tap's fade (`post` for AFL, `pre` for PFL, each from a gain to
+/// another), and leaves what they play in `listen_buf` and `outbuf` ([`Strip::listen_kept`]).
+fn feed_kept(strip: &mut Strip, frames: usize, kept: usize, post: (f32, f32), pre: (f32, f32)) {
+    let live = match kept {
+        // Nothing waits: only what they hold plays.
+        0 => 0..0,
+        _ if strip.heard_whole_block() => 0..frames,
+        _ => strip.heard.start.min(frames)..strip.heard.end.min(frames),
+    };
+    let has_pre = strip.pre.len() == strip.buf.len() && strip.pre.first().is_some_and(|c| c.len() >= frames);
+    let fill = |dst: &mut Vec<Vec<f32>>, src: &[Vec<f32>], (start, target): (f32, f32)| {
+        super::fill_from(dst, src, frames);
+        for c in dst.iter_mut() {
+            for (i, x) in c.iter_mut().take(frames).enumerate() {
+                *x *= ramp_at(start, target, i);
+            }
+        }
+    };
+    fill(&mut strip.listen_buf, &strip.buf, post);
+    strip.listen_kept.process_only(&mut strip.listen_buf, frames, live.clone(), kept);
+    // Without a pre-fader signal this block, only what the line holds plays.
+    fill(&mut strip.outbuf, if has_pre { &strip.pre } else { &strip.buf }, if has_pre { pre } else { (0.0, 0.0) });
+    strip.listen_kept_pre.process_only(&mut strip.outbuf, frames, live, kept);
 }
 
 /// Under the path plan, feeds `strip`'s listen lines with its block of `frames`, `wait` long
