@@ -54,12 +54,13 @@ fn mix() -> ViewportId {
     ViewportId::from_hash_of("soundcraft.mix")
 }
 
-/// The input of `window`, with both windows as the OS shows them.
+/// The input of Edit, Mix, or a dialog in its own window.
 fn input(window: ViewportId, events: Vec<Event>) -> RawInput {
-    let info = |of| ViewportInfo { parent: (of == mix()).then_some(ViewportId::ROOT), focused: Some(of == FRONT.get()), ..Default::default() };
+    let info =
+        |of| ViewportInfo { parent: (of != ViewportId::ROOT).then_some(ViewportId::ROOT), focused: Some(of == FRONT.get()), ..Default::default() };
     RawInput {
         viewport_id: window,
-        viewports: [ViewportId::ROOT, mix()].map(|of| (of, info(of))).into_iter().collect(),
+        viewports: [ViewportId::ROOT, mix(), window].map(|of| (of, info(of))).into_iter().collect(),
         focused: window == FRONT.get(),
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
         events,
@@ -76,7 +77,9 @@ fn asks_for_focus(output: &egui::FullOutput, window: ViewportId) -> bool {
 pub(crate) fn native_windows(ctx: &egui::Context) {
     ctx.set_embed_viewports(false);
     egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
-        let mut raw = input(viewport.ids.this, MIX_EVENTS.take());
+        let id = viewport.ids.this;
+        let events = if id == mix() { MIX_EVENTS.take() } else { Vec::new() };
+        let mut raw = input(id, events);
         mix_window::separate_raw_input(ctx, &mut raw);
         let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
         output.textures_delta.clear();

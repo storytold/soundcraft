@@ -44,6 +44,8 @@ pub mod midi_sync;
 pub mod mix_window;
 mod name_fit;
 pub mod opening;
+mod os_dialog;
+pub use os_dialog::{main_window_blocked, text_focused as dialog_text_focused};
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -53,6 +55,7 @@ pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
+pub mod skin;
 pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
@@ -311,6 +314,8 @@ pub struct UiState {
     pub look_id: Option<String>,
     /// The user's own colours that `ui.theme.look` last replaced, which it offers again as `custom`.
     pub kept_look: Option<look::CustomLook>,
+    /// How the windows of the built-in plugins look (`ui.plugin_skin`).
+    pub plugin_skins: skin::PluginSkins,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -465,6 +470,7 @@ impl Default for UiState {
             custom_look: look::CustomLook::default(),
             look_id: None,
             kept_look: None,
+            plugin_skins: skin::PluginSkins::default(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -719,6 +725,38 @@ pub(crate) struct QueuedInstrumentParam {
     pub(crate) generation: u64,
 }
 
+/// The tracks of a pick for several. One that is given another plugin while the pick waits is taken out.
+pub(crate) type PickTracks = std::rc::Rc<std::cell::RefCell<Vec<TrackId>>>;
+
+/// A plugin picked for a slot while a helper process still tries it (`SoundApp::pick_tried`).
+pub(crate) struct WaitingPick {
+    pub plugin: String,
+    /// The slot it was picked for, and the plugin that held it then.
+    pub slot: Option<(TrackId, usize)>,
+    /// The tracks it goes on in that slot, when it was picked for more than the slot's own.
+    pub tracks: Option<PickTracks>,
+    pub held: Option<String>,
+    /// The state generation of the slot then: another one means that its plugin was replaced, by the same one too.
+    pub generation: u64,
+    /// The folders its script may use. `None` for what the user picked in the window.
+    pub roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// The session it was picked in.
+    pub epoch: u64,
+    /// The newest Undo step then ([`Engine::newest_step`]).
+    pub step: Option<u64>,
+    /// Not a pick, but a render started after one, which waits for its plugin.
+    pub render: bool,
+    /// The file of the bounce that waits, when it is one: it shows its progress window meanwhile.
+    pub bounce: Option<std::path::PathBuf>,
+    /// Why it didn't go in, once that is known.
+    pub lost: std::rc::Rc<std::cell::OnceCell<String>>,
+    /// `lost` of the picks that waited when this was asked for.
+    pub after: Vec<std::rc::Rc<std::cell::OnceCell<String>>>,
+    /// The reusable plugin window then.
+    pub window: Option<(TrackId, usize)>,
+    pub run: Box<dyn FnOnce(&mut SoundApp)>,
+}
+
 /// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
 /// instance a command just gave `key`. The request holds for that instance only: once the document
 /// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
@@ -728,6 +766,8 @@ pub(crate) struct DeferredOpen {
     /// editor, which was open without a window.
     pub(crate) window: bool,
     pub(crate) kept: bool,
+    /// Its plugin was tried first, so it opens a while after the pick.
+    pub(crate) late: bool,
     epoch: u64,
     generation: u64,
 }
@@ -767,6 +807,15 @@ struct TakeEnd {
     stopped_at: Samples,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryRetention {
+    Normal,
+    /// Keep work opened by `session.recovery.open` until the first save, even on a scripted discard.
+    UnsavedCommand,
+    /// A scoped save succeeded, but the writer still holds the only confirmed recovery copy.
+    PendingSave,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -799,6 +848,8 @@ pub struct SoundApp {
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    /// The takes of busses in the record pass under way.
+    bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
     /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,
@@ -861,6 +912,11 @@ pub struct SoundApp {
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
     stall: Option<app::Stall>,
+    /// The audio output was lost, and none has run since (see `panels::lost_output` and
+    /// `SoundApp::watch_output`).
+    lost_output: bool,
+    /// What the status line was told when the output was lost, to be taken away once one runs again.
+    loss_said: Option<String>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
@@ -961,8 +1017,7 @@ pub struct SoundApp {
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
-    /// The open session is work `session.recovery.open` brought back, not saved since.
-    pub(crate) recovered_by_command: bool,
+    recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
@@ -1129,6 +1184,18 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Plugins picked that a helper process tries first (`follow_tries`).
+    pub(crate) waiting_picks: Vec<WaitingPick>,
+    /// Whether a text field had the keyboard in the last pass.
+    typing: bool,
+    /// Tries ended whose picks haven't been carried out yet.
+    picks_due: bool,
+    /// How many tries had ended when `follow_tries` last looked.
+    pub(crate) tries_ended: u64,
+    /// The player gets the session again though it didn't change: a plugin it was missing can be made now.
+    pub(crate) player_due: bool,
+    /// How many of the player's plugins are loaded and how many there are to load, while some aren't yet.
+    pub(crate) loading_plugins: Option<(usize, usize)>,
     /// Plugin editors a loaded preset closes, to open again.
     pub(crate) reopening: Vec<DeferredOpen>,
     /// Slots whose window was shown before the audio engine had their plugin's instance: the
