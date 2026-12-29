@@ -640,7 +640,8 @@ impl InputRing {
     /// rounded up to full blocks), plus some slack. Call it
     /// once per output callback, before its first `pop_into`; it only trims once the backlog
     /// exceeds that allowance by at least the allowance itself or `MONITOR_TRIM_HYSTERESIS`
-    /// frames, whichever is more.
+    /// frames, whichever is more, or the ring is full (its capacity caps that threshold); it
+    /// drops nothing when the allowance fills the ring.
     pub fn trim_backlog(&self, session_frames: usize, session_rate: u32) {
         let ch = self.channels.load(Ordering::Relaxed).max(1);
         let Ok(mut s) = self.state.try_lock() else { return };
@@ -648,7 +649,11 @@ impl InputRing {
         let needed = ((session_frames as f64 * step).ceil() as usize).saturating_add(1);
         let allowed = self.last_push.load(Ordering::Relaxed).saturating_add(needed).saturating_add(MONITOR_SLACK);
         let held = s.data.len() / ch;
-        if held >= allowed.saturating_add(allowed.max(MONITOR_TRIM_HYSTERESIS)) {
+        // The ring never holds more than `capacity`: a trigger beyond it would never be reached,
+        // and an allowance that fills it leaves nothing to drop.
+        let capacity = self.cap / ch;
+        let trigger = allowed.saturating_add(allowed.max(MONITOR_TRIM_HYSTERESIS)).min(capacity);
+        if allowed < capacity && held >= trigger {
             let frames = held - allowed;
             let drop = frames.saturating_mul(ch).min(s.data.len());
             s.data.drain(..drop);
@@ -830,6 +835,29 @@ mod ring_tests {
         for k in 1..64 {
             assert_eq!(out[0][k], out[0][0] + 2.0 * k as f32);
         }
+    }
+
+    /// A read so large that the usual trigger lies beyond the ring still trims a full ring.
+    #[test]
+    fn monitor_backlog_is_trimmed_when_the_trigger_exceeds_the_ring() {
+        let r = InputRing::new(1, 48_000);
+        for _ in 0..375 {
+            r.push(&[0.5; 64]);
+        }
+        assert_eq!(r.held_frames(), 24_000, "a full ring");
+        r.trim_backlog(16_384, 48_000);
+        assert_eq!(r.held_frames(), 64 + 16_385 + super::MONITOR_SLACK);
+    }
+
+    /// When the allowance fills the ring there is nothing to drop.
+    #[test]
+    fn monitor_is_not_trimmed_when_the_allowance_fills_the_ring() {
+        let r = InputRing::new(1, 48_000);
+        for _ in 0..375 {
+            r.push(&[0.5; 64]);
+        }
+        r.trim_backlog(30_000, 48_000);
+        assert_eq!(r.held_frames(), 24_000);
     }
 
     /// Nothing buffered: silence, not stale data.

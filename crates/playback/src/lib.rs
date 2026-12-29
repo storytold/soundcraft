@@ -166,6 +166,9 @@ struct AudioState {
     pending_len: usize,
     read: f64,
     device_rate: f64,
+    /// The playback speed the first chunk of the current device callback ran at: while monitoring,
+    /// its later chunks run at it too, so they read the input the one trim kept for them.
+    callback_speed: Option<f64>,
     input: Option<Arc<record::InputRing>>,
     recording: bool,
     /// Retired plugin instances go back to the UI thread to be dropped there.
@@ -200,6 +203,7 @@ impl AudioState {
             pending_len: 0,
             read: 0.0,
             device_rate,
+            callback_speed: None,
             input: None,
             recording: false,
         }
@@ -327,6 +331,44 @@ impl AudioState {
         }
     }
 
+    /// The session frames of the blocks `render_next` renders (each at most `quantum` frames) to
+    /// cover `pending` up to `upto` frames from its start, and so the input frames they read.
+    /// It follows the position through a loop end or the end of the song, where a block is cut
+    /// short and one more is needed.
+    fn monitor_demand(&self, upto: usize, quantum: usize) -> usize {
+        let mut left = upto.saturating_sub(self.pending_len);
+        let (mut pos, mut playing, mut end) = (self.pos, self.playing, self.end);
+        let mut demand = 0usize;
+        while left > 0 {
+            let mut n = quantum.clamp(1, BLOCK);
+            if let Some(l) = self.looped {
+                if pos >= l.end {
+                    pos = l.start;
+                }
+                n = n.min(usize::try_from((l.end - pos).max(1)).unwrap_or(BLOCK));
+            } else if let Some(e) = end {
+                if pos >= e {
+                    // A silent block of `BLOCK` frames that reads no input.
+                    playing = false;
+                    end = None;
+                    n = 0;
+                } else {
+                    n = n.min(usize::try_from(e - pos).unwrap_or(BLOCK));
+                }
+            }
+            if n == 0 {
+                left = left.saturating_sub(BLOCK);
+                continue;
+            }
+            demand = demand.saturating_add(n);
+            left = left.saturating_sub(n);
+            if playing {
+                pos += n as i64;
+            }
+        }
+        demand
+    }
+
     /// Fill an interleaved device buffer.
     fn fill(&mut self, out: &mut [f32], channels: usize) {
         let frames = out.len() / channels.max(1);
@@ -340,6 +382,10 @@ impl AudioState {
         self.drain();
         let channels = channels.max(1);
         let monitoring = self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm);
+        let live_speed = f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0;
+        if trim_for.is_some() {
+            self.callback_speed = Some(live_speed);
+        }
         if !self.playing && !monitoring {
             out.iter_mut().for_each(|x| *x = 0.0);
             if let Ok(mut m) = self.shared.meters.try_lock() {
@@ -348,7 +394,12 @@ impl AudioState {
             }
             return;
         }
-        let speed = f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0;
+        // The later chunks of a monitored callback keep the first chunk's speed: the trim sized the
+        // input kept for the whole callback by it, and a faster chunk would read past it.
+        let speed = match self.callback_speed {
+            Some(first) if monitoring && trim_for.is_none() => first,
+            _ => live_speed,
+        };
         let step = self.session.sample_rate.as_f64() / self.device_rate.max(1.0) * speed.clamp(0.1, 4.0);
         let callback_frames = out.len() / channels;
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
@@ -358,11 +409,12 @@ impl AudioState {
             // (a whole `quantum`), so the ring must keep every block this callback renders.
             // A block is rendered while the read position of an output frame is at or past the end
             // of `pending`, so the last frame (at `read + (total - 1) * step`) sets how far to
-            // render. The small epsilon keeps rounding from dropping a block.
+            // render. The small epsilon keeps rounding from dropping a block. A block that ends at
+            // a loop end or the end of the song is shorter than `quantum`, so more blocks, and more
+            // input, are needed: `monitor_demand` follows `render_next` to count them.
             let quantum = ((total as f64 * step).ceil() as usize).clamp(1, BLOCK);
             let upto = if total == 0 { 0 } else { (self.read + (total - 1) as f64 * step + 1e-6).floor() as usize + 1 };
-            let blocks = upto.saturating_sub(self.pending_len).div_ceil(quantum);
-            ring.trim_backlog(blocks.saturating_mul(quantum), self.session.sample_rate.hz());
+            ring.trim_backlog(self.monitor_demand(upto, quantum), self.session.sample_rate.hz());
         }
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
@@ -1568,5 +1620,48 @@ mod tests {
         // Kept: one callback, one block, a frame and the slack, less the block just read.
         let held = ring.held_frames();
         assert!(held < 1200, "{held} frames still queued");
+    }
+
+    /// A block cut short by the loop end means another block, and its input, in the same callback.
+    #[test]
+    fn monitor_demand_counts_blocks_shortened_by_a_loop_end() {
+        let (mut st, _ring) = monitoring_state();
+        st.playing = true;
+        st.pending_len = 512;
+        st.pos = 512;
+        assert_eq!(st.monitor_demand(1024, 512), 512, "no loop: one block");
+        st.looped = Some(Range::new(0, 1000));
+        // 488 frames to the loop end, then a full block from the loop start.
+        assert_eq!(st.monitor_demand(1024, 512), 488 + 512);
+    }
+
+    /// After the song's end the block that ends it is short, the next one is silent (reads no
+    /// input) and then blocks run in full while monitoring goes on.
+    #[test]
+    fn monitor_demand_follows_the_end_of_the_song() {
+        let (mut st, _ring) = monitoring_state();
+        st.playing = true;
+        st.pending_len = 512;
+        st.pos = 512;
+        st.end = Some(1000);
+        // 488 frames to the end, then a silent block of `BLOCK` frames that reads nothing.
+        assert_eq!(st.monitor_demand(512 + 488 + BLOCK, 512), 488);
+        assert_eq!(st.monitor_demand(512 + 488 + BLOCK + 1, 512), 488 + 512);
+    }
+
+    /// The later chunks of a monitored callback run at the first chunk's speed, so a speed change
+    /// between chunks does not make them read more input than the trim kept.
+    #[test]
+    fn monitor_later_chunks_keep_the_first_chunks_speed() {
+        let (mut st, ring) = monitoring_state();
+        ring.push(&[0.5; 600]);
+        let mut out = vec![0.0f32; 2 * 64];
+        st.shared.speed.store(4000, Ordering::Relaxed);
+        st.fill_part(&mut out, 2, Some(64));
+        st.shared.speed.store(100, Ordering::Relaxed);
+        st.fill_part(&mut out, 2, None);
+        assert_eq!(st.callback_speed, Some(4.0));
+        let held = ring.held_frames();
+        assert!(held < 150, "{held} frames still queued: the second chunk ran at the new speed");
     }
 }
