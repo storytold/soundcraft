@@ -409,6 +409,9 @@ mod invalid_id {
     use super::fixture_dir;
 
     const INVALID: &str = "clap:org.soundcraft.test.invalid_id";
+    /// A gain-like fixture with valid ids that no other test in this binary asks for, so its parameters
+    /// are first read inside `warnings_of` rather than served from the cache.
+    const VALID: &str = "clap:org.soundcraft.test.reporter";
 
     thread_local! {
         static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -430,9 +433,8 @@ mod invalid_id {
 
     fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
         static CAPTURE: Capture = Capture;
-        if log::set_logger(&CAPTURE).is_ok() {
-            log::set_max_level(log::LevelFilter::Warn);
-        }
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Warn);
         WARNINGS.with(|w| w.borrow_mut().clear());
         let out = f();
         (out, WARNINGS.with(|w| w.borrow_mut().drain(..).collect()))
@@ -450,7 +452,7 @@ mod invalid_id {
     #[test]
     fn a_plugin_with_valid_ids_is_not_warned_about() {
         fixture_dir();
-        let (_, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(super::GAIN).unwrap());
+        let (_, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(VALID).unwrap());
         assert!(warned.is_empty(), "{warned:?}");
     }
 }

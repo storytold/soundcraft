@@ -430,6 +430,7 @@ unsafe extern "C" fn params_get_info(p: *const clap_plugin, index: u32, info: *m
     let (id, name, flags, min, max, def): (clap_id, &CStr, u32, f64, f64, f64) = match index {
         0 if synth => (12, c"Volume", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         _ if synth => return false,
+        // SAFETY: `p` is the live plugin the host passed to this callback, and its `desc` points to one of the static descriptors.
         0 if unsafe { (*(*p).desc).id } == INVALID_ID_DESC.id => (CLAP_INVALID_ID, c"Gain", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         0 => (7, c"Gain", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         1 => (3, c"Mode", CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_ENUM, 0.0, 2.0, 0.0),
