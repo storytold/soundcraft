@@ -3057,7 +3057,18 @@ impl Side {
     /// current. A width change keeps the slot: the instance is still that plugin, and its state
     /// reader still holds edits the session may not have yet.
     pub(crate) fn forget_removed(&mut self, s: &Session) {
+        self.close_inactive_editors(s);
         self.forget_stale(&soundcraft_mix::instance_specs(s), false);
+    }
+
+    /// Editors can be opened directly, without a SoundCraft plugin window. Closes their UI on
+    /// inactive tracks while retaining the live instance and its stored state.
+    fn close_inactive_editors(&mut self, s: &Session) {
+        for (&(track, _), editor) in &mut self.editors {
+            if editor.is_open() && s.track(track).is_some_and(|t| t.inactive) {
+                editor.close();
+            }
+        }
     }
 
     /// Forgets every slot whose plugin is no longer the one in `specs` (also when only its channel
@@ -3390,6 +3401,7 @@ impl Side {
     }
 
     fn plan(&mut self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
+        self.close_inactive_editors(s);
         let rate = s.sample_rate.as_f64() as f32;
         let same_rate = (rate - self.rate).abs() <= 0.5;
         let frozen = s.tracks.iter().filter(|t| t.frozen).flat_map(|t| std::iter::once(t.id).chain(soundcraft_mix::freeze_feeds(s, t.id))).collect();

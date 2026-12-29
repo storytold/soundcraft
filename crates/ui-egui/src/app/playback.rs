@@ -511,8 +511,8 @@ impl SoundApp {
             return;
         }
         // A pass records audio, MIDI or both: it needs one of them ready. The audio input is
-        // only opened for the tracks `plan_takes` records: an inactive track or a basic folder
-        // keeps its record button but records no audio, so it must not make the pass an audio one.
+        // only opened for the tracks `plan_takes` records: an inactive track (its record button is
+        // disabled) or a basic folder records no audio, so it must not make the pass an audio one.
         let audio_tracks = soundcraft_engine::io::records_audio(&self.engine);
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
         let midi_ready = midi_tracks && self.midi_connected();

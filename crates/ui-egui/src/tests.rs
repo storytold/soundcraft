@@ -2619,7 +2619,8 @@ fn a_settled_pass_that_did_not_receive_the_batch_does_not_ack_it() {
 fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let ctx = egui::Context::default();
     let mut app = super::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
-    // Two passes of the same frame have the same timestamp, even on a busy test host.
+    // Freeze the app clock so only the time the test asks for passes, not how long a loaded
+    // machine spent between the calls.
     app.advance_test_clock(std::time::Duration::ZERO);
     app.sim = Some((0, None, None));
     app.engine.transport.playing = true;
