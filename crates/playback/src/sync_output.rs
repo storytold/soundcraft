@@ -160,34 +160,68 @@ enum Update {
     Release,
 }
 
-/// The output workers of the process, for [`hold_outputs`].
-static WORKERS: Mutex<Vec<WorkerSender>> = Mutex::new(Vec::new());
+/// The output workers of the process, for [`hold_outputs`], each with whether it is held, and
+/// whether a hold is under way (a worker started meanwhile is held from its start).
+#[derive(Default)]
+struct Workers {
+    list: Vec<(WorkerSender, bool)>,
+    holding: bool,
+}
 
-fn workers() -> std::sync::MutexGuard<'static, Vec<WorkerSender>> {
-    WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+impl Workers {
+    const fn new() -> Workers {
+        Workers { list: Vec::new(), holding: false }
+    }
+
+    /// A worker was started: held at once while a hold is under way.
+    fn register(&mut self, worker: WorkerSender) {
+        let held = self.holding && {
+            // Its answer is not waited for: it has no port open yet.
+            let (ack, _) = channel();
+            worker.send(Update::Hold(ack)).is_ok()
+        };
+        self.list.push((worker, held));
+    }
+
+    /// The worker of a dropped `Output`: its sender goes, so the worker ends.
+    fn forget(&mut self, id: std::thread::ThreadId) {
+        self.list.retain(|(w, _)| w.worker.id() != id);
+    }
+}
+
+static WORKERS: Mutex<Workers> = Mutex::new(Workers::new());
+
+fn lock(list: &Mutex<Workers>) -> std::sync::MutexGuard<'_, Workers> {
+    list.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(any(windows, test))]
 /// Every MIDI output connection of the process closed ([`hold_outputs`]) until this is dropped,
-/// which lets the workers open them again.
+/// which lets the workers open them again. It keeps no worker's sender: an `Output` dropped
+/// meanwhile ends its worker at once.
 pub(crate) struct OutputHold {
-    held: Vec<WorkerSender>,
+    list: &'static Mutex<Workers>,
+    /// How many workers were asked to close their connections.
+    #[cfg(test)]
+    asked: usize,
 }
 
 #[cfg(any(windows, test))]
 impl OutputHold {
-    /// How many workers were asked to close their connections.
     #[cfg(test)]
     fn workers(&self) -> usize {
-        self.held.len()
+        self.asked
     }
 }
 
 #[cfg(any(windows, test))]
 impl Drop for OutputHold {
     fn drop(&mut self) {
-        for worker in &self.held {
+        let mut workers = lock(self.list);
+        workers.holding = false;
+        for (worker, held) in workers.list.iter_mut().filter(|(_, held)| *held) {
             let _ = worker.send(Update::Release);
+            *held = false;
         }
     }
 }
@@ -202,34 +236,40 @@ impl Drop for OutputHold {
 /// included (#1890): the MIDI inputs close their connections and these before they open again.
 /// A worker with a port being opened on an opener thread answers once that open has ended and
 /// its connection is closed; when that is after `wait`, the caller takes its ports as not closed.
+/// A worker started while the hold is under way is held from its start.
 pub(crate) fn hold_outputs(wait: Duration) -> (OutputHold, bool) {
-    // Not under the list's lock while waiting: an `Output` made or dropped meanwhile does not wait.
-    let mut alive = workers().clone();
-    let before: Vec<_> = alive.iter().map(|w| w.worker.id()).collect();
-    let result = hold(&mut alive, wait);
-    // The workers whose channel was closed are forgotten.
-    let gone: Vec<_> = before.into_iter().filter(|id| !alive.iter().any(|w| w.worker.id() == *id)).collect();
-    workers().retain(|w| !gone.contains(&w.worker.id()));
-    result
+    hold(&WORKERS, wait)
 }
 
-/// [`hold_outputs`] with these `workers`, dropping those that went away.
+/// [`hold_outputs`] with the workers in `list`, forgetting those that went away.
 #[cfg(any(windows, test))]
-fn hold(workers: &mut Vec<WorkerSender>, wait: Duration) -> (OutputHold, bool) {
+fn hold(list: &'static Mutex<Workers>, wait: Duration) -> (OutputHold, bool) {
     let (ack, acks) = channel();
-    let mut held = Vec::new();
-    workers.retain(|worker| {
-        let alive = worker.send(Update::Hold(ack.clone())).is_ok();
-        if alive {
-            held.push(worker.clone());
-        }
-        alive
-    });
+    let asked = {
+        let mut workers = lock(list);
+        workers.holding = true;
+        workers.list.retain_mut(|(worker, held)| {
+            *held = worker.send(Update::Hold(ack.clone())).is_ok();
+            *held
+        });
+        workers.list.len()
+    };
     drop(ack);
+    // Not under the list's lock while waiting: an `Output` made or dropped meanwhile does not wait.
     let deadline = Instant::now() + wait;
-    let all = (0..held.len()).all(|_| acks.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok());
-    (OutputHold { held }, all)
+    let all = (0..asked).all(|_| acks.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok());
+    #[cfg(not(test))]
+    let _ = asked;
+    (
+        OutputHold {
+            list,
+            #[cfg(test)]
+            asked,
+        },
+        all,
+    )
 }
+
 impl Output {
     pub(crate) fn restore_port_ids(&self, ids: &BTreeMap<String, String>) {
         self.port_registry.restore(ids);
@@ -270,7 +310,7 @@ impl Output {
             {
                 Ok(thread) => {
                     let tx = WorkerSender { tx, worker: thread.thread().clone() };
-                    workers().push(tx.clone());
+                    lock(&WORKERS).register(tx.clone());
                     self.worker = Some((tx, thread));
                 }
                 Err(e) => {
@@ -415,7 +455,7 @@ impl Drop for Output {
     fn drop(&mut self) {
         if let Some((tx, worker)) = self.worker.take() {
             let id = worker.thread().id();
-            workers().retain(|w| w.worker.id() != id);
+            lock(&WORKERS).forget(id);
             drop(tx);
             worker.thread().unpark();
             let _ = worker.join();

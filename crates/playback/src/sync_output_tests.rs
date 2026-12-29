@@ -1419,8 +1419,8 @@ fn a_held_worker_closes_its_ports_until_the_hold_is_let_go_of() {
         }
     };
     on(1);
-    let mut workers = vec![worker.clone()];
-    let (held, all) = hold(&mut workers, Duration::from_secs(2));
+    let workers = list_of(vec![worker.clone()]);
+    let (held, all) = hold(workers, Duration::from_secs(2));
     assert!(all, "the worker said its ports are closed");
     assert_eq!(held.workers(), 1);
     assert_eq!(closes.load(Relaxed), 1, "VOUT's connection is closed before the hold returns");
@@ -1444,14 +1444,75 @@ fn a_held_worker_closes_its_ports_until_the_hold_is_let_go_of() {
     }
     assert!(stats.connected().contains("VOUT"));
     // A worker that went away is dropped from the list, and the hold still returns.
-    drop(workers);
-    let mut gone = vec![worker];
-    drop(handle);
     let (dead_tx, _) = channel::<Update>();
-    gone.push(WorkerSender { tx: dead_tx, worker: std::thread::current() });
-    let (held, _) = hold(&mut gone, Duration::from_millis(50));
-    assert_eq!(gone.len(), 1, "the worker whose channel is closed is forgotten");
+    lock(workers).register(WorkerSender { tx: dead_tx, worker: std::thread::current() });
+    let (held, _) = hold(workers, Duration::from_millis(50));
+    assert_eq!(lock(workers).list.len(), 1, "the worker whose channel is closed is forgotten");
     drop(held);
+    drop(worker);
+    lock(workers).forget(handle.thread().id());
+    handle.thread().unpark();
+}
+
+/// A list of workers of its own for a test, as `hold` takes one that lives for the process.
+fn list_of(workers: Vec<WorkerSender>) -> &'static Mutex<Workers> {
+    let list = Box::leak(Box::new(Mutex::new(Workers::new())));
+    for w in workers {
+        lock(list).register(w);
+    }
+    list
+}
+
+/// An `Output` dropped while a hold is under way (on the MIDI thread) ends its worker at once:
+/// the hold keeps no sender of its own. And a worker started during the hold is held too.
+#[test]
+fn a_hold_neither_keeps_a_dropped_worker_alive_nor_misses_a_new_one() {
+    let start = |label: &'static str| {
+        let (tx, rx) = channel();
+        let (wire, got) = channel::<&'static str>();
+        let handle = std::thread::spawn(move || {
+            drive(View::default(), Arc::new(Session::default()), rx, Default::default(), Arc::default(), move |_| {
+                let _ = wire.send(label);
+                Ok((FakePort::default(), None))
+            })
+        });
+        let worker = WorkerSender { tx, worker: handle.thread().clone() };
+        worker.send(routes(&[(label, 0)], false)).unwrap();
+        assert_eq!(got.recv_timeout(Duration::from_secs(2)), Ok(label), "{label} is open");
+        (worker, handle, got)
+    };
+    let (old, old_handle, _) = start("A");
+    let workers = list_of(vec![old.clone()]);
+    let (held, all) = hold(workers, Duration::from_secs(2));
+    assert!(all);
+    // The UI drops A's `Output` meanwhile: it forgets the worker and joins it.
+    lock(workers).forget(old_handle.thread().id());
+    drop(old);
+    let (joined, done) = channel();
+    std::thread::spawn(move || {
+        let _ = old_handle.join();
+        let _ = joined.send(());
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(2)), Ok(()), "A's worker ended while the hold is under way");
+    // B's `Output` starts its worker during the hold: B's port is not opened until the release.
+    let (tx, rx) = channel();
+    let (wire, got) = channel::<&'static str>();
+    let handle = std::thread::spawn(move || {
+        drive(View::default(), Arc::new(Session::default()), rx, Default::default(), Arc::default(), move |_| {
+            let _ = wire.send("B");
+            Ok((FakePort::default(), None))
+        })
+    });
+    let b = WorkerSender { tx, worker: handle.thread().clone() };
+    lock(workers).register(b.clone());
+    b.send(routes(&[("B", 0)], false)).unwrap();
+    assert!(got.recv_timeout(Duration::from_millis(300)).is_err(), "B waits for the release");
+    drop(held);
+    assert_eq!(got.recv_timeout(Duration::from_secs(2)), Ok("B"), "opened once let go of");
+    lock(workers).forget(handle.thread().id());
+    drop(b);
+    handle.thread().unpark();
+    let _ = handle.join();
 }
 
 /// A hold that comes while a port is being opened on an opener thread (its handle may be open
@@ -1498,14 +1559,14 @@ fn a_hold_waits_for_a_port_being_opened_and_closes_what_it_opened() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(opens.load(Relaxed), 1, "VOUT is being opened");
-    let mut workers = vec![worker.clone()];
-    let (held, all) = hold(&mut workers, Duration::from_millis(300));
+    let workers = list_of(vec![worker.clone()]);
+    let (held, all) = hold(workers, Duration::from_millis(300));
     assert!(!all, "not answered while the open is under way");
     drop(held);
     // Held again, and the open ends meanwhile: the answer comes once its connection is closed.
     let (opened, answered) = channel();
     let waiter = std::thread::spawn(move || {
-        let (held, all) = hold(&mut workers, Duration::from_secs(3));
+        let (held, all) = hold(workers, Duration::from_secs(3));
         let _ = opened.send(all);
         held
     });

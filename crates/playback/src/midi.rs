@@ -838,6 +838,17 @@ impl MidiFeed {
         self.shut_off_connection(open, port, false);
     }
 
+    /// A port closed to be opened again (`shut_off_to_reopen`) did not open: it lost its input
+    /// after all. What it holds is released, as [`Self::close_port`] would have; a port that holds
+    /// nothing is not marked, as a take would be reported incomplete for it.
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn not_reopened(&self, port: u8) {
+        if self.holds(port) {
+            self.port_lost(port);
+        }
+        self.heard.fetch_and(!midi_port_bit(port), Ordering::Release);
+    }
+
     /// Shut the connection off, drop the SysEx message it left unfinished and, when `lost`,
     /// mark its port as having lost its input.
     fn shut_off_connection(&self, open: &AtomicBool, port: u8, lost: bool) {
@@ -2037,6 +2048,15 @@ impl Reopening {
         feed.port_lost(port);
         true
     }
+
+    /// After the scan has opened what it could: an input that was closed and did not open again
+    /// lost its input. This scan says so itself, as the caller may take its answer late (it runs
+    /// on the MIDI thread) and no longer see the input as open before it.
+    fn finish<C>(&self, open: &[(String, String, Gate, C)], feed: &MidiFeed) {
+        for (_, name) in self.closed.iter().filter(|(identity, _)| !open.iter().any(|(o, ..)| o == identity)) {
+            feed.not_reopened(feed.ports().assign(name));
+        }
+    }
 }
 
 /// The identities the next scan does not treat as new ([`close_all_for_new`]'s `seen`), after a
@@ -2239,14 +2259,12 @@ mod backend {
             })
         }
 
-        fn sync_inner(&mut self, disabled: &[String], feed: &Arc<MidiFeed>) -> Result<Vec<MidiPort>, String> {
-            let scanner = match self.scanner.take() {
-                Some(s) => s,
-                None => sys::Scanner::new()?,
-            };
-            // SoundCraft's own ALSA ports are left out ([`super::offered_port`]). On Windows the list
-            // is read again when it lacks an open port that nothing reported gone: a driver can
-            // leave its other ports out for a moment while one of them is removed.
+        /// The ports there are. SoundCraft's own ALSA ports are left out ([`super::offered_port`]).
+        /// On Windows the list is read again when it lacks an open port that nothing reported
+        /// gone (`list_steady`): a driver can leave its other ports out for a moment while one of
+        /// them is removed. A port that was left out and is back may have been created again: its
+        /// old connection is closed, and it is opened again as a new one in this scan.
+        fn list(&mut self, scanner: &sys::Scanner, feed: &MidiFeed) -> Vec<sys::Port> {
             let list = || scanner.ports().into_iter().filter(|p| super::offered_port(&p.raw)).collect::<Vec<sys::Port>>();
             let tries = if sys::REOPEN_ALL_FOR_NEW { RELIST_TRIES } else { 0 };
             let mut reads = 0;
@@ -2261,19 +2279,26 @@ mod backend {
                     std::thread::sleep(RELIST_PAUSE);
                 },
             );
-            let listed: Vec<(String, String)> = found.iter().map(|p| (p.identity.clone(), p.raw.clone())).collect();
-            let names = assign_names(&mut self.names, &listed);
-            self.scanner = Some(scanner);
             if reads > 0 {
                 log::info!("MIDI input: the port list lacked an open input that was not reported gone; read it again {reads} time(s)");
             }
-            // A port left out of the list for a moment may have been created again: its old
-            // connection is closed and the port opened again as a new one, now.
             for (_, name, ..) in self.open.iter().filter(|(id, ..)| back.contains(id)) {
                 log::info!("MIDI input {name}: left out of the port list for a moment; it is opened again");
             }
             super::retire_ids(&mut self.open, &back, feed);
             self.seen.retain(|id| !back.contains(id));
+            found
+        }
+
+        fn sync_inner(&mut self, disabled: &[String], feed: &Arc<MidiFeed>) -> Result<Vec<MidiPort>, String> {
+            let scanner = match self.scanner.take() {
+                Some(s) => s,
+                None => sys::Scanner::new()?,
+            };
+            let found = self.list(&scanner, feed);
+            let listed: Vec<(String, String)> = found.iter().map(|p| (p.identity.clone(), p.raw.clone())).collect();
+            let names = assign_names(&mut self.names, &listed);
+            self.scanner = Some(scanner);
             // A connection whose device went away is closed, even when its port is listed again
             // (removed and created again since the last scan, faster than scans come): it hears
             // nothing more. Its port, when it is to be opened, is opened again below as a new one.
@@ -2350,6 +2375,9 @@ mod backend {
                     }
                 }
                 out.push(MidiPort { name, enabled, open });
+            }
+            if let Some((_, reopening)) = &reopened {
+                reopening.finish(&self.open, feed);
             }
             // The inputs are open: the MIDI outputs open again.
             sys::let_outputs_open(outputs);
@@ -2473,8 +2501,8 @@ mod backend {
         /// Close every MIDI output connection of the process until what this returns is dropped,
         /// waiting a moment for them to close (`close_all_for_new`).
         pub(super) fn hold_outputs() -> crate::sync_output::OutputHold {
-            // Within the time a scan may hold the caller (`ANSWER_LIMIT`) with the rest of it.
-            let (hold, all) = crate::sync_output::hold_outputs(std::time::Duration::from_millis(300));
+            // The scan runs on the MIDI thread: a long wait makes its answer late, not the caller.
+            let (hold, all) = crate::sync_output::hold_outputs(std::time::Duration::from_millis(500));
             if !all {
                 log::warn!("MIDI input: a MIDI output did not close in time; an input opened again now may stay silent");
             }
@@ -2568,9 +2596,10 @@ mod tests {
         assert!(ports.failed(keys, "no driver"), "a port that had opened fails again");
     }
 
-    /// A scan that reopens every input runs on the MIDI thread from the hold of the MIDI outputs to
-    /// their release: a scan answered too late for the caller still lets the outputs open again
-    /// and leaves no input shut, whether or not its answer is ever taken.
+    /// The contract a scan that reopens every input keeps on the MIDI thread (`close_all_for_new`
+    /// with the hold of the MIDI outputs, released by the same scan): answered too late for the
+    /// caller, it still lets the outputs open again and leaves no input shut, whether or not its
+    /// answer is ever taken.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]
     fn a_late_scan_lets_go_of_the_outputs_and_opens_the_inputs_again() {
@@ -3702,6 +3731,25 @@ mod tests {
         assert_eq!(ports.scan(&mut s, &feed), ["syn"]);
         assert!(s.open.iter().any(|(o, .., c)| o == "syn" && !c.lost.load(Ordering::Acquire)), "SYN has a new connection");
         assert!(ports.heard(&s, "kb"));
+    }
+
+    #[test]
+    fn an_input_closed_to_reopen_that_does_not_open_again_is_released_by_the_scan() {
+        let feed = MidiFeed::default();
+        let (syn, pad) = (feed.ports().assign("SYN"), feed.ports().assign("PAD"));
+        feed.receive(syn, &[0x90, 60, 100]);
+        let closed = vec![("syn-path\u{1f}SYN".to_string(), "SYN".to_string()), ("pad-path\u{1f}PAD".to_string(), "PAD".to_string())];
+        let reopening = Reopening::start(closed, &feed);
+        // Neither opened again (the driver refused): SYN's held key is released by the scan
+        // itself; PAD held nothing and is not marked.
+        let open: Vec<(String, String, Gate, ())> = Vec::new();
+        reopening.finish(&open, &feed);
+        assert_eq!(feed.take_lost(), midi_port_bit(syn), "PAD ({pad}) is not marked");
+        // One that opened again is left to its new connection.
+        feed.receive(syn, &[0x90, 61, 100]);
+        let open = vec![("syn-path\u{1f}SYN".to_string(), "SYN".to_string(), Arc::new(AtomicBool::new(true)), ())];
+        reopening.finish(&open, &feed);
+        assert_eq!(feed.take_lost(), 0);
     }
 
     #[test]
