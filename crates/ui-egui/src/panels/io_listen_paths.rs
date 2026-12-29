@@ -35,10 +35,7 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
             combo.request_focus();
             combo.scroll_to_me(Some(egui::Align::Center));
         }
-        let unfit = current
-            .filter(|&i| i != 0)
-            .and_then(|i| app.engine.session().outputs.get(i))
-            .is_some_and(|p| channels > 0 && usize::from(p.first_channel) + p.format.channels() > channels);
+        let unfit = current.is_some_and(|i| channels > 0 && !path_plays(app, i));
         if unfit {
             ui.label(crate::localization::text("Unavailable"));
         }
@@ -48,6 +45,16 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
         let ctx = ui.ctx().clone();
         let _ = super::windows::io_run(app, &ctx, "setup.afl_pfl_path", json!({"path": path}));
     }
+}
+
+/// Whether output path `i` has the device outputs it needs, and they can play: the main path always
+/// does, and so does any path with no device open (nothing to judge by). An output of an added device that
+/// is missing, stopped or not answering doesn't count, however many outputs it was given.
+fn path_plays(app: &SoundApp, i: usize) -> bool {
+    let Some(player) = app.player.as_ref().filter(|p| p.device_channels > 0) else { return true };
+    let Some(p) = app.engine.session().outputs.get(i) else { return false };
+    let first = usize::from(p.first_channel);
+    i == 0 || (soundcraft_mix::output_path_fits(p, usize::from(player.device_channels)) && player.has_outputs(first..first + p.format.channels()))
 }
 
 /// A press on a Solo button with Command (Control on Windows and Linux) held, in AFL or PFL, while
@@ -371,9 +378,8 @@ impl SoundApp {
         let mode = soundcraft_mix::listen_mode(s);
         let path = mode.and_then(|_| soundcraft_mix::afl_pfl_path_index(s));
         let output = path.and_then(|i| s.outputs.get(i));
-        // The main path always plays; another needs its channels on the device.
-        let lacking =
-            output.filter(|_| path != Some(0)).zip(self.solo_device()).is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels));
+        // The main path always plays; another needs its outputs on a device that can play them.
+        let lacking = path.is_some_and(|i| self.solo_device().is_some() && !path_plays(self, i));
         (mode, path, output.map_or("", |p| p.name.as_str()), lacking)
     }
 
@@ -472,7 +478,7 @@ mod tests {
     /// A player on a device of `outputs` outputs (0: the silent clock).
     fn set_device(app: &mut SoundApp, outputs: u16) {
         let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
-        player.device_channels = outputs;
+        (player.device_channels, player.main_device_channels) = (outputs, outputs);
         app.player = Some(player);
     }
 
@@ -1071,5 +1077,24 @@ mod tests {
         harness.get_by_label("Phones (Stereo)").click();
         harness.run_steps(2);
         assert!(harness.ctx.data(|d| d.get_temp::<String>(super::super::windows::io_error_id())).is_none(), "the older refusal goes");
+    }
+
+    /// Outputs 3-4 counted for an added device that can't play them (missing, stopped): the AFL/PFL Path
+    /// row says Unavailable, and the status line says solos aren't heard, though the outputs are counted.
+    #[test]
+    fn a_path_on_an_added_device_that_cannot_play_is_unavailable() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let mut app = on_device(2);
+        // The added device's outputs 3-4 are counted, but no device plays them.
+        app.player.as_mut().unwrap().device_channels = 4;
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(500.0, 300.0))
+            .build_ui_state(|ui, app: &mut SoundApp| afl_pfl_path_row(app, ui, 4), app);
+        harness.run_steps(2);
+        let _ = harness.get_by_label("Unavailable");
     }
 }
