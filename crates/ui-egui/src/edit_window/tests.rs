@@ -11316,8 +11316,8 @@ fn the_key_in_force_shows_with_the_start_scrolled_away() {
     assert_eq!(keys(&h), before);
 }
 
-/// Shift+Tab from the first key goes to the + beside the ruler's name, then back to the session view, never to the bare
-/// ruler: Space plays there.
+/// Shift+Tab from the first key goes to the + and the ruler selector beside the ruler's name, then back to the session view,
+/// never to the bare ruler: Space plays there.
 #[test]
 fn tab_stops_only_at_the_keys_of_the_key_ruler() {
     let (mut h, _) = harness_with_keys();
@@ -11325,9 +11325,11 @@ fn tab_stops_only_at_the_keys_of_the_key_ruler() {
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
     h.run_steps(3);
-    assert!(h.get_by_label("Add Key Change").is_focused());
-    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
-    h.run_steps(3);
+    for key in ["Add Key Change", "Rulers"] {
+        assert!(h.get_by_label(key).is_focused(), "{key}");
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+        h.run_steps(3);
+    }
     h.key_press(egui::Key::Space);
     h.run_steps(3);
     assert!(h.state().engine.transport.playing);

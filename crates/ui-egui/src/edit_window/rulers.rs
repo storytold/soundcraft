@@ -98,14 +98,14 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
             // A change close before another leaves out the note, so the tempo keeps its room.
             let roomy = changes.get(k + 1).is_none_or(|next| x_of(s, tl, s.tempo.tick_to_samples(next.tick, sr)) - x > 70.0);
             if roomy {
-                crate::icons::draw(painter, note, "quarter_note", t.marker_text);
+                crate::icons::draw(painter, note, "quarter_note", t.text);
             }
             let label = painter.text(
                 pos2(x + if roomy { 21.0 } else { 10.0 }, row.center().y),
                 Align2::LEFT_CENTER,
                 format!("{}", (ev.bpm * 100.0).round() / 100.0),
                 bold(RULER_FONT),
-                t.marker_text,
+                t.text,
             );
             right = label.max.x;
         }
@@ -771,18 +771,18 @@ fn ruler_name(painter: &egui::Painter, at: egui::Pos2, name: &str, ink: Color32)
 /// The width kept at the right of a ruler's name for its + button.
 const ADD_W: f32 = 18.0;
 
-/// A small key beside a ruler's name: `icon` with no frame, brighter under the pointer, ringed with the keyboard on it.
+/// A small key beside a ruler's name: `icon` in `rest` with no frame, brighter under the pointer, ringed with the keyboard on it.
 fn label_key(
     ui: &Ui,
     r: Rect,
     id: &str,
     name: &str,
+    rest: Color32,
     info: impl Fn(&str) -> egui::WidgetInfo,
     icon: impl FnOnce(&egui::Painter, Color32),
 ) -> egui::Response {
-    let t = Tokens::current();
     let resp = ui.interact(r, ui.scope_id().with(("ruler_key", id, name)), Sense::click());
-    icon(ui.painter(), if resp.hovered() { t.text } else { t.ruler_text });
+    icon(ui.painter(), if resp.hovered() { Tokens::current().text } else { rest });
     if resp.has_focus() {
         crate::widgets::focus_ring(ui.painter(), r);
     }
@@ -794,7 +794,7 @@ fn label_key(
 fn main_key(app: &mut SoundApp, ui: &Ui, id: &str, r: Rect, is_main: bool) {
     let name = crate::localization::text(ruler_label(id));
     let info = |name: &str| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), is_main, name);
-    let resp = label_key(ui, r, id, name, info, |_, _| {});
+    let resp = label_key(ui, r, id, name, Color32::TRANSPARENT, info, |_, _| {});
     if resp.on_hover_text(crate::localization::text("Make this the main time scale")).clicked() && !is_main {
         let _ = app.run("view.main_counter", json!({"format": id}));
     }
@@ -803,6 +803,7 @@ fn main_key(app: &mut SoundApp, ui: &Ui, id: &str, r: Rect, is_main: bool) {
 /// The keys beside ruler `id`'s name: + adds a change or marker at the insertion point, the arrow opens the tempo
 /// editor, and the pin opens the Memory Locations window.
 fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect, taken: bool) {
+    let rest = Tokens::current().ruler_text;
     let button = |name: &str| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name);
     let left = Rect::from_min_max(pos2(lab.min.x + 6.0, lab.min.y), pos2(lab.min.x + LABEL_X - 4.0, lab.max.y - 1.0));
     match id {
@@ -816,6 +817,7 @@ fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect,
                 left,
                 id,
                 crate::localization::text("Tempo Editor"),
+                rest,
                 |name| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, name),
                 |p, ink| crate::mix_window::disclosure(p, c, open, ink),
             );
@@ -825,7 +827,7 @@ fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect,
         }
         "markers" => {
             let c = left.center();
-            let resp = label_key(ui, left, id, crate::localization::text("Memory Locations"), button, |p, ink| {
+            let resp = label_key(ui, left, id, crate::localization::text("Memory Locations"), rest, button, |p, ink| {
                 p.add(Shape::closed_line(pin(c.x, c.y - 5.0, c.y + 5.0), Stroke::new(1.2, ink)));
             });
             if resp.on_hover_text(crate::localization::text("Memory Locations")).clicked() {
@@ -848,7 +850,8 @@ fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect,
         (name, _) => format!("{name}: {}", crate::localization::text(ruler_label(id))),
     };
     let r = Rect::from_min_max(pos2(lab.max.x - ADD_W, lab.min.y), pos2(lab.max.x - 2.0, lab.max.y - 1.0));
-    let resp = label_key(ui, r, id, &name, button, |p, ink| crate::icons::draw(p, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), "plus", ink));
+    let resp =
+        label_key(ui, r, id, &name, rest, button, |p, ink| crate::icons::draw(p, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), "plus", ink));
     if !resp.on_hover_text(name).clicked() {
         return;
     }
@@ -859,7 +862,7 @@ fn label_controls(app: &mut SoundApp, ui: &Ui, s: &Session, id: &str, lab: Rect,
             app.dialogs.set(crate::dialogs::Dialog::TempoChange { at, bpm });
         }
         "meter" => crate::menus::invoke_menu(app, "event.meter", ""),
-        "key" => app.dialogs.open_key_change(&app.engine, at),
+        "key" => app.dialogs.open_add_key_change(&app.engine, at),
         _ => app.dialogs.open_new_marker(&app.engine, MarkerKind::Marker, Some(at), lane.unwrap_or(1)),
     }
 }
@@ -893,6 +896,10 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
         let named = ui.painter().with_clip_rect(lab.with_max_x(lab.max.x - ADD_W));
         let ink = if is_main { t.main_ruler().1 } else { t.ruler_text };
         ruler_name(&named, pos2(lab.min.x + LABEL_X, lab.center().y), crate::localization::text(ruler_label(id)), ink);
+        // Before the row's other keys, so the keyboard comes to it first.
+        if selector == Some(i) {
+            rulers_button(app, ui, lab, rulers, ink);
+        }
         if fmt.is_some() {
             main_key(app, ui, id, lab.with_min_x(lab.min.x + LABEL_X - 2.0), is_main);
         }
@@ -911,7 +918,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                         Align2::LEFT_CENTER,
                         format!("{}/{}", ev.numerator, ev.denominator),
                         bold(RULER_FONT),
-                        t.marker_text,
+                        t.text,
                     );
                 }
             }
@@ -1617,9 +1624,9 @@ const RULER_GROUPS: [&[&str]; 3] = [
 ];
 
 /// A selector at `r` named `name`: the icon `lines` paints, and the arrow of a menu.
-fn selector_key(ui: &Ui, r: Rect, id: &str, name: &str, lines: impl FnOnce(&egui::Painter, Color32)) -> egui::Response {
+fn selector_key(ui: &Ui, r: Rect, id: &str, name: &str, rest: Color32, lines: impl FnOnce(&egui::Painter, Color32)) -> egui::Response {
     let info = |name: &str| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), name);
-    label_key(ui, r, id, name, info, |p, ink| {
+    label_key(ui, r, id, name, rest, info, |p, ink| {
         lines(p, ink);
         crate::icons::draw(p, Rect::from_center_size(pos2(r.max.x - 5.0, r.center().y), vec2(10.0, 10.0)), "triangle_down", ink);
     })
@@ -1635,13 +1642,11 @@ fn selector_menu(resp: &egui::Response, items: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// The ruler selector, beside the main ruler's name: which rulers are shown.
-pub(super) fn rulers_button(app: &mut SoundApp, ui: &Ui, area: Rect, rulers: &[String]) {
+/// The ruler selector, in `lab` beside the main ruler's name and in its `ink`: which rulers are shown.
+fn rulers_button(app: &mut SoundApp, ui: &Ui, lab: Rect, rulers: &[String], ink: Color32) {
     let s = app.engine.session_arc();
-    let Some(row) = selector_row(&s, rulers) else { return };
-    let above = rulers[..row].iter().map(|id| ruler_height(id)).sum::<f32>();
-    let r = Rect::from_min_size(area.min + vec2(4.0, 3.0 + above), vec2(LABEL_X - 6.0, RULER_H - 1.0));
-    let resp = selector_key(ui, r, "rulers", crate::localization::text("Rulers"), |p, ink| {
+    let r = Rect::from_min_size(lab.min + vec2(4.0, 0.0), vec2(LABEL_X - 6.0, RULER_H - 1.0));
+    let resp = selector_key(ui, r, "rulers", crate::localization::text("Rulers"), ink, |p, ink| {
         for k in 0..3u8 {
             p.hline(r.min.x + 2.0..=r.min.x + 13.0, r.center().y + (f32::from(k) - 1.0) * 4.0, Stroke::new(1.5, ink));
         }
@@ -1677,7 +1682,7 @@ fn strip(rulers: Rect) -> Rect {
 /// The Edit window view selector, on the strip above the first track's header: which columns sit beside the headers.
 pub(super) fn views_button(app: &mut SoundApp, ui: &Ui, area: Rect) {
     let r = Rect::from_min_size(strip(area).min + vec2(4.0, 1.5), vec2(LABEL_X - 6.0, COLUMN_TITLES_H));
-    let resp = selector_key(ui, r, "views", crate::localization::text("Views"), |p, ink| {
+    let resp = selector_key(ui, r, "views", crate::localization::text("Views"), Tokens::current().ruler_text, |p, ink| {
         for k in 0..4u8 {
             p.vline(r.min.x + 3.0 + f32::from(k) * 3.5, r.center().y - 4.5..=r.center().y + 4.5, Stroke::new(1.5, ink));
         }

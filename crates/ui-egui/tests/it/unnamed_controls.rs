@@ -305,6 +305,9 @@ fn a_ruler_is_made_the_main_one_from_the_keyboard() {
         assert!(on(&h, Role::RadioButton, name) && !on(&h, Role::RadioButton, other), "{name} says it is the main one");
         assert!(h.get_by_role_and_label(Role::RadioButton, name).is_focused(), "{name} keeps the keyboard");
     }
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::ComboBox, "Rulers").is_focused(), "the rulers menu comes right before the main ruler's name");
 }
 
 #[test]

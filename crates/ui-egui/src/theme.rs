@@ -547,7 +547,7 @@ impl Tokens {
         big_counter_bg: Color32::from_rgb(0, 0, 0),
         header_selected: Color32::from_rgb(52, 58, 66),
         strip_selected: Color32::from_rgb(54, 58, 64),
-        marker_text: Color32::from_rgb(214, 214, 214),
+        marker_text: Color32::from_rgb(236, 236, 236),
         playlist_lane: Color32::from_rgb(30, 30, 31),
         universe_bg: Color32::from_rgb(18, 18, 19),
         universe_view: Color32::from_rgb(255, 255, 255),
@@ -1867,17 +1867,19 @@ mod tests {
     fn small_text_reads_on_the_faces_it_is_painted_on() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
+            let track_marker = composite(crate::edit_window::marker_band(rgb(crate::edit_window::DEFAULT_MARKER_COLOR)), t.marker_ruler);
             let mut pairs = vec![
                 ("dimmed text on a panel", t.text_dim, t.panel_bg2),
                 ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
-                ("the tempo ruler", t.marker_text, t.tempo_ruler),
-                ("the meter ruler", t.marker_text, t.meter_ruler),
+                ("the tempo ruler", t.text, t.tempo_ruler),
+                ("the meter ruler", t.text, t.meter_ruler),
                 ("a ruler's name", t.ruler_text, t.panel_bg),
                 ("a ruler's numbers", t.ruler_text, t.ruler_bg),
                 ("the main ruler's name and numbers", t.main_ruler().1, t.main_ruler().0),
+                ("a track marker's name on its band", t.marker_text, track_marker),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);

@@ -65,12 +65,14 @@ pub use rulers::ruler_height;
 pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 #[cfg(test)]
 use rulers::{arrow_half, selection_marker_colour, selection_markers};
-use rulers::{column_titles, draw_rulers, rulers_button, views_button};
+use rulers::{column_titles, draw_rulers, views_button};
 #[cfg(test)]
 use scroll::{FollowFrame, ScrollFollowMode, centered_scroll, follow_mode_update, follow_update};
 use scroll::{bar_drag, follow_playhead, follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub(crate) use scroll::{leave_room_for_gutters, show_stopped};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
+#[cfg(test)]
+pub(crate) use track_markers::marker_band;
 pub(crate) use track_markers::position_line;
 #[cfg(test)]
 pub(crate) use tracks::track_menu_item_enabled;
@@ -292,7 +294,6 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     follow_playhead(app, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     column_titles(ui, app.engine.session(), rulers_rect, &cols, app.ui.insert_slots == crate::mix_window::InsertLayout::List);
-    rulers_button(app, ui, rulers_rect, &rulers);
     views_button(app, ui, rulers_rect);
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
