@@ -205,17 +205,28 @@ impl Ring {
 }
 
 /// The top bit of the first data byte, which a MIDI data byte never has, carries
-/// [`LiveMidi::echo`] through the queues.
+/// [`LiveMidi::echo`] of a channel message through the queues. The entries with a status of
+/// their own (a SysEx placeholder, a loss, a mark) keep all eight bits.
 const ECHO_BIT: u8 = 0x80;
 
+/// Whether `status` is a channel message's, whose first data byte has room for [`ECHO_BIT`].
+fn carries_echo(status: u8) -> bool {
+    (0x80..0xF0).contains(&status)
+}
+
 fn pack(e: &LiveMidi) -> u32 {
-    let data1 = if e.echo { e.data1 | ECHO_BIT } else { e.data1 & !ECHO_BIT };
+    let data1 = match (carries_echo(e.status), e.echo) {
+        (false, _) => e.data1,
+        (true, true) => e.data1 | ECHO_BIT,
+        (true, false) => e.data1 & !ECHO_BIT,
+    };
     u32::from_be_bytes([e.port, e.status, data1, e.data2])
 }
 
 fn unpack(v: u32) -> LiveMidi {
     let [port, status, data1, data2] = v.to_be_bytes();
-    LiveMidi { offset: 0, port, status, data1: data1 & !ECHO_BIT, data2, echo: data1 & ECHO_BIT != 0 }
+    let echo = carries_echo(status) && data1 & ECHO_BIT != 0;
+    LiveMidi { offset: 0, port, status, data1: if carries_echo(status) { data1 & !ECHO_BIT } else { data1 }, data2, echo }
 }
 
 /// A recorded MIDI message at its timeline position, or (status [`RecordedMidi::LOST`]) the point
@@ -3719,6 +3730,17 @@ mod tests {
         assert_eq!(feed.take_thru_lost(), midi_port_bit(0));
         let got: Vec<(u8, u8)> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.data1)).collect();
         assert_eq!(got, [(1, 61), (0, 62)], "another port's note, and what came after the loss, play");
+    }
+
+    /// The echo mark rides in the top bit of a channel message's first data byte. A SysEx
+    /// placeholder names its message with all 16 bits of its data bytes, and keeps them.
+    #[test]
+    fn the_echo_mark_leaves_a_sysex_placeholder_whole() {
+        let placeholder = LiveMidi { offset: 0, port: 2, status: RecordedMidi::SYSEX, data1: 0xC3, data2: 0x9A, echo: false };
+        assert_eq!(unpack(pack(&placeholder)), placeholder);
+        let echo = LiveMidi { offset: 0, port: 2, status: 0x92, data1: 64, data2: 90, echo: true };
+        assert_eq!(unpack(pack(&echo)), echo);
+        assert_eq!(unpack(pack(&LiveMidi { echo: false, ..echo })), LiveMidi { echo: false, ..echo });
     }
 
     #[test]
