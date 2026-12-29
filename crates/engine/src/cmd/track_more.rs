@@ -688,10 +688,12 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     }
     let audio = soundcraft_mix::whole(audio).ok()?;
     let played = &audio.buffer.channels;
-    // Converted to the session's rate the way loading it was: `io::at_rate`, or for an IR Reverb's
-    // impulse response `io::response_at_rate` (`io::add_source`).
+    // Converted to the session's rate the way loading it was: `io::at_rate` at any quality (the
+    // setting may have changed since), or for an IR Reverb's impulse response `io::response_at_rate`.
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
-        same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
+        crate::SrcQuality::ALL
+            .into_iter()
+            .any(|q| same_samples(&soundcraft_dsp::offline::resample_with(&buf.channels, buf.sample_rate, at, q), played))
             || same_samples(&soundcraft_dsp::offline::resample_response(&buf.channels, buf.sample_rate, at), played)
     } else {
         same_samples(&buf.channels, played)

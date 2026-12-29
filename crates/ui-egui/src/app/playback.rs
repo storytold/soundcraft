@@ -354,7 +354,6 @@ impl SoundApp {
 
     /// Stop the transport. `played` is whether this ends playback, which Insertion Follows Playback then follows.
     fn stop_transport(&mut self, played: bool) -> bool {
-        let speed = self.pass_speed();
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             // Stop first: a callback that renders at the speed put back has the Stop to read, and
@@ -370,7 +369,7 @@ impl SoundApp {
         // the take is the newest step and one Undo removes it. The record pass stops taking in
         // first, so what is heard or played while the automation pass ends is not in the take.
         let recording = self.engine.transport.recording;
-        let midi_pass = if recording { self.end_capture_at(speed) } else { None };
+        let midi_pass = if recording { self.end_capture() } else { None };
         self.write_automation();
         if recording {
             self.finish_recording(midi_pass);
@@ -635,9 +634,10 @@ impl SoundApp {
     /// the take ends and the device timing is known, so a take recovered after a crash is placed
     /// by the record offset too.
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
-        let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
+        let rate = self.recorder.as_ref().map_or(0, |r| r.take_rate());
         let new_playlists = self.ui.loop_record_new_playlists;
-        let placement_offset = Samples::default().saturating_sub(self.ui.record_offset);
+        let record_offset = self.take_record_offset();
+        let placement_offset = Samples::default().saturating_sub(record_offset);
         self.pass_moved = false;
         self.pass_ended = false;
         self.take_plan = Some(soundcraft_engine::io::Recording {
@@ -645,7 +645,7 @@ impl SoundApp {
             pass,
             punch: self.punch,
             placement_offset,
-            record_offset: self.ui.record_offset,
+            record_offset,
             rate,
             takes,
             new_playlists,
@@ -660,11 +660,12 @@ impl SoundApp {
     /// offset as on finishing. It follows once more at the punch-out, for an offset changed on
     /// that frame; a take in its punch tail keeps the offset of its punch-out.
     pub(crate) fn follow_record_offset(&mut self) {
-        let offset = Samples::default().saturating_sub(self.ui.record_offset);
+        let record_offset = self.take_record_offset();
+        let offset = Samples::default().saturating_sub(record_offset);
         let recording = self.engine.transport.recording;
         let Some(plan) = self.take_plan.as_mut().filter(|p| recording && p.placement_offset != offset) else { return };
         plan.placement_offset = offset;
-        plan.record_offset = self.ui.record_offset;
+        plan.record_offset = record_offset;
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
@@ -697,6 +698,8 @@ impl SoundApp {
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
+        // Punched in while playing at half speed, the timeline runs slower than the input.
+        let speed = if self.is_playing() { self.player.as_ref().map_or(1.0, |p| p.speed()) } else { 1.0 };
         let r = self.recorder.as_mut().ok_or_else(no_input)?;
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
@@ -711,6 +714,7 @@ impl SoundApp {
                 needed = needed
             ));
         }
+        r.set_speed(speed);
         let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| match e {
             soundcraft_engine::EngineError::MissingInput(m) => super::audio::missing_input_text(&m, &r.device_name),
             e => e.to_string(),
@@ -737,7 +741,7 @@ impl SoundApp {
         // Each take file holds no more than the session can read back; a longer take goes on in the next.
         let files = soundcraft_playback::record::TakeFiles {
             create_parent: media_folder.is_none(),
-            samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
+            samples: soundcraft_engine::io::take_file_samples(r.take_rate(), self.engine.session().sample_rate.hz()),
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
@@ -795,6 +799,17 @@ impl SoundApp {
         self.placement_offset_logged(start, looped, record_offset, true)
     }
 
+    /// How fast the timeline ran while the take was recorded: 0.5 at half speed.
+    fn take_speed(&self) -> f64 {
+        self.recorder.as_ref().map_or(1.0, |r| f64::from(r.speed()))
+    }
+
+    /// The record offset as the take is placed by it. It stands for a time, in session samples at
+    /// normal speed: at half speed the timeline moves half as far in it.
+    fn take_record_offset(&self) -> Samples {
+        soundcraft_time::to_samples(self.ui.record_offset as f64 * self.take_speed())
+    }
+
     /// [`Self::placement_offset`], saying in the log why the device timing was not used only with
     /// `log`.
     fn placement_offset_logged(&self, start: Samples, looped: Option<Range>, record_offset: Samples, log: bool) -> Samples {
@@ -816,15 +831,11 @@ impl SoundApp {
         // delay compensation still moves it.
         let measured = match heard.zip(captured).filter(|_| round_trip.is_some()) {
             Some((heard, captured)) => {
-                let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
-                if offset.unsigned_abs() as f64 >= rate {
-                    if log {
-                        log::warn!("recording placed without the device timing: {offset} samples between capture and playback");
-                    }
-                    compensation
-                } else {
-                    offset
+                let offset = timed_offset(heard, captured, rate, self.take_speed(), round_trip);
+                if offset.is_none() && log {
+                    log::warn!("recording placed without the device timing: a second or more between capture and playback");
                 }
+                offset.unwrap_or(compensation)
             }
             None if !log => compensation,
             None => {
@@ -845,16 +856,6 @@ impl SoundApp {
     /// in through its tail (`take_tail`). Returns the MIDI pass for [`Self::finish_recording`] to
     /// wait for.
     fn end_capture(&mut self) -> Option<u64> {
-        self.end_capture_at(self.pass_speed())
-    }
-
-    /// The speed the transport plays at: 1 with no player.
-    fn pass_speed(&self) -> f32 {
-        self.player.as_ref().map_or(1.0, |p| p.speed())
-    }
-
-    /// [`Self::end_capture`] of a pass that played at `speed`, which a Stop has put back already.
-    fn end_capture_at(&mut self, speed: f32) -> Option<u64> {
         self.follow_record_offset();
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -863,7 +864,7 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
-        self.end_punch_at_punch_out(speed >= 1.0);
+        self.end_punch_at_punch_out();
         // A punch stops where the output stopped rendering, but what it played up to the punch-out
         // reaches the input a round trip later. The take is placed by that round trip, and a
         // negative record offset places it earlier still, so keep taking in until then: the take
@@ -913,14 +914,14 @@ impl SoundApp {
     }
 
     /// Ends the record pass where the transport is now, as a locate ends it: the audio takes of a
-    /// full-speed pass in a line are trimmed there too, so nothing the input took in after that
-    /// point is kept. A half-speed pass keeps its whole audio takes, as at Stop.
+    /// pass in a line are trimmed there too, so nothing the input took in after that point is
+    /// kept. A take lasts as long as the timeline moved at half speed too (see [`Self::arm_recorder`]).
     fn finish_recording_at_locate(&mut self, midi_pass: Option<u64>) {
         self.end_record_pass(midi_pass, true);
     }
 
-    /// [`Self::finish_recording`], with the audio takes of a full-speed pass in a line cut at the
-    /// pass's end when `cut`.
+    /// [`Self::finish_recording`], with the audio takes of a pass in a line cut at the pass's end
+    /// when `cut`.
     fn end_record_pass(&mut self, midi_pass: Option<u64>, cut: bool) {
         self.engine.transport.recording = false;
         self.stop_note.clear();
@@ -946,7 +947,15 @@ impl SoundApp {
     /// the take is finished: where it is now is where the pass ended, not where it is after that.
     fn take_end(&self, midi_pass: Option<u64>, cut: bool) -> TakeEnd {
         let stopped_at = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
-        TakeEnd { midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset, cut, reached: self.punch_reached, stopped_at }
+        TakeEnd {
+            midi_pass,
+            play_loop: self.play_loop,
+            record_offset: self.take_record_offset(),
+            offset_set: self.ui.record_offset,
+            cut,
+            reached: self.punch_reached,
+            stopped_at,
+        }
     }
 
     /// A punch-out or Stop inside the punch range ends the range there: the take is cut where
@@ -962,9 +971,7 @@ impl SoundApp {
     /// rendered that far, before a frame read back that it stopped, ends the pass no differently.
     /// Loop Record's range is where its passes start and end, not a punch: the rounds already
     /// played stay whole wherever the last one stops, and only a Stop in the pre-roll ends it.
-    /// So does the range of a pass at half speed (not `full_speed`): its input takes in more than
-    /// the playhead moves, so a cut at the playhead would leave out audio that was played.
-    fn end_punch_at_punch_out(&mut self, full_speed: bool) {
+    fn end_punch_at_punch_out(&mut self) {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
         let rate = self.engine.session().sample_rate.as_f64();
         // As the take is placed: the compensation of its start's stamp, and the output latency
@@ -976,7 +983,7 @@ impl SoundApp {
         });
         let ended = self.pass_ended || self.play_end.is_some_and(|end| rendered >= end);
         let loops = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
-        let cut = |p: Range| match loops || !full_speed {
+        let cut = |p: Range| match loops {
             true => (rendered < p.start).then(|| Range::point(p.start)),
             false => punch_cut(p, rendered, behind),
         };
@@ -994,17 +1001,17 @@ impl SoundApp {
 
     /// The input frames a punch's take must hold to cover the punch end as it is placed: from its
     /// first sample, which the placement offset puts before the record start, to the punch end, or
-    /// to where the output stopped rendering when that was before it, at the input's rate. `None`
+    /// to where the output stopped rendering when that was before it, at the take's rate. `None`
     /// without a punch or an input.
     fn punch_frames(&self) -> Option<u64> {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
         let end = self.punch?.end.min(rendered);
-        let input_rate = f64::from(self.recorder.as_ref()?.sample_rate);
+        let take_rate = f64::from(self.recorder.as_ref()?.take_rate());
         let looped = self.take_plan.as_ref().filter(|p| p.pass.is_none()).and(self.play_loop);
-        let shift = self.placement_offset_logged(self.record_start, looped, self.ui.record_offset, false);
+        let shift = self.placement_offset_logged(self.record_start, looped, self.take_record_offset(), false);
         let session = end.saturating_sub(self.record_start).saturating_add(shift).max(0);
         let rate = self.engine.session().sample_rate.as_f64().max(1.0);
-        Some((session as f64 * input_rate / rate).ceil() as u64)
+        Some((session as f64 * take_rate / rate).ceil() as u64)
     }
 
     /// Finish a punch whose tail is over; `Some` (time left) while it is still taking in. Its time
@@ -1056,7 +1063,7 @@ impl SoundApp {
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by the record offset in effect at the punch-out.
     fn complete_take(&mut self, end: TakeEnd) {
-        let TakeEnd { midi_pass, play_loop, record_offset, cut, reached, stopped_at } = end;
+        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at } = end;
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
@@ -1114,11 +1121,8 @@ impl SoundApp {
         plan.record_offset = record_offset;
         // A pass in a line that a locate ended keeps the record start to the press, inside the
         // punch range when there is one. An empty span keeps nothing: the pass ended before its
-        // punch range began. A pass that went round a loop is laid out as Stop lays it out. So is
-        // one at half speed: the input takes in more than the playhead moves, so a cut at the
-        // playhead would leave out audio that was played.
-        let full_speed = self.player.as_ref().is_none_or(|p| p.speed() >= 1.0);
-        let cut_punch = (cut && full_speed && plan.pass.is_none() && play_loop.is_none()).then(|| {
+        // punch range began. A pass that went round a loop is laid out as Stop lays it out.
+        let cut_punch = (cut && plan.pass.is_none() && play_loop.is_none()).then(|| {
             let kept = Range::new(plan.start, stopped_at.max(plan.start));
             plan.punch.map_or(kept, |p| p.intersect(&kept).unwrap_or(Range::point(kept.start)))
         });
@@ -1181,7 +1185,7 @@ impl SoundApp {
             self.engine.note_pass();
         }
         let kept_for_offset = std::mem::take(&mut placed.kept_for_offset);
-        let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, record_offset));
+        let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, offset_set));
         self.ui.status = if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
             crate::localization::text("Nothing could be placed in the session").to_string()
         } else if let Some(kept) = offset_kept.clone().filter(|_| ids.is_empty() && midi_clips == 0) {
@@ -2571,6 +2575,21 @@ fn punch_cut(punch: Range, rendered: Samples, behind: Samples) -> Option<Range> 
     (heard < punch.end).then(|| Range::new(punch.start, heard))
 }
 
+/// The session samples a take's first sample, captured at `captured`, precedes the record start by,
+/// which was `heard` with the timeline running at `speed`: at half speed it moves half as far in
+/// the time between the two. `None` from a second between them on.
+fn timed_offset(
+    heard: soundcraft_playback::latency::Moment,
+    captured: soundcraft_playback::latency::Moment,
+    rate: f64,
+    speed: f64,
+    round_trip: Option<std::time::Duration>,
+) -> Option<Samples> {
+    let moved = rate * speed;
+    let offset = soundcraft_playback::latency::placement_offset(heard, captured, moved, round_trip);
+    ((offset.unsigned_abs() as f64) < moved).then_some(offset)
+}
+
 /// How long the input keeps recording after a punch-out: the devices' reported round trip plus
 /// the main mix's delay `compensation`, the time the last punched sample takes from the mix
 /// through the output back to the input, and a negative `record_offset` (session samples at
@@ -3784,10 +3803,14 @@ mod tests {
     /// +96,000, a loop pass stopped within 2 s with -96,000) places nothing, keeps its file, and
     /// the status says so and where the file is, not that the tracks received no input. In a
     /// session never saved the file is in the autosave folder's media folder, beside the
-    /// session's autosave rather than in it, so it is still there after Quit.
+    /// session's autosave rather than in it, so it is still there after Quit. The status names the
+    /// offset as it was set, also for a take recorded at half speed, which is placed by half of it.
     #[test]
     fn a_take_the_offset_moves_out_keeps_its_file_and_says_where() {
-        for (case, pass, punch, record_offset) in [("punch", None, Some(Range::new(48_000, 96_000)), 96_000), ("loop", Some(48_000), None, -96_000)] {
+        let punched = Some(Range::new(48_000, 96_000));
+        for (case, pass, punch, record_offset) in
+            [("punch", None, punched, 96_000), ("loop", Some(48_000), None, -96_000), ("half speed", None, punched, 96_000)]
+        {
             let dir = std::env::temp_dir().join(format!("soundcraft-offset-kept-{case}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let root = dir.join("Autosave");
@@ -3796,7 +3819,21 @@ mod tests {
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
             let take = app.unsaved_media_dir().unwrap().join("Audio Files/Audio 1_01.wav");
-            write_wav(&take, 91_200);
+            if case == "half speed" {
+                let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+                recorder.set_speed(0.5);
+                let files = soundcraft_playback::record::TakeFiles {
+                    create_parent: true,
+                    samples: u64::MAX,
+                    part: soundcraft_engine::io::take_part,
+                    header: soundcraft_engine::io::take_header,
+                };
+                recorder.arm(vec![(track, vec![0], take.clone())], files).unwrap();
+                recorder.feed(&[0.5; 91_200]);
+                app.recorder = Some(recorder);
+            } else {
+                write_wav(&take, 91_200);
+            }
             let start = punch.map_or(0, |p: Range| p.start);
             app.ui.record_offset = record_offset;
             app.record_start = start;
@@ -3811,12 +3848,13 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
                 new_playlists: false,
             });
-            let end = TakeEnd { record_offset, ..app.take_end(None, false) };
+            let end = app.take_end(None, false);
             app.complete_take(end);
             assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "{case}");
             assert!(take.exists(), "{case}: the take stays on disk");
             let status = app.ui.status.clone();
             assert!(status.contains("record offset") && status.contains(&take.display().to_string()), "{case}: {status}");
+            assert!(status.contains(&format!("({record_offset} samples)")), "{case}: {status}");
             assert!(!status.contains("received no input") && !status.contains("Loop-recorded"), "{case}: {status}");
             // Quit, with nothing to save.
             crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
@@ -4481,20 +4519,21 @@ mod tests {
     }
 
     /// An audio take ended by a locate is trimmed at the locate: what the input took in after it
-    /// is not kept. At half speed the input takes in more than the playhead moves, so that take
-    /// stays whole.
+    /// is not kept, at half speed either.
     #[test]
     fn an_audio_take_ended_by_a_locate_is_trimmed_there() {
         for half_speed in [false, true] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
-            // The take file holds more than the pass played up to the locate.
+            // The take file holds more than the pass played up to the locate. At half speed it is
+            // written at twice the input's rate, so it lasts as long as the timeline moved.
+            let rate = if half_speed { 96_000 } else { 48_000 };
             let take = std::env::temp_dir().join(format!("soundcraft-locate-take-{}.wav", std::process::id()));
             let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
             std::fs::write(
                 &take,
-                craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 96_000]] }, &opts).unwrap(),
+                craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: rate, channels: vec![vec![0.0; 2 * rate as usize]] }, &opts).unwrap(),
             )
             .unwrap();
             app.record_start = 0;
@@ -4504,7 +4543,7 @@ mod tests {
                 punch: None,
                 placement_offset: 0,
                 record_offset: 0,
-                rate: 48_000,
+                rate,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
                 new_playlists: false,
             });
@@ -4516,14 +4555,22 @@ mod tests {
                 app.start_play(0, None, None);
             }
             app.engine.transport.recording = true;
+            let since = std::time::Instant::now();
+            while app.player.as_ref().is_some_and(|p| p.position() < 2_400) {
+                assert!(since.elapsed() < std::time::Duration::from_secs(5), "the player moves");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             app.handle_transport(0.5);
             let pressed = app.engine.transport.position;
             app.run("transport.locate", json!({"at": 0})).unwrap();
             app.handle_transport(1.0 / 60.0);
             assert!(!app.engine.transport.recording && app.is_playing(), "the pass ends and the transport plays on");
             let clips = app.engine.session().track(track).unwrap().clips().to_vec();
-            let end = if half_speed { 96_000 } else { pressed };
-            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, end)], "half speed: {half_speed}");
+            assert_eq!(clips.len(), 1, "half speed: {half_speed}");
+            assert_eq!(clips[0].start, 0, "half speed: {half_speed}");
+            // The player runs on between the frame and the locate, so its take may end a little later.
+            let end = clips[0].end();
+            assert!(if half_speed { (pressed..96_000).contains(&end) } else { end == pressed }, "half speed: {half_speed}, {pressed} {end}");
             let _ = std::fs::remove_file(&take);
         }
     }
@@ -5808,13 +5855,16 @@ mod tests {
         assert_eq!(clips, [Range::new(48_000, 60_000)]);
     }
 
-    /// At half speed the input takes in more than the playhead moves: a Stop inside the punch range
-    /// keeps all of it that the range holds.
+    /// At half speed the take's file runs at twice the rate, so it lasts as long as the playhead moved: a
+    /// Stop inside the punch range ends the take there, with all that was played up to it.
     #[test]
     fn a_half_speed_punch_stopped_inside_its_range_keeps_what_was_played() {
         let dir = std::env::temp_dir().join(format!("soundcraft-half-punch-stop-{}", std::process::id()));
         let file = dir.join("take.wav");
-        write_wav(&file, 96_000);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let buf = craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.1; 192_000]] };
+        std::fs::write(&file, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
@@ -5827,8 +5877,47 @@ mod tests {
         app.settle_take_tail();
         let clips: Vec<_> = app.engine.session().tracks[0].playlist().unwrap().clips.iter().map(|c| c.range()).collect();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(clips.len(), 1);
-        assert!(clips[0].start == 48_000 && clips[0].end > 60_000, "{clips:?}");
+        assert_eq!(clips, [Range::new(48_000, 60_000)]);
+    }
+
+    /// A take punched in at half speed is written at twice the input's rate. What the input took in
+    /// before the record start was heard then lasts half as long on the timeline, and the take goes
+    /// that much earlier: the input's sample of that moment lands on the record start. What it missed
+    /// when it began late is half as much of the timeline too.
+    #[test]
+    fn a_take_at_half_speed_is_placed_by_how_far_the_timeline_moved() {
+        use soundcraft_playback::latency::Moment;
+        use std::time::Duration;
+        let at = std::time::Instant::now();
+        let moment = |ms: u64| Moment { at: at + Duration::from_millis(ms), clock: None };
+        let (rate, waited) = (48_000.0, 40);
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(44_100, 1);
+        for speed in [1.0, 0.5] {
+            recorder.set_speed(speed);
+            let offset = timed_offset(moment(waited), moment(0), rate, f64::from(recorder.speed()), None).unwrap();
+            let frames = f64::from(recorder.sample_rate) * waited as f64 / 1_000.0;
+            let into_take = frames * rate / f64::from(recorder.take_rate());
+            assert!((offset as f64 - into_take).abs() <= 1.0, "speed {speed}: {offset} samples early, the moment is {into_take} into the take");
+            let late = timed_offset(moment(0), moment(waited), rate, f64::from(recorder.speed()), None).unwrap();
+            assert_eq!(late, -offset, "speed {speed}: as much later when the input began late");
+            // A second is a second at half speed too.
+            assert_eq!(timed_offset(moment(1_200), moment(0), rate, f64::from(recorder.speed()), None), None, "speed {speed}");
+        }
+    }
+
+    /// The plan a take is recovered by after a crash has the rate its files are written at: twice
+    /// the input's at half speed. With the input's own, the take would come back twice as long.
+    #[test]
+    fn the_plan_of_a_take_at_half_speed_has_the_rate_of_its_files() {
+        let rates = [1.0, 0.5].map(|speed| {
+            let mut app = app_punching(0);
+            let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+            recorder.set_speed(speed);
+            app.recorder = Some(recorder);
+            app.plan_recording(Vec::new(), None);
+            app.take_plan.map(|p| p.rate).unwrap()
+        });
+        assert_eq!(rates[1], 2 * rates[0]);
     }
 
     /// A jump out of a running punch finishes the take before the playhead moves: in its tail the input

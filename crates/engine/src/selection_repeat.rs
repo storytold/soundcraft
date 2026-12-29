@@ -206,7 +206,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         || c.length <= 0
         || c.start.checked_add(c.length).is_none_or(|end| end > cmd::MAX_POSITION)
         || c.sync_point < 0
-        || c.sync_point > c.length
+        // One past the end stays where Conform to Tempo or a slower speed left it.
+        || c.sync_point > cmd::MAX_POSITION
         || !c.gain_db.is_finite()
         || !c.stretch.is_finite()
         || c.stretch <= 0.0
