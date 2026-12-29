@@ -127,7 +127,7 @@ pub struct EditLayout {
     pub(super) fingers: super::scroll::Fingers,
     /// What was selected before the press on the timeline that goes on, and whether a pinch takes that press back.
     #[serde(skip)]
-    pub(super) selected_before: Option<(Vec<serde_json::Value>, bool)>,
+    pub(crate) selected_before: Option<(Vec<serde_json::Value>, bool)>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
@@ -149,6 +149,12 @@ impl EditLayout {
     pub(crate) fn cancel_middle_pan(&mut self) {
         self.middle_pan = None;
         self.middle_pan_frame = false;
+        self.fingers.clear();
+    }
+
+    /// What is held down, and where a stop left the view, belong to the session that was replaced.
+    pub(crate) fn forget_presses(&mut self) {
+        (self.press_view, self.stopped, self.selected_before) = (None, None, None);
         self.fingers.clear();
     }
 
