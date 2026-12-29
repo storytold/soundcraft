@@ -102,7 +102,7 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         let reason = match id.as_str() {
             "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
             "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
-            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
+            _ => "changes what agents may do; only the person can change it, in Settings › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -701,6 +701,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             }
             None => err("no audio output"),
         },
+        "ui.system_usage" => ok(json!(crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open()))),
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);
