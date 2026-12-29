@@ -738,7 +738,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             Err(e) => err(e),
                         });
                     }
-                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                    if id == "setup.preferences" {
+                        if let Err(message) = app.run(&id, json!({"value": true})) {
+                            return Some(err(message));
+                        }
+                    } else if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
                         }
@@ -857,7 +861,7 @@ fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
     app.quit_keeps_work = !discard;
     // A take, and work a command recovered, stay whatever the request says (`close_autosave`).
     let take = app.take_at_quit || app.engine.transport.recording || app.take_plan.is_some();
-    let keep = take || ((!discard || app.recovered_by_command) && app.has_unsaved_changes());
+    let keep = take || ((!discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand) && app.has_unsaved_changes());
     // Written now, so `true` is only said of work that is on disk.
     reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
     reply

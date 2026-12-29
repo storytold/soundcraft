@@ -265,11 +265,12 @@ fn the_list_stays_in_order_when_the_person_goes_on_after_a_script() {
             assert!(described(&h) && in_order(&h) && waveform_ready(&h), "after the script");
         }
         h.get_by_role_and_label(Role::ListBoxOption, "Keys.wav").click();
+        // After a takeover the files are read again: until then the rows keep their places, without details.
         for _ in 0..3 {
             h.run_steps(1);
-            assert!(in_order(&h), "after the person's click");
+            assert!(row_top(&h, "Keys.wav") < row_top(&h, "Bass.wav"), "after the person's click");
         }
-        // The descriptions are read again under the person's scope while the rows stay in place.
+        // Both descriptions must return under the person's scope.
         until(&mut h, |h| {
             assert!(in_order(h), "while the descriptions reload");
             described(h)

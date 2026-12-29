@@ -1571,6 +1571,25 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     scripted(&mut a, "c");
 }
 
+#[test]
+fn menu_invoke_reports_preferences_refused_while_bounce_is_open() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp| {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "setup.preferences"}));
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    let direct = app.run("setup.preferences", json!({"value": true})).unwrap_err();
+    let result = invoke(&mut app);
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["error"], direct);
+    assert!(!app.ui.show_preferences);
+    app.dialogs.open = None;
+    assert_eq!(invoke(&mut app)["ok"], true);
+    assert!(app.ui.show_preferences);
+}
+
 /// `ui.system_usage` replies with the memory and disk figures Window › System Usage shows.
 #[test]
 fn system_usage_replies_with_the_memory_and_disk_figures() {
