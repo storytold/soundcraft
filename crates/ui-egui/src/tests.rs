@@ -2781,6 +2781,25 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// A key held in the MIDI Keyboard window is let go when the window is hidden: a hidden tick runs
+/// no UI pass that would see the button come up.
+#[test]
+fn a_hidden_tick_lets_go_of_the_midi_keyboard_key() {
+    let ctx = egui::Context::default();
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("midi-keyboard-held"), Some(48u8)));
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+    let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
+    let raw = egui::RawInput { screen_rect: Some(rect), viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    let (count, last) = app.midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.expect("a note off arrived");
+    assert_eq!((count, last.status & 0xF0, last.data1), (1, 0x80, 48));
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert_eq!(app.midi_inputs.as_ref().unwrap().feed().activity().0, 1, "let go once");
+}
+
 /// Merge Markers that leaves out a copied track marker says so on the status line.
 #[test]
 fn merge_markers_status_line_reports_skipped_track_markers() {
@@ -3089,13 +3108,13 @@ fn an_audio_file_dropped_beside_the_recovery_question_lands_at_the_pointer() {
     let ctx = egui::Context::default();
     crate::framework::install_headless(&ctx);
     let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
-    app.leftovers = vec![soundcraft_engine::autosave::Leftover {
-        dir: std::env::temp_dir().join("no-such-autosave"),
-        name: "Song".into(),
-        origin: None,
-        saved: std::time::SystemTime::now(),
-        recording: false,
-    }];
+    let root = tempfile::tempdir().unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.path().to_owned());
+    writer.write(app.engine.session_arc(), None, None);
+    writer.flush().unwrap();
+    drop(writer);
+    app.leftovers = soundcraft_engine::autosave::leftovers(root.path());
+    assert_eq!(app.leftovers.len(), 1);
     let wav = drop_tone("beside-recovery.wav");
     for _ in 0..4 {
         drop_frame(&mut app, &ctx, None, &[], &[]);
@@ -6008,8 +6027,9 @@ fn a_linked_send_rides_from_the_level_its_curve_plays() {
         app.run("transport.locate", json!({"at": sec})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 40);
-        // Grabbed twice: the second ride goes on from where the first one left a send in Latch.
-        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-3.0, -4.0], if mode == "latch" { -34.0 } else { -32.0 })] {
+        // Grabbed twice, from 0 dB: let go, the held send is back on its curve. The second ride goes on from where the
+        // first one left a send in Latch.
+        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-1.0, -2.0], if mode == "latch" { -34.0 } else { -32.0 })] {
             app.pointer_down = true;
             for db in dbs {
                 crate::mix_window::move_send_fader(&mut app, kick, 5, db);
@@ -6172,7 +6192,8 @@ fn undo_of_a_stopped_group_move_returns_the_members_to_their_curves() {
         let_go(app);
         app.pointer_down = true;
         crate::mix_window::move_track_fader(app, kick, -10.0, -12.0);
-        crate::mix_window::move_send_fader(app, kick, 5, -5.0);
+        // Its curve holds the send at -30 dB, so this too is a move of a few dB.
+        crate::mix_window::move_send_fader(app, kick, 5, -35.0);
         let_go(app);
     };
 

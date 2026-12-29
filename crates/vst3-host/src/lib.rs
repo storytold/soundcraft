@@ -235,6 +235,14 @@ mod api {
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
     }
+    #[cfg(windows)]
+    pub fn reads_of_process() -> Option<u64> {
+        ffi::window::reads_of_process()
+    }
+    #[cfg(not(windows))]
+    pub fn reads_of_process() -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -317,6 +325,9 @@ mod api {
         state
     }
     pub fn register_ui_thread() {}
+    pub fn reads_of_process() -> Option<u64> {
+        None
+    }
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -476,6 +487,12 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
 /// macOS the platform's own main-thread check is authoritative instead.
 pub fn register_ui_thread() {
     api::register_ui_thread()
+}
+
+/// How many times this process has read from files and devices so far, plugins included (Windows; `None` elsewhere). No
+/// plugin says when it has loaded its sounds, but while one does, this goes up.
+pub fn reads_of_process() -> Option<u64> {
+    api::reads_of_process()
 }
 
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message

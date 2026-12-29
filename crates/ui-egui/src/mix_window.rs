@@ -50,6 +50,7 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    crate::panels::lost_output::show(app, ui, crate::MainWindow::Mix);
     // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
     // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
     // strips stay in view, and all of it is on hover.
@@ -1517,15 +1518,20 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
 /// A fader that is actively writing keeps showing its manual position so Touch/Latch rides
 /// remain controllable.
 fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
+    displayed_db(track, &AutoParam::Volume, track.mixer.volume_db, position, overrides_automation)
+}
+
+/// [`displayed_volume_db`] for any level: `stored` is where its own control stands.
+fn displayed_db(track: &Track, param: &AutoParam, stored: f32, position: i64, overrides_automation: bool) -> f32 {
     if !overrides_automation
         && track.mixer.automation_mode.reads()
         && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
-        && let Some(lane) = track.lane(&AutoParam::Volume)
+        && let Some(lane) = track.lane(param)
         && !lane.points.is_empty()
     {
-        return lane.value_at(position, track.mixer.volume_db);
+        return lane.value_at(position, stored);
     }
-    track.mixer.volume_db
+    stored
 }
 
 /// Controls set by hand while stopped, each with the undo step that first did so: Undo of that step releases the control

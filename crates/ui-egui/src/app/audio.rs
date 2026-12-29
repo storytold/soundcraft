@@ -1,4 +1,5 @@
 use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use soundcraft_playback::record::Recorder;
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
 type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
@@ -109,10 +110,11 @@ impl SoundApp {
         self.input_width.get_or_probe(&self.ui.audio, soundcraft_playback::input_channels).unwrap_or(0)
     }
 
-    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
+    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::monitors_audio_input`]).
     pub(crate) fn meters_live(&self) -> bool {
+        let s = self.engine.session();
         self.engine.transport.playing
-            || (self.recorder.is_some() && soundcraft_mix::hears_audio_input(self.engine.session()))
+            || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
@@ -284,6 +286,12 @@ impl SoundApp {
     /// soon (`reopen_after_reset`), and an idle ASIO output whose clock ran too slow is rebuilt
     /// (`Player::recover_idle_asio`), with the status line saying what happened.
     pub(super) fn watch_output(&mut self) {
+        // Before anything replaces the player, and also while no window draws the notice.
+        if self.output_missing() {
+            self.lost_output = true;
+        } else if self.player.as_ref().is_some_and(|p| !p.silent) {
+            self.lost_output = false;
+        }
         if let Some(pending) = self.reopen_pending.take() {
             self.reopen_devices(true);
             let silent = self.player.as_ref().is_none_or(|p| p.silent);
@@ -348,6 +356,15 @@ impl SoundApp {
             return;
         }
         let Some(trouble) = p.trouble() else {
+            // An output runs again: the line stops saying that it doesn't. What else it says, such as what became of a
+            // take, stays.
+            if !p.silent
+                && !self.output_missing()
+                && let Some(said) = self.loss_said.take()
+                && let Some((before, after)) = self.ui.status.split_once(&said)
+            {
+                self.ui.status = format!("{} {}", before.trim(), after.trim()).trim().to_owned();
+            }
             // Once the main output is lost, that is what the status line says.
             if p.output_works()
                 && let Some(silent) = crate::panels::more_outputs::trouble(&p.extra_trouble())
@@ -359,6 +376,12 @@ impl SoundApp {
         };
         let name = p.device_name.clone();
         self.output_failed(trouble, &name);
+    }
+
+    /// Whether there is no output although the player was opened on one: it was lost, or it is away while an idle ASIO
+    /// device is reopened.
+    pub(crate) fn output_missing(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.lost() || p.awaiting_asio_output())
     }
 
     /// What [`Self::watch_output`] does once the output, the device `name`, can't go on.
@@ -411,10 +434,11 @@ impl SoundApp {
             self.stopped_with_take_unread(&cause, Some(then))
         } else if note_recording {
             self.with_stop_note(output_status(true, note_playing, &cause, then))
-        } else if note_playing {
-            self.with_shown_stop_note(output_status(false, true, &cause, then))
         } else {
-            self.with_shown_stop_note(self.after_take_notice(output_status(false, false, &cause, then)))
+            let lost = output_status(false, note_playing, &cause, then);
+            // A slow clock stops the transport, but the output still counts as running: nothing would mark its return.
+            self.loss_said = (trouble != OutputTrouble::ClockTooSlow).then(|| lost.clone());
+            self.with_shown_stop_note(if note_playing { lost } else { self.after_take_notice(lost) })
         };
         self.say_audio_problem(said, note_recording);
     }
@@ -477,9 +501,8 @@ impl SoundApp {
 
     fn check_input(&mut self) {
         let recording = self.recording_audio();
-        let Some(r) = &mut self.recorder else { return };
-        let Some(trouble) = r.trouble() else {
-            let lost = r.lost_ms();
+        let Some(trouble) = self.recorder.iter_mut().chain(&mut self.bus_recorders).find_map(Recorder::trouble) else {
+            let lost = self.recorder.iter().chain(&self.bus_recorders).map(Recorder::lost_ms).max().unwrap_or(0);
             if recording && lost > self.lost_shown {
                 self.lost_shown = lost;
                 self.ui.status = crate::localized_format!("The disk is too slow: this take has lost {lost} ms of input so far.", lost = lost);
@@ -493,7 +516,9 @@ impl SoundApp {
     /// writer failed, keeping it, and says why. A pass that records only MIDI goes on: it loses
     /// nothing with the input.
     pub(super) fn input_failed(&mut self, trouble: Trouble) {
-        let recording = self.recording_audio();
+        let device = matches!(trouble, Trouble::Device(_) | Trouble::Reset(_));
+        // A bus take can continue without the input device. A disk failure can still affect it.
+        let recording = self.recording_audio() && (!device || self.take_plan.as_ref().is_none_or(|p| p.takes.iter().any(|t| !t.bus)));
         let playing = self.engine.transport.playing;
         if recording {
             self.stop_play_unasked();
@@ -501,7 +526,6 @@ impl SoundApp {
             // it nothing more.
             self.end_take_tail();
         }
-        let device = matches!(trouble, Trouble::Device(_) | Trouble::Reset(_));
         // How to get the device back: said after what Stop told about the take when quitting and
         // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
         let mut reconnect = None;
@@ -1666,13 +1690,17 @@ impl LowLatency {
 }
 
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
-/// record-enabled or input-monitored, or an aux or folder that plays a hardware input. A MIDI or
-/// instrument track listens to MIDI devices, so arming one does not open an audio device or
-/// complain that there is none. A basic folder has no audio path, so a Record or Input Monitor
-/// flag a session file left on one opens nothing either.
+/// record-enabled or input-monitored ([`takes_audio_input`]), or an aux or folder on a hardware input.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    let records = |t: &soundcraft_model::Track| !t.kind.is_midi() && t.kind != soundcraft_model::TrackKind::BasicFolder;
-    s.tracks.iter().any(|t| records(t) && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+    s.tracks.iter().any(|t| takes_audio_input(t) && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+}
+
+/// Whether what a track records and monitors comes from the audio input. A MIDI or instrument
+/// track listens to MIDI devices, and one whose input is a bus to the mix, so arming either does
+/// not open an audio device or complain that there is none. A basic folder has no audio path, so a
+/// Record or Input Monitor flag a session file left on one opens nothing either.
+pub(super) fn takes_audio_input(t: &soundcraft_model::Track) -> bool {
+    !t.kind.is_midi() && t.kind != soundcraft_model::TrackKind::BasicFolder && !matches!(t.mixer.input, soundcraft_model::Route::Bus(_))
 }
 
 /// Why a record-enabled track can't record on the input `device`: its input names channels the device lacks, or the
@@ -2008,6 +2036,37 @@ mod reset_tests {
         close(&mut app);
     }
 
+    /// The output still counts as running then, so nothing would say why playback stopped.
+    #[test]
+    fn a_clock_that_ran_too_slow_stays_on_the_status_line() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.silent = false;
+        app.player = Some(player);
+        app.output_failed(OutputTrouble::ClockTooSlow, "UFX");
+        let said = app.ui.status.clone();
+        app.watch_output();
+        assert!(said.contains("UFX") && app.ui.status == said, "{said} / {}", app.ui.status);
+        close(&mut app);
+    }
+
+    /// A device lost while no window draws, and replaced by none, is still said when a window is back.
+    #[test]
+    fn a_loss_no_window_drew_is_remembered_until_an_output_runs() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let mut other = soundcraft_playback::Player::new(app.engine.session_arc());
+        app.player = Some(soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", false));
+        app.watch_output();
+        for silent in [true, false] {
+            other.silent = silent;
+            std::mem::swap(app.player.as_mut().unwrap(), &mut other);
+            app.watch_output();
+            assert_eq!(app.lost_output, silent);
+            std::mem::swap(app.player.as_mut().unwrap(), &mut other);
+        }
+        close(&mut app);
+    }
+
     #[test]
     fn only_the_asio_system_drops_the_old_player_before_the_reopen() {
         use soundcraft_playback::AudioConfig;
@@ -2170,6 +2229,19 @@ mod audio_input_tests {
         s.track_mut(vox).unwrap().mixer.input_monitor = false;
         s.track_mut(vox).unwrap().mixer.record_arm = true;
         assert!(wants_audio_input(&s));
+    }
+
+    /// It listens to the mix.
+    #[test]
+    fn an_audio_track_whose_input_is_a_bus_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let bus = s.add_bus("Mix", ChannelFormat::Stereo);
+        let mixer = &mut s.track_mut(vox).unwrap().mixer;
+        (mixer.record_arm, mixer.input_monitor) = (true, true);
+        assert!(wants_audio_input(&s));
+        s.track_mut(vox).unwrap().mixer.input = Route::Bus(bus);
+        assert!(!wants_audio_input(&s));
     }
 
     /// A basic folder has no audio path: Record or Input Monitor left on one (as a session file
