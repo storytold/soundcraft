@@ -4310,6 +4310,67 @@ fn heard(st: &mut AudioState, callbacks: usize) -> bool {
 }
 
 #[test]
+fn the_midi_keyboard_window_plays_a_stopped_instrument_with_no_device_connected() {
+    // Issue #1752: a user without a hardware keyboard plays through the MIDI Keyboard window.
+    let (mut st, _tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_connected(0);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(!heard(&mut st, 4), "no device and no window: nothing plays live");
+    feed.set_keyboard_open(true);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "stopped, the window's key plays the record-enabled instrument");
+    feed.receive(0, &[0x80, 60, 0]);
+    assert!(!heard(&mut st, 60), "and ends with its release");
+    // The window closes with a key held: the note does not sound again when it reopens.
+    feed.receive(0, &[0x90, 62, 100]);
+    assert!(heard(&mut st, 4));
+    feed.set_keyboard_open(false);
+    heard(&mut st, 4);
+    feed.receive(0, &[0x90, 64, 100]);
+    assert!(!heard(&mut st, 4), "closed and no device: nothing comes in live");
+    feed.set_keyboard_open(true);
+    assert!(!heard(&mut st, 60), "the key held at the close is let go, and the later one was not kept");
+}
+
+/// Closing the MIDI Keyboard window lets go of what it holds also while a device is connected,
+/// when live MIDI stays on: a note sent through the window's port (a key, or
+/// `midi.keyboard_send`) does not keep sounding after the close.
+#[test]
+fn closing_the_midi_keyboard_window_lets_go_of_its_notes_with_a_device_connected() {
+    let (mut st, _tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_keyboard_open(true);
+    let port = feed.ports().assign(midi::KEYBOARD_PORT);
+    feed.receive(port, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "a device is connected and the window plays");
+    feed.set_keyboard_open(false);
+    assert!(!heard(&mut st, 200), "the window is closed: its note does not keep sounding");
+    feed.set_keyboard_open(false);
+    feed.receive(0, &[0x90, 62, 100]);
+    assert!(heard(&mut st, 4), "the device still plays");
+}
+
+/// While recording with no device connected, the window's notes are heard and written down.
+#[test]
+fn the_midi_keyboard_window_is_heard_while_recording_with_no_device_connected() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_connected(0);
+    feed.set_keyboard_open(true);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    heard(&mut st, 1);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "the armed instrument plays the window's key during the pass");
+    feed.receive(0, &[0x80, 60, 0]);
+    heard(&mut st, 1);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 60), (0x80, 60)]);
+}
+
+#[test]
 fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     let (mut st, tx, feed, mut s, t) = keyboard_session();
     // The feed's clock stands still: an event's place does not depend on how fast the test runs.
@@ -5799,6 +5860,26 @@ fn what_is_played_after_record_and_before_the_transport_starts_is_at_the_start_o
         assert_eq!((last.0, last.1), (0x80, 62));
         assert!(last.2 > at, "played once the transport ran: {last:?}");
     }
+}
+
+/// The audio thread still plays a selection to its end when Stop is pressed and a pass is begun further on.
+#[test]
+fn what_is_played_before_the_transport_starts_is_kept_while_an_earlier_playback_with_an_end_still_runs() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(24_000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    feed.begin_pass_from(48_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    // It takes in what was played before it reads the Stop.
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.data1, e.at)).collect::<Vec<_>>(), [(60, 48_000)]);
 }
 
 /// Play and Stop read by one callback and the end of the pass by the next: it never ran either.
@@ -7996,7 +8077,7 @@ fn rejected_publication_preserves_live_editor_and_shadow() {
     assert!(closed.lock().unwrap().is_none());
 }
 
-fn test_shared() -> Arc<Shared> {
+pub(super) fn test_shared() -> Arc<Shared> {
     Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
