@@ -1027,6 +1027,8 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     nc.sync_point = scale(c.sync_point).clamp(0, nc.length);
     replace_clip(s, t, c.id, nc);
     super::more_util::audio_rendered(s, &c, target.len());
+    // A warped clip's points stay on its sound, which is now `ratio` times as long in the new file.
+    super::clip::rendered_anew(s, &c, ratio);
     s.edit.selected_clips = vec![c.id];
     Ok(json!({"clip": c.id, "source": src, "ratio": ratio}))
 }

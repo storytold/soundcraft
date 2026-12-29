@@ -211,6 +211,16 @@ fn place_points<T>(points: &mut Vec<T>, at: impl Fn(&mut T) -> &mut Samples, pla
     }
 }
 
+/// Moves what is set on a place in the sound of a clip, its clip gain points and sync point, to its new `place`: for an
+/// audio clip whose speed changed. Neither is cut to the clip's length, so one that lands past the end can come back.
+/// A sync point at 0 is one nobody set, so it stays there, and one that is set never moves to 0.
+pub(crate) fn move_marks(c: &mut Clip, place: impl Fn(Samples) -> Samples) {
+    place_points(&mut c.gain_env, |(at, _)| at, &place);
+    if c.sync_point > 0 {
+        c.sync_point = place(c.sync_point).clamp(1, MAX_POSITION);
+    }
+}
+
 /// Moves the points of a curve with the notes under them, `at` being the time of one from the start of the notes: those
 /// started at `old` at the tempos of `from`, and start at `new` at the tempos of `to`. Each point keeps its distance from
 /// there in ticks, as [`TickSpan::fit`] does for a clip. Where the tempo is the same they stay as they are.
@@ -350,6 +360,8 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
     let frames = file.map(|file| at_rate(Samples::try_from(file.frames).unwrap_or(MAX_POSITION), file.sample_rate, to));
     let frames = frames.filter(|frames| played_to <= *frames).unwrap_or(MAX_POSITION);
     let end = at_rate(c.end(), from, to);
+    // A sync point past the end stays there, as clip gain points do.
+    let sync_past_end = c.sync_point > c.length;
     // Where the file would begin on the timeline. It is one place for all pieces of a clip, so each goes on in the file
     // where the one before it stops.
     let file_start = at_rate(c.start.saturating_sub(c.source_offset()), from, to);
@@ -373,7 +385,7 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
         *at = at_rate(*at, from, to);
     }
     c.clamp_fades();
-    c.sync_point = c.sync_point.clamp(0, c.length);
+    c.sync_point = c.sync_point.clamp(0, if sync_past_end { MAX_POSITION } else { c.length });
     curve_at_rate(&mut c.gain_env, |(at, _)| at, from, to);
     end
 }
