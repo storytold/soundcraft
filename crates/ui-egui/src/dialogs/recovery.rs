@@ -33,70 +33,84 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // so it would land at the edit selection instead of where it is let go.
     let holds = !aside && ctx.input(|i| i.raw.hovered_files.is_empty());
     // Escape closes the question for now, as the window's close button does: the autosave stays for the next run.
-    if holds && crate::framework::escape_pressed(ctx) {
+    let native = !aside && crate::os_dialog::native(ctx);
+    if !native && holds && crate::framework::escape_pressed(ctx) {
         open = false;
     }
     let window = egui::Window::new(egui::RichText::new(crate::localization::text("Recover Unsaved Work")).font(bold(13.0)))
         .id(egui::Id::unique("Recover Unsaved Work"))
-        .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
-        .show(ctx, |ui| {
-            let age = saved_age(left.saved);
-            let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
-            ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
-            // Warn before the user chooses the latest or an earlier version.
-            if newer {
-                ui.label(crate::localization::text(
-                    "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both.",
-                ));
-            } else if left.is_copy() {
-                ui.label(crate::localization::text("Recovery will open a copy to protect the original."));
-            }
-            if !left.earlier().is_empty() {
-                ui.label(crate::localized_format!("Latest usable version {n}", n = left.number()));
-                ui.collapsing(crate::localization::text("Earlier versions"), |ui| {
-                    ui.label(crate::localization::text("Earlier versions open as copies."));
-                    for version in left.earlier() {
-                        let label = crate::localized_format!("Open version {n} · {age}", n = version.number(), age = saved_age(version.saved));
-                        let version_button = ui.add_enabled(!app.engine.transport.recording, egui::Button::new(label));
-                        if answers(ui, &version_button) {
-                            selected = version;
-                            recover = Some(true);
-                        }
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0));
+    let mut escape = false;
+    let body = |ui: &mut egui::Ui| {
+        if native && holds && crate::framework::escape_pressed(ui.ctx()) {
+            escape = true;
+            return;
+        }
+        let age = saved_age(left.saved);
+        let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
+        ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
+        // Warn before the user chooses the latest or an earlier version.
+        if newer {
+            ui.label(crate::localization::text(
+                "Its session file was saved after this autosave and may hold newer work. Recovering opens this older copy as a new session: save it under another name to keep both.",
+            ));
+        } else if left.is_copy() {
+            ui.label(crate::localization::text("Recovery will open a copy to protect the original."));
+        }
+        if !left.earlier().is_empty() {
+            ui.label(crate::localized_format!("Latest usable version {n}", n = left.number()));
+            ui.collapsing(crate::localization::text("Earlier versions"), |ui| {
+                ui.label(crate::localization::text("Earlier versions open as copies."));
+                for version in left.earlier() {
+                    let label = crate::localized_format!("Open version {n} · {age}", n = version.number(), age = saved_age(version.saved));
+                    let version_button = ui.add_enabled(!app.engine.transport.recording, egui::Button::new(label));
+                    if answers(ui, &version_button) {
+                        selected = version;
+                        recover = Some(true);
                     }
-                });
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if deleting {
-                    if answer_button(ui, "Delete all recovery versions") {
-                        recover = Some(false);
-                    }
-                    if answer_button(ui, "Cancel") {
-                        deleting = false;
-                    }
-                } else if answer_button(ui, "Discard") {
-                    deleting = true;
-                }
-                if answer_button(ui, "Later") {
-                    open_later = true;
-                }
-                let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
-                let can_recover = !app.engine.transport.recording;
-                let recover_resp =
-                    ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
-                // The question starts on Recover, its default. Only while the focus is outside the window, so Tab can still
-                // reach its close button.
-                if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
-                    recover_resp.request_focus();
-                }
-                if answers(ui, &recover_resp) {
-                    recover = Some(true);
                 }
             });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if deleting {
+                if answer_button(ui, "Delete all recovery versions") {
+                    recover = Some(false);
+                }
+                if answer_button(ui, "Cancel") {
+                    deleting = false;
+                }
+            } else if answer_button(ui, "Discard") {
+                deleting = true;
+            }
+            if answer_button(ui, "Later") {
+                open_later = true;
+            }
+            let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
+            let can_recover = !app.engine.transport.recording;
+            let recover_resp = ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
+            // The question starts on Recover, its default. Only while the focus is outside the window, so Tab can still
+            // reach its close button.
+            if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
+                recover_resp.request_focus();
+            }
+            if answers(ui, &recover_resp) {
+                recover = Some(true);
+            }
         });
+    };
+    let window = if native {
+        let closed = crate::os_dialog::show(ctx, window, "Recover Unsaved Work", true, crate::os_dialog::Size::Content, body);
+        if closed || escape {
+            open = false;
+            recover = None;
+        }
+        None
+    } else {
+        window.open(&mut open).show(ctx, body)
+    };
     // Set aside, it is closed by Escape as the other floating windows are.
     crate::panels::escape::window(ctx, &window, &mut open);
     if let Some(window) = &window {

@@ -280,6 +280,63 @@ pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
     !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
 }
 
+#[derive(Clone, Default)]
+struct ToolKeys {
+    events: Vec<egui::Event>,
+    held: std::collections::HashSet<Key>,
+}
+
+fn keys_from_tool_windows_id() -> egui::Id {
+    egui::Id::unique("soundcraft.shortcuts.keys_from_tool_windows")
+}
+
+/// A tool window in an OS window of its own (`os_dialog`) gets its keys alone, and no shortcut runs in its pass: the
+/// keys it leaves to the session wait here for the main window's next pass ([`keys_from_tool_windows`]). Asked before
+/// the window's controls run, as [`handle`] asks. A text field or a menu there keeps every key, any other focused
+/// control the keys it acts on itself ([`passes_focus`]); Escape closes the window and Tab moves the focus in it.
+pub(crate) fn leave_keys_to_session(ctx: &egui::Context) {
+    if text_has_keyboard(ctx) || egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    let focused = crate::framework::widget_has_keyboard(ctx);
+    let own = |key: Key, mods: Modifiers| key == Key::Escape || key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
+    let leaves = |key: Key, mods: Modifiers| if focused { passes_focus(key, mods) } else { !own(key, mods) };
+    let left = |event: &&egui::Event| matches!(event, egui::Event::Key { key, modifiers, .. } if leaves(*key, *modifiers));
+    let keys: Vec<egui::Event> = ctx.input(|i| i.events.iter().filter(left).cloned().collect());
+    if keys.is_empty() {
+        return;
+    }
+    let held = ctx.input(|i| i.keys_down.clone());
+    ctx.data_mut(|d| {
+        let pending = d.get_temp_mut_or_default::<ToolKeys>(keys_from_tool_windows_id());
+        pending.events.extend(keys);
+        pending.held = held;
+    });
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// The main window's pass, before [`handle`]: the keys tool windows left to the session ([`leave_keys_to_session`])
+/// join its own. Not while a text field has the keyboard here, whose window is behind: it would take a Backspace or an
+/// arrow for its own; another focused control gets none of the keys it acts on ([`passes_focus`]). Nor while a dialog
+/// holds the shortcuts back. Those keys are dropped.
+/// Returns the main window's own held keys to restore after shortcut dispatch.
+pub(crate) fn keys_from_tool_windows(app: &SoundApp, ctx: &egui::Context) -> Option<std::collections::HashSet<Key>> {
+    let mut keys = ctx.data_mut(|d| d.remove_temp::<ToolKeys>(keys_from_tool_windows_id()))?;
+    if shortcuts_held(app) || text_has_keyboard(ctx) {
+        return None;
+    }
+    if crate::framework::widget_has_keyboard(ctx) {
+        keys.events.retain(|event| matches!(event, egui::Event::Key { key, modifiers, .. } if passes_focus(*key, *modifiers)));
+    }
+    if keys.events.is_empty() {
+        return None;
+    }
+    ctx.input_mut(|i| {
+        i.events.extend(keys.events);
+        Some(std::mem::replace(&mut i.keys_down, keys.held))
+    })
+}
+
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
 /// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
@@ -597,11 +654,24 @@ fn dispatch(app: &mut SoundApp, press: Press, mac: bool, windows: bool) -> bool 
         run_shortcut(app, id);
         return true;
     }
-    (!released(key, mods, mac) && fixed(app, key, mods, mac))
+    mac_preferences(app, key, mods, mac)
+        || (!released(key, mods, mac) && fixed(app, key, mods, mac))
         || registered(app, key, mods, mac)
         || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
         || bracket_typing_plus(key, physical, mods, mac)
             .is_some_and(|key| !released(key, mods, mac) && fixed(app, key, mods, mac) || registered(app, key, mods, mac))
+}
+
+/// ⌘, opens Preferences on macOS, as in every Mac app, while Preferences has that key (`keymap::shortcut_on`); elsewhere
+/// Ctrl+, stays Identify Sync Point. Returns whether the press was that one: it opens nothing over another dialog.
+fn mac_preferences(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
+    if key != Key::Comma || !mods_match(Modifiers::COMMAND, mods, mac) || !crate::keymap::comma_is_preferences(mac) {
+        return false;
+    }
+    if crate::menus::item_state(app, "", Some("setup.preferences")).0 {
+        let _ = app.run("setup.preferences", json!({"value": true}));
+    }
+    true
 }
 
 /// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
@@ -1659,6 +1729,39 @@ mod tests {
         // A paste keeps its key (the text comes from the window in the next pass).
         let seen = field_pass(&ctx, &mut text, vec![press(Key::V, PC_CTRL)]);
         assert!(matches!(seen.as_slice(), [egui::Event::Key { key: Key::V, .. }]), "{seen:?}");
+    }
+
+    /// What a tool window in an OS window of its own leaves to the session goes by what has the keyboard in it.
+    #[test]
+    fn a_tool_window_keeps_the_keys_its_focused_control_uses() {
+        let (field, button) = (egui::Id::unique("field"), egui::Id::unique("button"));
+        let left = |focus: Option<egui::Id>, keys: &[(Key, Modifiers)]| {
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            let mut pass = |events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    super::leave_keys_to_session(ui.ctx());
+                    if let Some(id) = focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut text).id(field));
+                    ui.interact(egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(20.0, 20.0)), button, egui::Sense::click());
+                });
+                out.textures_delta.clear();
+            };
+            // The focus is there before the keys come.
+            pass(Vec::new());
+            pass(Vec::new());
+            pass(keys.iter().map(|(key, mods)| press(*key, *mods)).collect());
+            let left = ctx.data_mut(|d| d.remove_temp::<super::ToolKeys>(super::keys_from_tool_windows_id())).unwrap_or_default().events;
+            left.iter().filter_map(|e| if let egui::Event::Key { key, .. } = e { Some(*key) } else { None }).collect::<Vec<_>>()
+        };
+        let none = Modifiers::NONE;
+        let keys = [(Key::Space, none), (Key::Backspace, none), (Key::ArrowLeft, none), (Key::S, MAC_CMD)];
+        assert!(left(Some(field), &keys).is_empty(), "a text field keeps every key");
+        assert_eq!(left(Some(button), &keys), [Key::S], "a control keeps the keys it acts on itself");
+        assert_eq!(left(None, &keys), keys.map(|(key, _)| key), "with nothing focused they are the session's");
+        assert_eq!(left(None, &[(Key::Escape, none), (Key::Tab, none), (Key::Space, none)]), [Key::Space], "Escape and Tab are the window's");
     }
 
     #[test]

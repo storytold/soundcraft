@@ -738,7 +738,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             Err(e) => err(e),
                         });
                     }
-                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                    if id == "setup.preferences" {
+                        if let Err(message) = app.run(&id, json!({"value": true})) {
+                            return Some(err(message));
+                        }
+                    } else if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
                         }

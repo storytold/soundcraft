@@ -560,7 +560,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     if is_not_available_yet(path) {
         return (false, false);
     }
-    let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
+    let recovery_modal = !app.leftovers.is_empty() && app.docking_context.as_ref().is_some_and(|ctx| crate::os_dialog::take_modal(ctx).is_some());
+    let enabled = if app.ui.show_preferences || recovery_modal || says_not_available_yet(path, id) {
         false
     } else {
         match id {
@@ -582,10 +583,29 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     (enabled, checked_state(app, path, id))
 }
 
-/// Preferences cannot replace audio resources while transport is active or another Preferences
-/// instance is already modal.
+/// Preferences cannot replace audio resources while transport is active, and opens over no other modal dialog (nor
+/// another Preferences, nor Recover Unsaved Work, which `app.leftovers` holds): the menu bar's ⌘, reaches it past the
+/// dialog's window.
 pub(crate) fn preferences_menu_enabled(app: &SoundApp) -> bool {
-    !app.ui.show_preferences && !app.is_playing() && !app.engine.transport.recording
+    !app.ui.show_preferences
+        && app.dialogs.open.is_none()
+        && app.framework_dialogs.is_empty()
+        && app.leftovers.is_empty()
+        && !app.opening.pending()
+        && !app.is_playing()
+        && !app.engine.transport.recording
+}
+
+fn preferences_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    let open = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_preferences);
+    if open && !app.ui.show_preferences && !preferences_menu_enabled(app) {
+        return Err("Preferences are not available now".into());
+    }
+    app.ui.show_preferences = open;
+    if !open {
+        crate::preferences::discard_drafts(app);
+    }
+    Ok(json!({"value": open}))
 }
 
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
@@ -1281,13 +1301,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.playback_engine" => toggle_playback_engine(app, p),
         // The engine catalog already exposes this command. Handling it here keeps the menu,
         // control channel and scripted callers on the same public command id.
-        "setup.preferences" => {
-            let result = toggle(&mut app.ui.show_preferences);
-            if !app.ui.show_preferences {
-                crate::preferences::discard_drafts(app);
-            }
-            result
-        }
+        "setup.preferences" => return Some(preferences_command(app, p)),
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
         "window.color_palette_hold" => {

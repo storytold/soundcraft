@@ -11,6 +11,10 @@ pub const MAX_WINDOW_POSITION: f32 = 1.0e6;
 
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
+/// The content width of Preferences in a window of its own: every tab shows in English.
+const PREFERENCES_TABS_WIDTH: f32 = 780.0;
+/// The footer under the page: its separator and the Cancel and OK row.
+const PREFERENCES_FOOTER_HEIGHT: f32 = 40.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
@@ -905,22 +909,21 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut requested_page = app.ui.preferences_page;
     let mut show_unavailable = app.ui.show_unavailable_preferences;
     let mut action = None;
-    select_page_from_keyboard(ctx, &mut requested_page, show_unavailable);
-    // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
-    // ownership before drawing so Enter in Search cannot also apply and close the window.
-    let typing = crate::framework::widget_has_keyboard(ctx);
     // egui closes a ComboBox before this window observes Escape, so preserve the previous frame's
     // popup state to keep the same key from also canceling the complete Preferences window.
     let popup_was_open = app.preferences.popup_open;
 
-    // A transparent middle-layer area makes this a modal window without borrowing the app while
-    // the window body is drawn. The Preferences window itself is on the foreground layer.
     let screen = ctx.content_rect();
     let window_height = preferences_window_height(screen.height());
     let body_height = (PREFERENCES_BODY_HEIGHT - 24.0 - (PREFERENCES_WINDOW_HEIGHT - window_height)).max(136.0);
-    egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-        ui.allocate_exact_size(screen.size(), egui::Sense::CLICK | egui::Sense::DRAG);
-    });
+    // A transparent middle-layer area makes this a modal window without borrowing the app while
+    // the window body is drawn. The Preferences window itself is on the foreground layer. In a
+    // window of its own the app-modal window blocks the others instead.
+    if !crate::os_dialog::native(ctx) {
+        egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), egui::Sense::CLICK | egui::Sense::DRAG);
+        });
+    }
 
     let mut window = egui::Window::new(crate::localization::text("Settings"))
         .id(egui::Id::unique("preferences_window"))
@@ -935,27 +938,45 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         window = window.default_pos(egui::pos2(x, y));
     }
 
-    let shown = window.show(ctx, |ui| {
+    let mut esc = false;
+    let mut enter = false;
+    let title = "SoundCraft Preferences";
+    // In a window of its own Preferences is as wide as its tabs and as tall as the user makes it; the page scrolls.
+    let native = crate::os_dialog::native(ctx);
+    let size = crate::os_dialog::Size::Height(vec2(PREFERENCES_TABS_WIDTH + 12.0, window_height - 40.0));
+    let closed = crate::os_dialog::show(ctx, window, title, true, size, |ui| {
+        // The keys come from the window Preferences is in.
+        let keys = ui.ctx().clone();
+        select_page_from_keyboard(&keys, &mut requested_page, show_unavailable);
+        // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
+        // ownership before drawing so Enter in Search cannot also apply and close the window.
+        let typing = crate::framework::widget_has_keyboard(&keys);
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
             crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
             let search_label = ui.label(crate::localization::text("Search"));
-            let edit = egui::TextEdit::singleline(&mut search)
-                .id(egui::Id::unique("preferences_search"))
-                .hint_text(crate::localization::text("Type to search preferences"))
-                .desired_width(f32::INFINITY);
-            ui.add(edit).labelled_by(search_label.id);
-            if !search.is_empty() && ui.small_button(crate::localization::text("Clear")).clicked() {
-                search.clear();
-            }
+            // Clear is laid out first, from the right, and the field takes what it leaves: a field that took the whole
+            // row would push Clear out and widen a window that takes its content's size.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !search.is_empty() && ui.small_button(crate::localization::text("Clear")).clicked() {
+                    search.clear();
+                }
+                let edit = egui::TextEdit::singleline(&mut search)
+                    .id(egui::Id::unique("preferences_search"))
+                    .hint_text(crate::localization::text("Type to search preferences"))
+                    .desired_width(ui.available_width());
+                ui.add(edit).labelled_by(search_label.id);
+            });
         });
         ui.checkbox(&mut show_unavailable, crate::localization::text("Show unavailable settings"));
         let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
-        ui.separator();
+        ui.add_space(6.0);
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
+        // In its own window the page scrolls in what the footer leaves, however short the user makes it.
+        let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(0.0) } else { body_height };
         let body_top = ui.cursor().top();
         if page == PreferencesPage::Agents {
             // The shared page has no scroller of its own: keep the footer reachable on short screens.
@@ -965,7 +986,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| agents_page(app, ui));
-        } else if window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
+        } else if native || window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")
                 .max_height(body_height)
@@ -988,21 +1009,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 action = Some(Action::Apply);
             }
         });
+        app.preferences.popup_open = keys.any_popup_open();
+        esc = crate::framework::escape_pressed(&keys);
+        enter = keys.input(|i| i.key_pressed(Key::Enter)) && !typing;
     });
-    if let Some(shown) = shown {
-        let rect = shown.response.rect;
-        if rect.min.x.is_finite() && rect.min.y.is_finite() {
-            app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
-        }
+    if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::unique("preferences_window")))
+        && rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+    {
+        app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
     }
     draft.remember_user_edits(draft_before_ui);
-    app.preferences.popup_open = ctx.any_popup_open();
 
-    if crate::framework::escape_pressed(ctx) && !popup_was_open {
+    if esc && !popup_was_open {
         action = Some(Action::Cancel);
-    } else if action.is_none() && ctx.input(|i| i.key_pressed(Key::Enter)) && !typing {
+    } else if action.is_none() && enter {
         action = Some(Action::Apply);
     }
+    open &= !closed;
 
     if !open && action.is_none() {
         action = Some(Action::Cancel);
@@ -1142,26 +1166,82 @@ fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
 fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, agents: bool, show_unavailable: bool) -> PreferencesPage {
     let mut shown_page = if requested_page.visible(show_unavailable, agents) { *requested_page } else { PreferencesPage::Display };
     let t = Tokens::current();
-    egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
-                if !candidate.visible(show_unavailable, agents) {
-                    continue;
-                }
-                let hit = page_matches(candidate, search, show_unavailable);
-                let text = if !search.is_empty() && hit {
-                    RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
-                } else {
-                    RichText::new(crate::localization::text(candidate.label()))
-                };
-                if ui.selectable_label(shown_page == candidate, text).clicked() {
-                    *requested_page = candidate;
-                    shown_page = candidate;
-                }
-            }
-        });
+    let pages: Vec<_> = PreferencesPage::ALL
+        .into_iter()
+        .chain(agents.then_some(PreferencesPage::Agents))
+        .filter(|candidate| candidate.visible(show_unavailable, agents))
+        .collect();
+    let labels = pages.iter().map(|candidate| {
+        let text = RichText::new(crate::localization::text(candidate.label()));
+        if !search.is_empty() && page_matches(*candidate, search, show_unavailable) { text.color(t.meter_yellow) } else { text }
     });
+    let shown = pages.iter().position(|candidate| *candidate == shown_page).unwrap_or(0);
+    if let Some(index) = folder_tabs(ui, "preferences_tabs", labels, shown) {
+        *requested_page = pages[index];
+        shown_page = pages[index];
+    }
     shown_page
+}
+
+/// Folder tabs over a page, the shown one open onto it; returns the tab clicked. Tabs wider than the window scroll.
+pub(crate) fn folder_tabs(ui: &mut egui::Ui, salt: &str, labels: impl IntoIterator<Item = RichText>, shown_index: usize) -> Option<usize> {
+    let mut clicked = None;
+    let line = Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.6));
+    let page_fill = ui.visuals().window_fill;
+    let mut shown = None;
+    let mut bottom = f32::NAN;
+    // Tabs wider than the window scroll; the faded edges show it, a scroll bar would cover the page below.
+    let strip =
+        egui::ScrollArea::horizontal().id_salt(salt).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (index, text) in labels.into_iter().enumerate() {
+                    let selected = index == shown_index;
+                    let galley =
+                        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+                    let (rect, response) = ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), egui::Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, galley.text()));
+                    if response.clicked() {
+                        clicked = Some(index);
+                    }
+                    bottom = rect.bottom();
+                    // A folder tab: the shown one has the page's colour and opens onto it; the others sit behind.
+                    let top = egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+                    if selected {
+                        ui.painter().rect(rect, top, page_fill, line, egui::StrokeKind::Inside);
+                        let gap = egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + line.width, rect.bottom() - line.width),
+                            rect.right_bottom() - vec2(line.width, 0.0),
+                        );
+                        ui.painter().rect_filled(gap, 0.0, page_fill);
+                        shown = Some(rect);
+                    } else {
+                        let fill =
+                            if response.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { ui.visuals().widgets.inactive.weak_bg_fill };
+                        ui.painter().rect(rect.with_min_y(rect.top() + 2.0), top, fill, line, egui::StrokeKind::Inside);
+                    }
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(rect.shrink(2.0), 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                    }
+                    let color = if selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+                    ui.painter().galley(rect.center() - galley.size() / 2.0 + vec2(0.0, 1.0), galley, color);
+                }
+            });
+        });
+    // The line the tabs stand on, open under the shown tab.
+    let clip = strip.inner_rect;
+    let y = bottom - line.width / 2.0;
+    let full = ui.max_rect().x_range();
+    match shown.map(|tab| tab.intersect(clip)).filter(|tab| tab.is_positive()) {
+        Some(tab) => {
+            ui.painter().hline(full.min..=tab.left(), y, line);
+            ui.painter().hline(tab.right()..=full.max, y, line);
+        }
+        None => {
+            ui.painter().hline(full, y, line);
+        }
+    }
+    clicked
 }
 
 /// Draws one page using its standard two-column section layout.
@@ -1219,20 +1299,27 @@ fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search
 fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     let t = Tokens::current();
     let section_hit = text_matches(&bilingual(section.title), search);
-    let stroke = if !search.is_empty() && section_hit { Stroke::new(1.5, t.meter_yellow) } else { Stroke::new(1.0, t.border) };
-    egui::Frame::new().fill(t.panel_bg2).stroke(stroke).corner_radius(3.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.set_min_width((ui.available_width() - 12.0).max(280.0));
-        egui::Frame::new().fill(t.toolbar_group).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-            let title = if !search.is_empty() && section_hit {
-                RichText::new(crate::localization::text(section.title)).strong().color(t.meter_yellow)
-            } else {
-                RichText::new(crate::localization::text(section.title)).strong()
-            };
-            ui.label(title);
-        });
-        ui.add_space(3.0);
-        add_contents(ui);
-    });
+    let highlight = !search.is_empty() && section_hit;
+    // The highlight is painted over the 1 pt border: a wider frame stroke would move the section's content.
+    let shown = egui::Frame::new().fill(t.panel_bg2).stroke(Stroke::new(1.0, t.border)).corner_radius(3.0).inner_margin(egui::Margin::same(6)).show(
+        ui,
+        |ui| {
+            ui.set_min_width((ui.available_width() - 12.0).max(280.0));
+            egui::Frame::new().fill(t.toolbar_group).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                let title = if !search.is_empty() && section_hit {
+                    RichText::new(crate::localization::text(section.title)).strong().color(t.meter_yellow)
+                } else {
+                    RichText::new(crate::localization::text(section.title)).strong()
+                };
+                ui.label(title);
+            });
+            ui.add_space(3.0);
+            add_contents(ui);
+        },
+    );
+    if highlight {
+        ui.painter().rect_stroke(shown.response.rect, 3.0, Stroke::new(1.5, t.meter_yellow), egui::StrokeKind::Inside);
+    }
 }
 
 /// Draws one long section in two columns at a stable catalog index.
@@ -1596,7 +1683,7 @@ mod tests {
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
         assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
 
-        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display").click();
+        harness.get_by_role_and_label(egui::accesskit::Role::Tab, "Display").click();
         harness.run_steps(2);
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
 
@@ -1607,7 +1694,7 @@ mod tests {
         assert!(harness.query_by_label("UI Theme").is_some());
 
         // Explicitly choosing the already highlighted fallback replaces the hidden request.
-        let display = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display");
+        let display = harness.get_by_role_and_label(egui::accesskit::Role::Tab, "Display");
         assert_eq!(display.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
         display.click();
         harness.run_steps(2);

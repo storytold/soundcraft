@@ -460,6 +460,9 @@ impl SoundApp {
         // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
         edit_window::scroll::undo_pinched_press(self, ctx);
         edit_window::scroll::drain(self, ctx);
+        crate::control::drain(self, ctx);
+        #[cfg(target_os = "macos")]
+        crate::os_dialog::follow_control(self, ctx);
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.
@@ -677,7 +680,12 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()));
+        // A press held in a dialog's own window (Clip Effects on macOS) is a gesture too: each window has its own input.
+        // Only while that window has the focus: a window that lost it mid-press may never see the release.
+        let windows = ctx.input(|i| i.raw.viewports.keys().copied().collect::<Vec<_>>());
+        let was_down = self.pointer_down;
+        self.pointer_down =
+            ctx.input(|i| i.pointer.any_down()) || windows.into_iter().any(|window| ctx.input_for(window, |i| i.focused && i.pointer.any_down()));
         if self.pointer_down && !was_down {
             self.end_plugin_turn();
         }
@@ -700,8 +708,12 @@ impl SoundApp {
         // `DragValue` and text completion), so checking afterwards would see them missing, leave
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
+        let held = shortcuts::keys_from_tool_windows(self, &ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
+        if let Some(keys) = held {
+            ctx.input_mut(|i| i.keys_down = keys);
+        }
         self.sample_drop_targets.clear();
         self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
@@ -882,8 +894,8 @@ impl SoundApp {
         }
     }
 
-    /// Ends the open undo step when this pass of a window (the main one or the separate Mix window, each with a pointer
-    /// of its own) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
+    /// Ends the open undo step when this pass of a window (the main window, Mix or a tool, each with its own
+    /// pointer) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
     /// typed after it.
     pub(crate) fn end_step_at_new_gesture(&mut self, ctx: &egui::Context) -> bool {
         // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
