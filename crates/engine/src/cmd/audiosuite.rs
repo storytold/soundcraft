@@ -6,7 +6,7 @@ use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_dsp::Transport;
-use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampSelection};
+use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampMap, SpeedRampSelection};
 #[cfg(test)]
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, Session, TrackKind};
@@ -73,13 +73,16 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     if !known {
         return Err(bad("audiosuite.process", format!("unknown process `{name}`")));
     }
+    if soundcraft_dsp::keeps_file(&name) {
+        return Err(bad("audiosuite.process", format!("`{name}` plays a file, and AudioSuite has none to load into it: use it as an insert")));
+    }
     if soundcraft_dsp::is_generator(&name) && p.get("clips").is_none() && p.get("clip").is_none() {
         let r = range_param(e, "audiosuite.process", p)?;
         if !r.is_empty() {
             return generate(e, p, &name, &params, r);
         }
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "audiosuite.process", p)?;
     if ids.is_empty() {
         return Err(bad("audiosuite.process", "select audio clips first"));
     }
@@ -190,14 +193,131 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.clamp_fades();
         // The render already has the clip's stretch applied; keeping it would stretch the new file again.
         nc.stretch = 1.0;
-        if !keeps_gain {
+        if soundcraft_mix::clip_gain_bypassed(s, id) {
+            // It isn't in the new audio, so the clip keeps it, bypassed, moved with the audio.
+            if name == "speed_ramp" {
+                let len = usize::try_from(clip.length).unwrap_or(0);
+                ramp_gain_line(&mut nc, &clip, &SpeedRampMap::new(len, change, selection));
+            } else {
+                fit_gain_line(&mut nc, &clip, name == "reverse");
+            }
+        } else if !keeps_gain {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
+        // A ramp runs between normal speed and a stop, so its length says nothing about the tempo: Extend and Fit To
+        // average the same speed. Only the stretch already in the audio comes out of the recorded tempo.
+        let new_len = if name == "speed_ramp" { clip.length } else { nc.length };
+        let same_time = nc.length == clip.length && !soundcraft_dsp::is_generator(&name) && name != "reverse";
         super::more_util::replace_clip(s, track, id, nc);
+        super::more_util::audio_rendered(s, &clip, new_len);
+        // A warped clip's points stay on its sound, which is now in the new file, as long as the process keeps its time.
+        if same_time {
+            super::clip::rendered_anew(s, &clip, 1.0);
+        }
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
+}
+
+/// Stretch the gain line `c` has from `old` to the length of `c`, turned around with `reverse`.
+fn fit_gain_line(c: &mut Clip, old: &Clip, reverse: bool) {
+    if old.gain_env.is_empty() {
+        return;
+    }
+    if reverse {
+        let last = old.length.saturating_sub(1);
+        c.gain_env = old.gain_env.iter().rev().map(|&(at, db)| (last.saturating_sub(at), db)).filter(|p| p.0 >= 0).collect();
+        // The points at or past the old end are gone: the level there starts the line.
+        if c.gain_env.first().is_none_or(|p| p.0 > 0) {
+            c.gain_env.insert(0, (0, old.env_db_at(last)));
+        }
+    }
+    let scale = c.length as f64 / old.length.max(1) as f64;
+    for (at, _) in &mut c.gain_env {
+        *at = soundcraft_time::to_samples(*at as f64 * scale);
+    }
+    c.gain_env.dedup_by_key(|p| p.0);
+}
+
+/// A point of a gain line that a speed ramp is moving: where it is in the new audio, the position
+/// in the old audio played there, and its level.
+#[derive(Clone, Copy)]
+struct Ramped {
+    at: usize,
+    source: f64,
+    db: f32,
+}
+
+/// How far, in dB, a straight piece of a ramped gain line may be from the curve it stands for.
+const RAMP_TOLERANCE_DB: f32 = 0.1;
+
+/// Bend the gain line `c` has from `old` along with the audio `ramp` moves. The breakpoints follow
+/// their audio, those on audio that is no longer played give way to the level at that end, and
+/// where the ramp curves a sloped piece it gets more breakpoints.
+fn ramp_gain_line(c: &mut Clip, old: &Clip, ramp: &SpeedRampMap) {
+    if old.gain_env.is_empty() {
+        return;
+    }
+    let end = ramp.out_len();
+    let (first, last) = (ramp.source(0), ramp.source(end));
+    let end_point = |at: usize, source: f64| Ramped { at, source, db: old.env_db_at(soundcraft_time::to_samples(source)) };
+    let mut points = Vec::new();
+    if old.gain_env.iter().any(|p| (p.0 as f64) < first) {
+        points.push(end_point(0, first));
+    }
+    for &(at, db) in &old.gain_env {
+        let source = at as f64;
+        if source < first || source > last {
+            continue;
+        }
+        // The first output position that has reached this one.
+        let (mut low, mut high) = (0, end);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if ramp.source(mid) < source {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        // The end of the played audio is the end of the new one, however flat the ramp is there.
+        points.push(Ramped { at: if source >= last { end } else { low }, source, db });
+    }
+    if old.gain_env.iter().any(|p| p.0 as f64 > last) {
+        points.push(end_point(end, last));
+    }
+    let mut line = Vec::with_capacity(points.len());
+    let mut from: Option<Ramped> = None;
+    for to in points {
+        if let Some(from) = from {
+            follow_ramp(&mut line, ramp, from, to);
+        }
+        line.push((i64::try_from(to.at).unwrap_or(c.length), to.db));
+        from = Some(to);
+    }
+    line.dedup_by_key(|p| p.0);
+    c.gain_env = line;
+}
+
+/// Add to `line` the breakpoints between `from` and `to` that keep it on the curve `ramp` makes of
+/// the straight piece between their positions in the old audio.
+fn follow_ramp(line: &mut Vec<(i64, f32)>, ramp: &SpeedRampMap, from: Ramped, to: Ramped) {
+    let span = to.source - from.source;
+    if to.at.saturating_sub(from.at) < 2 || span <= 0.0 {
+        return;
+    }
+    let at = from.at + (to.at - from.at) / 2;
+    let source = ramp.source(at);
+    let db = from.db + (to.db - from.db) * ((source - from.source) / span).clamp(0.0, 1.0) as f32;
+    let straight = from.db + (to.db - from.db) * ((at - from.at) as f32 / (to.at - from.at) as f32);
+    if (db - straight).abs() <= RAMP_TOLERANCE_DB {
+        return;
+    }
+    let mid = Ramped { at, source, db };
+    follow_ramp(line, ramp, from, mid);
+    line.push((i64::try_from(at).unwrap_or(i64::MAX), db));
+    follow_ramp(line, ramp, mid, to);
 }
 
 /// Fill `r` on each selected audio track with a new clip from the generator `name`, over

@@ -1294,6 +1294,21 @@ fn scroll_reports_the_wheel_and_trackpad_sources_after_delivery() {
     assert_eq!(v["result"]["source"], "trackpad");
 }
 
+/// Something that moves a step per notch, like an insert list, goes as far as the script asked for in lines.
+#[test]
+fn a_scripted_wheel_turns_one_notch_per_line() {
+    let events = |params: Value| {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        let (req, _reply) = ControlRequest::new("ui.scroll", params);
+        assert!(handle(&mut a, &ctx, &req).is_none(), "the reply waits for delivery");
+        let wheel = |e: &egui::Event| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None };
+        a.synthetic.iter().filter_map(wheel).collect::<Vec<_>>()
+    };
+    let one = events(json!({"x": 10.0, "y": 10.0, "dy": -1.0, "unit": "line"}));
+    assert_eq!(one, events(json!({"x": 10.0, "y": 10.0, "dy": -1.0, "unit": "line", "steps": 1})));
+    assert_eq!(events(json!({"x": 10.0, "y": 10.0, "dy": -3.0, "unit": "line"})), one.repeat(3));
+}
+
 #[test]
 fn shared_base64_retains_control_wire_bytes() {
     assert_eq!(super::base64(b""), "");
@@ -1552,6 +1567,19 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     a.dialogs.open = None;
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
+}
+
+/// `ui.system_usage` replies with the memory and disk figures Window › System Usage shows.
+#[test]
+fn system_usage_replies_with_the_memory_and_disk_figures() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let (req, _reply) = ControlRequest::new("ui.system_usage", json!({}));
+    let v = handle(&mut a, &ctx, &req).expect("system usage replies immediately");
+    assert_eq!(v["ok"], true, "{v}");
+    for key in ["process_bytes", "audio_bytes", "disk_cache_bytes", "streamed_files", "late_samples", "failed_reads"] {
+        assert!(v["result"].get(key).is_some(), "{key} in {v}");
+    }
+    assert!(v["result"]["audio_bytes"].as_u64().is_some_and(|b| b > 0), "the demo's decoded audio counts: {v}");
 }
 
 /// Two tracks with a short clip each, and the request to bounce their stems into `dir`.

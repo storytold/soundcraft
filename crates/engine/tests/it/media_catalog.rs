@@ -339,7 +339,8 @@ fn an_import_into_a_media_folder_that_fails_leaves_nothing_there() {
         assert_eq!(*e.session_arc(), *before, "{params}");
     }
     // Audio the app prepared off the UI thread, and then didn't place.
-    let prepared = soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).unwrap();
+    let prepared =
+        soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, soundcraft_engine::SrcQuality::Better, &e.media_catalog, &media).unwrap();
     e.offer_import(prepared);
     e.drop_offered_imports();
     assert_eq!(recordings(&media), Vec::<String>::new());
@@ -380,6 +381,7 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
             record_offset: 0,
             rate,
             takes: vec![Take { track, path: first, channels: 1 }],
+            new_playlists: false,
         },
         files,
     )
@@ -425,6 +427,45 @@ fn a_take_recorded_into_a_media_folder_plays_from_there() {
         assert_eq!(location(&e.session().sources[2]), Ok(archive.join("2.wav").as_path()));
         assert_eq!(render(&e), expected, "{rate} Hz");
     }
+}
+
+/// A loop recording into a Media Folder: the recorded file and each numbered take are recordings
+/// there, found again after they move, and placing the same recording again adds none.
+#[test]
+fn a_loop_take_recorded_into_a_media_folder_plays_from_there() {
+    let (_tmp, dir) = scratch();
+    let (media, archive) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
+    let (mut e, _) = recording_into(&dir, &media);
+    let (mut plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 2_300)]);
+    plan.pass = Some(1_000);
+    let placed = io::place_recording(&mut e, &plan, files.clone());
+    assert_eq!((placed.clips.len(), placed.loop_takes, placed.write_errors.len()), (1, 2, 0), "{placed:?}");
+    let sources = e.session().sources.clone();
+    assert_eq!(sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Boom 1.5_01-01", "Boom 1.5_01-02", "Boom 1.5_01"]);
+    for (n, src) in sources.iter().enumerate() {
+        assert_eq!(location(src).unwrap().parent(), Some(media.as_path()));
+        assert!(src.media_identity.is_some() && sources[..n].iter().all(|s| s.media_identity != src.media_identity));
+    }
+    assert_eq!(recordings(&media).len(), 3);
+
+    // Recovery places a recording again from the same files.
+    let (mut again, _) = recording_into(&dir, &media);
+    let placed = io::place_recording(&mut again, &plan, files);
+    assert_eq!((placed.loop_takes, placed.write_errors.len()), (2, 0), "{placed:?}");
+    assert_eq!(recordings(&media).len(), 3, "{:?}", recordings(&media));
+
+    let expected = render(&e);
+    assert!(expected[0].iter().any(|v| v.abs() > 0.1));
+    let session = dir.join("mix.scraft");
+    run(&mut e, "session.save", json!({"path": session}));
+    assert!(!dir.join("Audio Files").exists());
+    for (n, src) in sources.iter().enumerate() {
+        fs::rename(&src.path, archive.join(format!("{n}.wav"))).unwrap();
+    }
+    let mut e = engine(&dir, &[&media, &archive]);
+    run(&mut e, "media.refresh", json!({}));
+    assert_eq!(run(&mut e, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(render(&e), expected);
 }
 
 #[test]
@@ -638,7 +679,7 @@ fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
         let refused = io::record_folder(&e).unwrap_err().to_string();
         assert!(refused.contains(&media.display().to_string()), "{refused}");
         assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
-        assert!(io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).is_err());
+        assert!(io::decode_into(good.to_str().unwrap(), 48_000, soundcraft_engine::SrcQuality::Better, &e.media_catalog, &media).is_err());
         assert!(fs::read_dir(&media).unwrap().next().is_none());
         assert_eq!(run(&mut e, "media.refresh", json!({}))["offline_folders"], json!([media]));
     }
