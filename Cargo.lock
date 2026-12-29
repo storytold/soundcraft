@@ -6940,6 +6940,7 @@ dependencies = [
  "craft-audio",
  "log",
  "midir",
+ "objc2-core-foundation",
  "serde",
  "serde_json",
  "soundcraft-clap-host",
