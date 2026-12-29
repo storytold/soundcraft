@@ -8162,6 +8162,32 @@ fn zz_adv_subgroup_on_main_and_overlapping_cue_heard_once() {
     }
 }
 
+/// Only a track that may hear its input, and the auxes on its way, get a time on the main mix. The search runs in
+/// every block, so the other tracks of a large session must not take part in it.
+#[test]
+fn only_monitored_tracks_and_auxes_get_a_time_on_the_main_mix() {
+    let mut s = Session::default();
+    let bus = s.add_bus("Vox Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let pairs = [Route::Main, Route::Bus(bus)].map(|output| {
+        [true, false].map(|monitored| {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let mixer = &mut s.track_mut(t).unwrap().mixer;
+            (mixer.output, mixer.input_monitor) = (output.clone(), monitored);
+            t
+        })
+    });
+    let mut mix = MixEngine::new(48_000.0, 64);
+    mix.sync(&s);
+    mix.find_on_main(&s);
+    let time = |id| mix.on_main[s.tracks.iter().position(|t| t.id == id).unwrap()];
+    assert_eq!(time(aux), Some(0));
+    for [monitored, plain] in pairs {
+        assert_eq!((time(monitored), time(plain)), (Some(0), None));
+    }
+}
+
 /// A monitored track that only sends to a cue on the main mix's first channel, its send to the
 /// main mix muted (or at the silent floor): nothing of it is on the main mix, so the cue does not
 /// wait for the master inserts.
