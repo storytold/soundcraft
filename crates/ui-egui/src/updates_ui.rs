@@ -173,7 +173,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     if app.updates_rt.manual_window_open {
         let mut open = true;
-        egui::Window::new(crate::localization::text("Check for Updates"))
+        let shown = egui::Window::new(crate::localization::text("Check for Updates"))
             .id(egui::Id::unique("Check for Updates"))
             .open(&mut open)
             .resizable(false)
@@ -182,6 +182,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 ui.label(crate::localization::text("Update check is not supported in the web browser."));
             });
+        crate::panels::escape_window(ctx, &shown, &mut open);
         app.updates_rt.manual_window_open = open;
     }
 }
