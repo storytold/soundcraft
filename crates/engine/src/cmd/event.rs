@@ -635,7 +635,8 @@ fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// [`midi_op`] on whole clips, or with `indices` only those notes of `clip`; then the result also
 /// gives where they are after sorting (`indices`), so the MIDI Editor can keep them selected.
-/// Out-of-range and repeated indices are ignored, as in `midi.notes_move`. Both answer
+/// Out-of-range and repeated indices are ignored, as in `midi.notes_move`; an `indices` that is
+/// not a list of note indices is refused. Both answer
 /// `note_map`. Clips whose notes don't change are left alone, so a run that changes nothing
 /// leaves no undo step.
 fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
@@ -655,7 +656,7 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
         return Ok(json!({"notes": n, "note_map": maps}));
     }
     let id = clip_id(p, cmd)?;
-    let idx = super::midi::indices(p);
+    let idx = super::midi::indices(p, cmd)?;
     let edited = super::midi::edit_seq(e, id, |seq| {
         let at: Vec<usize> = (0..seq.notes.len()).filter(|i| idx.contains(i)).collect();
         let mut picked: Vec<_> = at.iter().map(|&i| seq.notes[i]).collect();
