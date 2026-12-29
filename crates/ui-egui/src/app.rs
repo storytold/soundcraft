@@ -108,6 +108,8 @@ impl SoundApp {
             take_just_ended: false,
             take_unsaved: false,
             ui: UiState::default(),
+            playback_engine_section: super::PlaybackEngineSection::default(),
+            playback_engine_section_request: None,
             document_command_status: None,
             status_seen: (String::new(), 0),
             copy_to_send_status: None,
