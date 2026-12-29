@@ -243,7 +243,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?, replace?: false} — writes MusicXML for a notation program (to the temp folder when no `path`)", always, |e, p| {
             write_score(e, p, "file.send_to_sibelius", false)
         }),
-        cmd!(noundo "file.print_score", "Print Score...", ["File"], Some("Cmd+P"), "{path?, tracks?, replace?: false} — engraves the MIDI tracks as a printable SVG page", always, |e, p| {
+        cmd!(noundo "file.print_score", "Print Score...", ["File"], Some("Cmd+P"), "{path?, tracks?, replace?: false} — engraves the MIDI tracks as A4 pages in a PDF file", always, |e, p| {
             write_score(e, p, "file.print_score", true)
         }),
         cmd!(
@@ -251,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Score Setup...",
             ["File"],
             None,
-            "{title?, composer?, bars_per_system?: 1..16, show_track_names?: bool} — returns the current setup",
+            "{title?, composer?, bars_per_system?: 0..16 (0: as many as fit), show_track_names?: bool, finest?: 8|16|32 (the shortest note written), triplets?: bool} — returns the current setup",
             always,
             |e, p| {
                 let mut setup = crate::score::ScoreSetup::from_session(e.session());
@@ -262,15 +262,25 @@ pub fn specs() -> Vec<CommandSpec> {
                     setup.composer = c.to_string();
                 }
                 if let Some(b) = p.get("bars_per_system").and_then(serde_json::Value::as_f64) {
-                    setup.bars_per_system = if b.is_finite() { b.clamp(1.0, 16.0) as u32 } else { 4 };
+                    setup.bars_per_system = if b.is_finite() { b.clamp(0.0, 16.0) as u32 } else { 0 };
                 }
                 if let Some(b) = p.get("show_track_names").and_then(serde_json::Value::as_bool) {
                     setup.show_track_names = b;
                 }
+                if let Some(f) = p.get("finest").and_then(serde_json::Value::as_u64) {
+                    setup.finest = crate::score::FINEST
+                        .into_iter()
+                        .find(|x| u64::from(*x) == f)
+                        .ok_or_else(|| bad("file.score_setup", "`finest` is 8, 16 or 32"))?;
+                }
+                if let Some(b) = p.get("triplets").and_then(serde_json::Value::as_bool) {
+                    setup.triplets = b;
+                }
                 setup.store(e.session_mut());
-                Ok(
-                    json!({"title": setup.title, "composer": setup.composer, "bars_per_system": setup.bars_per_system, "show_track_names": setup.show_track_names}),
-                )
+                Ok(json!({
+                    "title": setup.title, "composer": setup.composer, "bars_per_system": setup.bars_per_system,
+                    "show_track_names": setup.show_track_names, "finest": setup.finest, "triplets": setup.triplets
+                }))
             }
         ),
         cmd!(noundo "file.export_clip_groups", "Export Clip Groups...", [], None, "{path, clips?, replace?: false} — writes a .scgrp clip group file with its audio", always, |e, p| {
@@ -991,19 +1001,15 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     })
 }
 
-/// Write the score of the chosen MIDI tracks as MusicXML (or SVG when `svg`).
-fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> {
+/// Write the score of the chosen MIDI tracks as MusicXML, or as pages to print.
+fn write_score(e: &mut Engine, p: &Value, id: &str, print: bool) -> Result<Value> {
     let tracks = if p.get("tracks").is_some() || p.get("track").is_some() { tracks_param(e, id, p)? } else { Vec::new() };
-    let parts = crate::score::layout(e.session(), &tracks);
-    if parts.is_empty() {
+    let setup = crate::score::ScoreSetup::from_session(e.session());
+    let score = crate::score::layout(e.session(), &tracks, &setup);
+    if score.parts.is_empty() {
         return Err(bad(id, "no MIDI or instrument tracks to notate"));
     }
-    let setup = crate::score::ScoreSetup::from_session(e.session());
-    let (text, ext) = if svg {
-        (crate::score::svg(&parts, &setup).map_err(|m| bad(id, m))?, "svg")
-    } else {
-        (crate::score::musicxml(&parts, &setup).map_err(|m| bad(id, m))?, "musicxml")
-    };
+    let ext = if print { "pdf" } else { "musicxml" };
     let path = match str_param(p, "path") {
         Some(path) => {
             refuse_replacing(e, id, std::path::Path::new(path), p)?;
@@ -1014,10 +1020,11 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
             .to_string_lossy()
             .to_string(),
     };
-    crate::io::write_file(&path, text.as_bytes())?;
+    let xml = crate::score::musicxml(&score, &setup);
+    let data = if print { crate::score::pdf(&xml).ok_or_else(|| bad(id, "the score can't be engraved"))? } else { xml.into_bytes() };
+    crate::io::write_file(&path, &data)?;
     e.wrote_other_session(std::path::Path::new(&path));
-    let measures = parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
-    Ok(json!({"path": path, "parts": parts.len(), "measures": measures}))
+    Ok(json!({"path": path, "parts": score.parts.len(), "measures": score.bars.len()}))
 }
 
 #[cfg(test)]

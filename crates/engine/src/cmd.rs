@@ -58,6 +58,7 @@ mod query;
 pub mod relay;
 mod room_tone;
 pub(crate) mod sampler;
+pub mod score;
 mod setup_more;
 pub mod spectral;
 mod steps;
@@ -267,6 +268,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(warp::specs());
         v.extend(preamp::specs());
         v.extend(guitar::specs());
+        v.extend(score::specs());
         v.extend(tempo_find::specs());
         v.extend(audio_edit::specs());
         v.extend(spectral::specs());

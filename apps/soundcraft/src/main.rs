@@ -331,7 +331,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.export_aaf" => Some(("AAF/OMF", &["aaf", "omf"])),
         "file.export_adm" => Some(("Audio", &["wav"])),
         "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
-        "file.print_score" => Some(("SVG", &["svg"])),
+        "file.print_score" => Some(("PDF", &["pdf"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
         "track.save_preset" => None,

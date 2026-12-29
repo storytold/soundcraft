@@ -1,0 +1,27 @@
+[package]
+name = "soundcraft-engrave"
+description = "Engraves scores"
+version.workspace = true
+edition.workspace = true
+license = "LGPL-3.0-or-later"
+rust-version.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[build-dependencies]
+cc = "1.2"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[dependencies]
+miniz_oxide = "0.8"
+resvg = { version = "0.48", default-features = false }
+roxmltree = "0.21"
+usvg = { version = "0.48", default-features = false }

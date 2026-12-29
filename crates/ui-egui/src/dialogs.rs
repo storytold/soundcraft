@@ -2819,7 +2819,7 @@ mod tests {
     fn file_commands_get_path_prompts_with_sensible_names() {
         let e = soundcraft_engine::demo::demo_engine();
         let mut d = Dialogs::default();
-        for (id, ext) in [("file.export_sibelius", ".musicxml"), ("file.print_score", ".svg"), ("file.export_clip_groups", ".scgrp")] {
+        for (id, ext) in [("file.export_sibelius", ".musicxml"), ("file.print_score", ".pdf"), ("file.export_clip_groups", ".scgrp")] {
             assert!(takes_path(id), "{id}");
             assert!(d.open_for_command(&e, id), "{id}");
             match d.open.take() {
@@ -2835,7 +2835,7 @@ mod tests {
         assert!(!takes_path("file.send_to_sibelius"));
         assert!(!takes_path("edit.copy"));
         assert!(d.open_for_command(&e, "file.score_setup"));
-        assert!(matches!(d.open, Some(Dialog::ScoreSetup { bars_per_system: 4, .. })));
+        assert!(matches!(d.open, Some(Dialog::ScoreSetup { bars_per_system: 0, .. })));
     }
 
     #[test]

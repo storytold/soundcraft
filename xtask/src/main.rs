@@ -43,6 +43,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("ltc", 1),
     ("midi", 0),
     ("video", 0),
+    ("engrave", 0),
     ("guitar", 0),
     ("valvra", 0),
     ("dsp", 1),
@@ -60,9 +61,9 @@ const LAYERS: &[(&str, u8)] = &[
     ("ui-egui", 6),
 ];
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).
-const STANDALONE: &[&str] = &["time", "midi", "video", "dsp", "guitar", "valvra"];
+const STANDALONE: &[&str] = &["time", "midi", "video", "dsp", "engrave", "guitar", "valvra"];
 /// Another author's models with their own licence, which a standalone crate may use.
-const FOREIGN: &[&str] = &["guitar", "valvra"];
+const FOREIGN: &[&str] = &["engrave", "guitar", "valvra"];
 const UI_CRATES: &[&str] = &["craft-ui", "egui", "eframe", "winit", "egui_kittest", "rfd", "egui-wgpu", "egui_glow"];
 const EXEMPT: &[&str] = &["soundcraft", "soundcraft-cli", "soundcraft-web", "xtask"];
 

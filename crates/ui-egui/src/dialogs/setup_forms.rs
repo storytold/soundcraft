@@ -176,7 +176,11 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => vec![
             Param::new("title", text("Title"), ParamKind::text(title.clone())),
             Param::new("composer", text("Composer"), ParamKind::text(composer.clone())),
-            Param::new("bars_per_system", text("Bars per system"), ParamKind::int(Some(1), Some(16), i64::from(*bars_per_system))),
+            Param::new(
+                "bars_per_system",
+                text("Bars per system (0: as many as fit)"),
+                ParamKind::int(Some(0), Some(16), i64::from(*bars_per_system)),
+            ),
             Param::new("show_track_names", text("Show track names"), ParamKind::bool(*show_track_names)),
         ],
         Dialog::NewSession { name, sample_rate, demo, template } => {
