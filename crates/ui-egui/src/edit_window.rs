@@ -25,7 +25,7 @@ mod key_ruler;
 mod layout;
 mod overlay;
 mod rulers;
-mod scroll;
+pub(crate) mod scroll;
 mod start_hint;
 mod track_markers;
 mod tracks;
