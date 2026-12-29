@@ -2,8 +2,12 @@
 
 use super::{LiveMidi, MidiFeed, PoisonError};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-/// One batch from a single CC. Absolute knobs use the latest value, relative encoders
+/// A continuous turn ends when its controls rest this long.
+pub const GESTURE_PAUSE: Duration = Duration::from_millis(300);
+
+/// One batch from a single CC, with no [`GESTURE_PAUSE`] inside it. Absolute knobs use the latest value, relative encoders
 /// accumulate signed increments, and momentary buttons count rising edges.
 #[derive(Clone, Copy)]
 pub struct ControlChange {
@@ -13,6 +17,11 @@ pub struct ControlChange {
     pub presses: u32,
     /// Whether MIDI Learn was waiting for a control when this was captured.
     learning: bool,
+    /// Arrival times of the batch's first message, its last one and the last one that brought a
+    /// new value, on [`MidiFeed::clock`].
+    since: i64,
+    at: i64,
+    changed_at: i64,
 }
 
 impl ControlChange {
@@ -26,6 +35,23 @@ impl ControlChange {
     /// control captured before Learn started still goes to the mixer.
     pub fn learning(&self) -> bool {
         self.learning
+    }
+
+    /// When the batch began, on [`MidiFeed::clock`].
+    pub fn since(&self) -> i64 {
+        self.since
+    }
+
+    /// When the control last moved, on [`MidiFeed::clock`]. Every message of a relative encoder
+    /// is a movement; an absolute control that repeats its value has not moved.
+    pub fn moved_at(&self, relative: bool) -> i64 {
+        if relative { self.at } else { self.changed_at }
+    }
+
+    /// Whether `next`, the same CC again, continues this batch without hiding a pause.
+    fn continues(&self, next: &Self) -> bool {
+        let pause = i64::try_from(GESTURE_PAUSE.as_micros()).unwrap_or(i64::MAX);
+        next.at.saturating_sub(self.at) < pause && (next.event.data2 == self.event.data2 || next.at.saturating_sub(self.changed_at) < pause)
     }
 }
 
@@ -53,7 +79,7 @@ impl ControlTap {
 
     /// None passes through to instruments and recording. A captured event wakes the UI
     /// only on the transition from an empty batch to pending work.
-    pub(super) fn capture(&mut self, device: &str, event: LiveMidi) -> Option<bool> {
+    pub(super) fn capture(&mut self, device: &str, event: LiveMidi, now: i64) -> Option<bool> {
         let channel = (event.status & 15) + 1;
         let source = (event.port, channel, event.data1);
         if !self.sources.get(device).is_some_and(|ccs| ccs.contains(&(channel, event.data1)))
@@ -76,19 +102,28 @@ impl ControlTap {
             range: (delta.max(0), (127 + delta).min(127)),
             presses: u32::from(pressed),
             learning: self.learning,
+            since: now,
+            at: now,
+            changed_at: now,
         };
         if self.learning && empty {
             self.first = Some(change);
         } else {
-            // One latest move per source, ordered by its last movement. The first learn
+            // One latest move per source and turn, ordered by its last message. The first learn
             // event is kept separately so a stalled frame can both assign and apply a knob. A move
-            // captured before Learn started is not merged into one captured during it.
+            // captured before Learn started is not merged into one captured during it, nor is one
+            // from before a pause merged into one from after it.
             if let Some(i) = self
                 .pending
                 .iter()
-                .position(|c| (c.event.port, c.event.status, c.event.data1, c.learning) == (event.port, event.status, event.data1, self.learning))
+                .rposition(|c| (c.event.port, c.event.status, c.event.data1, c.learning) == (event.port, event.status, event.data1, self.learning))
+                && self.pending.get(i).is_some_and(|old| old.continues(&change))
             {
                 let old = self.pending.remove(i);
+                change.since = old.since;
+                if change.event.data2 == old.event.data2 {
+                    change.changed_at = old.changed_at;
+                }
                 change.range = ((old.range.0 + delta).clamp(0, 127), (old.range.1 + delta).clamp(0, 127));
                 change.steps = (old.steps + delta).clamp(-127, 127);
                 change.presses = old.presses.saturating_add(change.presses);
@@ -136,6 +171,12 @@ impl MidiFeed {
 
     pub fn set_control_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
         self.control_wake.get_or_init(|| Box::new(wake));
+    }
+
+    /// Whether a change still waiting for the UI began before `micros`, on [`Self::clock`].
+    pub fn control_queued_before(&self, micros: i64) -> bool {
+        let tap = self.controls.lock().unwrap_or_else(PoisonError::into_inner);
+        tap.first.iter().chain(&tap.pending).any(|change| change.since < micros)
     }
 
     pub fn control_changes(&self) -> impl Iterator<Item = ControlChange> + use<> {
@@ -196,6 +237,29 @@ mod tests {
         feed.receive(port, &[0xb0, 71, 20]);
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
     }
+    #[test]
+    fn a_pause_keeps_queued_values_of_one_control_apart() {
+        let feed = MidiFeed::default();
+        let port = feed.ports().assign("Keys");
+        feed.set_control_sources([("Keys".into(), 1, 71)], false);
+        let send = |at, value| {
+            feed.set_clock(at);
+            feed.receive(port, &[0xb0, 71, value]);
+        };
+        let batches = || feed.control_changes().map(|c| (c.event.data2, c.since(), c.moved_at(false), c.moved_at(true))).collect::<Vec<_>>();
+        send(0, 10);
+        send(299_999, 11);
+        send(599_999, 12); // Exactly the pause after the last message.
+        assert_eq!(batches(), [(11, 0, 299_999, 299_999), (12, 599_999, 599_999, 599_999)]);
+        send(1_000_000, 20);
+        send(1_200_000, 20); // A repeated value is no movement of an absolute control.
+        assert!(feed.control_queued_before(1_000_001));
+        assert!(!feed.control_queued_before(1_000_000));
+        send(1_400_000, 21);
+        assert_eq!(batches(), [(20, 1_000_000, 1_000_000, 1_200_000), (21, 1_400_000, 1_400_000, 1_400_000)]);
+        assert!(!feed.control_queued_before(i64::MAX), "nothing is queued");
+    }
+
     #[test]
     fn switch_pedal_release_reaches_performance_during_learn() {
         let feed = MidiFeed::default();

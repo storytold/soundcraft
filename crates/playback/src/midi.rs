@@ -35,8 +35,8 @@
 
 mod controls;
 
-pub use controls::ControlChange;
 use controls::ControlTap;
+pub use controls::{ControlChange, GESTURE_PAUSE};
 use soundcraft_mix::{LiveMidi, MidiPorts, midi_port_bit};
 use soundcraft_time::Samples;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -310,7 +310,7 @@ impl MidiFeed {
                 && soundcraft_model::is_mixer_cc(data(1))
                 && let Some(device) = self.ports.name(port)
             {
-                let captured = self.controls.lock().unwrap_or_else(PoisonError::into_inner).capture(device, unpack(e));
+                let captured = self.controls.lock().unwrap_or_else(PoisonError::into_inner).capture(device, unpack(e), self.now());
                 if let Some(wake) = captured {
                     drop(owed);
                     if wake && let Some(notify) = self.control_wake.get() {
@@ -423,7 +423,8 @@ impl MidiFeed {
         self.incoming.pop().map(|(stamp, e)| (stamp, unpack(e)))
     }
 
-    pub(crate) fn clock(&self) -> i64 {
+    /// Microseconds on the clock that stamps arriving messages.
+    pub fn clock(&self) -> i64 {
         self.now()
     }
 

@@ -50,6 +50,7 @@ impl SoundApp {
             ui_input_time: None,
             midi_route_revision: None,
             midi_moves: Vec::new(),
+            midi_moved_at: i64::MIN,
             touched_pans: Default::default(),
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -212,7 +213,7 @@ impl SoundApp {
                 && self.touched.is_empty()
                 && self.touched_sends.is_empty()
                 && self.touched_pans.is_empty()
-                && self.midi_moves.is_empty()
+                && self.midi_gesture_over()
             {
                 self.engine.end_merge();
             }

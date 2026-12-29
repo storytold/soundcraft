@@ -1,17 +1,30 @@
 use super::{SoundApp, Value, json};
 use crate::localization::text;
 use soundcraft_engine::midi_learn::{self, Binding, ControlMode, Parameter, Source, Target};
+use soundcraft_playback::midi::GESTURE_PAUSE;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(super) const GESTURE_KEY: &str = "midi_cc_gesture";
-const RELEASE_SECONDS: f64 = 0.3;
+
+fn pause_micros() -> i64 {
+    i64::try_from(GESTURE_PAUSE.as_micros()).unwrap_or(i64::MAX)
+}
 
 impl SoundApp {
     pub(super) fn expire_midi_moves(&mut self) {
         self.midi_moves.retain(|(_, deadline)| *deadline > self.uptime);
-        if self.midi_moves.is_empty() && self.engine.merge_key() == Some(GESTURE_KEY) {
+        if self.midi_gesture_over() && self.engine.merge_key() == Some(GESTURE_KEY) {
             self.engine.end_merge();
         }
+    }
+
+    /// Whether the continuous turn has ended: no move is still held, and no queued value arrived
+    /// soon enough after the last one to carry it on. A stalled frame outlives the held moves of
+    /// a turn that never paused.
+    pub(super) fn midi_gesture_over(&self) -> bool {
+        let carried_on = self.midi_moved_at.saturating_add(pause_micros());
+        self.midi_moves.is_empty() && !self.midi_inputs.as_ref().is_some_and(|inputs| inputs.feed().control_queued_before(carried_on))
     }
 
     pub(super) fn sync_midi_routes(&mut self) {
@@ -166,8 +179,8 @@ impl SoundApp {
             return false;
         }
         let mut bindings: Vec<_> = midi_learn::bindings(self.engine.session()).collect();
-        // Encoders may send many values between frames. Keep the last value for each target,
-        // with updates in the order of those last values (groups may share mixer controls).
+        // Encoders may send many values between frames. The feed keeps the last value of each
+        // control on each side of a pause.
         let mut updates = Vec::new();
         for change in changes {
             let event = change.event;
@@ -200,15 +213,32 @@ impl SoundApp {
         if !updates.is_empty() {
             self.prepare_automation_merge();
         }
-        for (binding, change) in updates {
+        // Apply them in the order the controls last moved (groups may share mixer controls).
+        let relative = |binding: &Binding| binding.mode == ControlMode::Relative64;
+        let switch = |binding: &Binding| matches!(binding.target.parameter, Parameter::Mute | Parameter::Solo);
+        updates.sort_by_key(|(binding, change)| change.moved_at(relative(binding)));
+        // Queued turns overlap: a pause lies before an update only if neither it nor a later one
+        // began within the pause.
+        let mut starts: Vec<i64> = updates.iter().map(|(binding, change)| if switch(binding) { i64::MAX } else { change.since() }).collect();
+        let mut earliest = i64::MAX;
+        for start in starts.iter_mut().rev() {
+            earliest = earliest.min(*start);
+            *start = earliest;
+        }
+        let now = feed.clock();
+        for ((binding, change), start) in updates.into_iter().zip(starts) {
             let target = binding.target;
             let Some((id, params)) = mixer_move(self.engine.session(), &binding, change) else { continue };
             // A switch is a discrete edit. Each press keeps its own undo step.
-            if matches!(target.parameter, Parameter::Mute | Parameter::Solo) {
+            if switch(&binding) {
                 if let Err(err) = self.engine.execute(id, &params) {
                     self.ui.status = crate::localization::error_text(&err.to_string());
                 }
                 continue;
+            }
+            // A pause ends the turn, however late the values on both sides of it are drained.
+            if start.saturating_sub(self.midi_moved_at) >= pause_micros() && self.engine.merge_key() == Some(GESTURE_KEY) {
+                self.engine.end_merge();
             }
             // While the pointer drags a mixer control, join that gesture's undo step.
             let key = self
@@ -223,8 +253,12 @@ impl SoundApp {
             if let Err(err) = self.engine.execute_merged(id, &params, &key) {
                 self.ui.status = crate::localization::error_text(&err.to_string());
             } else {
+                let moved = change.moved_at(relative(&binding));
+                self.midi_moved_at = self.midi_moved_at.max(moved);
+                // The release interval runs from the input's arrival, not from this drain.
+                let age = Duration::from_micros(u64::try_from(now.saturating_sub(moved)).unwrap_or(0));
                 self.midi_moves.retain(|(other, _)| *other != target);
-                self.midi_moves.push((target, self.uptime + RELEASE_SECONDS));
+                self.midi_moves.push((target, self.uptime + GESTURE_PAUSE.as_secs_f64() - age.as_secs_f64()));
             }
         }
         true
@@ -375,6 +409,41 @@ mod tests {
         assert!(app.engine.undo());
         assert!(app.engine.undo());
         assert_eq!(app.engine.session().track(id).unwrap().mixer.volume_db, original);
+    }
+
+    /// The pause is one of arrival times: the window may drain both sides of it in one frame,
+    /// or only get to a turn that never paused after the held moves have expired.
+    #[test]
+    fn midi_learn_turns_follow_arrival_times_across_stalled_frames() {
+        let (mut app, feed, id, port) = controller();
+        let before = app.engine.undo_history().len();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut SoundApp, ms| {
+            app.advance_test_clock(Duration::from_millis(ms));
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        };
+        let volume = |app: &SoundApp| app.engine.session().track(id).unwrap().mixer.volume_db;
+        feed.receive(port, &[0xb0, 71, 20]);
+        frame(&mut app, 20);
+        let first = volume(&app);
+        feed.receive(port, &[0xb0, 71, 30]);
+        frame(&mut app, 600);
+        assert_eq!(app.engine.undo_history().len(), before + 1, "no pause in the input");
+        frame(&mut app, 600);
+        feed.receive(port, &[0xb0, 71, 40]);
+        std::thread::sleep(GESTURE_PAUSE);
+        feed.receive(port, &[0xb0, 71, 50]);
+        frame(&mut app, 600);
+        assert_eq!(app.engine.undo_history().len(), before + 3);
+        assert!(app.engine.undo());
+        assert!(app.engine.undo());
+        assert!(volume(&app) > first, "the first turn holds both of its values");
+
+        // A move drained after its release interval is not held again.
+        feed.receive(port, &[0xb0, 71, 60]);
+        std::thread::sleep(GESTURE_PAUSE);
+        frame(&mut app, 20);
+        assert!(app.midi_moves.iter().all(|(_, deadline)| *deadline <= app.uptime));
     }
 
     #[test]

@@ -297,6 +297,8 @@ pub struct SoundApp {
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     midi_route_revision: Option<u64>,
     midi_moves: Vec<(soundcraft_engine::midi_learn::Target, f64)>,
+    /// When the latest continuous CC movement arrived, on the MIDI feed's clock.
+    midi_moved_at: i64,
     touched_pans: std::collections::HashSet<(TrackId, usize)>,
     midi_learn_mode: soundcraft_engine::midi_learn::ControlMode,
     midi_learn_target: Option<soundcraft_engine::midi_learn::Target>,
