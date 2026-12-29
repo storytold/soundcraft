@@ -1,6 +1,7 @@
-use super::drag::ghost_landings;
+use super::clips::fade_curve_points;
+use super::drag::{crossfade_drag_span, ghost_landings};
 use super::input::midi_clip_span;
-use super::layout::x_of;
+use super::layout::{lane_rect, x_of};
 use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
 use super::{Color32, EditMode, Gesture, Rect, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, pos2, rgb};
 use soundcraft_model::MemoryLocation;
@@ -137,6 +138,25 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             if matches!(gesture, Gesture::TrimStart { .. }) { (*to).min(c.end().saturating_sub(1)) } else { (*to).max(c.start.saturating_add(1)) };
         let x = x_of(s, tl, to);
         painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
+    }
+    if let Some(Gesture::Crossfade { track, clips, to }) = &app.gesture
+        && let Some((_, row)) = app.edit_layout.rows.iter().find(|(i, _)| *i == track.0)
+        && let Some(lane) = s.track(*track).map(|t| lane_rect(s, t, super::rect(*row), tl))
+    {
+        // A track partly scrolled out at the top begins above the timeline, where the rulers are.
+        let painter = painter.with_clip_rect(tl);
+        if let Some(r) = crossfade_drag_span(s, *track, *clips, *to) {
+            let zone = Rect::from_min_max(pos2(x_of(s, tl, r.start), lane.min.y + 1.0), pos2(x_of(s, tl, r.end), lane.max.y - 1.0));
+            painter.rect(zone, 0.0, Color32::from_black_alpha(110), Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+            let fade = soundcraft_model::Fade { len: r.end - r.start, shape: soundcraft_model::FadeShape::EqualPower, curvature: 0.0 };
+            for fade_in in [true, false] {
+                let points = fade_curve_points(fade, fade_in, zone.min.x, zone.max.x, zone, ui.ctx().pixels_per_point());
+                painter.add(Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        }
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);

@@ -133,6 +133,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.src_quality", "Sample Rate Conversion Quality", "", None),
     ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
@@ -813,6 +814,21 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    // Setup › MIDI › MIDI Studio opens the system's MIDI setup, as Pro Tools does (p.196).
+    if id == "setup.midi_studio" {
+        let _ = app.run(id, json!({"open": true}));
+        return;
+    }
+    // Search lists this setting: picking it opens Preferences where it is set, when the
+    // Preferences menu itself is enabled (not while playing or recording).
+    if id == "ui.src_quality" {
+        if !preferences_menu_enabled(app) {
+            return;
+        }
+        app.ui.preferences_page = crate::preferences::PreferencesPage::Processing;
+        let _ = app.run("setup.preferences", json!({"value": true}));
+        return;
+    }
     // A caller with no menu path (Search, for the UI rows) opens a window by its own id, and an open one stays open. A
     // real menu item keeps its own behaviour: Window › UI Customization, a path of no `MENU_WINDOWS` entry, toggles.
     if let Some((_, w)) =
@@ -820,6 +836,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         && w.starts_with("window.")
     {
         let _ = app.run(w, json!({"value": true}));
+        let section = match path {
+            "Setup > Hardware..." => Some(crate::PlaybackEngineSection::Hardware),
+            "Setup > Playback Engine..." => Some(crate::PlaybackEngineSection::PlaybackEngine),
+            "Setup > MIDI > MIDI Input Devices..." => Some(crate::PlaybackEngineSection::MidiInputs),
+            _ => None,
+        };
+        if let Some(section) = section {
+            app.playback_engine_section = section;
+            app.playback_engine_section_request = Some(section);
+        }
         return;
     }
     if id == "audiosuite.process" {
@@ -974,12 +1000,40 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 /// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
-/// Shortcuts with `ui.shortcut`. `None` for any other id.
+/// Shortcuts with `ui.shortcut`; and `ui.src_quality`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
+        .or_else(|| (id == "ui.src_quality").then(|| src_quality_command(app, p)))
+}
+
+/// Refuses a `ui.set` patch with a quality `ui.src_quality` doesn't take. Only a quality the patch sets: a stored one
+/// this build doesn't know falls back to the default instead.
+fn check_src_quality(ui: &crate::UiState, patch: &Value) -> Result<(), String> {
+    if patch.get("src_quality").is_some() && soundcraft_dsp::offline::SrcQuality::parse(&ui.src_quality).is_none() {
+        return Err("`src_quality` is low, medium, good, better or best".into());
+    }
+    Ok(())
+}
+
+/// `ui.src_quality`: the Sample Rate Conversion Quality, read or set.
+fn src_quality_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    // `{quality}` sets it, through the engine's `setup.src_quality` when the engine's
+    // differs (`app.run` mirrors it into this saved preference); without, it is read back.
+    if let Some(v) = p.get("quality") {
+        let Some(q) = v.as_str().and_then(soundcraft_dsp::offline::SrcQuality::parse) else {
+            return Err("`quality` is low, medium, good, better or best".into());
+        };
+        if q != app.engine.src_quality()
+            && let Err(e) = app.run("setup.src_quality", json!({"quality": q.id()}))
+        {
+            return Err(e);
+        }
+        app.ui.src_quality = q.id().into();
+    }
+    Ok(json!({"quality": crate::preferences::src_quality(&app.ui.src_quality).id()}))
 }
 
 /// Asks the Edit and Mix windows to bring `track` into view. A window only takes a request it has a row or strip
@@ -1005,6 +1059,35 @@ fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
         return Err(format!("`record_offset` must be a whole number of samples within ±{limit}"));
     }
     Ok(())
+}
+
+/// The commands that act on the MIDI inputs themselves.
+fn midi_input_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    match id {
+        // From what was played on the MIDI inputs, unless a script passes the notes.
+        "event.retrospective_record" if p.get("notes").is_none() => Some(app.retro_record_command(p)),
+        "setup.midi_studio" => Some(crate::windows::midi_studio_command(app, p)),
+        // The devices themselves, not only the session's list (#1753).
+        "setup.midi_input_devices" => Some(app.midi_input_devices_command(p)),
+        _ => None,
+    }
+}
+
+/// `window.playback_engine`: opens or closes the window on its combined view.
+fn toggle_playback_engine(app: &mut SoundApp, p: &Value) -> Value {
+    let open = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_playback_engine);
+    app.ui.show_playback_engine = open;
+    app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+    app.playback_engine_section_request = open.then_some(crate::PlaybackEngineSection::Combined);
+    json!({"value": open})
+}
+
+/// A `ui.set` patch that opens or closes the playback engine window resets its section.
+fn reset_playback_engine_section(app: &mut SoundApp, toggled: bool) {
+    if toggled {
+        app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+        app.playback_engine_section_request = None;
+    }
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -1046,9 +1129,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if matches!(id, "setup.playback_engine" | "setup.hardware") {
         return Some(crate::windows::setup_audio_command(app, id, p));
     }
-    // The devices themselves, not only the session's list (#1753).
-    if id == "setup.midi_input_devices" {
-        return Some(app.midi_input_devices_command(p));
+    if let Some(r) = midi_input_command(app, id, p) {
+        return Some(r);
     }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
@@ -1165,7 +1247,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.input_quantize" => toggle(&mut app.ui.show_input_quantize),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
         "window.midi_track_offsets" => toggle(&mut app.ui.show_midi_offsets),
-        "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
+        "window.playback_engine" => toggle_playback_engine(app, p),
         // The engine catalog already exposes this command. Handling it here keeps the menu,
         // control channel and scripted callers on the same public command id.
         "setup.preferences" => {
@@ -1390,8 +1472,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 }
                 match serde_json::from_value::<crate::UiState>(cur) {
                     Ok(mut ns) => {
-                        if let Err(error) =
-                            validate_ui(&ns).and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                        if let Err(error) = validate_ui(&ns)
+                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                            .and_then(|()| check_src_quality(&ns, p))
                         {
                             return Some(Err(error));
                         }
@@ -1409,6 +1492,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         crate::look::check_state(app, &mut ns, p.get("look_id").is_some());
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
+                        // Only a patch that opens or closes the window resets its section.
+                        let toggled_playback_engine = app.ui.show_playback_engine != ns.show_playback_engine;
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         // So is whether the tuner is open.
@@ -1425,8 +1510,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.show_tuner = tuner;
                         crate::panels::workspace::after_command(app);
+                        reset_playback_engine_section(app, toggled_playback_engine);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
+                        // At once, so a sampler load later in the same batch converts at it.
+                        app.sync_src_quality();
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
                         app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {
@@ -1543,6 +1631,32 @@ mod tests {
         assert!(app.ui.show_preferences);
     }
 
+    /// Picking Sample Rate Conversion Quality in Search opens Preferences on the page that sets it,
+    /// and leaves the quality as it was.
+    #[test]
+    fn search_src_quality_opens_preferences_on_processing() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let before = app.ui.src_quality.clone();
+        invoke_menu(&mut app, "ui.src_quality", "");
+        assert!(app.ui.show_preferences);
+        assert_eq!(app.ui.preferences_page, crate::preferences::PreferencesPage::Processing);
+        assert_eq!(app.ui.src_quality, before);
+    }
+
+    /// Search can't open Preferences for Sample Rate Conversion Quality while the Preferences menu
+    /// is disabled by playback or recording.
+    #[test]
+    fn search_src_quality_follows_the_preferences_transport_guard() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.engine.transport.playing = true;
+        invoke_menu(&mut app, "ui.src_quality", "");
+        assert!(!app.ui.show_preferences);
+        app.engine.transport.playing = false;
+        app.engine.transport.recording = true;
+        invoke_menu(&mut app, "ui.src_quality", "");
+        assert!(!app.ui.show_preferences);
+    }
+
     /// Generic UI-state updates clamp and immediately synchronize the engine history limit.
     #[test]
     fn ui_set_synchronizes_undo_levels_immediately() {
@@ -1597,6 +1711,54 @@ mod tests {
         for bad in [json!("unity"), json!("-6"), json!(0)] {
             assert!(app.run("ui.set", json!({"sends_default": bad})).is_err(), "{bad} accepted");
             assert_eq!(app.ui.sends_default, SendsDefault::Unity, "{bad} changed the setting");
+        }
+    }
+
+    /// `ui.set` takes the same qualities as `ui.src_quality`, and an unknown one changes nothing.
+    #[test]
+    fn ui_set_rejects_an_unknown_src_quality() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.src_quality = "best".into();
+        for bad in ["fastest", "", "Best"] {
+            let err = app.run("ui.set", json!({"src_quality": bad, "undo_levels": 7})).unwrap_err();
+            assert!(err.contains("low, medium, good, better or best"), "{bad}: {err}");
+            assert_eq!((app.ui.src_quality.as_str(), app.ui.undo_levels), ("best", 64), "{bad} changed the settings");
+        }
+        // A stored quality this build doesn't know does not block other changes.
+        app.ui.src_quality = "ultra".into();
+        app.run("ui.set", json!({"undo_levels": 7})).unwrap();
+        assert_eq!((app.ui.src_quality.as_str(), app.ui.undo_levels), ("ultra", 7));
+    }
+
+    /// `ui.src_quality` and `ui.set` set this app's engine, which imports convert at, without
+    /// modifying the session; `setup.src_quality` run by an agent or script is kept in the saved
+    /// preference too.
+    #[test]
+    fn src_quality_commands_set_the_engine_and_the_preference_together() {
+        use soundcraft_dsp::offline::SrcQuality;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert_eq!(app.engine.src_quality(), SrcQuality::Better);
+        assert_eq!(app.run("ui.src_quality", json!({"quality": "low"})).unwrap()["quality"], "low");
+        assert_eq!((app.ui.src_quality.as_str(), app.engine.src_quality()), ("low", SrcQuality::Low));
+        app.run("ui.set", json!({"src_quality": "best"})).unwrap();
+        assert_eq!((app.ui.src_quality.as_str(), app.engine.src_quality()), ("best", SrcQuality::Best));
+        assert!(app.run("ui.set", json!({"src_quality": "fastest"})).is_err());
+        assert_eq!(app.engine.src_quality(), SrcQuality::Best, "a refused quality changes nothing");
+        assert_eq!(app.run("setup.src_quality", json!({"quality": "good"})).unwrap()["quality"], "good");
+        assert_eq!((app.ui.src_quality.as_str(), app.engine.src_quality()), ("good", SrcQuality::Good));
+        assert!(!app.engine.is_dirty() && !app.engine.can_undo(), "a preference is not an edit of the session");
+    }
+
+    /// An app given saved preferences at start converts at their quality from the first import;
+    /// a quality this build doesn't know converts at the default.
+    #[test]
+    fn an_app_started_from_saved_preferences_converts_at_their_quality() {
+        use soundcraft_dsp::offline::SrcQuality;
+        for (saved, engine) in [("low", SrcQuality::Low), ("best", SrcQuality::Best), ("ultra", SrcQuality::Better)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.set_ui_state(serde_json::from_value(json!({"src_quality": saved})).unwrap());
+            assert_eq!(app.ui.src_quality, saved);
+            assert_eq!(app.engine.src_quality(), engine, "{saved}");
         }
     }
 

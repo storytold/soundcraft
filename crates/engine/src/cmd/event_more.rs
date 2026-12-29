@@ -148,8 +148,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "event.retrospective_record",
             "Retrospective Record",
             ["Event"],
-            None,
-            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns captured MIDI into a clip (input quantize applies); 960 ticks per quarter note",
+            Some("Alt+Shift+Z"),
+            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns MIDI into a clip (input quantize applies); 960 ticks per quarter note. In the app, without `notes`: what was played on the MIDI inputs during the last playback (not recording), on the record-enabled and input-monitored MIDI and instrument tracks (else `track` or the first selected one), where it was heard, in a clip from play start to Stop; nothing played while stopped is kept. Headless without `notes`: {recorded: 0}",
             always,
             retro_record
         ),
@@ -410,7 +410,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         };
         let mut nc = c.clone();
-        nc.id = s.new_clip_id();
+        nc.id = crate::clip_effects::id_for_copy(s, c.id);
         // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
         // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
         // start.)

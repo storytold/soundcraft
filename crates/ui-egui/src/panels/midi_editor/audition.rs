@@ -425,9 +425,17 @@ mod tests {
         let reply = reply.expect("a note that does not fit in the queue is reported unsent");
         assert_eq!(reply["reason"], "queue_full", "{reply}");
         let ctx = egui::Context::default();
-        let dropped = (62..67).any(|pitch| {
-            fill(&app);
-            pass(&mut app, &ctx, true, |app| hold(app, a, pitch));
+        // A fresh egui context takes a while to start its first passes (far longer on a loaded
+        // machine), and the audio thread would empty the queue meanwhile: warm it up first, and
+        // fill the queue inside the pass, right before the note is held.
+        for _ in 0..2 {
+            pass(&mut app, &ctx, true, |_| {});
+        }
+        let dropped = (62..82).any(|pitch| {
+            pass(&mut app, &ctx, true, |app| {
+                fill(app);
+                hold(app, a, pitch);
+            });
             app.midi.audition.sounding(a).is_none()
         });
         assert!(dropped, "a key whose note was dropped is not lit as playing");

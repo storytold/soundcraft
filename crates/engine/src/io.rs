@@ -34,6 +34,8 @@ mod record;
 mod render;
 mod session;
 mod strip;
+#[cfg(test)]
+mod tests_src_quality;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
@@ -50,8 +52,8 @@ pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, p
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, add_midi_recording,
-    add_midi_recording_from, add_midi_take, midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, add_midi_recording,
+    add_midi_recording_from, add_midi_take, add_retro_recording, midi_inputs_of, midi_record_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
@@ -2609,6 +2611,8 @@ fn write_session_at(
     let mut files: HashMap<*const SourceAudio, String> = HashMap::new();
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
+    // The links whose audio is saved with the session, as they were: one stays when its file can't be read.
+    let mut links: HashMap<usize, Source> = HashMap::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
         if linked(src) {
             // Its file stays where it is. A path from the session's old folder still names it.
@@ -2619,13 +2623,18 @@ fn write_session_at(
             {
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
-            // A live external link with no catalog identity has no fallback
-            // when the new session cannot refer to its share. Keep offline
-            // references and background backups on the existing path.
-            if !overwrite && !same_dir && src.media_identity.is_none() && src.reference.digest.is_some() && s.pool.contains(src.id) {
-                stored_path(&src.path, &p).map_err(|err| EngineError::Io(format!("{}: the new session cannot reopen this link: {err}", src.name)))?;
-            }
-            continue;
+            // Opening this session file would refuse a path on another network share, so the audio
+            // is saved with it, as an import does with a file it can't link. A recording with an
+            // identity is found again through the Media Folders, and an autosave opens its links from
+            // the place of the session it belongs to.
+            let audio = s.pool.get(src.id).filter(|_| !overwrite && unreachable_link(src, &p));
+            let Some(audio) = audio else { continue };
+            links.insert(i, src.clone());
+            src.frames = frames_to_save(src, audio);
+            src.sample_rate = s.sample_rate.hz();
+            src.reference.external = false;
+            src.reference.location = None;
+            src.unsaved = true;
         }
         if !same_dir
             && s.pool.get(src.id).is_none()
@@ -2728,8 +2737,33 @@ fn write_session_at(
         };
         let mut store = || {
             let mut to = Storing { dir: &audio_dir, stem, named: &named, made: &mut made };
-            if let Some(stored) = store_long(&mut to, session, sources, audio, left_out.as_deref_mut())? {
-                return Ok(stored);
+            match store_long(&mut to, session, sources, audio, left_out.as_deref_mut()) {
+                Ok(Some(stored)) => return Ok(stored),
+                Ok(None) => {}
+                Err(err) => {
+                    // A link whose file can't be read any more (its drive is gone) stays a link: that must not
+                    // keep the rest of the session from being saved. A copy that can't be written still does.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(st) = soundcraft_mix::streamed(audio)
+                        && let Some(kept) = sources.iter().map(|i| Some((*i, links.get(i)?.clone()))).collect::<Option<Vec<_>>>()
+                        && st.for_each_block(&mut |_| Ok(())).is_err()
+                    {
+                        if let Some(left_out) = left_out.as_deref_mut() {
+                            if let Some((_, link)) = kept.first() {
+                                let msg = format!(
+                                    "{}: this file can't be read any more, so the session was saved without a copy of it. Reconnect its drive or put the file back, then save again.",
+                                    link.path
+                                );
+                                if !left_out.why.contains(&msg) {
+                                    left_out.why.push(msg);
+                                }
+                            }
+                            left_out.links.extend(kept.iter().cloned());
+                        }
+                        return Ok(Err(kept));
+                    }
+                    return Err(err);
+                }
             }
             make_dir(&audio_dir)?;
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
@@ -2797,6 +2831,12 @@ fn write_session_at(
     }
     replace_file(&tmp, &p, text.as_bytes())?;
     Ok((s, written, p))
+}
+
+/// Whether `src` is a link that the session file `file` would not open: its path is on another network
+/// share ([`stored_path`]), and it has no identity to look for in the Media Folders.
+fn unreachable_link(src: &Source, file: &Path) -> bool {
+    linked(src) && src.media_identity.is_none() && stored_path(&src.path, file).is_err()
 }
 
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the
@@ -3735,8 +3775,9 @@ fn store_stand_in(to: &mut Storing, src: &Source, audio: &Arc<SourceAudio>, rate
         }
     };
     #[cfg(any(unix, windows))]
-    if let Some(stored) =
-        managed::load(Path::new(&src.path), None, src.reference.digest, managed::Want::streamed(rate)).ok().and_then(|l| store(l.audio))
+    if let Some(stored) = managed::load(Path::new(&src.path), None, src.reference.digest, managed::Want::streamed(rate, crate::SrcQuality::Better))
+        .ok()
+        .and_then(|l| store(l.audio))
     {
         return Some(stored);
     }
@@ -7244,7 +7285,7 @@ mod export_replacement_tests {
     }
 
     /// On Linux a preset's access control list survives a save. The test adds an entry for the
-    /// preset's own owner, which grants nothing new. Where `setfacl` or ACL support is missing it
+    /// preset's own owner, which grants nothing new. Where ACL support is missing it
     /// is skipped with the reason printed, except under CI (`CI` set), where that fails it.
     #[cfg(target_os = "linux")]
     #[test]
@@ -7258,15 +7299,24 @@ mod export_replacement_tests {
             let mut buf = vec![0u8; 64 * 1024];
             rustix::fs::getxattr(file, "system.posix_acl_access", &mut buf[..]).map(|n| buf[..n].to_vec())
         };
-        let entry = format!("u:{}:r", std::fs::metadata(&file).unwrap().uid());
-        match std::process::Command::new("setfacl").args(["-m", &entry]).arg(&file).output() {
-            Ok(out) if out.status.success() => {}
-            other => {
-                assert!(std::env::var_os("CI").is_none(), "setfacl is missing or this filesystem has no ACLs ({other:?})");
-                eprintln!("skipped: setfacl is missing or this filesystem has no ACLs ({other:?})");
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
+        // The list is written straight into the kernel's attribute, so the test needs no `setfacl`
+        // binary on the runner: version 2, then entries sorted as the kernel requires (owner, the
+        // named user, group, mask, other), each a tag, permission bits and an id.
+        let meta = std::fs::metadata(&file).unwrap();
+        let (mode, uid) = (meta.mode(), meta.uid());
+        let (owner, group, other) = (((mode >> 6) & 7) as u16, ((mode >> 3) & 7) as u16, (mode & 7) as u16);
+        let none = u32::MAX;
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(0x01u16, owner, none), (0x02, 4, uid), (0x04, group, none), (0x10, group | 4, none), (0x20, other, none)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        if let Err(err) = rustix::fs::setxattr(&file, "system.posix_acl_access", &acl, rustix::fs::XattrFlags::empty()) {
+            assert!(std::env::var_os("CI").is_none(), "this filesystem has no ACLs ({err:?})");
+            eprintln!("skipped: this filesystem has no ACLs ({err:?})");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         }
         let set = access_list(&file).unwrap();
         write_file_replacing(path, b"new").unwrap();
