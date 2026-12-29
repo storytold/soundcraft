@@ -7,7 +7,7 @@ use crate::theme::{Tokens, mono};
 use crate::widgets::icon_button;
 use egui::{Color32, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::score::{Clefs, FINEST, KEY_NAMES, ScoreSetup, clef_of};
+use soundcraft_engine::score::{Clef, FINEST, KEY_NAMES, ScoreSetup, clef_of};
 
 const KEY: egui::Vec2 = vec2(28.0, 26.0);
 
@@ -200,15 +200,15 @@ pub(super) fn setup(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
-fn clef_name(c: Option<Clefs>) -> &'static str {
+fn clef_name(c: Option<Clef>) -> &'static str {
     text(match c {
         None => "Clef: Automatic",
-        Some(Clefs::Treble) => "Treble Clef",
-        Some(Clefs::Bass) => "Bass Clef",
-        Some(Clefs::Piano) => "Two Staves (Piano)",
-        Some(Clefs::TrebleDown) => "Guitar (an Octave Lower)",
-        Some(Clefs::BassDown) => "Bass Guitar (an Octave Lower)",
-        Some(Clefs::Alto) => "Alto Clef",
+        Some(Clef::Treble) => "Treble Clef",
+        Some(Clef::Bass) => "Bass Clef",
+        Some(Clef::Piano) => "Two Staves (Piano)",
+        Some(Clef::TrebleDown) => "Guitar (an Octave Lower)",
+        Some(Clef::BassDown) => "Bass Guitar (an Octave Lower)",
+        Some(Clef::Alto) => "Alto Clef",
     })
 }
 
@@ -224,7 +224,7 @@ fn clef(app: &mut SoundApp, ui: &mut Ui, s: &soundcraft_model::Session) {
         if ui.selectable_label(now.is_none(), clef_name(None)).clicked() {
             set = Some("auto");
         }
-        for (id, c) in Clefs::ALL {
+        for (id, c) in Clef::ALL {
             if ui.selectable_label(now == Some(c), clef_name(Some(c))).clicked() {
                 set = Some(id);
             }

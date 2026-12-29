@@ -1,35 +1,35 @@
 //! Which clef, staff and voice each note goes to.
 
 use super::rhythm::{Beat, Chord, beat_at};
-use super::{Clefs, Played, QUARTER, Voice};
+use super::{Clef, Played, QUARTER, Voice};
 
 /// Middle C, between the two staves of a piano.
 const MIDDLE: i64 = 60;
 
 /// The clef that suits a track's name and notes.
-pub(super) fn clefs(name: &str, notes: &[Played]) -> Clefs {
+pub(super) fn clefs(name: &str, notes: &[Played]) -> Clef {
     let name = name.to_lowercase();
     if notes.is_empty() {
-        return if name.contains("bass") { Clefs::BassDown } else { Clefs::Treble };
+        return if name.contains("bass") { Clef::BassDown } else { Clef::Treble };
     }
     let share = |f: &dyn Fn(&Played) -> bool| notes.iter().filter(|n| f(n)).count() * 100 / notes.len();
     let low = share(&|n| i64::from(n.pitch) < MIDDLE - 5);
     let high = share(&|n| i64::from(n.pitch) > MIDDLE + 4);
     if name.contains("guit") && low + high > 0 && share(&|n| n.pitch < 40) < 10 {
-        Clefs::TrebleDown
+        Clef::TrebleDown
     } else if name.contains("bass") && high < 20 {
-        Clefs::BassDown
+        Clef::BassDown
     } else if low >= 10 && high >= 10 {
-        Clefs::Piano
+        Clef::Piano
     } else if low > high {
-        Clefs::Bass
+        Clef::Bass
     } else {
-        Clefs::Treble
+        Clef::Treble
     }
 }
 
 /// Shares the notes between the staves. What starts together stays in one hand when a hand can hold it.
-pub(super) fn staves(notes: Vec<Played>, clefs: Clefs) -> Vec<Vec<Played>> {
+pub(super) fn staves(notes: Vec<Played>, clefs: Clef) -> Vec<Vec<Played>> {
     if clefs.staves() == 1 {
         return vec![notes];
     }

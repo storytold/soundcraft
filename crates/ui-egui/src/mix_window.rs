@@ -1389,6 +1389,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", on);
             }
         }
+    }
+    // Solo and mute are level on every strip that has them; a master has neither row, and a taller fader.
+    if track.kind != TrackKind::Master {
         y += 22.0;
     }
     let mut row = ui.new_child(

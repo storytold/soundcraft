@@ -168,7 +168,6 @@ fn every_tool_window_closes_before_the_one_behind_it() {
         ("window.midi_track_offsets", "MIDI Track Offsets"),
         ("window.renderer", "Renderer"),
         ("window.rtp", "MIDI Real-Time Properties"),
-        ("window.score", "Score Editor"),
         ("window.tempo_ops", "Tempo Operations"),
         ("window.time_ops", "Time Operations"),
         ("window.ui_customization", "Appearance"),

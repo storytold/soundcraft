@@ -36,7 +36,7 @@ const MAX_NOTES_PER_PART: usize = 100_000;
 
 /// The clef and staves of a part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Clefs {
+pub enum Clef {
     Treble,
     Bass,
     /// The treble clef of a guitar or a tenor, which sounds an octave lower.
@@ -47,7 +47,7 @@ pub enum Clefs {
     Piano,
 }
 
-impl Clefs {
+impl Clef {
     pub const ALL: [(&'static str, Self); 6] = [
         ("treble", Self::Treble),
         ("bass", Self::Bass),
@@ -121,15 +121,15 @@ impl ScoreSetup {
 }
 
 /// The clef chosen for a track; `None` when the notes choose it.
-pub fn clef_of(s: &Session, track: TrackId) -> Option<Clefs> {
+pub fn clef_of(s: &Session, track: TrackId) -> Option<Clef> {
     let key = format!("{CLEF_KEY}{}=", track.0);
-    s.edit.flags.iter().find_map(|f| f.strip_prefix(&key)).and_then(Clefs::of_name)
+    s.edit.flags.iter().find_map(|f| f.strip_prefix(&key)).and_then(Clef::of_name)
 }
 
-pub fn set_clef(s: &mut Session, track: TrackId, clef: Option<Clefs>) {
+pub fn set_clef(s: &mut Session, track: TrackId, clef: Option<Clef>) {
     let key = format!("{CLEF_KEY}{}=", track.0);
     s.edit.flags.retain(|f| !f.starts_with(&key));
-    if let Some((name, _)) = Clefs::ALL.iter().find(|c| Some(c.1) == clef) {
+    if let Some((name, _)) = Clef::ALL.iter().find(|c| Some(c.1) == clef) {
         s.edit.flags.insert(format!("{key}{name}"));
     }
 }
@@ -217,7 +217,7 @@ pub struct Voice {
 pub struct Part {
     pub track: TrackId,
     pub name: String,
-    pub clefs: Clefs,
+    pub clefs: Clef,
     /// The voices of each measure.
     pub measures: Vec<Vec<Voice>>,
 }

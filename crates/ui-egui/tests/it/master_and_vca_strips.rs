@@ -45,9 +45,11 @@ fn mix_strips_of_masters_and_vcas_have_no_pan_and_no_sends() {
 }
 
 #[test]
-fn a_masters_fader_is_level_with_an_audio_tracks() {
+fn a_masters_fader_takes_the_room_of_the_controls_it_lacks() {
     let h = harness(MainWindow::Mix);
-    assert_eq!(h.get_by_label("Main level").rect().y_range(), h.get_by_label("Vox level").rect().y_range());
+    let (master, audio) = (h.get_by_label("Main level").rect(), h.get_by_label("Vox level").rect());
+    assert_eq!(master.max.y, audio.max.y);
+    assert!(master.min.y < audio.min.y - 90.0, "{master:?} {audio:?}");
 }
 
 #[test]

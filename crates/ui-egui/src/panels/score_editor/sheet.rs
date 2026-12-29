@@ -5,7 +5,7 @@ use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::score::{Clefs, Key, NoteRef, QUARTER, pitch_at};
+use soundcraft_engine::score::{Clef, Key, NoteRef, QUARTER, pitch_at};
 use soundcraft_engrave::{Page, Staff};
 use soundcraft_model::TrackId;
 
@@ -93,8 +93,8 @@ impl Shown {
         None
     }
 
-    fn clef(&self, part: usize, staff: usize) -> Clefs {
-        self.score.parts.get(part).map_or(Clefs::Treble, |p| p.clefs.staff(staff))
+    fn clef(&self, part: usize, staff: usize) -> Clef {
+        self.score.parts.get(part).map_or(Clef::Treble, |p| p.clefs.staff(staff))
     }
 
     fn key(&self, bar: usize) -> Key {

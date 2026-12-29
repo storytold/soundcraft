@@ -44,8 +44,8 @@ fn base(windows: bool, msvc: bool) -> cc::Build {
     } else if windows {
         b.flag("-Wa,-mbig-obj");
     }
-    // Too slow to be edited in without it, even in a debug build.
-    b.opt_level(2).warnings(false);
+    // Too slow to be edited in without it, even in a debug build; and its debug information takes gigabytes.
+    b.opt_level(2).debug(false).warnings(false);
     b
 }
 

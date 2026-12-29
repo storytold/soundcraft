@@ -77,7 +77,7 @@ fn a_held_bass_under_a_melody_has_its_own_voice() {
     let notes = [(55, 0, 3840), (72, 0, 960), (74, 960, 960), (76, 1920, 1920)];
     let s = session("Lead", &notes);
     let mut s2 = s.clone();
-    set_clef(&mut s2, s.tracks[0].id, Some(Clefs::Treble));
+    set_clef(&mut s2, s.tracks[0].id, Some(Clef::Treble));
     assert_eq!(read(&s2), ["C5:4 D5:4 E5:2 / G3:1"]);
 }
 
@@ -86,7 +86,7 @@ fn two_hands_get_two_staves() {
     let notes = [(43, 0, 1920), (48, 0, 1920), (72, 0, 960), (76, 960, 960), (45, 1920, 1920), (79, 1920, 1920)];
     let score = layout(&session("Piano", &notes), &[], &SETUP);
     let p = &score.parts[0];
-    assert_eq!(p.clefs, Clefs::Piano);
+    assert_eq!(p.clefs, Clef::Piano);
     let staff = |n: usize| p.measures[0].iter().filter(|v| v.staff == n).flat_map(|v| v.items.iter().map(written)).collect::<Vec<_>>().join(" ");
     assert_eq!((staff(0).as_str(), staff(1).as_str()), ("C5:4 E5:4 G5:2", "G2+C3:2 A2:2"));
 }
@@ -112,15 +112,15 @@ fn keys_spell_and_sign_the_notes() {
 #[test]
 fn a_place_on_a_staff_is_a_pitch() {
     let c = Key::default();
-    assert_eq!(pitch_at(Clefs::Treble, c, 0, None), 64);
-    assert_eq!(pitch_at(Clefs::Treble, c, 8, None), 77);
-    assert_eq!(pitch_at(Clefs::Bass, c, 0, None), 43);
-    assert_eq!(pitch_at(Clefs::BassDown, c, -1, None), 29);
-    assert_eq!(pitch_at(Clefs::Alto, c, 4, None), 60);
+    assert_eq!(pitch_at(Clef::Treble, c, 0, None), 64);
+    assert_eq!(pitch_at(Clef::Treble, c, 8, None), 77);
+    assert_eq!(pitch_at(Clef::Bass, c, 0, None), 43);
+    assert_eq!(pitch_at(Clef::BassDown, c, -1, None), 29);
+    assert_eq!(pitch_at(Clef::Alto, c, 4, None), 60);
     let d = Key { fifths: 2, minor: false };
-    assert_eq!(pitch_at(Clefs::Treble, d, 1, None), 66);
-    assert_eq!(pitch_at(Clefs::Treble, d, 1, Some(0)), 65);
-    assert_eq!(pitch_at(Clefs::Treble, Key { fifths: -1, minor: false }, 4, None), 70);
+    assert_eq!(pitch_at(Clef::Treble, d, 1, None), 66);
+    assert_eq!(pitch_at(Clef::Treble, d, 1, Some(0)), 65);
+    assert_eq!(pitch_at(Clef::Treble, Key { fifths: -1, minor: false }, 4, None), 70);
 }
 
 proptest::proptest! {

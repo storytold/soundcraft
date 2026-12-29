@@ -50,10 +50,12 @@ fn contrast(a: Color32, b: Color32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The faders' plate where it is lightest, but for one pixel in twenty: the numbers are on it in every theme.
+/// The faders' plate inside its frame where it is lightest, but for one pixel in twenty: the numbers are on it in every theme.
 fn light_metal() -> Color32 {
     let plate = image::load_from_memory(include_bytes!("../../../assets/console/fader-plate.png")).unwrap().to_luma8();
-    let mut greys = plate.into_raw();
+    let frame = plate.width() / 10;
+    let inside = image::imageops::crop_imm(&plate, frame, frame, plate.width() - 2 * frame, plate.height() - 2 * frame).to_image();
+    let mut greys = inside.into_raw();
     greys.sort_unstable();
     Color32::from_gray(greys[greys.len() * 19 / 20])
 }

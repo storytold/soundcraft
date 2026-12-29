@@ -1,6 +1,6 @@
 //! MusicXML 4.0, partwise: what the engraver draws and what other notation programs open.
 
-use super::{Bar, BeamAt, Clefs, Item, Part, QUARTER, Score, ScoreSetup, Voice};
+use super::{Bar, BeamAt, Clef, Item, Part, QUARTER, Score, ScoreSetup, Voice};
 use std::fmt::Write;
 
 fn escape(text: &str) -> String {
@@ -79,11 +79,11 @@ fn attributes(x: &mut String, bar: &Bar, before: Option<&Bar>, p: &Part) {
         }
         for n in 0..staves {
             let (sign, line, down) = match p.clefs.staff(n) {
-                Clefs::Treble | Clefs::Piano => ("G", 2, false),
-                Clefs::TrebleDown => ("G", 2, true),
-                Clefs::Bass => ("F", 4, false),
-                Clefs::BassDown => ("F", 4, true),
-                Clefs::Alto => ("C", 3, false),
+                Clef::Treble | Clef::Piano => ("G", 2, false),
+                Clef::TrebleDown => ("G", 2, true),
+                Clef::Bass => ("F", 4, false),
+                Clef::BassDown => ("F", 4, true),
+                Clef::Alto => ("C", 3, false),
             };
             let _ = write!(x, "<clef number=\"{}\"><sign>{sign}</sign><line>{line}</line>", n + 1);
             if down {

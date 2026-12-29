@@ -2,7 +2,7 @@
 //! changed by the `midi.*` commands, as in the MIDI Editor.
 
 use super::{CommandSpec, always, bad, i64_or, str_param, track_param};
-use crate::score::{Clefs, NoteRef, clef_of, set_clef};
+use crate::score::{Clef, NoteRef, clef_of, set_clef};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::Note;
@@ -44,11 +44,11 @@ fn track(e: &Engine, p: &Value, cmd: &str) -> Result<TrackId> {
 fn clef(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track(e, p, CLEF)?;
     if let Some(name) = str_param(p, "clef") {
-        let clef = if name == "auto" { None } else { Some(Clefs::of_name(name).ok_or_else(|| bad(CLEF, format!("no clef `{name}`")))?) };
+        let clef = if name == "auto" { None } else { Some(Clef::of_name(name).ok_or_else(|| bad(CLEF, format!("no clef `{name}`")))?) };
         set_clef(e.session_mut(), t, clef);
     }
     let now = clef_of(e.session(), t);
-    let name = Clefs::ALL.iter().find(|c| Some(c.1) == now).map_or("auto", |c| c.0);
+    let name = Clef::ALL.iter().find(|c| Some(c.1) == now).map_or("auto", |c| c.0);
     Ok(json!({"clef": name}))
 }
 
