@@ -233,7 +233,7 @@ fn a_vca_fader_that_is_not_heard_stays_out_of_the_tracks() {
 }
 
 #[test]
-fn coalescing_bypassed_trim_preserves_the_standing_fader() {
+fn coalescing_a_saved_offset_in_off_keeps_the_level() {
     let (mut e, track, _) = session(AutomationMode::Off, AutomationMode::Off);
     let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
     let t = e.session_mut().track_mut(track).unwrap();
@@ -243,7 +243,7 @@ fn coalescing_bypassed_trim_preserves_the_standing_fader() {
     let before = mix(&e);
     e.execute("track.coalesce_trim", &json!({"tracks":[track.0]})).unwrap();
     let t = e.session().track(track).unwrap();
-    assert_eq!(t.mixer.volume_db, -3.0);
+    assert_eq!(t.mixer.volume_db, -7.0, "the offset was heard in Off, so the fader takes it in");
     assert!(t.lane(&trim).is_none());
     assert_eq!(t.lane(&AutoParam::Volume).unwrap().value_at(0, 0.0), -12.0);
     assert!(before.iter().zip(&mix(&e)).all(|(a, b)| (a - b).abs() < 1e-4));
