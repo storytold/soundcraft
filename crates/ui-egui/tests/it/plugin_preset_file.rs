@@ -33,7 +33,7 @@ fn the_presets_menu_loads_a_preset_file_and_says_so() {
     let (class, file) = preset_file(dir.path());
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
-    engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": format!("vst3:{class}")})).unwrap();
+    engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": format!("vst3:{class}"), "params": {"7": 1.0}})).unwrap();
     let services =
         Services { pick_open: Some(Box::new(move |_, extensions| (extensions == ["vstpreset"]).then(|| file.clone()))), ..Services::default() };
     let mut app = SoundApp::new(engine, None, services);
@@ -488,4 +488,38 @@ fn an_open_name_menu_has_the_keys_and_wants_a_name() {
     h.run_steps(3);
     keys_stay(&mut h, "New name");
     assert!(h.query_by_label("Soft, preset").is_some() && h.query_by_label("untitled, preset").is_none());
+}
+
+/// The Captured Amp's window says that it has no amp, loads one by keyboard, and names it.
+#[test]
+fn the_captured_amps_window_loads_an_amp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Old Combo.nam");
+    let amp = r#"{"version":"0.5.4","architecture":"Linear","config":{"receptive_field":1,"bias":false},"weights":[1.0],"sample_rate":48000}"#;
+    std::fs::write(&file, amp).unwrap();
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": "captured_amp"})).unwrap();
+    let services = Services { pick_open: Some(Box::new(move |_, extensions| (extensions == ["nam"]).then(|| file.clone()))), ..Services::default() };
+    let mut app = SoundApp::new(engine, None, services);
+    app.ui.window = MainWindow::Mix;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.get_by_label("Insert A for Vox").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("No amp file: the track passes unchanged").is_some());
+    h.get_by_label("Load Amp File…").focus();
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::NONE, Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_by_label("No amp file: the track passes unchanged").is_none());
+    assert!(h.query_by_role_and_label(Role::Status, "Loaded preset Old Combo").is_some(), "a screen reader hears it");
+    assert!(h.get_by_label("Load Amp File…").is_focused(), "the window stays open");
 }

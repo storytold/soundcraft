@@ -50,7 +50,8 @@ pub(crate) use host::HostContext;
 #[cfg(test)]
 use instance::apply_transport;
 pub(crate) use instance::{
-    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, release_dropped, split_state,
+    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, Release, any_waiting, release_dropped,
+    release_waiting, split_state,
 };
 pub(crate) use module::{Bundle, exit_modules, hex};
 use process::QUEUE_POINTS;
@@ -68,7 +69,7 @@ const MAX_BUSES: i32 = 64;
 /// Most channels per audio bus.
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
-pub(crate) const EVENT_CAP: usize = 1024;
+pub(crate) const EVENT_CAP: usize = 4096;
 /// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
 /// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
 /// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
@@ -191,8 +192,23 @@ pub(crate) mod window;
 /// close button only hides it (`WM_DELETE_WINDOW`); the editor link notices in `idle`, detaches
 /// the view, then destroys the window. Our connection's events are read whenever a window's
 /// visibility is asked, which the UI does every frame while an editor is open.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[path = "ffi/window/x11.rs"]
+mod window;
+
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/x11.rs"]
+mod x11;
+
+/// The Wayland host window (Linux, VST3 3.8): an xdg toplevel on our own connection to the
+/// compositor, under whose surface the plugin view puts its editor as a subsurface.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/wayland.rs"]
+mod wayland;
+
+/// Linux: a Wayland window for views that support one while a compositor runs, else X11.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/linux.rs"]
 mod window;
 
 /// Other platforms: no editor windows yet (opening reports "unsupported").
@@ -406,7 +422,7 @@ mod tests {
             assert_ne!(q.getPoint(0, std::ptr::null_mut(), &mut v), sb::kResultOk);
         }
         let el = EventList::new(1);
-        let mut e = NoteEvent::On { time: 5, key: 60, velocity: 1.0 }.to_raw(2);
+        let mut e = NoteEvent::On { channel: 9, time: 5, key: 60, velocity: 1.0 }.to_raw(2);
         // SAFETY: as above.
         unsafe {
             assert_eq!(el.addEvent(&mut e), sb::kResultOk);
@@ -416,6 +432,7 @@ mod tests {
             assert_eq!(el.getEvent(0, &mut out), sb::kResultOk);
             assert_eq!(out.sampleOffset, 3);
             assert_eq!(out.__field0.noteOn.pitch, 60);
+            assert_eq!(out.__field0.noteOn.channel, 9);
             assert_ne!(el.getEvent(1, &mut out), sb::kResultOk);
         }
         let s = MemoryStream { inner: Mutex::new((Vec::new(), 0)) };
