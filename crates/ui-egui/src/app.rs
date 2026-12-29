@@ -66,6 +66,8 @@ impl SoundApp {
             record_start: 0,
             drawing_separate_mix: false,
             record_heard_lag: 0,
+            take_plan_stopped: false,
+            last_take_kept: false,
             punch: None,
             selection_cued: false,
             record_selection: None,
