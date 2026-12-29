@@ -102,6 +102,34 @@ fn the_dashboard_offers_the_recent_sessions_and_a_new_one() {
 }
 
 #[test]
+fn the_dashboard_closes_stays_away_at_startup_and_clears_its_list() {
+    let mut app = demo();
+    app.ui.recent_sessions = vec!["/nowhere/Album/Titre.scraft".into()];
+    let mut h = harness(app);
+    choose(&mut h, "File > Dashboard...");
+    for on in [false, true] {
+        h.get_by_label("Show at startup").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.dashboard_at_start, on);
+    }
+    h.get_by_label("Clear Recent").click();
+    h.run_steps(2);
+    assert!(h.state().ui.recent_sessions.is_empty() && h.state().ui.show_dashboard);
+    h.get_by_label("No Recent Sessions");
+    // The cross and the button at the foot both close it, and so does Escape.
+    for which in 0..3 {
+        if which == 2 {
+            h.key_press(egui::Key::Escape);
+        } else {
+            h.get_all_by_label("Close").nth(which).unwrap().click();
+        }
+        h.run_steps(3);
+        assert!(!h.state().ui.show_dashboard, "{which}");
+        choose(&mut h, "File > Dashboard...");
+    }
+}
+
+#[test]
 fn formats_can_be_left_out_of_the_track_width_menu() {
     let mut h = harness(demo());
     choose(&mut h, "Track > Change Track Width > Show / Hide...");

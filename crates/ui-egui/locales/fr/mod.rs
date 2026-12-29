@@ -1120,12 +1120,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "No workspace is open" => "Aucun espace de travail n'est ouvert",
         "Dashboard" => "Tableau de bord",
         "Recent sessions" => "Sessions récentes",
-        "Show when Orion-Studio starts" => "Afficher au démarrage d'Orion-Studio",
         "New Session..." => "Nouvelle session...",
-        "Demo Session" => "Session de démonstration",
-        "Name, sample rate and template" => "Nom, fréquence d'échantillonnage et modèle",
-        "A session on this computer" => "Une session de cet ordinateur",
-        "A few tracks to try things on" => "Quelques pistes pour essayer",
         "Session changed. Reopen Batch Rename to review the current tracks." => {
             "La session a changé. Rouvrez le renommage par lot pour revoir les pistes actuelles."
         }
@@ -1769,6 +1764,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "METRONOME" => "MÉTRONOME",
         "METRO" => "MÉTRO",
         "Metronome: on or off. It is never in a bounce" => "Métronome : activer ou couper. Il n'est jamais dans le Bounce",
+        "Create a new session" => "Créer une nouvelle session",
+        "Browse your files" => "Parcourir vos fichiers",
+        "Clear All" => "Tout effacer",
+        "Show at startup" => "Afficher au démarrage",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
