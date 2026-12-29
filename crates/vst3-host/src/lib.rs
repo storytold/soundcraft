@@ -30,15 +30,20 @@
 //! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
 //! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
 //! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
-//! `idle` services. On macOS and Windows, when the view `canResize`, the window gets a resize
-//! handle: user resizes are constrained live by `checkSizeConstraint` (the window delegate's
+//! `idle` services. On Linux a view that supports VST3 3.8's `kPlatformTypeWaylandSurfaceID`
+//! may instead put its editor under the surface of a Wayland window of ours (the host context is
+//! its `IWaylandHost`, the frame its `IWaylandFrame`): always when it supports nothing else, and
+//! first when the compositor draws title bars; a view that fails to attach there is tried on X11
+//! with a fresh view, and one whose window the compositor gives no title bar after all is tried
+//! on X11 too. On macOS and Windows, when the view `canResize`, the window gets a resize handle:
+//! user resizes are constrained live by `checkSizeConstraint` (the window delegate's
 //! `windowWillResize:toSize:` / `WM_SIZING`) and applied with `onSize` once the window has its
 //! new size (`windowDidResize:` / `WM_SIZE`); the zoom button zooms to a constrained size. Window
 //! notifications caused by the host's own resizes (a plugin's `resizeView`, or snapping the
 //! window to a constrained size) are not negotiated again, and `resizeView` is accepted only
 //! from the attached view and refused (`kResultFalse`) while another one is in progress, so
-//! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
-//! (`IPlugViewContentScaleSupport`) is not hosted yet.
+//! neither side can make resizes recurse. X11 and Wayland windows keep the plugin's size. Content
+//! scaling (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! registered UI thread while the instance processes on the audio thread (VST3's own threading
 //! model: the controller and its views live on the UI thread). Parameter edits made in the editor
@@ -230,6 +235,14 @@ mod api {
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
     }
+    #[cfg(windows)]
+    pub fn reads_of_process() -> Option<u64> {
+        ffi::window::reads_of_process()
+    }
+    #[cfg(not(windows))]
+    pub fn reads_of_process() -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -312,6 +325,9 @@ mod api {
         state
     }
     pub fn register_ui_thread() {}
+    pub fn reads_of_process() -> Option<u64> {
+        None
+    }
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -471,6 +487,12 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
 /// macOS the platform's own main-thread check is authoritative instead.
 pub fn register_ui_thread() {
     api::register_ui_thread()
+}
+
+/// How many times this process has read from files and devices so far, plugins included (Windows; `None` elsewhere). No
+/// plugin says when it has loaded its sounds, but while one does, this goes up.
+pub fn reads_of_process() -> Option<u64> {
+    api::reads_of_process()
 }
 
 /// Paints the app's window from a helper thread. Windows sends a paint only once no other message
