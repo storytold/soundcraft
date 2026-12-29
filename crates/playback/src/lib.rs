@@ -990,6 +990,15 @@ impl Player {
         self.side().capture_states_checked()
     }
 
+    /// As [`Player::capture_states_checked`] for a deliberate save (Save, a bounce or export): a state read while
+    /// automation holds one of its parameters under a lane the insert doesn't store has the value the parameter returns
+    /// to, not the lane's. Where the plugin can't be made to give that, it gives what the plain read gives. It makes
+    /// another instance of each such plugin, which can take a second or more: autosave and other routine reads use
+    /// [`Player::capture_states_checked`].
+    pub fn capture_base_states_checked(&self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.side().capture_base_states_checked()
+    }
+
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {

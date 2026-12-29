@@ -8586,7 +8586,10 @@ fn captured_state_restores_the_gain_under_an_unstored_lane() {
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     audio.fill(&mut [0.; 1024], 2);
     assert_eq!(live.save_state(), Some(gain_state(1.5)));
-    let (states, failed) = side.capture_states_checked();
+    let (routine, failed) = side.capture_states_checked();
+    assert!(failed.is_empty());
+    assert_eq!(routine, vec![(first, 0, gain_state(1.5)), (second, 0, gain_state(1.5))], "a routine read is the live state, with no copy made");
+    let (states, failed) = side.capture_base_states_checked();
     assert!(failed.is_empty());
     assert_eq!(states, vec![(first, 0, gain_state(0.5)), (second, 0, gain_state(0.75))]);
     assert_eq!(live.save_state(), Some(gain_state(1.5)), "capture left the playing instance alone");
@@ -8598,4 +8601,86 @@ fn captured_state_restores_the_gain_under_an_unstored_lane() {
     tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
     audio.fill(&mut [0.; 1024], 2);
     assert_eq!(live.save_state(), Some(gain_state(0.5)));
+}
+
+/// A hosted plugin whose id no host makes, so a copy of it can't be.
+struct NoCopy {
+    bases: soundcraft_dsp::AutomationBases,
+    /// Where the reader finds the bases the plugin was given, to change them while it reads.
+    churn: Option<Arc<Mutex<Option<soundcraft_dsp::AutomationBases>>>>,
+}
+
+static NO_COPY: soundcraft_dsp::PluginInfo = soundcraft_dsp::PluginInfo {
+    id: "clap:org.soundcraft.test.nobody-makes-this",
+    name: "No copy",
+    short_name: "No copy",
+    category: soundcraft_dsp::Category::Other,
+    params: &[soundcraft_dsp::ParamInfo {
+        id: "7",
+        name: "Gain",
+        min: 0.,
+        max: 2.,
+        default: 1.,
+        unit: soundcraft_dsp::Unit::Ratio,
+        taper: soundcraft_dsp::Taper::Linear,
+        choices: &[],
+        automatable: true,
+    }],
+    is_instrument: false,
+    audiosuite: false,
+};
+
+impl Plugin for NoCopy {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        &NO_COPY
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+    fn state_reader(&mut self) -> Option<Box<dyn PluginStateReader>> {
+        let churn = self.churn.clone();
+        Some(Box::new(move || {
+            if let Some(bases) = churn.as_ref().and_then(|c| c.lock().unwrap().clone()) {
+                // A hold begins and ends while the bytes are written.
+                bases.set(0, Some(0.5));
+                bases.set(0, None);
+            }
+            Some(b"live".to_vec())
+        }))
+    }
+}
+
+/// A plugin that can't be copied must not make a save fail that a plain read gives: moves, presets and freezes would be
+/// refused for as long as a lane holds one of its parameters.
+#[test]
+fn a_save_gives_the_live_state_of_a_plugin_that_cannot_be_copied() {
+    soundcraft_clap_host::set_system_folders(false);
+    let mut plugin = NoCopy { bases: Default::default(), churn: None };
+    let mut reader = callback::capture_reader(&mut plugin, 48_000., 2).unwrap();
+    assert_eq!(reader.save_base_state(), Some(b"live".to_vec()), "nothing is held");
+    plugin.bases.set(0, Some(0.5));
+    assert_eq!(reader.save_base_state(), Some(b"live".to_vec()), "held, and no copy can be made");
+    assert_eq!(reader.save_state(), Some(b"live".to_vec()));
+}
+
+/// A hold that began and ended while the bytes were written leaves the same holds before and after, but the bytes can
+/// have the lane's value in them.
+#[test]
+fn a_save_is_unread_when_a_hold_came_and_went_while_the_state_was_read() {
+    let churn = Arc::new(Mutex::new(None));
+    let mut plugin = NoCopy { bases: Default::default(), churn: Some(Arc::clone(&churn)) };
+    let mut reader = callback::capture_reader(&mut plugin, 48_000., 2).unwrap();
+    assert_eq!(reader.save_base_state(), Some(b"live".to_vec()), "no hold came");
+    *churn.lock().unwrap() = Some(plugin.bases.clone());
+    assert_eq!(reader.save_base_state(), None);
+    assert_eq!(reader.save_state(), Some(b"live".to_vec()), "a plain read doesn't look at holds");
 }

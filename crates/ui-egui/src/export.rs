@@ -124,7 +124,8 @@ impl SoundApp {
         }
     }
 
-    /// The live plugins' states, and the slots whose instance failed to give one.
+    /// The live plugins' states as a deliberate render or copy of the session stores them (with the value a
+    /// parameter returns to under an unstored lane), and the slots whose instance failed to give one.
     fn export_states(&self) -> (soundcraft_playback::PluginStates, Vec<(TrackId, usize)>) {
         #[cfg(test)]
         if let Some(states) = &self.captured_states_for_test {
@@ -134,7 +135,7 @@ impl SoundApp {
             return (states, Vec::new());
         }
         let Some(player) = &self.player else { return Default::default() };
-        let (states, mut unread) = player.capture_states_checked();
+        let (states, mut unread) = player.capture_base_states_checked();
         // As for a save of the open session: an instance the slot was since given another state for holds nothing needed.
         unread.retain(|&(track, slot)| player.state_generation(track, slot).is_none_or(|g| g == self.engine.state_generation(track, slot)));
         (current_states(&self.engine, states, |track, slot| player.state_generation(track, slot)), unread)

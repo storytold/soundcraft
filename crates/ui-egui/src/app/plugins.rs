@@ -70,6 +70,18 @@ impl SoundApp {
     /// now hold: their instance failed to give it, or it couldn't be stored (too large, say). A
     /// state not stored because the slot was given another since isn't a failure.
     pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
+        self.capture_plugin_states_with(false)
+    }
+
+    /// As [`Self::capture_plugin_states_checked`] for a deliberate save of the session or a render of it: where
+    /// automation holds a plugin's parameter under a lane the session doesn't store, the state stored is the one the
+    /// parameter returns to, not the lane's value at the playhead. That makes another instance of the plugin, which
+    /// can take a second or more with a big one: autosave, the window watch, a move and a freeze read the plain state.
+    pub(crate) fn capture_plugin_states_for_save(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
+        self.capture_plugin_states_with(true)
+    }
+
+    fn capture_plugin_states_with(&mut self, base: bool) -> Vec<(soundcraft_model::TrackId, usize)> {
         #[cfg(test)]
         if let Some(states) = &self.captured_states_for_test {
             let failed = self.store_plugin_states(states.clone());
@@ -80,7 +92,7 @@ impl SoundApp {
         let mut failed = Vec::new();
         self.store_untouched_states();
         if let Some(p) = &self.player {
-            let (states, mut unread) = p.capture_states_checked();
+            let (states, mut unread) = if base { p.capture_base_states_checked() } else { p.capture_states_checked() };
             // An instance the slot has since been given another state for holds nothing the session
             // needs: a failed read of it doesn't hold the slot's move back.
             unread.retain(|&(t, slot)| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot)));

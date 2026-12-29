@@ -2325,52 +2325,82 @@ pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &so
     }
 }
 
-/// State bytes are opaque. Write base values on an isolated instance so saving never moves
-/// a knob in the playing instance. A failed restore or write counts as an unread state.
-fn capture_reader(plugin: &mut dyn Plugin, rate: f32, ch: usize) -> Option<Box<dyn PluginStateReader>> {
-    let mut reader = plugin.state_reader()?;
-    let info = plugin.info();
-    let Some(shared) = plugin.automation_bases() else { return Some(reader) };
-    *shared = soundcraft_dsp::AutomationBases::new(info.params.len());
-    let bases = shared.clone();
-    Some(Box::new(move || {
-        // A hold can end while the plugin writes the bytes, or begin before it finishes.
+/// Reads a hosted plugin's state. [`PluginStateReader::save_state`] is the plain read of the live instance. For a
+/// deliberate save, [`PluginStateReader::save_base_state`] also puts back the values the mixer holds under lanes
+/// the insert doesn't store, on another instance made from the bytes, so the playing one never moves. That costs
+/// the time of making an instance (a second or more for a big plugin), which is why routine reads (autosave, the
+/// window watch, moving a plugin, freezing) use the plain one.
+struct BaseReader {
+    reader: Box<dyn PluginStateReader>,
+    bases: soundcraft_dsp::AutomationBases,
+    info: &'static soundcraft_dsp::PluginInfo,
+    rate: f32,
+    ch: usize,
+}
+
+impl PluginStateReader for BaseReader {
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        self.reader.save_state()
+    }
+
+    fn save_base_state(&mut self) -> Option<Vec<u8>> {
+        let (info, bases) = (self.info, &self.bases);
         let held_values = || info.params.iter().enumerate().filter_map(|(i, p)| Some((p.id, bases.get(i)?))).collect::<Vec<_>>();
-        let mut held = held_values();
-        let data = reader.save_state()?;
-        if held != held_values() {
+        // A hold can end while the plugin writes the bytes, or begin before it finishes, and one can do both in
+        // between with nothing held on either side: the bytes may hold a lane's value that nothing here would put back.
+        let (changes, held) = (bases.changes(), held_values());
+        let data = self.reader.save_state()?;
+        if held != held_values() || changes != bases.changes() {
             return None;
         }
         if held.is_empty() {
             return Some(data);
         }
-        let mut copy = soundcraft_mix::create_instance(info.id, Some(&data), rate, BLOCK, ch)?;
-        if copy.refused_state {
+        // A plugin that can't make another instance or take the values on it keeps what it gave: the state of a
+        // read that is not corrected, as before.
+        let corrected = put_bases_back(info, self.rate, self.ch, &data, held);
+        Some(corrected.unwrap_or(data))
+    }
+}
+
+/// `data` (a state of the plugin `info`) with `held` (parameter id, value to return to) written on another instance of
+/// it, on silent blocks. `None` when the plugin doesn't make, restore or take them.
+fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data: &[u8], mut held: Vec<(&'static str, f32)>) -> Option<Vec<u8>> {
+    let mut copy = soundcraft_mix::create_instance(info.id, Some(data), rate, BLOCK, ch)?;
+    if copy.refused_state {
+        return None;
+    }
+    let mut silence = vec![vec![0.; BLOCK]; ch];
+    while !held.is_empty() {
+        let before = held.len();
+        let mut rejected = false;
+        held.retain(|&(id, value)| match copy.plugin.admit_param(id, value) {
+            ParamAdmission::Accepted => false,
+            ParamAdmission::Retry => true,
+            ParamAdmission::Rejected => {
+                rejected = true;
+                false
+            }
+        });
+        if rejected || before == held.len() {
             return None;
         }
-        let mut silence = vec![vec![0.; BLOCK]; ch];
-        while !held.is_empty() {
-            let before = held.len();
-            let mut rejected = false;
-            held.retain(|&(id, value)| match copy.plugin.admit_param(id, value) {
-                ParamAdmission::Accepted => false,
-                ParamAdmission::Retry => true,
-                ParamAdmission::Rejected => {
-                    rejected = true;
-                    false
-                }
-            });
-            if rejected || before == held.len() {
-                return None;
-            }
-            for samples in &mut silence {
-                samples.fill(0.);
-            }
-            copy.plugin.process(&mut silence, BLOCK);
+        for samples in &mut silence {
+            samples.fill(0.);
         }
-        let mut corrected = copy.plugin.state_reader()?;
-        corrected.save_state()
-    }))
+        copy.plugin.process(&mut silence, BLOCK);
+    }
+    copy.plugin.state_reader()?.save_state()
+}
+
+/// The reader of `plugin`'s state, one that can also give the state without the values held under lanes (see [`BaseReader`])
+/// where the plugin shares them with the mixer.
+pub(crate) fn capture_reader(plugin: &mut dyn Plugin, rate: f32, ch: usize) -> Option<Box<dyn PluginStateReader>> {
+    let reader = plugin.state_reader()?;
+    let info = plugin.info();
+    let Some(shared) = plugin.automation_bases() else { return Some(reader) };
+    *shared = soundcraft_dsp::AutomationBases::new(info.params.len());
+    Some(Box::new(BaseReader { reader, bases: shared.clone(), info, rate, ch }))
 }
 
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
@@ -2689,20 +2719,27 @@ impl Side {
         self.capture_states_checked().0
     }
 
-    /// Every live instance's state, and the slots whose instance failed to give one.
+    /// Every live instance's state, and the slots whose instance failed to give one. A plain read of each live
+    /// instance: where the mixer holds a parameter under a lane the insert doesn't store, the state has the lane's value.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
-        self.read_states(|_| true)
+        self.read_states(|_| true, false)
+    }
+
+    /// As [`Self::capture_states_checked`] for a deliberate save, where each state has the value its parameter returns
+    /// to under such a lane (see [`BaseReader`]): it can take long for each such instance.
+    pub(crate) fn capture_base_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.read_states(|_| true, true)
     }
 
     /// As [`Self::capture_states_checked`], of the instances in `slots`.
     pub(crate) fn capture_states_of_checked(&mut self, slots: &[(TrackId, usize)]) -> (PluginStates, Vec<(TrackId, usize)>) {
-        self.read_states(|k| slots.contains(k))
+        self.read_states(|k| slots.contains(k), false)
     }
 
-    fn read_states(&mut self, wanted: impl Fn(&(TrackId, usize)) -> bool) -> (PluginStates, Vec<(TrackId, usize)>) {
+    fn read_states(&mut self, wanted: impl Fn(&(TrackId, usize)) -> bool, base: bool) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
         for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !matches!(self.refused.get(*k), Some(Refused::Unopened(_))) && wanted(k)) {
-            match r.save_state() {
+            match if base { r.save_base_state() } else { r.save_state() } {
                 Some(data) => read.push((t, slot, data)),
                 None => failed.push((t, slot)),
             }

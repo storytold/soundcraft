@@ -271,20 +271,30 @@ pub enum ParamAdmission {
 /// Values to return to after automation. Allocated with the state reader on the control thread.
 /// The mixer publishes a finite value before the first lane write and clears it on release.
 #[derive(Clone, Default)]
-pub struct AutomationBases(std::sync::Arc<[std::sync::atomic::AtomicU32]>);
+pub struct AutomationBases {
+    values: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
+    /// How many times a value was published or cleared, so a hold that began and ended between two
+    /// looks still shows (wrapping).
+    changes: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
 
 impl AutomationBases {
     pub fn new(count: usize) -> Self {
-        Self((0..count).map(|_| std::sync::atomic::AtomicU32::new(f32::NAN.to_bits())).collect())
+        Self { values: (0..count).map(|_| std::sync::atomic::AtomicU32::new(f32::NAN.to_bits())).collect(), changes: Default::default() }
     }
     pub fn set(&self, index: usize, base: Option<f32>) {
-        if let Some(value) = self.0.get(index) {
+        if let Some(value) = self.values.get(index) {
             value.store(base.unwrap_or(f32::NAN).to_bits(), std::sync::atomic::Ordering::Release);
+            self.changes.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
     pub fn get(&self, index: usize) -> Option<f32> {
-        let value = f32::from_bits(self.0.get(index)?.load(std::sync::atomic::Ordering::Acquire));
+        let value = f32::from_bits(self.values.get(index)?.load(std::sync::atomic::Ordering::Acquire));
         value.is_finite().then_some(value)
+    }
+    /// Changes so far: the same number before and after a read means no hold began or ended between.
+    pub fn changes(&self) -> u32 {
+        self.changes.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -528,6 +538,14 @@ pub trait PluginEditor: Send {
 pub trait PluginStateReader: Send {
     /// What [`Plugin::save_state`] would return; `None` once the instance is gone.
     fn save_state(&mut self) -> Option<Vec<u8>>;
+    /// As [`Self::save_state`] for a deliberate save of the session: where the mixer holds a
+    /// parameter under a lane the insert doesn't store, the state holds the value to return to, not the lane's.
+    /// A reader that can't tell, or can't make that, gives what [`Self::save_state`] gives. It can take long (it
+    /// may make another instance), so a routine read doesn't use it. `None` when the instance is gone or a hold
+    /// began or ended while it read.
+    fn save_base_state(&mut self) -> Option<Vec<u8>> {
+        self.save_state()
+    }
 }
 
 impl<F: FnMut() -> Option<Vec<u8>> + Send> PluginStateReader for F {
