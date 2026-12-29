@@ -298,6 +298,22 @@ impl SoundApp {
         }
     }
 
+    /// Capture updates the whole session. For a preset or selected-track export, only warn
+    /// about unread plugins on tracks that went into the file.
+    fn keep_unread_in_file(&self, id: &str, params: &Value, reply: &Value, unread: &mut Vec<(TrackId, usize)>) {
+        if id == "track.save_preset" {
+            // The preset names the first requested track in its reply.
+            unread.retain(|(track, _)| reply["track"] == track.0);
+        } else if id == "file.export_selected_tracks_as_session"
+            && !unread.is_empty()
+            && let Ok(keep) = soundcraft_engine::cmd::tracks_required(&self.engine, id, params)
+        {
+            unread.retain(|(track, _)| {
+                keep.contains(track) || self.engine.session().track(*track).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Master)
+            });
+        }
+    }
+
     /// Says what an import or a save that went through could not do.
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
@@ -741,6 +757,7 @@ impl SoundApp {
                 bounce::explain_what_is_missing(self, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
+                self.keep_unread_in_file(id, &params, &v, &mut unread);
                 self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
