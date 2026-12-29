@@ -144,19 +144,23 @@ fn a_stopped_track_hears_and_meters_its_bus_without_an_input_device() {
     }
 }
 
+/// Also at half speed: the bus goes at the pace of the timeline, unlike an input (#3279).
 #[test]
 fn a_take_of_a_bus_is_the_bus_sample_by_sample() {
-    for compensated in [true, false] {
+    for (compensated, speed) in [(true, 1_000), (false, 1_000), (true, 500)] {
         let (mut s, bus) = session();
         s.edit.delay_compensation = compensated;
-        let mut pass = Pass::new(&format!("plain-{compensated}"), &s, bus, ChannelFormat::Stereo);
+        let mut pass = Pass::new(&format!("plain-{compensated}-{speed}"), &s, bus, ChannelFormat::Stereo);
+        pass.shared.speed.store(speed, Ordering::Relaxed);
         pass.record(None);
         pass.play(1_000, None, None);
         pass.callbacks(10);
         let played = usize::try_from(pass.position() - 1_000).unwrap();
         let take = pass.take();
-        assert_eq!(take[0].len(), played - if compensated { LATE } else { 0 });
-        assert_bus(&s, bus, &take, 1_000, &format!("delay compensation {compensated}"));
+        // At half speed the mix is a little ahead of the playhead, for the filter that slows it down.
+        let ahead = take[0].len() + if compensated { LATE } else { 0 } - played;
+        assert!(ahead == 0 || speed < 1_000 && ahead < 64, "{ahead} frames more than played at speed {speed}");
+        assert_bus(&s, bus, &take, 1_000, &format!("delay compensation {compensated}, speed {speed}"));
     }
 }
 
