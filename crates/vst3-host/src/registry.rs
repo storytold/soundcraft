@@ -1057,11 +1057,16 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     }
 }
 
+/// A param is user-facing unless hidden, read-only or bypass. A MIDI controller's target stays: it
+/// is automated and edited like any other, and `Vst3Plugin` only holds back its untouched default.
+fn user_param(p: &RawParam) -> bool {
+    p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0
+}
+
 /// Builds and leaks the `PluginInfo` for one plugin type. Called once per id (cached), or twice
 /// when the first build was off the main thread and had choice labels to read (`provisional`).
 fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
-    let params: Vec<ParamInfo> =
-        inst.params().iter().filter(|p| p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0).map(|p| param_info(inst, p)).collect();
+    let params: Vec<ParamInfo> = inst.params().iter().filter(|p| user_param(p)).map(|p| param_info(inst, p)).collect();
     let short: String = d.name.chars().take(8).collect();
     Box::leak(Box::new(PluginInfo {
         id: leak(d.id.clone()),
@@ -1215,6 +1220,20 @@ pub fn mono_to_stereo(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_mapped_params_are_not_session_params() {
+        // A MIDI controller's target is listed like any parameter (`Vst3Plugin` holds back its
+        // untouched default, see the plugin tests: sending it silences instruments, #1445).
+        // Ordinary parameters keep any legal id, also at or above `0x4000_0000`.
+        let param = |id, flags| RawParam { id, title: String::new(), units: String::new(), step_count: 0, default_normalized: 0.0, flags };
+        assert!(user_param(&param(0x4000_0007, 0)), "a mapped CC id");
+        assert!(user_param(&param(0x4000_0000, 0)), "an unmapped high id stays");
+        assert!(user_param(&param(7, 0)));
+        assert!(!user_param(&param(7, PARAM_HIDDEN)));
+        assert!(!user_param(&param(7, PARAM_READ_ONLY)));
+        assert!(!user_param(&param(7, PARAM_BYPASS)));
+    }
 
     /// Clears a `background` count this test set, including when an assertion fails.
     struct BackgroundGuard;
