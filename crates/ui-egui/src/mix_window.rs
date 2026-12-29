@@ -4,50 +4,61 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::INSERT_SECTIONS;
-use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
+use soundcraft_engine::cmd::{INSERT_SECTIONS, SECTION_SLOTS};
+use soundcraft_model::{AutoParam, ChannelFormat, INSERT_SLOTS, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
+mod find;
 mod insert_drag;
+mod insert_list;
 mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
+pub(crate) use instrument_drag::{drop_instrument, instrument_targets};
+pub(crate) use plugin_menu::instrument_choices;
 mod route_context;
 mod routing;
 mod send_drag;
 mod sends;
 mod slots;
 
+pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
+pub use insert_list::{InsertLayout, Reveals};
+pub(crate) use insert_list::{ListPlace, insert_list, list_takes_wheel};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
-pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
-pub(crate) use routing::{free_bus_name, input_name, output_available, output_name, route_popup};
+pub(crate) use routing::{
+    free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
+};
 #[cfg(test)]
 use sends::dragged_send_db;
 #[cfg(test)]
 pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
-pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
+pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    crate::panels::lost_output::show(app, ui, crate::MainWindow::Mix);
     // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
     // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
     // strips stay in view, and all of it is on hover.
-    if !app.ui.status.is_empty() {
+    let status = app.status_shown();
+    if !status.is_empty() {
         let t = Tokens::current();
         let wrap = (ui.available_width() - 20.0).max(40.0);
-        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
+        let galley = crate::edit_window::status_galley(ui, &status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
@@ -59,24 +70,53 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
 /// be seen at once, e.g. one per monitor. Closing that window brings Mix back into the main one.
-/// Backends without multiple windows show it as a floating egui window instead.
+/// Keys pressed in it run the shortcuts as those of the main window do. Backends without multiple
+/// windows show it as a floating egui window instead, whose keys are the main window's.
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
     let id = separate_viewport();
+    // A modal dialog in the main window holds back the shortcuts here too (`shortcuts::handle` knows only
+    // SoundCraft's own dialogs).
+    let held = app.ui.show_search || crate::framework::modal_open(ctx);
     ctx.show_viewport_immediate(id, builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
-        // Embedded viewports share the root pass, which already dispatched clipboard chords.
+        // Whether a dialog was open before. While this window has the keyboard, that is as of its last pass: the
+        // macOS menu bar runs its items before the windows draw.
+        let seen = egui::Id::unique("mix_dialog_seen");
+        let keyboard = ui.ctx().viewport_id() == id && ui.input(|i| i.viewport().focused) == Some(true);
+        let last_pass = keyboard.then(|| ui.data(|d| d.get_temp::<bool>(seen))).flatten();
+        let dialog = last_pass.unwrap_or_else(|| dialog_in_main(app));
+        // Embedded viewports share the root pass, which already dispatched clipboard chords and shortcuts.
         // Only a native viewport has its own event stream and needs its own conversion.
         if class != egui::ViewportClass::EmbeddedWindow {
             crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
+            // The main window's pass saw only its own pointer. A fader held here is held too: it stays one undo
+            // step and writes automation.
+            app.pointer_down |= ui.ctx().input(|i| i.pointer.any_down());
+            app.end_step_at_new_gesture(ui.ctx());
+            // After the pointer, as in the main window: a key pressed with a fader held finds it held, and one
+            // pressed with a new press makes a step of its own.
+            if !held {
+                crate::shortcuts::handle(app, ui.ctx());
+            }
         }
-        if std::mem::take(&mut app.focus_mix) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        // As the main window does for a press of its own, which it sees also when Mix is shown inside it.
+        if ui.ctx().viewport_id() == id && ui.input(|i| i.pointer.any_pressed()) {
+            app.end_plugin_turn();
         }
+        app.drawing_separate_mix = true;
         show(app, ui);
+        app.drawing_separate_mix = false;
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
+        // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
+        let dialog_now = dialog_in_main(app);
+        if !dialog && dialog_now {
+            bring_forward(app, crate::MainWindow::Edit);
+        }
+        ui.data_mut(|d| d.insert_temp(seen, dialog_now));
+        come_forward(app, ui.ctx());
         // Embedded Mix shares the root pass and its floating controls. Only a native Mix
         // viewport has its own accessibility tree and needs to flush here.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
@@ -85,6 +125,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // This window's own bypass gesture: its pointer and pass are not the main window's. Shown
         // inside the main window instead, the main window's pass runs it.
         if ui.ctx().viewport_id() == id {
+            app.end_mix_pass(ui.ctx());
             finish_bypass_gesture(app, &ui.ctx().clone());
         }
         crate::app::status_live_region(ui, &mut app.ui, true);
@@ -94,9 +135,73 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     });
 }
 
+/// Whether one of the dialogs that open in the main window is up, also one that floats there.
+fn dialog_in_main(app: &SoundApp) -> bool {
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || app.ui.show_shortcuts
+}
+
 /// The Mix window's own native window, while Mix is in a separate window.
 pub(crate) fn separate_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("soundcraft.mix")
+}
+
+/// The input of any window just before its pass, for eframe's `ViewportHooks::raw_input`: eframe doesn't call the app's
+/// `raw_input_hook` for the Mix window of its own, which is an immediate viewport. Leaves the input of other windows alone.
+pub fn separate_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if raw.viewport_id == separate_viewport() {
+        crate::app::mix_raw_input(ctx, raw);
+    }
+}
+
+/// Whether the pass under way is that of a Mix window of its own: a key pressed in it is Mix's.
+pub(crate) fn pass_is_separate(app: &SoundApp) -> bool {
+    app.docking_context.as_ref().is_some_and(|ctx| ctx.viewport_id() == separate_viewport())
+}
+
+/// Whether Mix is in front: on screen in the main window or, in a window of its own, the one with the keyboard.
+pub(crate) fn in_front(app: &SoundApp) -> bool {
+    if !app.ui.mix_separate {
+        return app.ui.window == crate::MainWindow::Mix;
+    }
+    if let Some(next) = &app.forward {
+        return next.window == crate::MainWindow::Mix;
+    }
+    let focused = |window| app.docking_context.as_ref().and_then(|ctx| ctx.input_for(window, |i| i.viewport().focused)) == Some(true);
+    pass_is_separate(app) || (focused(separate_viewport()) && !focused(egui::ViewportId::ROOT))
+}
+
+/// A window on its way to the front, see [`bring_forward`].
+pub(crate) struct Forward {
+    window: crate::MainWindow,
+    /// The keys pressed in the pass that asked, and the window they were pressed in.
+    keys: Vec<egui::Key>,
+    pressed_in: egui::ViewportId,
+}
+
+/// Brings the Edit or the Mix window to the front, when Mix has a window of its own. Asked for with a key, it comes
+/// once the key is up: the OS sends the auto-repeats of a held key to the window in front, which takes the first for
+/// a new press, so a held Mix/Edit key would switch back and forth.
+pub(crate) fn bring_forward(app: &mut SoundApp, window: crate::MainWindow) {
+    let pressed = |event: &egui::Event| match event {
+        egui::Event::Key { key, pressed: true, .. } => Some(*key),
+        _ => None,
+    };
+    let ctx = app.docking_context.as_ref();
+    let keys = ctx.map_or_else(Vec::new, |ctx| ctx.input(|i| i.events.iter().filter_map(pressed).collect()));
+    let pressed_in = ctx.map_or(egui::ViewportId::ROOT, egui::Context::viewport_id);
+    app.forward = app.ui.mix_separate.then_some(Forward { window, keys, pressed_in });
+}
+
+/// Gives the keyboard to the window [`bring_forward`] asked for, unless its key is still down. Called in the Mix
+/// window's pass. Who leaves the window with the key down, for another program say, stays where they went.
+fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
+    let key_up = |next: &mut Forward| !ctx.input_for(next.pressed_in, |i| next.keys.iter().any(|key| i.key_down(*key)));
+    let Some(next) = app.forward.take_if(key_up) else { return };
+    if !next.keys.is_empty() && ctx.input_for(next.pressed_in, |i| i.viewport().focused) == Some(false) {
+        return;
+    }
+    let to = if next.window == crate::MainWindow::Mix { ctx.viewport_id() } else { egui::ViewportId::ROOT };
+    ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
 }
 
 /// The separate Mix window was closed: Mix goes back into the main window.
@@ -123,7 +228,8 @@ pub(super) fn keep_in_view(entry: &egui::Response) {
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
 /// less video tracks, which have no mixer.
 pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
-    t.kind != TrackKind::Video && s.track_shown(t)
+    // Picture tracks and basic folders have no audio path, so no strip.
+    !matches!(t.kind, TrackKind::Video | TrackKind::BasicFolder) && s.track_shown(t)
 }
 
 /// How much lighter a strip's body is at its top than at its foot: it is a gradient between the two.
@@ -179,12 +285,12 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     chain
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each folder's own strip
+/// Draw the horizontal Mix window strips for visible non-video tracks, or those of them it keeps, with a frame round each folder's own strip
 /// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
+    let ids = find::update(app, ui.ctx());
     let s = app.engine.session();
-    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
     let folders: Vec<bool> = ids.iter().map(|id| s.track(*id).is_some_and(Track::is_folder)).collect();
     // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded. A
@@ -207,6 +313,11 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let measured = ui.ctx().data(|d| d.get_temp::<f32>(body_id));
     let around = 2.0 * deep_top + if color { 2.0 * COLOR_BAND_H - OLD_FOOT_BAND_H } else { 0.0 };
     let body = measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H);
+    // The scrolling insert list takes half of the height the strips have to spare, in whole rows; the fader gets the
+    // rest. Not counted in what a strip needs, or the strips would never shrink back.
+    let list_rows = least_list_rows(app);
+    let spare = if measured.is_some() { ((ui.available_height() - body) / 2.0 / SLOT_PITCH).max(0.0) as usize } else { 0 };
+    let list = ListRows { rows: (list_rows + if list_rows > 0 { spare } else { 0 }).min(INSERT_SLOTS), least: list_rows };
     let tall = ui.available_height() < body;
     let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
     scroll.show(ui, |ui| {
@@ -225,7 +336,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 .zip(&sides)
                 .map(|((id, chain), frame_sides)| {
                     let bands = color.then(|| tracks.get(id).map(|track| band_colours(&tracks, track, chain))).flatten();
-                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands }, scroll_to == Some(*id), deep_top, h)
+                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands, list }, scroll_to == Some(*id), deep_top, h)
                 })
                 .collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
@@ -245,21 +356,29 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             }
             drawn
         });
+        let listed = app.extra.insert_reveals.focused.take();
         if tall {
-            reveal_focused_control(ui, strips.response.rect, &strips.inner);
+            reveal_focused_control(ui, strips.response.rect, &strips.inner, listed);
         }
     });
 }
 
 /// Reveal a newly focused Mix control vertically while keeping the horizontal position.
-fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
+/// `listed` is an insert slot that took the focus, where its list is about to show it.
+fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout], listed: Option<(egui::Id, Rect)>) {
     let Some(id) = ui.ctx().memory(|memory| memory.focused()) else { return };
     let Some(focus) = ui.ctx().read_response(id) else { return };
-    if focus.layer_id != ui.layer_id() || !focus.gained_focus() {
+    let listed = listed.filter(|(slot, _)| *slot == id);
+    if focus.layer_id != ui.layer_id() || (listed.is_none() && !focus.gained_focus()) {
         return;
     }
     // The nested text editor can grow beyond the strip, but the Mix reveals only its fixed box.
-    let rect = drawn.iter().filter_map(|strip| strip.comments).find_map(|(field, bounds)| (field == id).then_some(bounds)).unwrap_or(focus.rect);
+    let rect = drawn
+        .iter()
+        .filter_map(|strip| strip.comments)
+        .chain(listed)
+        .find_map(|(field, bounds)| (field == id).then_some(bounds))
+        .unwrap_or(focus.rect);
     if !strips.contains_rect(rect) {
         return;
     }
@@ -524,11 +643,13 @@ fn short_label(text: &str) -> &str {
 /// place wherever a narrower font (egui's built-in face on a system with no fonts) happened to fit.
 /// Other strips shorten a name only when it doesn't fit with 4 pt to spare on each side.
 fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
+    caption(ui, r, crate::localization::text(text), crate::localization::text(short_label(text)), narrow);
+}
+
+/// [`section_label`] with the full and the short name already in the user's language.
+fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
     let p = ui.painter();
     let color = Tokens::current().section_label;
-    let source = text;
-    let short = crate::localization::text(short_label(source));
-    let text = crate::localization::text(source);
     let label = if narrow { short } else { text };
     let mut galley = p.layout_no_wrap(label.to_owned(), bold(10.0), color);
     if galley.size().x > r.width() - 8.0 {
@@ -596,6 +717,24 @@ struct StripCtx<'a> {
     deep_top: f32,
     /// The comments box's height, from [`comments_box_h`].
     comments_box_h: f32,
+    list: ListRows,
+}
+
+/// How many rows the scrolling insert list has in every strip, and how many of those a strip can't do without. Both
+/// are 0 with the inserts in sections.
+#[derive(Clone, Copy)]
+struct ListRows {
+    rows: usize,
+    least: usize,
+}
+
+/// The rows a strip's insert list always has: as many as the insert sections the Mix shows would, up to ten.
+fn least_list_rows(app: &SoundApp) -> usize {
+    if app.ui.insert_slots != InsertLayout::List {
+        return 0;
+    }
+    let shown = INSERT_SECTIONS.iter().filter(|s| app.ui.mix_views.iter().any(|v| v == s.id || v == "all")).count();
+    shown.min(2) * SECTION_SLOTS
 }
 
 impl StripCtx<'_> {
@@ -622,6 +761,7 @@ struct StripPlace<'a> {
     chain: &'a [TrackId],
     frame_sides: (f32, f32),
     bands: Option<([Color32; BAND_ROWS], usize)>,
+    list: ListRows,
 }
 
 struct StripLayout {
@@ -636,7 +776,7 @@ struct StripLayout {
 /// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour bands at its top and
 /// foot take their height from the controls' area, so the fader gives it up.
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
-    let StripPlace { chain, frame_sides, bands } = place;
+    let StripPlace { chain, frame_sides, bands, list } = place;
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
@@ -689,6 +829,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
         frame_sides,
         deep_top,
         comments_box_h: comments_box_h(ui),
+        list,
     };
     // Preamp and instrument rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
@@ -700,7 +841,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
-    let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
+    let needed = y - r.min.y + MIN_FADER_H + cx.foot_h() - (list.rows - list.least) as f32 * SLOT_PITCH;
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
@@ -838,11 +979,39 @@ pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
     Some(plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name).to_string())
 }
 
+/// How far apart the slots of a strip are.
+const SLOT_PITCH: f32 = 17.0;
+
+/// The strip's inserts as one scrolling list; its caption names the slots in view.
+fn insert_list_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
+    let rows = cx.list.rows;
+    let sec = Rect::from_min_size(pos2(cx.x0, y), vec2(cx.inner_w, 16.0 + rows as f32 * SLOT_PITCH));
+    inset(ui.painter(), sec, Tokens::current().strip_section);
+    let top = sec.min.y + 15.0;
+    // Room for the position bar at the right.
+    let cell = |_: isize, row: isize| Rect::from_min_size(pos2(sec.min.x + 2.0, top + row as f32 * SLOT_PITCH), vec2(cx.inner_w - 7.0, 15.0));
+    // A used slot is drawn a point larger than its cell.
+    let area = Rect::from_min_size(pos2(sec.min.x, top - 1.0), vec2(sec.width(), rows as f32 * SLOT_PITCH));
+    let bar = Rect::from_min_max(pos2(sec.max.x - 3.0, area.min.y), pos2(sec.max.x - 1.0, area.max.y));
+    let drawn = insert_list(app, ui, cx.track, &ListPlace { area, cols: 1, per: rows, cell: &cell, bar });
+    if drawn.scrolls && ui.rect_contains_pointer(area) {
+        // The list took it: the Mix doesn't scroll as well.
+        ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    }
+    let (from, to) = (slots::slot_letter(drawn.first), slots::slot_letter(drawn.first + rows - 1));
+    let (title, short) = (crate::localized_format!("INSERTS {}-{}", from, to), crate::localized_format!("I {}-{}", from, to));
+    caption(ui, sec, &title, &short, cx.narrow);
+    sec.max.y + 4.0
+}
+
 /// The insert and send sections.
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.title, s.first, false));
+    if cx.list.rows > 0 {
+        y = insert_list_section(app, ui, cx, y);
+    }
+    let inserts = INSERT_SECTIONS.iter().filter(|_| cx.list.rows == 0).map(|s| (s.id, s.title, s.first, false));
     for (key, title, off, is_send) in inserts.chain([("sends_ae", "SENDS A-E", 0, true), ("sends_fj", "SENDS F-J", 5, true)]) {
         if !cx.shows(key) {
             continue;
@@ -1050,7 +1219,8 @@ pub(crate) fn has_input_selector(kind: TrackKind) -> bool {
     kind != TrackKind::Master
 }
 
-/// Input (except on master faders), output and automation mode selectors.
+/// Input (except on master faders), output and automation mode selectors. The MIDI output of a MIDI or instrument
+/// track is shown and chosen in its output selector, so no strip needs another row for it.
 fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
@@ -1080,18 +1250,15 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let output = output_name(app, &track.mixer.output);
+        let output = strip_output(app, track);
+        let color = if output.missing { c.visuals().warn_fg_color } else { t.text };
         let resp = selector_box_named(
             &mut c,
             out_r.width(),
             out_r.height(),
-            &output,
-            t.text,
-            SelectorLabels {
-                name: &crate::localized_format!("Output for {}", track.name),
-                value: &output,
-                tooltip: crate::localization::text("Output"),
-            },
+            &output.text,
+            color,
+            SelectorLabels { name: &crate::localized_format!("Output for {}", track.name), value: &output.text, tooltip: &output.tooltip },
         );
         route_popup(app, &resp, id, false);
         path_context_menu(app, &resp, id, false);
@@ -1100,12 +1267,12 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(am_r));
         let mode = track.mixer.automation_mode;
-        let col = if mode == soundcraft_model::AutomationMode::Read {
-            t.auto_read
+        let colors = if mode == soundcraft_model::AutomationMode::Read {
+            [t.auto_read; 2]
         } else if mode == soundcraft_model::AutomationMode::Off {
-            t.text_dim
+            [t.text_dim; 2]
         } else {
-            t.auto_write
+            [t.auto_write, t.auto_write_hover]
         };
         let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
         let label = if mode == soundcraft_model::AutomationMode::TouchLatch {
@@ -1115,12 +1282,12 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         } else {
             &full_label
         };
-        let resp = selector_box_named(
+        let resp = selector_box_hovering(
             &mut c,
             am_r.width(),
             am_r.height(),
             label,
-            col,
+            colors,
             SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
         );
         egui::Popup::menu(&resp).show(|ui| {
@@ -1249,6 +1416,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
@@ -1272,6 +1442,9 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
+    if track.inactive {
+        row.disable();
+    }
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind != TrackKind::Master {
         let solo_label = crate::localized_format!("Solo for {}", track.name);
@@ -1310,11 +1483,16 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         meter_scale(ui.painter(), mr, mr.min.x - 1.0);
     }
     let strip_fmt = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
-    let all_chans = strip_fmt.channels().min(soundcraft_mix::MAX_CHANNELS);
+    let all_chans = strip_fmt.channels().min(crate::METER_BARS);
     let chans = if track.kind == TrackKind::Master { 2 } else { track.channels().min(2) };
     if all_chans > 2 {
-        // One bar per channel, labelled (L R C LFE …).
-        let labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        // One bar per channel, labelled (L R C LFE …). The last of a wider strip is for the channels left too.
+        let mut labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        if strip_fmt.channels() > all_chans
+            && let Some(last) = labels.last_mut()
+        {
+            last.push('+');
+        }
         let level = md.level.get(..all_chans).unwrap_or_default();
         let hold = md.hold.get(..all_chans).unwrap_or_default();
         multi_meter(ui, mr, level, hold, &labels, md.clip);
@@ -1338,15 +1516,20 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
 /// A fader that is actively writing keeps showing its manual position so Touch/Latch rides
 /// remain controllable.
 fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
+    displayed_db(track, &AutoParam::Volume, track.mixer.volume_db, position, overrides_automation)
+}
+
+/// [`displayed_volume_db`] for any level: `stored` is where its own control stands.
+fn displayed_db(track: &Track, param: &AutoParam, stored: f32, position: i64, overrides_automation: bool) -> f32 {
     if !overrides_automation
         && track.mixer.automation_mode.reads()
         && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
-        && let Some(lane) = track.lane(&AutoParam::Volume)
+        && let Some(lane) = track.lane(param)
         && !lane.points.is_empty()
     {
-        return lane.value_at(position, track.mixer.volume_db);
+        return lane.value_at(position, stored);
     }
-    track.mixer.volume_db
+    stored
 }
 
 /// Controls set by hand while stopped, each with the undo step that first did so: Undo of that step releases the control
@@ -1419,7 +1602,7 @@ fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
 
 /// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
 /// own is ridden.
-fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+pub(crate) fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
     use soundcraft_model::AutomationMode as M;
     let s = app.engine.session();
     soundcraft_engine::cmd::group_members(s, lead, send)
@@ -1454,7 +1637,7 @@ fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationM
     grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
 }
 
-/// Both Mix displays follow playback while running and the edit insertion while stopped.
+/// Both Mix displays follow playback while running, and show the level where Play starts while stopped.
 pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
     displayed_volume_db(
         track,
@@ -1484,6 +1667,7 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         }
     }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    app.fader_gesture_in_mix = pass_is_separate(app);
 }
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
@@ -1554,7 +1738,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Midi => "midi",
         TrackKind::Instrument => "inst",
         TrackKind::Vca => "vca",
-        TrackKind::Folder => "folder",
+        TrackKind::Folder | TrackKind::BasicFolder => "folder",
         TrackKind::Video => "video",
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
@@ -1582,7 +1766,10 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     // Shortened word by word to fit the plate, beside the mark on a folder's strip.
     let font = bold(12.0);
     let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, text_r.width() - 4.0);
-    ui.painter().with_clip_rect(text_r).text(text_r.center(), Align2::CENTER_CENTER, &shown, font, ink);
+    // An inactive track's name is dimmed and italic.
+    let name_ink = if track.inactive { ink.lerp_to_gamma(plate, 0.35) } else { ink };
+    let galley = crate::widgets::track_name_galley(ui.painter(), &shown, 12.0, name_ink, track.inactive);
+    ui.painter().with_clip_rect(text_r).galley(Align2::CENTER_CENTER.anchor_size(text_r.center(), galley.size()).min, galley, name_ink);
     let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
     // on a folder's strip, whether it is open.
@@ -1607,12 +1794,19 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
     }
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
+        // Shift adds only strips on screen, not ones Find or Spill left out between them.
+        let shown = find::shown(app.engine.session(), &app.mix_find);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| shown.contains(&t.id));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    nresp.context_menu(|ui| {
+        find::spill_item(app, ui, id);
+        let session = app.engine.session();
+        let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
+        crate::edit_window::track_context_menu_among(app, ui, id, nresp.id, &selected);
+    });
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
@@ -1720,7 +1914,7 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
     let resp = ui.interact(br, ui.scope_id().with(("folder_toggle", track.id.0)), Sense::click());
     let name = if open { crate::localized_format!("{} folder, open", track.name) } else { crate::localized_format!("{} folder, closed", track.name) };
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
-    crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
+    crate::widgets::key_unfocused(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
     disclosure(ui.painter(), br.center(), open, t.text);
     // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour: from the whole
     // of the strip's body, its lighter top as well as its foot, as the body is a gradient between them.
@@ -2007,6 +2201,26 @@ mod tests {
                 app.run("edit.undo", json!({})).unwrap();
                 assert_eq!((stored(&app), shown(&app)), (by_hand, by_hand));
             }
+        }
+    }
+
+    /// What a Mix window's cancelled touch clears is told by the write: a fader moved in the main window's pass, such as the
+    /// one in Edit, is not the Mix window's, also after one that was.
+    #[test]
+    fn a_fader_write_records_whether_the_separate_mix_window_made_it() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let lead = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let ctx = egui::Context::default();
+        for (window, in_mix) in [(egui::ViewportId::ROOT, false), (super::separate_viewport(), true), (egui::ViewportId::ROOT, false)] {
+            let windows = [egui::ViewportId::ROOT, window].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: window, viewports: windows, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                app.docking_context = Some(ui.ctx().clone());
+                super::move_track_fader(&mut app, lead, 0.0, -4.0);
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(app.fader_gesture_in_mix, in_mix, "a fader moved in {window:?}");
         }
     }
 
