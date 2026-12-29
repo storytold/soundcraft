@@ -175,6 +175,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
     win(ctx, &mut open, "System Usage", vec2(320.0, 260.0), |ui| {
         let t = Tokens::current();
+        // The figures change without input: look again when the memory sampler has a new reading.
+        ui.ctx().request_repaint_after(crate::system_usage::SAMPLE_EVERY);
         ui.caption(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         crate::widgets::checkbox(ui, &mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
         ui.caption(crate::localized_format!(
@@ -216,6 +218,28 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ui.caption(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.caption(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.caption(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
+        let u = crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open());
+        use crate::system_usage::mib;
+        let process =
+            u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
+        ui.caption(crate::localized_format!(
+            "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB",
+            process,
+            mib(u.audio_bytes),
+            mib(u.disk_cache_bytes)
+        ));
+        let late = u.late_samples > 0 || u.failed_reads > 0;
+        let disk = crate::localized_format!(
+            "Disk: {} files played from disk; {} samples read late, {} reads failed",
+            u.streamed_files,
+            u.late_samples,
+            u.failed_reads
+        );
+        if late {
+            ui.caption(egui::RichText::new(disk).color(ui.visuals().warn_fg_color));
+        } else {
+            ui.caption(disk);
+        }
     });
     app.ui.show_system_usage = open;
 }
