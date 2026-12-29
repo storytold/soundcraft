@@ -340,7 +340,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
+                crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -1116,7 +1116,6 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let s = e.session_mut();
-    let gain_bypassed = crate::clip_effects::bypassed_gains(s);
     let folders = summing_folders(s, &tracks);
     let mut out = Vec::new();
     let mut copies = Vec::new();
@@ -1134,9 +1133,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
-                    let bypassed = gain_bypassed.contains(&c.id);
-                    c.id = s.new_clip_id();
-                    crate::clip_effects::bypass_gain(s, c.id, bypassed);
+                    c.id = crate::clip_effects::id_for_copy(s, c.id);
                 }
             }
         }

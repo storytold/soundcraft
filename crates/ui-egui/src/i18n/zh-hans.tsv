@@ -1262,6 +1262,8 @@ automation	trim	微调
 	Join us on Discord	加入我们的 Discord
 	Loading SoundCraft…	正在加载 SoundCraft…
 	Loop Length	循环长度
+	Fit to Grid	适应网格
+	{n} clip(s) were not looped: {reason}	有 {n} 个片段未被循环：{reason}
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
 	MIDI input was dropped during the take: it is incomplete, and notes held at that point end there	录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束

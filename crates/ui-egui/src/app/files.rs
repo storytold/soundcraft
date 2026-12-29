@@ -9,6 +9,8 @@ impl SoundApp {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
+        // The marker a command went to was the old session's.
+        self.marker_shown = None;
         self.replaced_states.clear();
         self.watched_plugins.clear();
         self.export_edits.clear();
@@ -19,7 +21,7 @@ impl SoundApp {
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
         self.ops.identify_meter_sel = None;
-        (self.edit_layout.press_view, self.edit_layout.stopped) = (None, None);
+        self.edit_layout.forget_presses();
         self.stopped_volume_overrides.clear();
         self.stopped_send_overrides.clear();
         // The Output window shows a track of the old session: a track of the new one can have

@@ -94,6 +94,12 @@ struct ParamState {
     /// What the plugin made of the last value a lane sent over the stored one (third-party plugins).
     /// When it reports another, an edit in its own window moved it off the lane.
     settled: Option<f32>,
+    /// The last value the plugin was given for this parameter, restored or chosen; none before any.
+    given: Option<f32>,
+    /// The host has chosen a value for it: an automated one, or a stored one that changed after the
+    /// plugin had one. Until then the plugin has only been given the session's stored value, which
+    /// it may skip when it is its own untouched default (`Plugin::admit_restored_param`).
+    chosen: bool,
 }
 
 /// Stands in `PluginSlot::applied` for a stored key the plugin has no parameter for.
@@ -147,6 +153,9 @@ pub(crate) struct PluginSlot {
     /// ([`apply_params`]) are where it starts from. Finding its latency (`note_insert_latency`) sends
     /// values too, but reads them on an earlier clock, so it leaves the start to that pass.
     pub(crate) starting: bool,
+    /// The plugin has not yet been given all the stored values once: those it gets until then are
+    /// restored, not chosen (see [`ParamState::chosen`]).
+    restoring: bool,
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
@@ -223,6 +232,7 @@ impl PluginSlot {
             skipped: false,
             impulse,
             starting: true,
+            restoring: true,
         }
     }
 
@@ -1730,6 +1740,8 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         }
     }
     slot.lanes = order;
+    // Every stored value has been given to the plugin once.
+    slot.restoring = false;
     // An insert stored without `solo` plays its audition, its lane or the plugin's default, whatever was
     // last sent (the stored-values pass never visits a key the map lacks).
     // Built-ins only: a third-party plugin's baseline is its saved state, not its defaults.
@@ -1929,22 +1941,34 @@ fn apply_values(
         let place = slot.applied.get(index).copied();
         let (param, last) = place.unwrap_or_else(|| (plugin_param_index(slot, k).unwrap_or(UNLISTED), f32::NAN));
         let (val, by_lane) = value(k, *v);
-        let settled = slot.params.get(param).and_then(|s| s.settled).filter(|_| by_lane && third_party);
+        let state = slot.params.get(param).copied().unwrap_or_default();
+        let sent = state.given.is_some();
+        let settled = state.settled.filter(|_| by_lane && third_party);
         let diverged = settled.is_some_and(|settled| slot.plugin.param(k).is_some_and(|live| live_differs_from_lane(live, settled)));
         // Only queue pressure keeps the target pending. A rejected ID or impossible mapping
         // must not cost a host lookup on each unchanged audio block.
-        if val.to_bits() != last.to_bits() || diverged {
+        let differs = val.to_bits() != last.to_bits();
+        // A lane taking over a value that was only restored: the plugin may have skipped that one.
+        let takes_over = by_lane && sent && !state.chosen;
+        if differs || diverged || takes_over {
             note_own(slot, param);
+            // A stored value the plugin was given before (or is first given), and nothing chose
+            // since: a change after the plugin had a value, and a lane, are choices.
+            let changed = state.given.is_some_and(|given| given.to_bits() != val.to_bits());
+            let restore = !by_lane && !state.chosen && !changed && (slot.restoring || sent);
             // Queue pressure is shared by the slot. Stop at the first refusal instead of
             // asking a full queue about every pending target, even when it never drains.
             // This bound is per apply_params call: delay-compensated aux/master inserts can
             // be visited in both latency discovery and processing in a single audio block.
-            if slot.plugin.admit_param(k, val) == ParamAdmission::Retry {
+            let admission = if restore { slot.plugin.admit_restored_param(k, val) } else { slot.plugin.admit_param(k, val) };
+            if admission == ParamAdmission::Retry {
                 slot.deferred_target = index;
                 return false;
             }
             if let Some(state) = slot.params.get_mut(param) {
                 state.settled = (by_lane && third_party).then(|| slot.plugin.param(k).unwrap_or(val));
+                state.given = Some(val);
+                state.chosen |= !restore;
             }
             if k == crate::AUDITION_PARAM {
                 slot.solo_sent = Some(val);
@@ -2993,6 +3017,98 @@ mod apply_params_tests {
         budget.store(9, Ordering::Relaxed);
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert!(sets.lock().unwrap().contains(&("gain".to_string(), -3.0)), "{:?}", sets.lock().unwrap());
+    }
+
+    /// A gain that logs how each parameter was set: a value restored from the session as
+    /// `restore <id>`, a chosen one as `<id>`.
+    struct IntentLog {
+        inner: Box<dyn Plugin>,
+        info: &'static soundcraft_dsp::PluginInfo,
+        sets: Arc<Mutex<Vec<(String, f32)>>>,
+    }
+
+    impl Plugin for IntentLog {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.info
+        }
+        fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+            self.inner.prepare(sr, mb, ch);
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.sets.lock().unwrap().push((id.to_string(), v));
+            true
+        }
+        fn admit_restored_param(&mut self, id: &str, v: f32) -> ParamAdmission {
+            self.sets.lock().unwrap().push((format!("restore {id}"), v));
+            ParamAdmission::Accepted
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.inner.param(id)
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            self.inner.process(io, frames);
+        }
+    }
+
+    fn intent_log(ins: &Insert) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let info = info_of(["a", "b", "c", "d"].map(String::from));
+        let plugin = Box::new(IntentLog { inner: soundcraft_dsp::create("gain").unwrap(), info, sets: Arc::clone(&sets) });
+        let mut slot = PluginSlot::test_instance("gain".into(), 2, plugin);
+        slot.reserve_for(ins);
+        (slot, sets)
+    }
+
+    fn pairs(v: &[(&str, f32)]) -> Vec<(String, f32)> {
+        v.iter().map(|(k, x)| (k.to_string(), *x)).collect()
+    }
+
+    #[test]
+    fn only_the_first_pass_over_stored_params_restores_them() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("b".into(), 1.0);
+        ins.params.insert("d".into(), 2.0);
+        let (mut slot, sets) = intent_log(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        // An edit to a stored param, and a new one, are chosen, also when they equal a default.
+        ins.params.insert("b".into(), 0.0);
+        ins.params.insert("c".into(), 0.0);
+        slot.reserve_for(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        // The new key makes the slot send every value again; only the changed ones are choices.
+        assert_eq!(got, pairs(&[("restore b", 1.0), ("restore d", 2.0), ("b", 0.0), ("c", 0.0), ("restore d", 2.0)]));
+        // Automation is a choice from the first pass on.
+        tr.automation = vec![lane(0, "b", Some(0.0))];
+        let (mut slot, sets) = intent_log(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        assert!(got.contains(&("b".to_string(), 0.0)), "{got:?}");
+        assert!(got.contains(&("restore c".to_string(), 0.0)), "{got:?}");
+    }
+
+    #[test]
+    fn a_lane_taking_over_a_restored_value_sends_it_even_when_the_number_is_the_same() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("a".into(), 0.0);
+        ins.params.insert("b".into(), 0.0);
+        let (mut slot, sets) = intent_log(&ins);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        // A lane for `a` starts reading, at the number that was restored.
+        tr.automation = vec![lane(0, "a", Some(0.0))];
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        assert_eq!(got, pairs(&[("restore a", 0.0), ("restore b", 0.0), ("a", 0.0)]), "sent once, and not again while it stays the same");
     }
 
     #[test]
