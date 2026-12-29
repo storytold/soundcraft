@@ -1,4 +1,4 @@
-//! Separate record and play fader levels for audio tracks (Pro Tools Reference Guide p.783–784).
+//! Separate record and play fader levels for audio tracks.
 //!
 //! An audio track keeps two fader levels: the play level (`mixer.volume_db`) and a record level
 //! that its fader shows, edits and monitors at while the track is record-enabled. Disarming brings
@@ -22,19 +22,6 @@ pub fn record_level_key(track: TrackId) -> String {
     format!("{RECORD_LEVEL_KEY}{}", track.0)
 }
 
-/// `track`'s saved record level, as stored (before it is clamped on read).
-pub(crate) fn stored_record_level(s: &Session, track: TrackId) -> Option<f64> {
-    s.edit.values.get(&record_level_key(track)).copied()
-}
-
-/// Saves `level` as `track`'s record level; `None` leaves it without one (it records at its play level).
-/// Used for a copy of a track, which gets a new id and so would lose the level kept under the old one.
-pub(crate) fn store_record_level(s: &mut Session, track: TrackId, level: Option<f64>) {
-    if let Some(level) = level {
-        s.edit.values.insert(record_level_key(track), level);
-    }
-}
-
 /// `tr`'s record level in dB: the saved one, or its play level when it has none.
 pub fn record_volume_db(s: &Session, tr: &Track) -> f32 {
     s.edit.values.get(&record_level_key(tr.id)).copied().filter(|v| v.is_finite()).map_or(tr.mixer.volume_db, |v| v.clamp(-144.0, 12.0) as f32)
@@ -53,7 +40,7 @@ pub fn uses_record_level(tr: &Track, linked: bool) -> bool {
 }
 
 impl Engine {
-    /// Preferences › Operation › Link Record and Play Faders (off by default, as in Pro Tools).
+    /// Preferences › Operation › Link Record and Play Faders (off by default).
     pub fn link_record_play_faders(&self) -> bool {
         self.link_record_play_faders
     }

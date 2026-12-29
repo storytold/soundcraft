@@ -1,27 +1,21 @@
 //! The Output window, as in Pro Tools: one track's volume fader and readout, pan, Solo and Mute,
 //! floating over the Edit window. The fader button beside a track's Output selector opens it.
 
-use super::routing::route_name;
+use super::routing::output_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
-use super::{SoundApp, Tokens, TrackId, TrackKind, db_text, json, pan_knob, pan_text, pos2, surround_panned, text_toggle, track_fader, vec2};
+use super::{
+    SoundApp, Tokens, TrackId, TrackKind, db_text, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle,
+    track_fader, vec2,
+};
 
 /// Open the Output window on `track`, or close it when it already shows that track.
 pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
     app.ui.output_window = (app.ui.output_window != Some(track)).then_some(track);
 }
 
-/// Draw the Output window; Escape closes it, unless a menu, a text field or a dialog takes it.
+/// Draw the Output window; Escape closes it when it is the topmost floating window ([`crate::panels::floating`]).
 pub(crate) fn output_window(app: &mut SoundApp, ctx: &egui::Context) {
-    // As for the Send window: whether this Escape was a menu's or a text field's comes from the
-    // last frame, because egui closes them before this runs.
-    let busy_id = egui::Id::unique("output_window_escape");
-    let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
-    if !busy && crate::framework::escape_pressed(ctx) {
-        app.ui.output_window = None;
-    }
     output_window_contents(app, ctx);
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
-    ctx.data_mut(|d| d.insert_temp(busy_id, busy));
 }
 
 /// The window for the remembered track; closes it when that track no longer exists.
@@ -37,30 +31,34 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     // never reaches a track of the new one with the same id.
     let doc = app.doc_epoch;
     let mut open = true;
-    egui::Window::new(format!("{name} · Output"))
+    let shown = egui::Window::new(format!("{name} · Output"))
         .id(egui::Id::unique("output_window"))
         .open(&mut open)
         .auto_sized()
         .collapsible(false)
-        .default_pos(ctx.pointer_latest_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
+        .default_pos(ctx.pointer_interact_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(route_name(app, &track.mixer.output)).color(t.counter_text));
+                ui.label(egui::RichText::new(output_name(app, &track.mixer.output)).color(t.counter_text));
                 if track.kind != TrackKind::Master {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(((ui.available_width() - 48.0) / 2.0).max(0.0));
-                        if text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo")).clicked() {
-                            let _ = app.run("mix.solo", json!({"track": id.0}));
+                        let solo = text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo"));
+                        if track.mixer.solo_safe {
+                            crate::solo_mute::mark_solo_safe(ui, &solo, track.mixer.solo);
+                        }
+                        if solo.clicked() {
+                            crate::solo_mute::solo_click(app, id, ui.input(|i| i.modifiers));
                         }
                         if text_toggle(ui, vec2(22.0, 18.0), "M", track.mixer.mute, t.mute, &format!("{name} output mute")).clicked() {
-                            let _ = app.run("mix.mute", json!({"track": id.0}));
+                            crate::solo_mute::mute_click(app, id, ui.input(|i| i.modifiers));
                         }
                     });
                 }
                 // The stereo knobs, as on the track's strip; a surround panner stays in the Mix window.
-                if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca && !surround_panned(app, &track) {
+                if !track.mixer.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind) && !surround_panned(app, &track) {
                     ui.horizontal(|ui| {
                         let n = track.mixer.pan.len().min(2);
                         ui.add_space(((ui.available_width() - 36.0 * n as f32) / 2.0).max(0.0));
@@ -83,7 +81,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                                     pr,
                                     ui.scope_id().with(("output_pan_value", doc, id.0, i)),
                                     Readout {
-                                        name: &format!("{name} output pan {} value", i + 1),
+                                        name: &crate::localized_format!("{} output pan {} value", name, i + 1),
                                         display: &pan_text(v),
                                         edit_initial: &format!("{:.0}", v * 100.0),
                                         parse: parse_pan,
@@ -103,13 +101,12 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), egui::Sense::hover());
+                let display_db = mixer_display_volume_db(app, &track, id);
+                let record = app.engine.on_record_level(&track);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                let (level, record) = (app.engine.fader_db(&track), app.engine.on_record_level(&track));
-                if let Some(db) = track_fader(ui, fr, level, ui.scope_id().with("output_fader"), &format!("{name} output level"), record) {
-                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: level, record });
-                    // The strip's merge key: one undo step for a drag, whichever fader it uses.
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+                if let Some(db) = track_fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level"), record) {
+                    super::move_track_fader(app, id, display_db, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
@@ -120,18 +117,19 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     // typed ends the draft, so it never lands on a level it was not typed against.
                     ui.scope_id().with(("output_volume_value", doc, id.0, record)),
                     Readout {
-                        name: &format!("{name} output volume"),
-                        display: &db_text(level),
-                        edit_initial: &format!("{level:.1}"),
+                        name: &crate::localized_format!("{name} output volume", name = name),
+                        display: &db_text(display_db),
+                        edit_initial: &format!("{display_db:.1}"),
                         parse: parse_db,
                         reset: 0.0,
                     },
                 );
                 if let Some(db) = typed {
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+                    super::commit_volume(app, id, db);
                 }
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if !open {
         app.ui.output_window = None;
     }
@@ -291,7 +289,7 @@ mod tests {
         let (mut h, kick) = edit_window_with_io();
         open_kick_and_type_volume(&mut h, "-20");
 
-        h.state_mut().run("session.new", json!({"template": "demo"})).unwrap();
+        h.state_mut().run("session.new", json!({"template": "demo", "replace": true})).unwrap();
         assert_eq!(h.state().engine.session().track_by_name("Kick").unwrap().id, kick, "the new Kick reuses the id");
         let new_kick_db = kick_mixer(&h, kick).volume_db;
         h.run_steps(2);
@@ -337,7 +335,7 @@ mod tests {
         h.get_by_label(label).accesskit_node().numeric_value().unwrap()
     }
 
-    /// Pro Tools p.783–784: a record-enabled audio track's fader shows and sets its record level
+    /// A record-enabled audio track's fader shows and sets its record level
     /// and is red, in the Mix window and in the Edit window's Output window; disarmed, it is back
     /// on the play level. With Link Record and Play Faders on, arming changes nothing.
     #[test]
@@ -376,27 +374,6 @@ mod tests {
         assert_eq!(slider_db(&h, "Kick level"), -6.0);
     }
 
-    /// Clicks the readout at `at`, checks that `field` (the text field's label) opened, and
-    /// replaces its text with `text`, leaving the draft open.
-    fn type_into_readout(h: &mut Harness<'_, SoundApp>, at: egui::Pos2, field: &str, text: &str) {
-        h.input_mut().events.push(egui::Event::PointerMoved(at));
-        h.step();
-        for pressed in [true, false] {
-            h.input_mut().events.push(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-            h.step();
-        }
-        h.run_steps(1);
-        assert!(h.query_by_label(field).is_some(), "clicking the readout starts editing {field}");
-        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
-        h.event(egui::Event::Text(text.into()));
-        h.run_steps(2);
-    }
-
     /// A value typed against the play level does not land on the record level: arming the track
     /// while the volume readout is being edited ends the draft, in the Output window and in the
     /// Mix window, and Enter then changes neither level.
@@ -419,12 +396,20 @@ mod tests {
         assert_eq!(record_db(&h), before, "Output window: the record level did not take the draft");
         assert_eq!(kick_mixer(&h, kick).volume_db, -6.0, "Output window: nor did the play level");
 
-        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
-        h.state_mut().ui.output_window = None;
+        // The Mix window, in a fresh window set.
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.volume", json!({"track": kick.0, "db": -6.0})).unwrap();
         h.state_mut().run("window.mix", json!({})).unwrap();
         h.run_steps(3);
-        let fader = h.get_by_label("Kick level").rect();
-        type_into_readout(&mut h, egui::pos2(fader.left() + fader.width() * 0.9, fader.bottom() + 11.0), "Kick volume", "-20");
+        // Opened from the keyboard, as the Mix window's readout is reached without the mouse.
+        h.get_by_label("Type Kick volume").focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.query_by_label("Type Kick volume").is_none(), "the Mix window's readout is being edited");
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text("-20".into()));
+        h.run_steps(2);
         h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
         h.run_steps(3);
         h.key_press(egui::Key::Enter);
@@ -460,7 +445,7 @@ mod tests {
     }
 
     /// Touch automation is written from the play level only: a fader on its record level sets the
-    /// monitor level, so a pass on an armed track writes no volume points (Pro Tools p.1585).
+    /// monitor level, so a pass on an armed track writes no volume points.
     #[test]
     fn an_armed_fader_writes_no_volume_automation() {
         let _palette = crate::theme::lock_test_palette();
@@ -548,19 +533,45 @@ mod tests {
             move_by(&mut h, -30.0);
             let before = levels(&h);
             assert!(before.0 != -20.0 || before.1 != -20.0, "{command}: the drag moved a level: {before:?}");
-            let written = points(&h);
 
             let mut params = params;
             if command == "mix.record_arm" {
                 params["track"] = json!(kick.0);
             }
             h.state_mut().run(command, params).unwrap();
+            h.state_mut().engine.transport.position += 4_800;
             h.run_steps(2);
+            // A play-level lane armed away is let go of there, as a Touch release: it returns to its curve.
+            let written = points(&h);
             move_by(&mut h, -50.0);
             move_by(&mut h, -60.0);
             assert_eq!(levels(&h), before, "{command}, armed {armed}: the held drag moved a level");
-            // A play-level drag armed away stops writing too; a record-level one never wrote.
+            // A play-level drag armed away writes nothing more; a record-level one never wrote.
             assert_eq!(points(&h), written, "{command}, armed {armed}: the held drag wrote automation");
+
+            // Let go: the next press starts on the level the fader is on now, and moves only that one.
+            h.input_mut().events.push(button(from + egui::vec2(0.0, -60.0), false));
+            h.run_steps(2);
+            let to = h.get_by_label("Kick output level").rect().center();
+            h.input_mut().events.push(Event::PointerMoved(to));
+            h.step();
+            h.input_mut().events.push(button(to, true));
+            h.step();
+            h.input_mut().events.push(Event::PointerMoved(to + egui::vec2(0.0, 30.0)));
+            h.run_steps(2);
+            h.input_mut().events.push(button(to + egui::vec2(0.0, 30.0), false));
+            h.run_steps(2);
+            let after = levels(&h);
+            let on_record = {
+                let s = h.state().engine.session();
+                h.state().engine.on_record_level(s.track(kick).unwrap())
+            };
+            if on_record {
+                assert_eq!(after.0, before.0, "{command}, armed {armed}: a new press on the record level left the play level");
+                assert!(after.1 < before.1, "{command}, armed {armed}: a new press moved the record level: {after:?}");
+            } else {
+                assert!(after.0 < before.0, "{command}, armed {armed}: a new press moved the play level: {after:?}");
+            }
         }
     }
 }
