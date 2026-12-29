@@ -1934,14 +1934,19 @@ impl SoundApp {
         }
     }
 
-    /// A dialog that needs an answer (not a floating one), or a session being opened: Record
-    /// Ready ends, so nothing starts a pass behind it (a note with Wait for Note on, Play from a
-    /// script or a control surface) into a session that may be replaced.
+    /// Record Ready ends behind a dialog whose answer replaces or closes the session (New
+    /// Session, Open, the save question) and while a session is being opened, so nothing starts a
+    /// pass into a session about to go (a note with Wait for Note on, Play from a script or a
+    /// control surface). While a pass waits for a note, any other dialog that asks something (not
+    /// the floating Strip Silence) ends it too: a note played into a dialog starts nothing. With
+    /// Wait for Note off, Record Ready stays through other dialogs (New Tracks, the MIDI Input
+    /// Filter), which change the setup the pass records with.
     pub(super) fn disarm_behind_dialog(&mut self) {
         if !self.record_ready() {
             return;
         }
-        if self.dialogs.open.as_ref().is_some_and(|d| !d.floats()) {
+        let modal = self.dialogs.open.as_ref().filter(|d| !d.floats());
+        if modal.is_some_and(crate::dialogs::Dialog::replaces_session) || (modal.is_some() && self.waiting_for_note()) {
             self.disarm_record_ready("Record Ready off: a dialog opened.");
         } else if self.opening.busy() {
             self.disarm_record_ready("Record Ready off: a session is being opened.");

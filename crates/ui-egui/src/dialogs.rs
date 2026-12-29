@@ -226,6 +226,16 @@ impl Dialog {
         matches!(self, Dialog::StripSilence { .. })
     }
 
+    /// One whose answer replaces or closes the session: New Session, the Open prompt and the
+    /// question about unsaved changes.
+    pub fn replaces_session(&self) -> bool {
+        match self {
+            Dialog::NewSession { .. } | Dialog::SaveChanges { .. } => true,
+            Dialog::PathPrompt { cmd, .. } => cmd == "session.open",
+            _ => false,
+        }
+    }
+
     /// A modal window drawn by [`show`], which keeps the keyboard focus inside it (see `modal`). Strip Silence floats,
     /// Clip Gain is egui's own modal, Rename Bus and Rename Output leave the path selectors' menus usable and give the
     /// focus back themselves, and the shared forms look after their own focus.

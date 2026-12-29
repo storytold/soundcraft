@@ -480,3 +480,19 @@ fn a_new_selection_while_waiting_moves_the_start_point() {
     assert_eq!(state(&mut h), (false, false, true));
     assert!((5 * RATE..5 * RATE + RATE / 2).contains(&h.state().position()), "{}", h.state().position());
 }
+
+/// With Wait for Note off, Record Ready stays through a dialog that changes the setup (New
+/// Tracks); one that replaces the session ends it.
+#[test]
+fn plain_record_ready_stays_through_a_setup_dialog() {
+    let (mut h, _) = armed();
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (true, false, false));
+    h.state_mut().dialogs.open = Some(soundcraft_ui_egui::dialogs::Dialog::NewTracks(Default::default()));
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, false, false), "still armed: {}", h.state().ui.status);
+    h.state_mut().dialogs.open = None;
+    h.state_mut().dialogs.open = Some(soundcraft_ui_egui::dialogs::Dialog::SaveChanges { then: ("session.close".into(), json!({})) });
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (false, false, false), "{}", h.state().ui.status);
+}
