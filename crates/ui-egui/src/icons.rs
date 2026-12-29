@@ -53,6 +53,35 @@ fn chain(painter: &Painter, r: Rect, y: f32, s: Stroke) {
     }
 }
 
+const PENCIL_TIP: egui::Vec2 = vec2(0.12, 0.88);
+
+/// Keep the toolbar artwork anchored to the sample under the pointer.
+pub(crate) fn pencil_cursor(ctx: &egui::Context, tip: Pos2) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("automation_pencil_cursor")));
+    let size = 24.0;
+    let rect = Rect::from_min_size(tip - PENCIL_TIP * size, vec2(size, size));
+    // The lane may contain either light or dark clips, regardless of theme.
+    for delta in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
+        draw(&painter, rect.translate(delta), "pencil", Color32::BLACK);
+    }
+    draw(&painter, rect, "pencil", Color32::WHITE);
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+}
+
+/// The pointer where a drag pulls out a crossfade: two crossing fades, centred on `at`.
+pub(crate) fn crossfade_cursor(ctx: &egui::Context, at: Pos2) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("crossfade_cursor")));
+    let r = Rect::from_center_size(at, vec2(18.0, 12.0));
+    let lines = [[r.left_bottom(), r.right_top()], [r.left_top(), r.right_bottom()]];
+    // Dark around white, so it reads on light and dark clips.
+    for stroke in [Stroke::new(4.5, Color32::BLACK), Stroke::new(2.0, Color32::WHITE)] {
+        for line in lines {
+            painter.line_segment(line, stroke);
+        }
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+}
+
 /// Draw icon `name` with colour `c` in the largest square centred in `r`, so a wide button doesn't stretch it.
 pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
     let side = r.width().min(r.height());
@@ -147,7 +176,7 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         }
         "pencil" => {
             // On a slant: the point, the shaft, and the end cap apart from it.
-            solid(painter, &[p(r, 0.12, 0.88), p(r, 0.18, 0.64), p(r, 0.36, 0.82)], r.width() * 0.04, c);
+            solid(painter, &[p(r, PENCIL_TIP.x, PENCIL_TIP.y), p(r, 0.18, 0.64), p(r, 0.36, 0.82)], r.width() * 0.04, c);
             solid(painter, &[p(r, 0.22, 0.6), p(r, 0.58, 0.24), p(r, 0.76, 0.42), p(r, 0.4, 0.78)], r.width() * 0.02, c);
             solid(painter, &[p(r, 0.64, 0.18), p(r, 0.71, 0.11), p(r, 0.89, 0.29), p(r, 0.82, 0.36)], r.width() * 0.04, c);
         }

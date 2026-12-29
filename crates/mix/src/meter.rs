@@ -78,9 +78,22 @@ impl StripMeter {
         for (p, b) in self.peaks.iter_mut().zip(bufs.iter()) {
             *p = peak(b.get(..frames).unwrap_or(&[]));
         }
+        self.show_first_two();
+        self.gain_reduction_db = gr;
+    }
+
+    /// Show at least these levels, one a channel.
+    pub(crate) fn raise(&mut self, levels: &[f32]) {
+        for (p, l) in self.peaks.iter_mut().zip(levels) {
+            *p = max_level(*p, *l);
+        }
+        self.show_first_two();
+    }
+
+    /// Set `peak` from `peaks`.
+    fn show_first_two(&mut self) {
         let last = self.peaks.len().saturating_sub(1);
         self.peak = [self.peaks.first().copied().unwrap_or(0.0), self.peaks.get(1.min(last)).copied().unwrap_or(0.0)];
-        self.gain_reduction_db = gr;
     }
 }
 
@@ -147,6 +160,6 @@ fn max_level(a: f32, b: f32) -> f32 {
     }
 }
 
-fn peak(x: &[f32]) -> f32 {
+pub(crate) fn peak(x: &[f32]) -> f32 {
     soundcraft_dsp::offline::channel_peak(x)
 }

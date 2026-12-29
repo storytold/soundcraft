@@ -36,7 +36,7 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
     egui::pos2(x, window.min.y)
 }
 
-/// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
+/// Draw plugin windows for instrument and insert slots that still exist on active tracks, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
@@ -56,7 +56,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let (tid, slot) = at;
         // The instrument slot (an instrument track's instrument) or an insert slot.
         let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
-        let Some(ins) = app.engine.session().track(tid).and_then(|t| {
+        let Some(ins) = app.engine.session().track(tid).filter(|t| !t.inactive).and_then(|t| {
             let ins = if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
             ins.map(window_view)
         }) else {
@@ -213,6 +213,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             }
             if !instrument && ins.plugin == super::impulse_window::REVERB {
                 super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
+                ui.add_space(4.0);
+            }
+            if !instrument && soundcraft_dsp::keeps_file(&ins.plugin) {
+                amp_file_row(app, ui, tid, slot, &ins.plugin);
                 ui.add_space(4.0);
             }
             match info.view() {
@@ -809,24 +813,27 @@ fn copy_to_new(
     std::fs::remove_file(from).inspect_err(|_| undo())
 }
 
-/// Loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`).
-fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, plugin: &str) {
+/// Loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`), or the Captured Amp's amp (`.nam`). Whether it was pressed.
+fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, plugin: &str) -> bool {
     let extension = if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
         "vstpreset"
     } else if plugin.starts_with(soundcraft_au_host::ID_PREFIX) {
         "aupreset"
+    } else if soundcraft_dsp::keeps_file(plugin) {
+        "nam"
     } else {
-        return;
+        return false;
     };
+    let name = if extension == "nam" { "Load Amp File…" } else { "Load Preset File…" };
     let can_pick = app.services.pick_open.is_some();
-    let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Preset File…")));
+    let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text(name)));
     let load = if can_pick {
         load
     } else {
         load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a preset with the mix.load_plugin_preset command"))
     };
     if !load.clicked() {
-        return;
+        return false;
     }
     if let Some(pick) = &app.services.pick_open
         && let Some(path) = pick("mix.load_plugin_preset", &[extension])
@@ -845,7 +852,20 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
         }
         app.ui.announce_status();
     }
-    ui.close();
+    true
+}
+
+/// Which amp file the Captured Amp in `slot` plays, and the button that loads one.
+fn amp_file_row(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, plugin: &str) {
+    ui.horizontal_wrapped(|ui| {
+        preset_file_button(app, ui, tid, slot, plugin);
+        let insert = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+        let line = match insert.filter(|i| i.state.is_some()) {
+            Some(insert) => insert.preset.clone(),
+            None => crate::localization::text("No amp file: the track passes unchanged").to_string(),
+        };
+        ui.label(egui::RichText::new(line).color(Tokens::current().text_dim));
+    });
 }
 
 /// The name field of an insert's Presets menu, for the plugin it was typed for.
@@ -874,7 +894,9 @@ fn preset_menu(
         let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": defaults, "preset": "<factory default>"}));
         ui.close();
     }
-    preset_file_button(app, ui, tid, slot, info.id);
+    if preset_file_button(app, ui, tid, slot, info.id) {
+        ui.close();
+    }
     let Some(dir) = preset_dir(app, info.id) else {
         ui.label(crate::localization::text("User presets need the desktop app."));
         return;

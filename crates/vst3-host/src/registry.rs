@@ -1057,11 +1057,16 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     }
 }
 
+/// A param is user-facing unless hidden, read-only or bypass. A MIDI controller's target stays: it
+/// is automated and edited like any other, and `Vst3Plugin` only holds back its untouched default.
+fn user_param(p: &RawParam) -> bool {
+    p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0
+}
+
 /// Builds and leaks the `PluginInfo` for one plugin type. Called once per id (cached), or twice
 /// when the first build was off the main thread and had choice labels to read (`provisional`).
 fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
-    let params: Vec<ParamInfo> =
-        inst.params().iter().filter(|p| p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0).map(|p| param_info(inst, p)).collect();
+    let params: Vec<ParamInfo> = inst.params().iter().filter(|p| user_param(p)).map(|p| param_info(inst, p)).collect();
     let short: String = d.name.chars().take(8).collect();
     Box::leak(Box::new(PluginInfo {
         id: leak(d.id.clone()),
@@ -1077,7 +1082,7 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     // One of them may be the only copy its plugin allows.
-    crate::ffi::release_dropped();
+    crate::ffi::release_dropped(crate::ffi::Release::Ready);
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let (mut desc, known) = {
         let r = ensure_scanned(lock());
@@ -1095,7 +1100,16 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let activity = note(crate::FORMAT, &desc.name, Action::Load);
-    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    let bundle = Bundle::load(&desc.path);
+    let made = bundle.clone().and_then(|b| {
+        b.instantiate(&cid).or_else(|e| {
+            // Perhaps for a copy that still waits for its messages.
+            if !crate::ffi::release_waiting(&b) {
+                return Err(e);
+            }
+            b.instantiate(&cid)
+        })
+    });
     drop(activity);
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
@@ -1131,7 +1145,10 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
             Ok((inst, info))
         }
         Err(e) => {
-            r.failed.insert(id.to_string(), desc.path.clone());
+            // Perhaps refused for a copy that still waits, which only the UI thread can end: not for good then.
+            if !bundle.is_ok_and(|b| crate::ffi::any_waiting(&b)) {
+                r.failed.insert(id.to_string(), desc.path.clone());
+            }
             Err(e)
         }
     }
@@ -1165,7 +1182,11 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         cached
     };
     // Instantiate once to learn the parameters (VST3 exposes them only on a live controller).
-    let built = instantiate_raw(id).map(|(_, info)| info);
+    let built = instantiate_raw(id).map(|(inst, info)| {
+        // It may have posted messages as it started: it waits like any other copy.
+        drop(crate::ffi::Hosted::new(inst));
+        info
+    });
     keep_provisional_on_failure(&mut registry().lock().unwrap_or_else(PoisonError::into_inner), id, cached, built)
 }
 
@@ -1199,6 +1220,20 @@ pub fn mono_to_stereo(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_mapped_params_are_not_session_params() {
+        // A MIDI controller's target is listed like any parameter (`Vst3Plugin` holds back its
+        // untouched default, see the plugin tests: sending it silences instruments, #1445).
+        // Ordinary parameters keep any legal id, also at or above `0x4000_0000`.
+        let param = |id, flags| RawParam { id, title: String::new(), units: String::new(), step_count: 0, default_normalized: 0.0, flags };
+        assert!(user_param(&param(0x4000_0007, 0)), "a mapped CC id");
+        assert!(user_param(&param(0x4000_0000, 0)), "an unmapped high id stays");
+        assert!(user_param(&param(7, 0)));
+        assert!(!user_param(&param(7, PARAM_HIDDEN)));
+        assert!(!user_param(&param(7, PARAM_READ_ONLY)));
+        assert!(!user_param(&param(7, PARAM_BYPASS)));
+    }
 
     /// Clears a `background` count this test set, including when an assertion fails.
     struct BackgroundGuard;
