@@ -1918,12 +1918,14 @@ fn a_raised_offset_takes_back_the_controllers_that_are_ahead_again() {
 }
 
 /// An All Notes Off from before a note that sounds is not sent again when the offset moves: it would end the note. The
-/// built-in synth obeys one.
+/// built-in synth obeys one. Nor is a bend that a reset on another channel took back: that synth has one bend for all.
 #[test]
-fn a_moved_offset_does_not_send_an_old_all_notes_off_again() {
+fn a_moved_offset_does_not_bring_back_what_a_built_in_synth_is_done_with() {
     let play = |ctrls: &[(i64, CtrlKind, i32)]| {
         let mut s = one_midi_clip(&[(60, 10, 1024)], ctrls);
         s.tracks[0].instrument = Some(Insert::new("subtractive_synth"));
+        let ClipContent::Midi { sequence } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content else { panic!("a MIDI clip") };
+        sequence.ctrls.iter_mut().take(1).for_each(|c| c.channel = 2);
         let mut eng = MixEngine::new(48_000.0, 512);
         let mut out = Vec::new();
         for pos in (0..40).map(|b| b * 512) {
@@ -1937,6 +1939,7 @@ fn a_moved_offset_does_not_send_an_old_all_notes_off_again() {
     let plain = play(&[]);
     assert!(plain[30..].iter().any(|x| x.abs() > 1e-3), "the note still sounds");
     assert_eq!(play(&[(0, CtrlKind::Cc(123), 0)]), plain);
+    assert_eq!(play(&[(0, CtrlKind::PitchBend, 4096), (1, CtrlKind::Cc(121), 0)]), plain);
 }
 
 /// A clip deleted while its note sounds takes the note's end with it.

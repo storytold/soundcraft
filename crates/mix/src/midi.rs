@@ -522,9 +522,11 @@ pub(crate) fn chase_controllers(
     }
     // A channel that was not reset keeps what a recorded reset did not clear: drop the values
     // that came before its last reset (the receiver has them cleared already).
+    // A built-in instrument has one set of controllers, which a reset on any channel clears.
+    let last_reset = last.iter().skip(121).step_by(CHASE_PER_CHANNEL).copied().max_by_key(|reset| (reset.order != 0, reset.time, reset.order));
     for channel in (0..16usize).filter(|channel| kept & (1 << channel) != 0) {
         let Some(row) = last.get_mut(channel * CHASE_PER_CHANNEL..(channel + 1) * CHASE_PER_CHANNEL) else { continue };
-        let reset = row.get(121).copied().unwrap_or_default();
+        let reset = if multichannel { row.get(121).copied() } else { last_reset }.unwrap_or_default();
         if let Some(event) = row.get_mut(121) {
             event.order = 0;
         }
