@@ -522,7 +522,7 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
 }
 
 mod number;
-pub use number::{Number, slider};
+pub use number::{Number, duration_slider, slider};
 
 /// A single line with the width reserved by its inspector or dialog row.
 pub struct Input<'a> {

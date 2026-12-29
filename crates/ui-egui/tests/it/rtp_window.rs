@@ -59,6 +59,35 @@ fn space_after_scrubbing_a_midi_operations_number_plays() {
 }
 
 #[test]
+fn change_duration_uses_the_same_five_percent_arrow_step() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    menus::invoke_menu(&mut app, "window.midi_ops", "Event > MIDI Operations");
+    app.ops.midi_op = "change duration".into();
+    app.ops.duration_scale = 50.0;
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Slider, "Length %").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    assert_eq!(h.state().ops.duration_scale, 55.0);
+}
+
+#[test]
+fn duration_arrows_move_in_five_percent_steps() {
+    let (mut h, track) = rtp_window();
+    h.state_mut().run("event.midi_rtp", json!({"track": track.0, "duration": 100.0})).unwrap();
+    h.run_steps(3);
+    let key = format!("rtp.{}.duration", track.0);
+    h.get_by_role_and_label(Role::Slider, "Duration %").focus();
+    h.run_steps(2);
+    for (arrow, expected) in [(egui::Key::ArrowRight, 105.0), (egui::Key::ArrowLeft, 100.0)] {
+        h.key_press(arrow);
+        h.run_steps(2);
+        assert_eq!(h.state().engine.session().edit.value(&key, 100.0), expected);
+    }
+}
+
+#[test]
 fn the_keyboard_moves_delay_and_velocity_one_unit_at_a_time() {
     let (mut h, track) = rtp_window();
     for (label, property) in [("Delay (ticks)", "delay"), ("Velocity +", "velocity")] {

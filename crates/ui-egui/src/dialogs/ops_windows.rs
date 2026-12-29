@@ -639,7 +639,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                             crate::controls::slider(ui, &mut app.ops.duration_gap, 0..=480, crate::localization::text("Gap (ticks)"));
                         }
                         _ => {
-                            crate::controls::slider(ui, &mut app.ops.duration_scale, 10.0..=400.0, crate::localization::text("Length %"));
+                            crate::controls::duration_slider(ui, &mut app.ops.duration_scale, 10.0..=400.0, crate::localization::text("Length %"));
                         }
                     }
                 }
@@ -753,7 +753,8 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
             let mut changed = RtpChanged::default();
             changed.velocity = crate::controls::slider(ui, &mut app.ops.rtp_velocity, -127..=127, crate::localization::text("Velocity +")).changed();
             changed.transpose = crate::controls::slider(ui, &mut app.ops.rtp_transpose, -48..=48, crate::localization::text("Transpose")).changed();
-            changed.duration = crate::controls::slider(ui, &mut app.ops.rtp_duration, 1.0..=400.0, crate::localization::text("Duration %")).changed();
+            changed.duration =
+                crate::controls::duration_slider(ui, &mut app.ops.rtp_duration, 1.0..=400.0, crate::localization::text("Duration %")).changed();
             changed.delay = crate::controls::slider(ui, &mut app.ops.rtp_delay, -960..=960, crate::localization::text("Delay (ticks)")).changed();
             if let Some(p) = rtp_params(changed, &app.ops) {
                 let _ = app.engine.execute_merged("event.midi_rtp", &p, "rtp");

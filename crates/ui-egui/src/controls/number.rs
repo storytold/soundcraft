@@ -77,13 +77,29 @@ impl<T: Numeric> Widget for Number<'_, T> {
 
 /// The event operations panels pair a drag track with a typed input.
 pub fn slider<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, label: &str) -> Response {
+    slider_row(ui, value, range, label, None)
+}
+
+/// Change Duration and Real-Time Properties both nudge a note's length by five percentage points.
+pub fn duration_slider(ui: &mut Ui, value: &mut f64, range: RangeInclusive<f64>, label: &str) -> Response {
+    slider_row(ui, value, range, label, Some(5.0))
+}
+
+fn slider_row<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, label: &str, nudge: Option<f64>) -> Response {
     let bounds = range.start().to_f64()..=range.end().to_f64();
     let mut thumb = value.to_f64();
     let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
     ui.horizontal(|ui| {
         let (id, rect) = ui.allocate_space(size);
         let slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), bounds);
-        let slider = if T::INTEGRAL { slider.step(1.0) } else { slider };
+        let slider = if let Some(step) = nudge {
+            // A fixed grid would snap 100% to 101% on the 1–400% track and quantize pointer edits.
+            slider.stepper(move |from, direction, count| from + f64::from(direction) * count * step)
+        } else if T::INTEGRAL {
+            slider.step(1.0)
+        } else {
+            slider
+        };
         let mut track = slider.track_press(craft_ui::value_drag::TrackPress::OnPress).label(label.to_owned()).id(id).show_at(ui, rect);
         // A keyboard step keeps focus for the next arrow. A pointer edit does not.
         let released = track.response.drag_stopped() || track.response.clicked() || track.events.ended().is_some();
