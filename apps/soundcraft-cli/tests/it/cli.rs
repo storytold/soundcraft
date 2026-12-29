@@ -476,6 +476,10 @@ fn the_work_of_a_killed_mcp_server_is_recovered_by_the_next_one() {
     let (success, _, replies) = mcp_session(&args, &calls);
     assert!(success && replies.iter().all(|r| r["result"]["isError"] == false), "{replies:?}");
     assert!(std::fs::read_to_string(work.join("saved.scraft")).unwrap().contains("Vocal"));
-    assert!(!work.join("SoundCraft Autosave").exists(), "saved work leaves no folder behind");
+    // A save confined to the roots doesn't confirm the recovered work, so its new autosave stays.
+    let (_, _, replies) = mcp_session(&args, &[("execute", serde_json::json!({"command": "session.recovery.list", "params": {}}))]);
+    let listed: Value = serde_json::from_str(text(&replies[0])).unwrap();
+    let found = listed["found"].as_array().unwrap();
+    assert!(found.len() == 1 && found[0]["dir"] != dir, "{listed}");
     let _ = std::fs::remove_dir_all(&base);
 }

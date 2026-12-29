@@ -78,7 +78,13 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
+            // Reloading the saved file keeps the same session's track IDs, so copied track markers whose track
+            // ID is still the saved file's track stay. Not when the file was written over with something else,
+            // nor for an ID that Undo made free for another track since the save.
+            let markers = e.clipboard.marker_state();
+            let (replaced, floor) = (e.file_replaced, e.id_floor);
             let missing = crate::io::open_session(e, &path)?;
+            e.clipboard.restore_track_markers(markers, &e.doc, |track| !replaced && track.0 < floor);
             Ok(json!({"missing": missing}))
         }),
         cmd!(query "session.recovery.list", "List Unsaved Work", [], None, "{} → searched (folders), autosaving, autosave_error?, not_searched?, found: [{dir, name, session_file, autosaved_unix, unfinished_recording, session_file_newer}], newest first: work a SoundCraft that crashed or closed left unsaved", always, |e, _| crate::recovery::list(e)),
@@ -165,7 +171,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     crate::OfferedMovie::None => {
                         // As in `decode_for`: a session never saved has no folder here to convert a long soundtrack into.
                         let large = crate::io::LargeImport::for_session(e, None);
-                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), large.as_ref())?;
+                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), e.src_quality(), large.as_ref())?;
                         crate::io::place_movie(e, &path, movie, at)
                     }
                 }
@@ -647,8 +653,17 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
 
 /// Saves the session at `path`. `warning` says what could not be saved with it.
 fn save(e: &mut Engine, path: &str) -> Result<Value> {
+    let folder = match &e.recovered {
+        Some(crate::autosave::Recovery::MissingAudio(left)) if crate::file_access::current().is_none() => Some(left.dir.clone()),
+        _ => None,
+    };
     let (written, why) = crate::io::save_session_warned(e, path)?;
-    Ok(with_warning(json!({"path": path, "audio_files_written": written}), &why))
+    let mut result = json!({"path": path, "audio_files_written": written});
+    if let Some(folder) = folder {
+        result["recovery_folder"] = json!(folder.to_string_lossy());
+        result["recovery_acknowledged"] = json!(e.recovered.is_none());
+    }
+    Ok(with_warning(result, &why))
 }
 
 /// `result` of a save, with what it could not do as its `warning`.
@@ -661,15 +676,15 @@ fn with_warning(mut result: Value, why: &[String]) -> Value {
 
 /// The audio of `path`, read for `to`.
 fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
-    let rate = e.session().sample_rate.hz();
+    let (rate, quality) = (e.session().sample_rate.hz(), e.src_quality());
     match to {
         // A file too long to hold in memory is converted into the saved session's folder; a
         // session never saved has none here, so such a file is refused as before.
-        ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
+        ImportTo::Session => crate::io::decode_import_into(path, rate, quality, crate::io::LargeImport::for_session(e, None).as_ref()),
         #[cfg(any(unix, windows))]
-        ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
+        ImportTo::Link => crate::io::decode_link(path, rate, quality, &e.media_catalog),
         #[cfg(any(unix, windows))]
-        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, &e.media_catalog, folder),
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, quality, &e.media_catalog, folder),
         #[cfg(not(any(unix, windows)))]
         _ => Err(bad("file.import_audio", "the browser has no files to link")),
     }

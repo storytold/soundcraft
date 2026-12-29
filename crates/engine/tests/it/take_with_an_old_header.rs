@@ -41,7 +41,7 @@ fn stop_in(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Opt
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
-        takes: vec![Take { track, path: first, channels: 1 }],
+        takes: vec![Take { track, path: first, channels: 1, bus: false }],
         new_playlists: false,
     };
     let roots = if read_only { AutomationRoots::new(&[&dir], &[]).unwrap() } else { None };
