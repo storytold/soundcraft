@@ -485,6 +485,9 @@ mod tests {
         assert!(app.opening.busy());
         assert!(app.engine.session().tracks.is_empty());
         assert_eq!(app.opening.inspect()["phase"], "session");
+        assert!(!crate::menus::item_state(&app, "Setup > Preferences...", Some("setup.preferences")).0);
+        assert!(app.run("setup.preferences", json!({"value": true})).is_err());
+        assert!(!app.ui.show_preferences);
         // An agent's edit would be lost with the session it goes to; its other commands run.
         app.remote_request = true;
         assert!(app.run("track.new", json!({})).unwrap_err().contains("being opened"));

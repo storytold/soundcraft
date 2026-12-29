@@ -112,8 +112,10 @@ pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub(crate) use midi::sort_edited_notes;
 pub use midi::{
-    MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
+    MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, ScaleChoice, fret_pitch, midi_editor_note_names, midi_editor_scale,
+    midi_reference_tracks, scientific_note_name, session_key_at,
 };
+pub(crate) use midi::{scale_setting, set_scale_setting};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
 pub use query::name_holds;
 

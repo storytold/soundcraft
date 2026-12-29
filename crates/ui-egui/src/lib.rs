@@ -44,6 +44,8 @@ pub mod midi_sync;
 pub mod mix_window;
 mod name_fit;
 pub mod opening;
+mod os_dialog;
+pub use os_dialog::{main_window_blocked, text_focused as dialog_text_focused};
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -53,6 +55,7 @@ pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
+pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
 pub mod updates_ui;
@@ -95,7 +98,7 @@ mod exit_hook_tests;
 #[cfg(test)]
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
-pub use services::Services;
+pub use services::{MidiStudioError, OpenMidiStudioFn, Services};
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
@@ -473,6 +476,17 @@ impl Default for UiState {
     }
 }
 
+/// Which part of the still-combined audio setup window a menu entry opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PlaybackEngineSection {
+    /// Preserve the existing default route for direct window and control calls.
+    #[default]
+    Combined,
+    Hardware,
+    PlaybackEngine,
+    MidiInputs,
+}
+
 /// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).
 pub fn preset_folder_name(plugin: &str) -> String {
     plugin.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect()
@@ -789,6 +803,15 @@ struct TakeEnd {
     stopped_at: Samples,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryRetention {
+    Normal,
+    /// Keep work opened by `session.recovery.open` until the first save, even on a scripted discard.
+    UnsavedCommand,
+    /// A scoped save succeeded, but the writer still holds the only confirmed recovery copy.
+    PendingSave,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -821,6 +844,8 @@ pub struct SoundApp {
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    /// The takes of busses in the record pass under way.
+    bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
     /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,
@@ -858,6 +883,17 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// When the audio devices were last reopened automatically after a device reset, so a device
+    /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
+    /// a user's open (Apply, Reconnect).
+    auto_reopened: Option<std::time::Instant>,
+    /// A reopen pending after a device reset, done on the next frame: what to report once it is
+    /// done (the cause, which side asked, and what the transport was doing).
+    reopen_pending: Option<app::PendingReopen>,
+    /// What the transport was doing (recording, playing) when a clock failure, stall or lost
+    /// device stopped it, and when, for the idle recovery's status to keep saying so (see
+    /// `SoundApp::watch_output`).
+    clock_stop: Option<(bool, bool, std::time::Instant)>,
     /// How many channels the audio input of the open player has, probed off the UI thread only when
     /// `track.new` (or the New Tracks dialog) asks for audio tracks with no recorder open.
     input_width: app::InputWidth,
@@ -872,6 +908,11 @@ pub struct SoundApp {
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
     stall: Option<app::Stall>,
+    /// The audio output was lost, and none has run since (see `panels::lost_output` and
+    /// `SoundApp::watch_output`).
+    lost_output: bool,
+    /// What the status line was told when the output was lost, to be taken away once one runs again.
+    loss_said: Option<String>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
@@ -913,6 +954,8 @@ pub struct SoundApp {
     midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
+    /// What was played outside record passes, for Retrospective Record (see `app::midi`).
+    pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
@@ -937,6 +980,10 @@ pub struct SoundApp {
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
     pub ui: UiState,
+    /// The selected section of the combined audio setup window. This is transient menu intent.
+    playback_engine_section: PlaybackEngineSection,
+    /// A menu selection to scroll to on the next frame, if the window is open.
+    playback_engine_section_request: Option<PlaybackEngineSection>,
     /// The status text of the last invalid-parameter error from a document edit command, or about
     /// the session's plugins, or both, which a session replacement should clear. A later command
     /// error, an explicit status or a replacement resets it.
@@ -961,8 +1008,7 @@ pub struct SoundApp {
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
-    /// The open session is work `session.recovery.open` brought back, not saved since.
-    pub(crate) recovered_by_command: bool,
+    recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
