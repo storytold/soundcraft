@@ -2471,6 +2471,72 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
     Ok(path)
 }
 
+// Resolve the existing prefix before remembering the missing suffix. A retry
+// can reach the same project through another link, or without the original link.
+fn project_base(file: &Path) -> Result<(PathBuf, PathBuf)> {
+    let full = std::path::absolute(file).map_err(|err| EngineError::Io(err.to_string()))?;
+    let dir = full.parent().ok_or_else(|| EngineError::Io("Missing session folder".into()))?;
+    for parent in dir.ancestors() {
+        if crate::file_access::check_write(parent).is_err() {
+            break;
+        }
+        match parent.canonicalize() {
+            Ok(base) => {
+                let suffix = dir.strip_prefix(parent).map_err(|err| EngineError::Io(err.to_string()))?;
+                // Creating a missing folder can make a later ".." resolve
+                // into a live checkpoint outside the prefix we checked.
+                if suffix.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    return Err(EngineError::Io("Choose a destination without parent traversal through a missing folder.".into()));
+                }
+                return Ok((base, suffix.to_owned()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", parent.display()))),
+        }
+    }
+    Ok((dir.to_owned(), PathBuf::new()))
+}
+
+// The writer may rotate a checkpoint or close the entire working folder.
+// Never put a user project inside one that is still in use.
+fn check_active_backup(file: &Path) -> Result<()> {
+    let (base, _) = project_base(file)?;
+    let active = || EngineError::Io("Choose a project folder outside the active autosave.".into());
+    if crate::autosave::inside_active_folder(&base) {
+        return Err(active());
+    }
+    // A different process has its own registry. Consult its lock only
+    // inside the write scope. At a checkpoint boundary an inaccessible
+    // parent cannot establish that the writer is gone.
+    let mut at_checkpoint = false;
+    for folder in base.ancestors() {
+        let marker = folder.join(crate::autosave::LOCK);
+        if crate::file_access::check_write(&marker).is_err() {
+            if at_checkpoint {
+                return Err(active());
+            }
+            break;
+        }
+        at_checkpoint = folder
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.strip_prefix("version-"))
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit()))
+            && ["digest", "session.scraft"].iter().all(|name| {
+                let item = folder.join(name);
+                crate::file_access::check_write(&item).is_ok() && item.symlink_metadata().is_ok_and(|m| m.is_file())
+            });
+        if !marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let lock = std::fs::OpenOptions::new().write(true).open(&marker);
+        if !lock.is_ok_and(|f| f.try_lock().is_ok()) {
+            return Err(active());
+        }
+    }
+    Ok(())
+}
+
 /// The imports a save could not copy, because their originals can't be read any more.
 #[derive(Default)]
 struct LeftOut {
@@ -2508,8 +2574,9 @@ fn write_session(
     overwrite: bool,
     given: &mut NewFiles,
     left_out: Option<&mut LeftOut>,
+    confirm: Option<ConfirmDirectory>,
 ) -> Result<(Session, usize, PathBuf)> {
-    write_session_at(session, session_file(path), overwrite, given, left_out, false)
+    write_session_at(session, session_file(path), overwrite, given, left_out, confirm, false)
 }
 
 // Browser downloads cannot reuse a file in a native session folder.
@@ -2574,7 +2641,6 @@ fn publish_session_copy(path: &Path, bytes: &[u8]) -> Result<()> {
     Err(EngineError::Io(format!("{}: no free temporary name", path.display())))
 }
 
-/// [`write_session`] to the already chosen destination, without probing for another extension.
 /// Write to the already chosen destination, without probing for another extension.
 /// An import whose original can no longer be read fails the save, unless `left_out` is given: then
 /// the file saved links to the original, and that is noted there.
@@ -2584,11 +2650,13 @@ fn write_session_at(
     overwrite: bool,
     given: &mut NewFiles,
     mut left_out: Option<&mut LeftOut>,
+    confirm: Option<ConfirmDirectory>,
     explicit_copy: bool,
 ) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     // Before any audio is written: a session saved outside the write root changes nothing.
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    check_active_backup(&p)?;
     check_replaceable(&p)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
@@ -2650,7 +2718,13 @@ fn write_session_at(
                 .map_err(|_| EngineError::Io("missing audio file path is not valid Unicode".into()))?;
         }
         let reusable = |path: &Path| {
-            !src.unsaved && if explicit_copy { s.pool.get(src.id).is_some_and(|audio| holds_memory_audio(path, audio)) } else { file_found(path) }
+            if src.unsaved {
+                return false;
+            }
+            // A scoped save may have set this path without confirming it.
+            // Don't retire the checkpoint on the strength of a file name.
+            let audio = s.pool.get(src.id);
+            if explicit_copy || confirm.is_some() { audio.is_some_and(|a| holds_memory_audio(path, a)) } else { file_found(path) }
         };
         let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && reusable(&dir.join(&src.path));
         let shared = shared_paths.get(i).copied().unwrap_or(false);
@@ -2736,7 +2810,7 @@ fn write_session_at(
         };
         let mut store = || {
             let mut to = Storing { dir: &audio_dir, stem, named: &named, made: &mut made };
-            match store_long(&mut to, session, sources, audio, left_out.as_deref_mut()) {
+            match store_long(&mut to, session, sources, audio, left_out.as_deref_mut(), confirm.is_some()) {
                 Ok(Some(stored)) => return Ok(stored),
                 Ok(None) => {}
                 Err(err) => {
@@ -2800,6 +2874,11 @@ fn write_session_at(
                 hook();
             }
         });
+        // Streamed copies are checked when rebinding. Check short takes too,
+        // before publishing a project that could retire the last good copy.
+        if confirm.is_some() && soundcraft_mix::streamed(audio).is_none() && !holds_memory_audio(&audio_dir.join(&name), audio) {
+            return Err(EngineError::Io(format!("{name}: could not verify the saved audio. The recovery copy was kept.")));
+        }
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -2807,7 +2886,24 @@ fn write_session_at(
         }
         written += usize::from(new);
     }
-    if written > 0 {
+    // A scoped save may have updated the in-memory paths without confirming
+    // publication. Even with nothing queued, those WAVs still need their entry.
+    if let Some(sync) = confirm {
+        let local_audio = |src: &Source| {
+            let path = Path::new(&src.path);
+            !linked(src) && (path.starts_with("Audio Files") || path.starts_with(&audio_dir))
+        };
+        // A missing-media recovery may only have references to offline
+        // files. Skip their directory only if it is definitely absent.
+        // Still confirm every new or reused copy, and fail closed on errors.
+        let absent = || audio_dir.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !pending.is_empty()
+            || s.sources.iter().any(|src| local_audio(src) && s.pool.contains(src.id))
+            || s.sources.iter().any(local_audio) && !absent()
+        {
+            sync(&audio_dir)?;
+        }
+    } else if written > 0 {
         sync_dir(&audio_dir);
     }
     let text = match checked {
@@ -2828,7 +2924,7 @@ fn write_session_at(
         publish_session_copy(&p, text.as_bytes())?;
         return Ok((s, written, p));
     }
-    replace_file(&tmp, &p, text.as_bytes())?;
+    replace_file_checked(&tmp, &p, text.as_bytes(), confirm)?;
     Ok((s, written, p))
 }
 
@@ -2841,19 +2937,55 @@ fn unreachable_link(src: &Source, file: &Path) -> bool {
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the
 /// old or the new contents, never a mix.
 pub fn replace_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file_checked(tmp, file, bytes, None)
+}
+
+type ConfirmDirectory = fn(&Path) -> Result<()>;
+
+/// Publish a checkpoint marker with the same durability as a recovered project.
+pub(crate) fn replace_recovery_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file_checked(tmp, file, bytes, Some(confirm_directory))
+}
+
+fn replace_file_checked(tmp: &Path, file: &Path, bytes: &[u8], confirm: Option<ConfirmDirectory>) -> Result<()> {
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     crate::file_access::check_write(tmp).map_err(EngineError::Io)?;
-    replace_with(tmp, file, write_synced(tmp, bytes))
+    publish_written(tmp, file, write_synced(tmp, bytes), confirm)
 }
 
 /// Renames `tmp` over `file` once it is `written`, or removes it when writing or renaming failed.
 /// The caller has checked both paths ([`crate::file_access::check_write`]).
 fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result<()> {
+    publish_written(tmp, file, written, None)
+}
+
+fn publish_written(tmp: &Path, file: &Path, written: std::io::Result<()>, confirm: Option<ConfirmDirectory>) -> Result<()> {
+    let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Err(err) = written.and_then(|()| readonly_target(file)).and_then(|()| std::fs::rename(tmp, file)) {
         let _ = std::fs::remove_file(tmp);
         return Err(EngineError::Io(format!("{}: {err}", file.display())));
     }
-    sync_dir(file.parent().unwrap_or(Path::new("")));
+    if let Some(sync) = confirm {
+        // Windows cannot flush directories through File::open. Flush the
+        // published file handle after replacement as well as the staging file.
+        #[cfg(windows)]
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.sync_all())
+            .map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
+        sync(dir)?;
+    } else {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
+fn confirm_directory(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
@@ -3727,10 +3859,14 @@ fn store_long(
     sources: &[usize],
     audio: &Arc<SourceAudio>,
     left_out: Option<&mut LeftOut>,
+    confirming: bool,
 ) -> Result<Option<Long>> {
     let Some(st) = soundcraft_mix::streamed(audio) else { return Ok(None) };
     let rate = session.sample_rate.hz();
-    if let Some(name) = saved_copy(to.dir, audio, rate) {
+    // A previous scoped save can leave this file waiting for confirmation.
+    // Compare its contents before releasing recovery, even when a replacement
+    // has the same size and timestamp as the original.
+    if !confirming && let Some(name) = saved_copy(to.dir, audio, rate) {
         return Ok(Some(Ok((name, false))));
     }
     let failed = std::cell::Cell::new(Failed::Before);
@@ -3754,7 +3890,7 @@ fn store_long(
 
 /// The browser holds all audio in memory.
 #[cfg(target_arch = "wasm32")]
-fn store_long(_: &mut Storing, _: &Session, _: &[usize], _: &Arc<SourceAudio>, _: Option<&mut LeftOut>) -> Result<Option<Long>> {
+fn store_long(_: &mut Storing, _: &Session, _: &[usize], _: &Arc<SourceAudio>, _: Option<&mut LeftOut>, _: bool) -> Result<Option<Long>> {
     Ok(None)
 }
 
@@ -6396,6 +6532,32 @@ mod export_replacement_tests {
         std::fs::set_permissions(&path, permissions).unwrap();
         path
     }
+    #[test]
+    fn save_as_cannot_reach_a_live_checkpoint_through_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let writer = crate::autosave::Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        let active = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let checkpoint = active.join("version-0000000000000001/session.scraft");
+        let before = std::fs::read(&checkpoint).unwrap();
+        let missing = root.join("missing");
+        let hidden = missing.join("..").join(checkpoint.strip_prefix(&root).unwrap());
+        let mut e = Engine::default();
+        e.session_mut().name = "Different project".into();
+        assert!(e.execute("session.save_as", &serde_json::json!({"path": hidden, "replace": true})).is_err());
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(checkpoint).unwrap(), before);
+        assert!(e.path.is_none());
+
+        // A parent reached through an existing directory is unambiguous,
+        // even when the new project's own folders do not exist yet.
+        let outside = root.join("../Projects/New/Song.scraft");
+        e.execute("session.save_as", &serde_json::json!({"path": outside})).unwrap();
+        assert!(dir.path().join("Projects/New/Song.scraft").is_file());
+    }
+
     /// Saving over a read-only session is refused before a backup of it is rotated or audio is written.
     #[test]
     fn saving_over_a_readonly_session_changes_nothing_beside_it() {

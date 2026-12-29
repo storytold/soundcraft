@@ -16,8 +16,13 @@ use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 pub(crate) struct Fault {
     /// A block panicked: output stays silent from then on.
     pub(crate) failed: AtomicBool,
-    /// The device went away or the stream was invalidated: only a reconnect can restore audio.
+    /// The device went away or the stream was invalidated: a reconnect restores audio, and with
+    /// `reset` the UI reopens the device itself.
     pub(crate) gone: AtomicBool,
+    /// Set with `gone` when the stream was invalidated on a device that is still present (cpal's
+    /// `StreamInvalidated` on any audio system, such as an ASIO driver's reset request), so the UI
+    /// can reopen it without asking the user.
+    pub(crate) reset: AtomicBool,
     /// The device stopped asking for audio while playing (reported as `Stalled`): only a
     /// reconnect can restore audio, as for a lost stream. Kept on every audio system, from one
     /// observation: on Windows (WASAPI, a Model 12 just replugged) Play was accepted after the
@@ -29,8 +34,18 @@ pub(crate) struct Fault {
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// One more than `beats` was where the output was last found stalled; 0 if it never was.
     pub(crate) stalled_at: std::sync::atomic::AtomicU64,
-    /// The UI has been told.
+    /// Frames an ASIO output has asked for so far, to tell a clock that stopped keeping time.
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) asio_frames: std::sync::atomic::AtomicU64,
+    /// The UI has been told of a bug or a lost device.
     reported: AtomicBool,
+    /// The UI has been told of a stall or a slow clock since the transport last started
+    /// ([`Fault::playing_again`]). Apart from `reported`, so a second Play on a stream that is
+    /// still slow is stopped again, and a device lost later is still told.
+    clock_reported: AtomicBool,
+    /// The UI has been told of a reset. Apart from `reported`, so a reset that follows a stall or a
+    /// slow clock already reported is still told once: the UI reopens the device on a reset.
+    reset_reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -69,19 +84,43 @@ impl Fault {
         self.failed.load(Ordering::Relaxed) || self.gone.load(Ordering::Relaxed) || self.stalled.load(Ordering::Relaxed)
     }
 
-    /// What stopped the output, once.
-    pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
+    /// The stream was lost; `reset` when it asked to be rebuilt on a present device. The first
+    /// lost-stream error classifies the loss, as on the input (`record.rs`): a device that went
+    /// away and then reports an invalidated stream stays a lost device, not a reset to reopen.
+    pub(crate) fn note_lost(&self, reset: bool) {
+        if !self.gone.load(Ordering::Acquire) {
+            // Set before `gone`, so a reader that sees `gone` also sees whether it was a reset.
+            self.reset.store(reset, Ordering::Relaxed);
+            self.gone.store(true, Ordering::Release);
+        }
+    }
+
+    /// A new Play starts: a stall or a slow clock is told again if it is still there. A bug, a
+    /// lost device and a reset stay told once.
+    pub(crate) fn playing_again(&self) {
+        self.clock_reported.store(false, Ordering::Relaxed);
+    }
+
+    /// What stopped the output, once; a reset once more after any other trouble, and a stall or
+    /// slow clock once for each Play. `clock` is what the watch on the device's callbacks found,
+    /// if anything.
+    pub(crate) fn trouble(&self, clock: Option<OutputTrouble>) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
-        } else if self.gone.load(Ordering::Relaxed) {
-            OutputTrouble::Gone
-        } else if stalled || self.stalled.load(Ordering::Relaxed) {
+        } else if self.gone.load(Ordering::Acquire) {
+            if self.reset.load(Ordering::Relaxed) { OutputTrouble::Reset } else { OutputTrouble::Gone }
+        } else if clock == Some(OutputTrouble::Stalled) || self.stalled.load(Ordering::Relaxed) {
             // Kept: the stall is measured only while playing, and the transport stops on it.
             self.stalled.store(true, Ordering::Relaxed);
-            OutputTrouble::Stalled
+            return (!self.clock_reported.swap(true, Ordering::Relaxed)).then_some(OutputTrouble::Stalled);
         } else {
-            return None;
+            let clock = clock?;
+            return (!self.clock_reported.swap(true, Ordering::Relaxed)).then_some(clock);
         };
+        if trouble == OutputTrouble::Reset {
+            self.reported.store(true, Ordering::Relaxed);
+            return (!self.reset_reported.swap(true, Ordering::Relaxed)).then_some(trouble);
+        }
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
     }
 
@@ -100,10 +139,12 @@ impl Fault {
     }
 
     /// The stream reported an error (on the audio thread or another). A lost stream is recorded
-    /// as gone; a transient xrun is counted and the stream keeps playing. True for an xrun.
+    /// as gone (or, for an invalidated stream on a present device, as a reset: see
+    /// [`Fault::note_lost`]); a transient xrun is counted and the stream keeps playing. True for an
+    /// xrun.
     pub(crate) fn note_stream_error(&self, e: &cpal::Error) -> bool {
         if devices::stream_lost(e) {
-            self.gone.store(true, Ordering::Relaxed);
+            self.note_lost(devices::stream_reset(e));
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -131,6 +172,43 @@ impl Fault {
         }
     }
 }
+
+/// Some ASIO drivers keep calling back sporadically after USB removal. Count actual device frames
+/// over a full stall interval so those callbacks cannot indefinitely mask a dead audio clock.
+/// `seen` holds the frames at the window's start, when it started, and the last look. A look
+/// further apart than [`ASIO_LOOK_GAP`] from the last one starts a new window: the machine slept
+/// or the app ran no frames, and the frames since then say nothing about the time before.
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) fn asio_clock_slow(
+    seen: &mut Option<(u64, std::time::Instant, std::time::Instant)>,
+    frames: u64,
+    now: std::time::Instant,
+    rate: u32,
+    playing: bool,
+) -> bool {
+    if !playing || seen.is_some_and(|(_, _, looked)| now.saturating_duration_since(looked) > ASIO_LOOK_GAP) {
+        *seen = None;
+    }
+    if !playing {
+        return false;
+    }
+    let (previous, since, _) = *seen.get_or_insert((frames, now, now));
+    if let Some((_, _, looked)) = seen {
+        *looked = now;
+    }
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed < STALL {
+        return false;
+    }
+    *seen = Some((frames, now, now));
+    // Allow normal callback jitter and brief load spikes; only a severe, sustained slowdown counts.
+    (frames.wrapping_sub(previous) as f64) < f64::from(rate) * elapsed.as_secs_f64() * 0.5
+}
+
+/// Looks at an ASIO output's frames further apart than this start its window afresh (see
+/// [`asio_clock_slow`]).
+#[cfg(any(test, all(windows, feature = "asio")))]
+pub(crate) const ASIO_LOOK_GAP: std::time::Duration = std::time::Duration::from_millis(2_500);
 
 /// How long a playing output may go without a block before it counts as stalled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1863,8 +1941,9 @@ impl AudioState {
         // filter reads between them, up to `ahead` frames past the one that is played; also when another
         // speed has left the playhead between two frames.
         let ahead = if step == 1.0 && self.read.fract() == 0.0 { 0 } else { LiveKernel::reach(step) };
-        // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
-        let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
+        // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks:
+        // a connected port, or the MIDI Keyboard window while it is open (`MidiFeed::live`).
+        let midi_live = self.midi.as_ref().is_some_and(|f| f.live())
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();

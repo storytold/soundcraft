@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
 /// [`MidiTakeEvent::LOST`], the point where the input queues dropped events; or, with
 /// [`MidiTakeEvent::WRAP`], the point where loop recording went back to the start of the loop;
-/// or, with [`MidiTakeEvent::SYSEX`], a System Exclusive message. Entries are in the order they
-/// were played.
+/// or, with [`MidiTakeEvent::CLOSED`], the point where an input was closed on purpose; or, with
+/// [`MidiTakeEvent::SYSEX`], a System Exclusive message. Entries are in the order they were played.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MidiTakeEvent {
     pub at: Samples,
@@ -33,9 +33,19 @@ impl MidiTakeEvent {
     /// and on from its start, also when its release is later on the timeline than its press.
     pub const WRAP: u8 = 0xFE;
 
+    /// The `status` of an entry that says the input `device` was closed on purpose at `at` (the
+    /// user closed it): the notes it held end there, as with [`Self::LOST`], but nothing was
+    /// dropped, so the take is not incomplete.
+    pub const CLOSED: u8 = 0xFD;
+
     /// The `status` of a System Exclusive message: `data1 | data2 << 8` is the place of its bytes
     /// (`F0` … `F7`) in [`MidiTakeData::sysex`].
     pub const SYSEX: u8 = 0xF0;
+
+    /// Whether this entry ends the notes its device holds: input was lost or closed there.
+    fn ends_notes(&self) -> bool {
+        self.status == Self::LOST || self.status == Self::CLOSED
+    }
 }
 
 /// What was played during a record pass: its entries, and the bytes of the SysEx messages
@@ -99,14 +109,14 @@ fn midi_filter(s: &Session) -> [bool; 16] {
     })
 }
 
-/// Whether a [`MidiTakeEvent::LOST`] entry for `lost` covers `device`.
+/// Whether a [`MidiTakeEvent::LOST`] or [`MidiTakeEvent::CLOSED`] entry for `lost` covers `device`.
 fn lost_covers(lost: u8, device: u8) -> bool {
     lost == u8::MAX || lost == device
 }
 
 /// What `track` recorded of `events` over `range`, in ticks from the start of the range. A key
 /// already down when the range starts sounds from its start, as long as it is held; one still down at its end ends there, and one
-/// whose device lost input ends where that happened. Keys are told apart by device, channel and
+/// whose device lost input or was closed ends where that happened. Keys are told apart by device, channel and
 /// pitch: the same pitch held on two devices gives two notes. A key held while loop recording
 /// goes round ([`MidiTakeEvent::WRAP`]) is two notes: to the end of the loop, and from its start;
 /// that holds for a key still down when the pass stops too ([`MidiPass::Loop`]). In a pass that
@@ -274,9 +284,9 @@ impl MidiTakeBuilder {
                 }
                 continue;
             }
-            // Loss and wrap markers belong to the pass regardless of channel or filter.
+            // Loss, close and wrap markers belong to the pass regardless of channel or filter.
             let channel = e.status & 0x0F;
-            if e.status != MidiTakeEvent::LOST
+            if !e.ends_notes()
                 && (filter[usize::from(e.status >> 4)] || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel))
             {
                 continue;
@@ -296,7 +306,7 @@ impl MidiTakeBuilder {
             let at = self.tick(s, e.at);
             let round = self.round;
             let notes = &mut self.seq.notes;
-            if e.status == MidiTakeEvent::LOST {
+            if e.ends_notes() {
                 let ended: Vec<(u8, u8, u8)> = self.down.keys().copied().filter(|k| lost_covers(e.device, k.0)).collect();
                 for key in ended {
                     if let Some(open) = self.down.remove(&key) {
@@ -403,11 +413,11 @@ fn close(
 /// Follow the keys pressed and released before a record range starts, in `down` (as the take
 /// builder keeps them: start tick, velocity, round, the sample the key was pressed at, which for
 /// these keys alone is before `start`). A key still down when the range starts goes on from its
-/// first tick; one released before it, or whose device lost input, leaves nothing. Returns
-/// false when `e` is left to the range: a lost-input entry (for the keys pressed in the range),
+/// first tick; one released before it, or whose device lost input or was closed, leaves nothing. Returns
+/// false when `e` is left to the range: a lost-input or closed-input entry (for the keys pressed in the range),
 /// or an entry for a key pressed in the range, stamped early by a late audio callback.
 fn held_into_range(e: &MidiTakeEvent, down: &mut HashMap<(u8, u8, u8), (i64, u8, u32, Samples)>, start: Samples) -> bool {
-    if e.status == MidiTakeEvent::LOST {
+    if e.ends_notes() {
         down.retain(|k, open| open.3 >= start || !lost_covers(e.device, k.0));
         return false;
     }
@@ -1290,6 +1300,26 @@ mod tests {
         assert_eq!((take.clips.len(), take.gaps), (1, 2), "the take says it is incomplete");
         let notes: Vec<(u8, i64, i64)> = sequence(&e, all, range).notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
         assert_eq!(notes, [(60, 0, 960), (60, 480, 1440), (64, 960, 480), (67, 2400, 480)]);
+    }
+
+    /// An input closed on purpose (the MIDI Keyboard window closed by the user) ends the notes
+    /// it held, as lost input does, but the take is complete.
+    #[test]
+    fn a_closed_input_ends_its_notes_without_making_the_take_incomplete() {
+        let mut e = Engine::default();
+        let all = armed(&mut e, "Keys", "none");
+        let range = Range::new(0, 96_000);
+        let events = [
+            ev(0, 0, 0x90, 60, 100),
+            ev(12_000, 1, 0x90, 64, 90),
+            ev(24_000, 0, MidiTakeEvent::CLOSED, 0, 0), // device 0 was closed: its key ends here
+            ev(48_000, 1, 0x90, 62, 100),               // device 1 plays on
+            ev(60_000, 1, 0x80, 62, 0),
+        ];
+        let take = add_midi_recording(&mut e, range, &events, &["Window".to_string(), "B".to_string()], false);
+        assert_eq!((take.clips.len(), take.gaps), (1, 0), "nothing was dropped");
+        let notes: Vec<(u8, i64, i64)> = sequence(&e, all, range).notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
+        assert_eq!(notes, [(60, 0, 960), (64, 480, 3360), (62, 1920, 480)], "only the closed device's key ends at the close");
     }
     /// `(channel, pitch, start, length, velocity, release velocity)` of every note.
     fn notes_of(seq: &Sequence) -> Vec<(u8, u8, i64, i64, u8, u8)> {

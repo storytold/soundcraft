@@ -772,7 +772,11 @@ fn shuffle_start_trim_moves_the_automation_with_the_audio() {
     assert!(lane.value_at(1700, 0.0) < -10.0, "file sample 2200 of b, now at 1700, was turned down: {:?}", lane.points);
     assert!(lane.points.iter().any(|p| p.at == c.end() - 1 && p.value < -10.0), "the curve at b's end stays: {:?}", lane.points);
     assert!(lane.points.iter().any(|p| p.at == 3000 && p.value < -3.0), "clip c's point is still 500 into it: {:?}", lane.points);
-    assert_eq!(volume(&s, t), volume(&cut, t), "the same as a Shuffle cut of the trimmed head");
+    // A cut keeps a point at each edge of what goes; the trim only where the level would change otherwise.
+    let level = |s: &Session, at| s.track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+    for at in (0..4_000).step_by(10).chain([1499, 2499]) {
+        assert_eq!(level(&s, at), level(&cut, at), "the same as a Shuffle cut of the trimmed head, at {at}");
+    }
 
     // Extending the start back out puts the curve back under the audio it was on.
     trim_clip(&mut s, b, Some(500), None, true);
