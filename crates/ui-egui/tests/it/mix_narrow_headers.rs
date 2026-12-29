@@ -22,8 +22,8 @@ fn painted_labels(narrow: bool) -> Vec<(String, f32, bool)> {
 fn painted_labels_with(narrow: bool, fonts: Option<FontDefinitions>) -> Vec<(String, f32, bool)> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("window.mix", json!({})).unwrap();
+    // All includes the Instruments view.
     app.run("view.mix_section", json!({"section": "all"})).unwrap();
-    app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
     app.ui.narrow_mix = narrow;
     let mut harness = egui_kittest::Harness::builder()
         .with_context_setup(soundcraft_ui_egui::framework::install_headless)
