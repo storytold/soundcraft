@@ -12,15 +12,23 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let t = Tokens::current();
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
-    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
+    let enabled = ui.is_enabled() && !track.inactive;
+    let sense = if enabled { super::insert_drag::sense(ins.is_some()) } else { Sense::hover() };
+    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), sense);
     let shown = ins.map(shown_name);
     // A filled slot's name starts with the plugin name it shows.
     let whose = crate::localized_format!("Instrument for {}", track.name);
     let name = shown.map_or_else(|| whose.clone(), |name| format!("{name}, {whose}"));
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
+    let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
+    let color = if enabled { t.text } else { t.text_dim };
     match shown {
-        Some(name) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, t.text, None),
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
+        Some(name) => used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None),
+        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
+    }
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+        return;
     }
     show_focus(ui.painter(), r, &resp);
     let used = ins.is_some();
@@ -110,6 +118,11 @@ pub(super) const COMPACT_SLOT: f32 = 30.0;
 
 const NAME_SIZE: f32 = 9.5;
 
+/// A used slot's colour: a slot that cannot be used keeps its look, dimmed toward `to`.
+pub(super) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
+    if enabled { c } else { c.lerp_to_gamma(to, 0.55) }
+}
+
 /// The width of a slot's mark, left of its groove: an insert's dot is a button of its own there.
 const DOT_WIDTH: f32 = 10.5;
 
@@ -155,6 +168,11 @@ pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) 
 /// centred, and for sends a level box at the right. It doesn't brighten on hover, which would
 /// cost its name contrast.
 pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: Mark, name: &str, color: Color32, level: Option<f32>) {
+    slot_face(p, r, faces, mark, (name, false), color, level);
+}
+
+/// [`used_slot`], with whether its plugin is inactive: the name is then slanted.
+fn slot_face(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: Mark, (name, inactive): (&str, bool), color: Color32, level: Option<f32>) {
     let t = Tokens::current();
     let outer = r.expand(1.0);
     let top = raised_key(p, outer, faces, false);
@@ -173,7 +191,8 @@ pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: M
         p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, Color32::from_rgb(51, 49, 11));
         text.max.x = well.min.x - 1.0;
     }
-    let g = p.layout_no_wrap(name.to_string(), bold(NAME_SIZE), color);
+    let format = egui::TextFormat { italics: inactive, ..egui::TextFormat::simple(bold(NAME_SIZE), color) };
+    let g = p.layout_job(egui::text::LayoutJob::single_section(name.to_string(), format));
     let x = if g.size().x <= text.width() { text.center().x - g.size().x / 2.0 } else { text.min.x + 1.0 };
     p.with_clip_rect(text).galley(pos2(x, text.center().y - g.size().y / 2.0), g, color);
 }
@@ -192,23 +211,32 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let t = Tokens::current();
     let id = track.id;
     let ins = track.mixer.inserts.get(slot).cloned().flatten();
-    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), super::insert_drag::sense(ins.is_some()));
+    let enabled = ui.is_enabled() && !track.inactive;
+    let sense = if enabled { super::insert_drag::sense(ins.is_some()) } else { Sense::hover() };
+    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), sense);
     // A short track's square is all mark: it stays one button, with the list on right-click.
-    let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
+    let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r, enabled));
     let name = ins.as_ref().map(shown_name).unwrap_or_default();
     resp.widget_info(|| {
-        let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
-        w.current_text_value = ins
-            .as_ref()
-            .map(|i| if i.bypass { crate::localized_format!("{}, bypassed", name) } else { crate::localized_format!("{}, active", name) });
+        let mut w =
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
+        w.current_text_value = ins.as_ref().map(name_and_state);
         w
     });
     match &ins {
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
+        None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
         Some(i) => {
-            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
-            used_slot(ui.painter(), r, faces, Mark::Dot, name, t.text, None);
+            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
+            let color = if enabled { t.text } else { t.text_dim };
+            slot_face(ui.painter(), r, faces, Mark::Dot, (name, !i.active), color, None);
         }
+    }
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+        if let Some(dot) = &dot {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(dot));
+        }
+        return;
     }
     show_focus(ui.painter(), r, &resp);
     let used = ins.is_some();
@@ -222,17 +250,41 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // Only a plain click is the dot's own: with Cmd/Ctrl, or a right-click, it acts as the rest of the slot.
     let dot_clicked = dot.as_ref().is_some_and(egui::Response::clicked);
     let dot_secondary = dot.as_ref().is_some_and(egui::Response::secondary_clicked);
+    // The keys that count are those of the press, as for a bypass gesture.
+    let inactive_press = egui::Id::unique(("insert_inactive_press", ui.viewport_id()));
+    if let Some((at, mods)) = ui.input(primary_press) {
+        if used
+            && modifiers::inactive_gesture(mods)
+            && (resp.contains_pointer() || dot.as_ref().is_some_and(egui::Response::contains_pointer))
+            && (r.contains(at) || dot.as_ref().is_some_and(|d| d.rect.contains(at)))
+        {
+            ui.data_mut(|d| d.insert_temp(inactive_press, (id, slot)));
+        } else if r.contains(at) || dot.as_ref().is_some_and(|d| d.rect.contains(at)) {
+            // The dot reaches a little past the slot.
+            ui.data_mut(|d| d.remove::<(TrackId, usize)>(inactive_press));
+        }
+    }
+    let by_press = ui.data(|d| d.get_temp::<(TrackId, usize)>(inactive_press)) == Some((id, slot));
     // The click this slot handles, and whether a pointer made it (else Enter on the focused slot or dot).
     let click = if resp.clicked() {
         Some(resp.clicked_by(egui::PointerButton::Primary))
-    } else if dot_clicked && command {
-        dot.as_ref().map(|d| d.clicked_by(egui::PointerButton::Primary))
+    } else if let Some(d) = dot.as_ref().filter(|_| dot_clicked) {
+        // The keys of a press say nothing about Enter: that press may have been let go of elsewhere.
+        let mouse = d.clicked_by(egui::PointerButton::Primary);
+        (command || (mouse && by_press)).then_some(mouse)
     } else {
         None
     };
-    // Whether a bypass gesture takes this click, so it opens neither the plugin nor a menu.
+    // Whether a bypass or inactive gesture takes this click, so it opens neither the plugin nor a menu.
     let mut bypass_owns_click = false;
     match click {
+        Some(mouse) if used && if mouse { by_press } else { ui.input(|i| modifiers::inactive_gesture(i.modifiers)) } => {
+            ui.data_mut(|d| d.remove::<(TrackId, usize)>(inactive_press));
+            bypass_owns_click = true;
+            if app.run("mix.insert_active", json!({"track": id.0, "slot": slot})).is_ok() {
+                say_insert_active(app, ui.ctx(), (id, slot));
+            }
+        }
         Some(false) => {
             // Enter: the keys held now pick the gesture. The scope gestures reach other slots too,
             // so they may start on an empty one.
@@ -296,16 +348,37 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
 }
 
+/// A plugin's name, and whether it is active, bypassed, inactive or both of the last two.
+fn name_and_state(i: &soundcraft_model::Insert) -> String {
+    let name = shown_name(i);
+    match i {
+        // Made of the two that are translated.
+        i if !i.active && i.bypass => crate::localized_format!("{}, inactive", crate::localized_format!("{}, bypassed", name)),
+        i if !i.active => crate::localized_format!("{}, inactive", name),
+        i if i.bypass => crate::localized_format!("{}, bypassed", name),
+        _ => crate::localized_format!("{}, active", name),
+    }
+}
+
+/// Shows and speaks the state `mix.insert_active` left a slot's plugin in, as the slot itself says it.
+pub(super) fn say_insert_active(app: &mut SoundApp, ctx: &egui::Context, (track, slot): (TrackId, usize)) {
+    let insert = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::as_ref);
+    let Some(said) = insert.map(name_and_state) else { return };
+    announce(ctx, &said);
+    app.ui.status = said;
+}
+
 /// The dot at the left of a used insert slot's name: a button of its own, above the slot. A plain
 /// click on it, or Enter or Space once Tab reaches it after its slot, opens the plugin list. A plugin
 /// picked there replaces the slot's plugin in one undo step, and the new one starts from its own
 /// defaults.
-fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect) -> egui::Response {
+fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect, enabled: bool) -> egui::Response {
     let letter = (b'A' + slot as u8) as char;
     let dot = r.expand(1.0).with_max_x(r.min.x + DOT_WIDTH);
-    let resp = ui.interact(dot, ui.scope_id().with(("ins-dot", track.id.0, slot)), Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(dot, ui.scope_id().with(("ins-dot", track.id.0, slot)), sense);
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Replace Insert {} for {}", letter, track.name))
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, crate::localized_format!("Replace Insert {} for {}", letter, track.name))
     });
     resp
 }
@@ -343,6 +416,10 @@ fn slot_tip(name: &str, mac: bool, many: &str) -> String {
         tip.push('\n');
         tip.push_str(&crate::localization::text(g.help).replace("{keys}", &g.keys.label(mac)));
     }
+    if mac {
+        tip.push('\n');
+        tip.push_str(crate::localization::text("⌃⌘-click: make inactive or active"));
+    }
     tip.push('\n');
     tip.push_str(crate::localization::text("Enter on a focused slot, with the same keys, acts as a click"));
     tip.push('\n');
@@ -350,7 +427,7 @@ fn slot_tip(name: &str, mac: bool, many: &str) -> String {
     tip
 }
 
-fn slot_letter(slot: usize) -> char {
+pub(super) fn slot_letter(slot: usize) -> char {
     (b'A' + slot.min(25) as u8) as char
 }
 
