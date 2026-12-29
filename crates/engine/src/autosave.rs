@@ -910,10 +910,15 @@ struct SavedRecording {
 
 /// The first file reserves the name of a split take. Neither length nor modification time
 /// is stable while the recorder writes. Creation time, when available, also detects reused IDs.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct TakeFile {
     id: (u32, u64),
     created: Option<Duration>,
+    // A Linux FAT mount can assign a new inode. Keep the offset and digest of a
+    // small piece of already-written audio, never the changing size fields.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio: Option<(u64, [u8; 32])>,
 }
 
 impl TakeFile {
@@ -926,18 +931,95 @@ impl TakeFile {
         #[cfg(not(any(unix, windows)))]
         let id = (0, 0);
         let created = m.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
-        Ok(Self { id, created })
+        Ok(Self {
+            id,
+            created,
+            #[cfg(unix)]
+            audio: None,
+        })
+    }
+
+    /// Read the same bytes on recovery, even if the take grew after the checkpoint.
+    #[cfg(unix)]
+    fn audio_at(file: &std::fs::File, end: u64, header: usize) -> std::io::Result<Option<[u8; 32]>> {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0; 4096];
+        let n = end.saturating_sub(header as u64).min(bytes.len() as u64) as usize;
+        if n == 0 || end > file.metadata()?.len() {
+            return Ok(None);
+        }
+        let sample = &mut bytes[..n];
+        file.read_exact_at(sample, end - n as u64)?;
+        // A run of silence is too common to identify a take.
+        Ok(sample.iter().any(|b| *b != 0).then(|| *blake3::hash(sample).as_bytes()))
+    }
+
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    fn audio_check(&self, take: &crate::io::Take, rate: u32) -> Option<(u64, [u8; 32])> {
+        let file = crate::io::open_read(&take.path).ok()?;
+        let metadata = file.metadata().ok()?;
+        let opened = Self::identify(&take.path, &metadata).ok()?;
+        if self.created.is_none() || self.created != opened.created || self.id != opened.id {
+            return None;
+        }
+        let header = take_header(&take.path, rate, u16::try_from(take.channels).ok()?, 0).ok()?;
+        let end = metadata.len();
+        Some((end, Self::audio_at(&file, end, header.len()).ok()??))
+    }
+
+    fn matches(&self, path: &Path, file: &std::fs::File, _header: usize) -> std::io::Result<bool> {
+        let current = Self::identify(path, &file.metadata()?)?;
+        if current.created != self.created {
+            return Ok(false);
+        }
+        // A creation time alone may also describe a different recording made
+        // under the same name within the file system's timestamp resolution.
+        #[cfg(unix)]
+        if let (Some(_), Some((end, digest))) = (self.created, self.audio) {
+            return Ok(Self::audio_at(file, end, _header)? == Some(digest));
+        }
+        Ok(self.id == current.id)
     }
 
     /// Only inspect the selected files on the autosave worker, within the access roots.
-    fn capture(plan: &Recording, bindings: &crate::io::TakeDestinations) -> Vec<(soundcraft_model::TrackId, Self)> {
+    fn capture(
+        plan: &Recording,
+        bindings: &crate::io::TakeDestinations,
+        known: &mut BTreeMap<(soundcraft_model::TrackId, PathBuf), Self>,
+    ) -> Vec<(soundcraft_model::TrackId, Self)> {
+        use std::collections::btree_map::Entry;
         plan.takes
             .iter()
             .filter_map(|t| {
-                bindings.get(t.track, &t.path)?.as_ref()?;
-                crate::file_access::check_read(&t.path).ok()?;
-                let m = std::fs::symlink_metadata(&t.path).ok().filter(|m| m.is_file())?;
-                Some((t.track, Self::identify(&t.path, &m).ok()?))
+                let folder = bindings.get(t.track, &t.path)?.as_ref()?;
+                let available = || {
+                    crate::file_access::check_read(&t.path).is_ok()
+                        && !(folder.is_absolute() && bindings.original_drive_away(t.track, &t.path, folder))
+                };
+                // Never rebind a pending take to a file under an empty mount point,
+                // or to a different recording that has since reused the name.
+                let original = match known.entry((t.track, t.path.clone())) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        if !available() {
+                            return None;
+                        }
+                        let m = std::fs::symlink_metadata(&t.path).ok().filter(|m| m.is_file())?;
+                        entry.insert(Self::identify(&t.path, &m).ok()?)
+                    }
+                };
+                // A first checkpoint can precede the first audio. Only add evidence
+                // from the same open file, without replacing its original identity.
+                #[cfg(target_os = "linux")]
+                if original.created.is_some()
+                    && original.audio.is_none()
+                    && available()
+                    && rustix::fs::statfs(&t.path).is_ok_and(|fs| matches!(fs.f_type, 0x4d44 | 0x2011_bab0))
+                {
+                    // MSDOS_SUPER_MAGIC (including vfat) or EXFAT_SUPER_MAGIC.
+                    original.audio = original.audio_check(t, plan.rate);
+                }
+                Some((t.track, original.clone()))
             })
             .collect()
     }
@@ -986,6 +1068,7 @@ impl Autosaver {
             pending: None,
             take_folders: Vec::new(),
             destinations: Default::default(),
+            take_files: BTreeMap::new(),
             last: None,
             written: Ok(()),
         };
@@ -1109,6 +1192,8 @@ struct Writer {
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
     destinations: crate::io::TakeDestinations,
+    /// First identity observed for each allocated name until the plan is retired.
+    take_files: BTreeMap<(soundcraft_model::TrackId, PathBuf), TakeFile>,
     last: Option<Instant>,
     /// How the newest write into the open folder went, for `Flush`.
     written: std::result::Result<(), String>,
@@ -1158,6 +1243,7 @@ impl Writer {
                     self.pending = None;
                     self.take_folders.clear();
                     self.destinations = Default::default();
+                    self.take_files.clear();
                     for old in self.previous.drain(..) {
                         if !keep {
                             old.discard();
@@ -1244,7 +1330,7 @@ impl Writer {
                 }
                 let mut bindings = self.destinations.clone();
                 bindings.committed(&plan.takes);
-                let files = TakeFile::capture(plan, &bindings);
+                let files = TakeFile::capture(plan, &bindings, &mut self.take_files);
                 Some(SavedRecording { plan: plan.clone(), take_folders: Some(folders), destinations: bindings.custom().then_some(bindings), files })
             } else {
                 None
@@ -1254,6 +1340,7 @@ impl Writer {
             // may still be on disk and need its own recording destinations.
             if let Some(plan) = &recording {
                 self.destinations.committed(&plan.plan.takes);
+                self.take_files.retain(|(track, path), _| self.destinations.get(*track, path).is_some());
             }
             // Retire reachable predecessors only once a new snapshot is committed.
             #[cfg(any(unix, windows))]
@@ -1274,6 +1361,7 @@ impl Writer {
             if recording.is_none() && !a.recording {
                 self.take_folders.clear();
                 self.destinations = Default::default();
+                self.take_files.clear();
             }
             Ok(())
         }));
@@ -3101,7 +3189,7 @@ fn repair_take(
     }
     let mut f = open.read(true).write(true).open(file)?;
     if let Some(original) = original
-        && *original != TakeFile::identify(file, &f.metadata()?)?
+        && !original.matches(file, &f, expected.len())?
     {
         return Err(refuse("the recording file has been replaced"));
     }
@@ -5245,16 +5333,18 @@ mod tests {
         let flags = &mut e.session_mut().edit.flags;
         flags.retain(|f| !f.starts_with("disk.root.mount="));
         flags.insert(format!("disk.root.mount={}", drive.display()));
+        // An unrelated file has the old name and a short header. Recovery must
+        // not rewrite its header or create a clip from the wrong drive.
+        let data = [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), vec![0; 480 * 4]].concat();
+        std::fs::write(&path, &data).unwrap();
         let writer = Autosaver::new(root.clone());
         writer.write(e.session_arc(), None, Some(plan.clone()));
         e.execute("setup.disk_allocation", &json!({"path":other})).unwrap();
         writer.write(e.session_arc(), None, Some(plan));
         drop(writer);
-        // An unrelated file has the old name and a short header. Recovery must
-        // not rewrite its header or create a clip from the wrong drive.
-        let data = [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), vec![0; 480 * 4]].concat();
-        std::fs::write(&path, &data).unwrap();
         let left = leftovers(&root);
+        let saved: SavedRecording = serde_json::from_str(&left[0].validated_plan().unwrap().unwrap()).unwrap();
+        assert!(saved.files.is_empty(), "a disconnected drive must not supply a file identity");
         let mut recovered = Engine::default();
         let (_, kept) = recover_with_status(&mut recovered, &left[0]).unwrap();
         assert_eq!(kept, Some(PlanKept::Away));
@@ -5447,6 +5537,174 @@ mod tests {
             assert!(!skipped.is_empty());
             assert!(std::fs::read(&path).unwrap() == other, "its header was rewritten");
         }
+    }
+
+    // Use two directories so even on a single volume we can swap the file under
+    // the name, checkpoint again and then bring back the original recording.
+    fn checkpoint_across_outage(reconnect: bool, retire: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Autosave");
+        let drive = temp.path().join("Drive");
+        let offline = temp.path().join("Offline");
+        let other = temp.path().join("Other");
+        std::fs::create_dir(&drive).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let path = drive.join("Vox_01.wav");
+        let mut e = Engine::default();
+        let track = soundcraft_model::TrackId(e.execute("track.new", &json!({"name":"Vox","format":"mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.execute("setup.disk_allocation", &json!({"path":drive})).unwrap();
+        let takes = vec![crate::io::Take { track, path: path.clone(), channels: 1, bus: false }];
+        let plan =
+            Recording { start: 48_000, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes, new_playlists: false };
+        let wave = |level: f32| [take_header(1, 48_000, 100).unwrap(), level.to_le_bytes().repeat(480)].concat();
+        std::fs::write(&path, wave(0.25)).unwrap();
+        let writer = Autosaver::new(root.clone());
+        writer.write(e.session_arc(), None, Some(plan.clone()));
+        writer.flush().unwrap();
+        if retire {
+            writer.write(e.session_arc(), None, None);
+            writer.flush().unwrap();
+        } else {
+            e.execute("setup.disk_allocation", &json!({"path":other})).unwrap();
+        }
+        std::fs::rename(&drive, &offline).unwrap();
+        std::fs::create_dir(&drive).unwrap();
+        let replacement = wave(0.75);
+        std::fs::write(&path, &replacement).unwrap();
+        writer.write(e.session_arc(), None, Some(plan));
+        writer.flush().unwrap();
+        drop(writer);
+        let underneath = temp.path().join("Underneath");
+        if reconnect {
+            std::fs::rename(&drive, &underneath).unwrap();
+            std::fs::rename(&offline, &drive).unwrap();
+        }
+        let mut back = Engine::default();
+        let (skipped, _) = recover_with_status(&mut back, &leftovers(&root).remove(0)).unwrap();
+        let clips = back.session().track(track).unwrap().clips();
+        if !reconnect && !retire {
+            assert!(clips.is_empty() && !skipped.is_empty(), "recovery placed a replacement take");
+            assert!(std::fs::read(&path).unwrap() == replacement, "the replacement header changed");
+            return;
+        }
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), [(48_000, 480)]);
+        let audio = &back.session().pool.get(clips[0].source().unwrap()).unwrap().buffer;
+        assert_eq!(audio.channels[0], vec![if retire { 0.75 } else { 0.25 }; 480]);
+        if reconnect {
+            assert!(std::fs::read(underneath.join("Vox_01.wav")).unwrap() == replacement);
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_during_an_outage_recovers_the_returning_drive() {
+        checkpoint_across_outage(true, false);
+    }
+
+    #[test]
+    fn a_checkpoint_during_an_outage_does_not_adopt_a_replacement() {
+        checkpoint_across_outage(false, false);
+    }
+
+    #[test]
+    fn a_retired_take_name_can_be_used_for_a_new_recording() {
+        checkpoint_across_outage(false, true);
+    }
+
+    /// Simulate a remount that reassigns inode numbers. The data can grow after
+    /// the checkpoint, but another recording sharing a coarse birth time is not ours.
+    #[cfg(unix)]
+    fn remounted_take(replaced: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Autosave");
+        let folder = temp.path().join("External");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("Vox_01.wav");
+        let mut e = Engine::default();
+        let track = soundcraft_model::TrackId(e.execute("track.new", &json!({"name":"Vox","format":"mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.execute("setup.disk_allocation", &json!({"path":folder})).unwrap();
+        let takes = vec![crate::io::Take { track, path: path.clone(), channels: 1, bus: false }];
+        let mut destinations = crate::io::TakeDestinations::default();
+        destinations.capture(e.session(), &takes, &root, true);
+        let plan =
+            Recording { start: 48_000, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes, new_playlists: false };
+        let wave = |sample: f32, frames| [take_header(1, 48_000, 100).unwrap(), sample.to_le_bytes().repeat(frames)].concat();
+        std::fs::write(&path, wave(0.25, 240)).unwrap();
+        let mut files = TakeFile::capture(&plan, &destinations, &mut BTreeMap::new());
+        let saved = &mut files[0].1;
+        // Use the same checkpoint evidence as a Linux FAT volume, on any Unix test drive.
+        if saved.created.is_none() {
+            return;
+        }
+        saved.audio = saved.audio_check(&plan.takes[0], plan.rate);
+        assert!(saved.audio.is_some());
+        let bytes = wave(if replaced { 0.75 } else { 0.25 }, 480);
+        if replaced {
+            // A real name reuse, with the two birth times rounded to the same instant.
+            std::fs::rename(&path, folder.join("first.wav")).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let other = TakeFile::identify(&path, &std::fs::metadata(&path).unwrap()).unwrap();
+            assert_ne!(other.id, saved.id);
+            saved.created = other.created;
+        } else {
+            saved.id.1 ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        let mut writer = Autosave::create(&root, "Vox").unwrap();
+        writer.write(e.session(), None, Some(&SavedRecording { plan, take_folders: None, destinations: Some(destinations), files })).unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut back = Engine::default();
+        let (skipped, _) = recover_with_status(&mut back, &left).unwrap();
+        let clips = back.session().track(track).unwrap().clips();
+        if replaced {
+            assert!(clips.is_empty() && !skipped.is_empty());
+            assert!(std::fs::read(&path).unwrap() == bytes, "the replacement file was modified");
+        } else {
+            assert!(skipped.is_empty(), "{skipped:?}");
+            assert_eq!(clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), [(48_000, 480)]);
+            assert!(std::fs::read(&path).unwrap().starts_with(&take_header(1, 48_000, 480).unwrap()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remounted_take_is_placed_even_if_its_inode_changed() {
+        remounted_take(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remounted_take_with_a_reused_birth_time_and_different_audio_is_not_repaired() {
+        remounted_take(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remount_evidence_must_be_present_and_still_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Vox_01.wav");
+        let header = take_header(1, 48_000, 0).unwrap();
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(&header).unwrap();
+        let start = header.len() as u64;
+        assert_eq!(TakeFile::audio_at(&file, start, header.len()).unwrap(), None);
+        file.write_all(&[0; 4096]).unwrap();
+        assert_eq!(TakeFile::audio_at(&file, start + 4096, header.len()).unwrap(), None);
+        file.write_all(&0.25f32.to_le_bytes()).unwrap();
+        let end = file.metadata().unwrap().len();
+        let mut saved = TakeFile::identify(&path, &file.metadata().unwrap()).unwrap();
+        saved.id.1 ^= 1;
+        assert!(!saved.matches(&path, &file, header.len()).unwrap(), "no audio check in an older checkpoint");
+        let digest = TakeFile::audio_at(&file, end, header.len()).unwrap().unwrap();
+        saved.audio = Some((end, digest));
+        let created = saved.created.take();
+        assert!(!saved.matches(&path, &file, header.len()).unwrap(), "missing creation time");
+        saved.created = Some(created.unwrap_or_default() + Duration::from_secs(1));
+        assert!(!saved.matches(&path, &file, header.len()).unwrap(), "changed creation time");
+        saved.created = created;
+        file.set_len(end - 4).unwrap();
+        assert!(!saved.matches(&path, &file, header.len()).unwrap(), "truncated before the sampled data");
     }
 
     #[test]
@@ -6510,6 +6768,7 @@ mod tests {
                 pending,
                 take_folders: Vec::new(),
                 destinations: Default::default(),
+                take_files: BTreeMap::new(),
                 last: None,
                 written: Ok(()),
             };

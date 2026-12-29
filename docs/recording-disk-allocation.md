@@ -1,6 +1,6 @@
 # Recording disk allocation
 
-Last updated: 2026-10-13.
+Last updated: 2026-12-29.
 
 `setup.disk_allocation` chooses where new audio takes are written. A per-track setting
 overrides the session setting. Without either setting, takes use `Audio Files` under the
@@ -38,7 +38,10 @@ folder move with the session folder and are gathered by Save Session Copy In.
 External recording folders retain their links when a session moves. Undo and
 Redo preserve the selected session folder and current surviving track overrides.
 Recovery holds the plan when a remembered recording drive is unavailable, even
-if the mount directory is left behind.
+if the mount directory is left behind. Once an autosave has identified a take,
+later autosaves keep that identity until the recording is finished or cancelled.
+If a different file appears under the same name while the drive is away,
+reconnect the original drive before recovering the take.
 
 This connects the existing command to capture planning. It does not add automatic
 round-robin volume selection, volume roles, free-space reservation, or a dedicated allocation
@@ -57,6 +60,14 @@ checks the original file identity before repairing an allocated take. If it
 cannot verify the file in an earlier checkpoint, it skips that take and reports
 it. Check the recording folder before importing the audio manually.
 
+On Linux, FAT and exFAT drives can assign a different file number when
+reconnected. For these drives, a checkpoint can also keep a checksum of up
+to 4 KiB of audio already recorded. If the number changes, recovery requires
+both the original creation time and matching audio before it can repair the
+file. A checkpoint taken before there is any sound, or on a drive without
+creation times, may have too little information. Keep the original recording
+files until you have verified the recovered session.
+
 ## Before switching to an older build
 
 Recover pending takes recorded to custom folders in the newer build. Check
@@ -69,5 +80,6 @@ and the recording files before opening the session in the older build.
 
 | Date | Change |
 |---|---|
+| 2026-12-29 | Explain recovery after a drive disconnects and how Linux FAT and exFAT recordings are verified. |
 | 2026-10-13 | Document destination precedence, path validation and remaining runtime checks. |
 | 2026-10-12 | Connect persisted session/track allocations to take planning, reject unavailable absolute folders, and document remaining volume-management work. |
