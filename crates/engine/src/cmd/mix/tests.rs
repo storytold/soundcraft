@@ -699,7 +699,7 @@ fn live_input_states_are_transient_and_survive_document_history() {
 fn arming_and_recording_name_a_track_that_would_record_its_own_output() {
     let mut e = Engine::default();
     let tracks = json!([e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0]]);
-    e.execute("track.input", &json!({"tracks": tracks, "input": "Mix"})).unwrap();
+    e.execute("track.input", &json!({"tracks": tracks, "input": "Mix", "create_bus": true})).unwrap();
     let mut answers = |value: bool| {
         let arm = e.execute("mix.record_arm", &json!({"tracks": tracks, "value": value})).unwrap();
         let answers = [arm, e.execute("transport.record", &json!({})).unwrap()];
@@ -2021,6 +2021,23 @@ fn group_attributes_are_validated_and_reported() {
 }
 
 #[test]
+fn attributes_changed_on_a_group_that_followed_the_session_defaults_are_saved() {
+    let mut e = linked_pair(&["volume"]);
+    let s = e.session_mut();
+    s.group_attribute_defaults = Some(vec!["volume".into()]);
+    s.groups[0].use_defaults = true;
+    let g = s.groups[0].id.0;
+    // A new name alone leaves the group following the defaults, also when the dialog sends its attributes along.
+    e.execute("track.group_modify", &json!({"group": g, "name": "Pair", "attributes": ["volume"]})).unwrap();
+    assert!(e.session().groups[0].use_defaults);
+    e.execute("track.group_duplicate", &json!({"group": g, "attributes": ["pan"]})).unwrap();
+    e.execute("track.group_modify", &json!({"group": g, "attributes": ["mute"]})).unwrap();
+    let reopened = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
+    let attributes: Vec<_> = reopened.groups.iter().map(|g| g.attributes.clone()).collect();
+    assert_eq!(attributes, [["mute"], ["pan"]]);
+}
+
+#[test]
 fn modifying_a_group_without_attributes_keeps_its_saved_ones() {
     let mut e = linked_pair(&["volume"]);
     // A session saved by another build can hold names this one does not link.
@@ -2897,7 +2914,8 @@ fn a_send_copy_and_a_route_that_would_feed_an_audio_track_its_own_input_are_refu
 #[test]
 fn a_track_that_reads_no_bus_does_not_loop() {
     let (mut e, vox, gtr, _) = send_session();
-    e.execute("track.input", &json!({"tracks": [gtr.0], "input": "Verb", "hardware": true})).unwrap();
+    e.execute("setup.io", &json!({"action": "rename_bus", "name": "Verb", "new_name": "In 4"})).unwrap();
+    e.execute("track.input", &json!({"tracks": [gtr.0], "input": "In 4", "hardware": true})).unwrap();
     e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": true})).unwrap();
     assert!(e.session().track(gtr).unwrap().mixer.sends[1].is_some());
 }
@@ -4157,4 +4175,63 @@ fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_le
             assert_eq!(level(&e), before, "{command}");
         }
     }
+}
+
+/// Issue 871: a track named in the command, but outside the edit selection, lost only the points
+/// inside the selection. The one left at its end then set the level of the whole track.
+#[test]
+fn automation_clear_applies_the_edit_selection_only_to_its_own_tracks() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Tone"})).unwrap();
+    e.execute("track.new", &json!({"kind": "master"})).unwrap();
+    e.execute("edit.select", &json!({"tracks": ["Tone"], "start": 0, "end": 96_000})).unwrap();
+    let set = |e: &mut Engine| {
+        for track in ["Tone", "Master 1"] {
+            for (at, value) in [(0, -80.0), (24_000, 0.0), (72_000, 0.0), (96_000, -80.0)] {
+                e.execute("automation.set_point", &json!({"track": track, "param": "volume", "at": at, "value": value})).unwrap();
+            }
+        }
+    };
+    let mut clear = |params: serde_json::Value| {
+        set(&mut e);
+        e.execute("automation.clear", &params).unwrap()["removed"].as_u64().unwrap()
+    };
+    assert_eq!(clear(json!({"track": "Master 1"})), 4, "the selection isn't on the master");
+    assert_eq!(clear(json!({"track": "Tone"})), 3, "the selection is on this track, and ends before its last point");
+    assert_eq!(clear(json!({"tracks": ["Tone", "Master 1"]})), 7);
+    assert_eq!(clear(json!({"track": "Master 1", "start": 0, "end": 48_000})), 2, "a range that is given holds on any track");
+    assert_eq!(clear(json!({"track": "Master 1", "end": 48_000})), 2);
+}
+
+/// Issue 1981: an inactive plugin keeps everything it holds, its bypass state too.
+#[test]
+fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Vox"})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": 1, "plugin": "gain", "params": {"gain": -20.0}})).unwrap();
+    e.execute("mix.insert_bypass", &json!({"track": "Vox", "slot": 1, "value": true})).unwrap();
+    let held = |e: &Engine| e.session().tracks[0].mixer.inserts[1].clone().unwrap();
+    let before = held(&e);
+    let done = e.execute("mix.insert_active", &json!({"track": "Vox", "slot": "b"})).unwrap();
+    assert_eq!(done, json!({"track": t.0, "slot": 1, "active": false}));
+    assert_eq!(held(&e), soundcraft_model::Insert { active: false, ..before.clone() });
+    e.execute("mix.insert_active", &json!({"track": "Vox", "slot": 1, "value": false})).unwrap();
+    assert!(!held(&e).active, "set to what it is, it stays");
+    e.execute("mix.insert_active", &json!({"track": "Vox", "slot": 1})).unwrap();
+    assert_eq!(held(&e), before);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(!held(&e).active);
+    for bad in [json!({"track": "Vox", "slot": 0}), json!({"track": "Vox"}), json!({"track": "Vox", "slot": 1, "value": "no"})] {
+        assert!(e.execute("mix.insert_active", &bad).is_err(), "{bad}");
+    }
+    // Several tracks are refused rather than all but one left out unsaid.
+    e.execute("track.new", &json!({"kind": "audio", "name": "Bass"})).unwrap();
+    for tracks in [json!({"tracks": ["Vox", "Bass"]}), json!({"tracks": "all"}), json!({"track": "Bass", "tracks": ["Vox"]})] {
+        let mut p = tracks.clone();
+        (p["slot"], p["value"]) = (json!(1), json!(true));
+        assert!(e.execute("mix.insert_active", &p).is_err(), "{tracks}");
+    }
+    assert!(!held(&e).active);
+    e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
 }

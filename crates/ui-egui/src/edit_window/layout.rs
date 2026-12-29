@@ -48,15 +48,15 @@ pub(super) const METER_W: f32 = 8.0;
 
 /// The width of a track header's meter for `channels` channels.
 pub fn meter_width(channels: usize) -> f32 {
-    let n = channels.clamp(1, soundcraft_mix::MAX_CHANNELS) as f32;
+    let n = channels.clamp(1, crate::METER_BARS) as f32;
     (2.0 + 2.5 * n + (n - 1.0)).max(METER_W)
 }
 
 /// How many bars a track's header meter has: its own channels, or the main output's for the
-/// master fader (as on its Mix window strip).
+/// master fader (as on its Mix window strip), up to [`crate::METER_BARS`].
 pub fn meter_channels(s: &Session, t: &Track) -> usize {
     let format = if t.kind == soundcraft_model::TrackKind::Master { s.main_format() } else { t.format };
-    format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS)
+    format.channels().clamp(1, crate::METER_BARS)
 }
 
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
@@ -87,15 +87,24 @@ pub struct EditLayout {
     /// Follow-hold: the view was moved by something other than the playhead
     /// follow (a manual pan, scrollbar, universe jump, or programmatic
     /// scroll) during playback, so timeline auto-scroll stays paused until
-    /// the playhead is scrolled back into view (or the transport
-    /// stops/starts, or a scrolling mode is re-selected). Lets the timeline
-    /// be inspected anywhere while playing.
+    /// the transport stops/starts or a scrolling mode is re-selected; in Page
+    /// (and Center Playhead) scrolling the playhead back into view ends it
+    /// too, and in Continuous the playhead catching up with the middle of the
+    /// window does. Lets the timeline be inspected anywhere while playing.
     pub follow_hold: bool,
-    /// Session `zoom.scroll` seen by the last overlay frame, for telling our
+    /// Session `zoom.scroll` seen by the last follow frame, for telling our
     /// own follow jumps apart from outside view moves.
     pub last_scroll: Samples,
-    /// Follow target issued by the last overlay frame (`None` when none).
+    /// Follow target issued by the last follow frame (`None` when none).
     pub last_follow_to: Option<Samples>,
+    /// Session `zoom.samples_per_px` seen by the last follow frame: a zoom (pointer, key or
+    /// command) moves the scroll too, and that is no manual pan of Continuous scrolling.
+    #[serde(skip)]
+    pub(crate) followed_spp: Option<f64>,
+    /// Whether the playhead was left of the window's middle at the last follow frame: Continuous
+    /// scrolling resumes after a pan when it has caught up with the middle.
+    #[serde(skip)]
+    pub(crate) followed_behind: bool,
     #[serde(skip)]
     pub scroll_carry: f64,
     /// Last pointer position while the middle button owns timeline navigation.
@@ -118,16 +127,34 @@ pub struct EditLayout {
     pub(super) fingers: super::scroll::Fingers,
     /// What was selected before the press on the timeline that goes on, and whether a pinch takes that press back.
     #[serde(skip)]
-    pub(super) selected_before: Option<(Vec<serde_json::Value>, bool)>,
+    pub(crate) selected_before: Option<(Vec<serde_json::Value>, bool)>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
+    /// Whether the active wheel/trackpad scroll gesture is Option/Alt-zooming the timeline.
+    #[serde(skip)]
+    pub(super) alt_zoom: bool,
+    /// Whether the last finger swipe Option/Alt-zoomed: the inertia after it keeps that.
+    #[serde(skip)]
+    pub(super) alt_swipe: bool,
+    /// Between the `Start` and `End` of a wheel/trackpad gesture (a mouse wheel has neither).
+    #[serde(skip)]
+    pub(super) in_touch: bool,
+    /// Whether the active scroll gesture switched to Shift horizontal panning mid-gesture.
+    #[serde(skip)]
+    pub(super) shift_pan: bool,
 }
 
 impl EditLayout {
     pub(crate) fn cancel_middle_pan(&mut self) {
         self.middle_pan = None;
         self.middle_pan_frame = false;
+        self.fingers.clear();
+    }
+
+    /// What is held down, and where a stop left the view, belong to the session that was replaced.
+    pub(crate) fn forget_presses(&mut self) {
+        (self.press_view, self.stopped, self.selected_before) = (None, None, None);
         self.fingers.clear();
     }
 

@@ -1,15 +1,16 @@
 //! `mix.send_transfer`: a send dragged (or Option-dragged) onto another send slot, on its own
 //! track or another.
 
-use super::{Engine, Result, TrackId, Value, bad, json, slot_of, track_param, track_slot};
-use soundcraft_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Session};
+use super::{Engine, NO_AUDIO_PATH, Result, TrackId, Value, bad, json, slot_of, track_param, track_slot};
+use soundcraft_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Session, TrackKind};
 use std::collections::{HashMap, HashSet};
 
 /// Moves (or copies) a send to another send slot. It keeps its destination, level, pan, pre/post
 /// and mute, and its automation lanes (keyed by slot) go with it; whatever the slot held is
 /// replaced, with its lanes. A send copied, or moved to another track, that would feed the
 /// receiving track's own output back into that track, through busses and the tracks that read
-/// them, is refused, as is one to a bus that no longer exists. A move within one track changes no
+/// them, is refused, as is one to a bus that no longer exists. So is any onto a basic folder, which
+/// has no audio path to send from. A move within one track changes no
 /// routing, so it is never refused for either.
 pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.send_transfer";
@@ -25,6 +26,9 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
     let snd = src.mixer.sends.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let dst = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    if dst.kind == TrackKind::BasicFolder {
+        return Err(bad(CMD, NO_AUDIO_PATH));
+    }
     if !soundcraft_mix::has_pan_and_sends(dst.kind) {
         return Err(bad(CMD, super::NO_SENDS));
     }

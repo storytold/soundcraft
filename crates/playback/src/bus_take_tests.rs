@@ -77,7 +77,7 @@ impl Pass {
     }
 
     fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        self.tx.send(Cmd::Play { from, end, looped }).unwrap();
+        self.tx.send(Cmd::Play { id: 0, from, end, looped }).unwrap();
     }
 
     /// What [`Player::record_busses`] and [`Player::set_recording`] send.
@@ -446,6 +446,10 @@ fn a_take_of_a_bus_has_a_live_input_beside_the_clips_as_it_was_heard() {
         pass.play(1_000, None, None);
         // The input rises by the same step from frame to frame.
         let mut input = (0..).map(|i| i as f32 / 20_000.0).flat_map(|x| [x, -x]);
+        // Fewer than three blocks are not enough to start reading from.
+        for _ in 0..3 {
+            pass.input.push(&input.by_ref().take(2 * CALLBACK).collect::<Vec<_>>());
+        }
         let mut heard = Vec::new();
         for _ in 0..10 {
             pass.input.push(&input.by_ref().take(2 * CALLBACK).collect::<Vec<_>>());
@@ -505,7 +509,7 @@ fn loop_record_keeps_a_shorter_punch_on_the_next_round() {
 #[test]
 fn loop_record_keeps_the_pre_roll_when_moved_back_before_the_loop() {
     let round = Range::new(4_800, 14_400);
-    let play = Cmd::Play { from: 0, end: None, looped: Some(round) };
+    let play = Cmd::Play { id: 0, from: 0, end: None, looped: Some(round) };
     for (name, cmd) in [("locate", Cmd::Locate(0)), ("restart", play)] {
         let mut pass = monitored_bus(name, round, Some(round));
         pass.callbacks(usize::try_from(round.len()).unwrap() / CALLBACK + 1);

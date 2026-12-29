@@ -41,8 +41,8 @@ impl Setup {
 
     fn track(&mut self, name: &str, input: &str, output: &str) -> TrackId {
         let id = self.app.run("track.new", json!({"name": name, "format": "stereo"})).unwrap()["tracks"][0].clone();
-        self.app.run("track.input", json!({"tracks": [id], "input": input})).unwrap();
-        self.app.run("track.output", json!({"tracks": [id], "output": output})).unwrap();
+        self.app.run("track.input", json!({"tracks": [id], "input": input, "create_bus": true})).unwrap();
+        self.app.run("track.output", json!({"tracks": [id], "output": output, "create_bus": true})).unwrap();
         TrackId(id.as_u64().unwrap())
     }
 

@@ -283,7 +283,7 @@ impl NativeMenu {
         }
         native.menu.init_for_nsapp();
         let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             // AppKit calls this on the main thread from the event that chose the item: a key
             // equivalent is a key-down, a click a mouse-up (or Return inside the open menu).
             let current = MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent());
@@ -303,7 +303,7 @@ impl NativeMenu {
             if tx.send(Chosen { id: event.id, key_down }).is_ok() {
                 ctx.request_repaint();
             }
-        }));
+        })));
         Ok(native)
     }
 
@@ -565,6 +565,6 @@ fn append(parent: &Submenu, entries: &[Entry], actions: &mut Vec<(MenuId, Action
 impl Drop for NativeMenu {
     fn drop(&mut self) {
         self.menu.remove_for_nsapp();
-        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        MenuEvent::set_event_handler(None);
     }
 }
