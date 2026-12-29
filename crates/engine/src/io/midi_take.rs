@@ -334,6 +334,9 @@ impl MidiTakeBuilder {
             let round = self.round;
             let notes = &mut self.seq.notes;
             if e.ends_notes() {
+                // The pedals of the device go with its keys: a release marked as an echo after this
+                // is not the player's.
+                self.pedals.retain(|p| !lost_covers(e.device, p.0));
                 let ended: Vec<(u8, u8, u8)> = self.down.keys().copied().filter(|k| lost_covers(e.device, k.0)).collect();
                 for key in ended {
                     if let Some(open) = self.down.remove(&key) {
@@ -2180,5 +2183,20 @@ mod tests {
         add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
         let pedal: Vec<_> = sequence(&e, keys, range).ctrls.iter().map(|c| (c.tick, c.value)).collect();
         assert_eq!(pedal, [(480, 127), (960, 0)]);
+    }
+
+    /// A device that loses input lets go of its pedal in the take as of its keys: the clips' pedal up
+    /// echoed after that is not the player's and stays out.
+    #[test]
+    fn a_pedal_up_marked_as_an_echo_after_the_device_lost_input_stays_out() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:1:Keys"})).unwrap();
+        let range = Range::new(0, 96_000);
+        let events =
+            [ev(12_000, 0, 0xB0, 64, 127), ev(18_000, 0, MidiTakeEvent::LOST, 0, 0), MidiTakeEvent { echo: true, ..ev(24_000, 0, 0xB0, 64, 0) }];
+        add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+        let pedal: Vec<_> = sequence(&e, keys, range).ctrls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(pedal, [(480, 127)]);
     }
 }

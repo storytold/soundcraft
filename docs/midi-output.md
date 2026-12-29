@@ -185,8 +185,12 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   dropped when it comes back, so it is neither played again nor recorded twice. What the clips
   sent is not sent on through MIDI Thru, and the track that played it does not play or record it
   again; another track that takes that input records it as usual, so you can still record one
-  track's output onto another through a loopback. `ui.inspect` counts these echoes
-  (`midi_output_status.thru.echoes_dropped`).
+  track's output onto another through a loopback. A release from the clips' device (a Note-Off,
+  or the sustain pedal going up) is the exception: if you let go of a key or the pedal right after
+  the clips released the same one, the bytes are the same, so it still ends what you hold, in MIDI
+  Thru, on the instrument and in the take. The cost: when the device really echoes and you still
+  hold a key the clips just released there, your note ends with the clips' echo. `ui.inspect`
+  counts these echoes (`midi_output_status.thru.echoes_dropped`).
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number
