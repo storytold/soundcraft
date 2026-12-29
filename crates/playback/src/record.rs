@@ -411,6 +411,16 @@ pub struct Recorder {
     take_inputs: Vec<(TrackId, Vec<usize>)>,
 }
 
+/// The buffer size `device` runs its input at now, read from a stream that is built at cpal's
+/// default buffer and dropped without starting. `None` when it cannot be read.
+#[cfg(not(target_os = "freebsd"))]
+fn input_buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let config = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config };
+    let stream = device.build_input_stream_raw(config, format, |_: &cpal::Data, _: &cpal::InputCallbackInfo| {}, |_| {}, None).ok()?;
+    stream.buffer_size().ok()
+}
+
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
 /// the callback never allocates), then feed the monitor ring and, while armed, the capture.
 fn build_input<T>(
@@ -552,13 +562,15 @@ pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) ->
         .ok_or_else(|| format!("unsupported input sample format {:?}", default.sample_format()))
 }
 
-/// An input stream (not yet started) on `device` with its capture ring and monitor, at the chosen
-/// buffer size first and, if the device refuses it, its default.
+/// A started input stream on `device` with its capture ring and monitor, at the chosen buffer size
+/// first and, if the device refuses it or will not start with it, its default by size when that is
+/// known, then cpal's default (`devices::buffer_attempts`).
 fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
+    use cpal::traits::StreamTrait;
     let format = cfg.sample_format();
     let mut config = cfg.config();
     let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
@@ -581,16 +593,35 @@ fn open_input(
         cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, monitor),
         _ => build_input::<f32>(device, config, &shared, monitor),
     };
-    let stream = match build(config, &monitor) {
-        Ok(s) => s,
-        Err(e) if config.buffer_size != cpal::BufferSize::Default => {
-            log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
-            config.buffer_size = cpal::BufferSize::Default;
-            monitor = monitor_for(config.buffer_size);
-            build(config, &monitor).map_err(|e| e.to_string())?
+    // Buffer sizes in order: the chosen fixed size, the device's remembered default, then cpal's
+    // default (`devices::buffer_attempts`).
+    let asked = config.buffer_size;
+    let default = crate::devices::default_buffer(device, asked, {
+        let device = device.clone();
+        move || input_buffer_now(&device, config, format)
+    });
+    let mut stream = Err("no buffer size to try".to_string());
+    for buffer_size in crate::devices::buffer_attempts(asked, default) {
+        config.buffer_size = buffer_size;
+        monitor = monitor_for(buffer_size);
+        // An attempt ends the loop once its stream has started, as for the output: a size that
+        // builds but will not start leaves the next size to try.
+        match build(config, &monitor).map_err(|e| e.to_string()).and_then(|s| s.play().map(|()| s).map_err(|e| e.to_string())) {
+            Ok(s) => {
+                stream = Ok(s);
+                break;
+            }
+            Err(e) => {
+                log::warn!("cannot open the input with buffer {buffer_size:?}: {e}");
+                stream = Err(e);
+            }
         }
-        Err(e) => return Err(e.to_string()),
-    };
+    }
+    let stream = stream?;
+    // The default stays reported as the default when it was asked for by size.
+    if config.buffer_size != asked {
+        config.buffer_size = cpal::BufferSize::Default;
+    }
     Ok((stream, shared, monitor, config))
 }
 
@@ -618,7 +649,6 @@ impl Recorder {
     /// as it is when the chosen device isn't there and the default opens instead; a chosen device
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        use cpal::traits::StreamTrait;
         let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
@@ -628,7 +658,7 @@ impl Recorder {
                 })
             },
             |device, cfg| {
-                let opened = open_input(device, audio, cfg).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
+                let opened = open_input(device, audio, cfg);
                 opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
