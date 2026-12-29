@@ -515,6 +515,50 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Say that a Merge Markers left copied track markers out, on the status line and to screen
+    /// readers, and take that warning back when a later paste skips none. It is its own function so
+    /// the command dispatcher stays within its complexity budget.
+    fn report_merge_marker_skips(&mut self, id: &str, v: &Value) {
+        if id != "edit.paste_merge_markers" {
+            return;
+        }
+        let skipped = v["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            let warning = if skipped == 1 {
+                crate::localized_format!("1 copied track marker was skipped: its track is gone")
+            } else {
+                crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
+            };
+            self.ui.status = warning.clone();
+            self.ui.announcement = warning.clone();
+            self.ui.announcements += 1;
+            self.ui.merge_markers_warning = warning;
+        } else {
+            // A later paste that skips nothing takes back its own warning, not another message.
+            if self.ui.status == self.ui.merge_markers_warning {
+                self.ui.status.clear();
+            }
+            self.ui.merge_markers_warning.clear();
+        }
+    }
+
+    /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
+    /// The count is the open input's, or a cached answer probed off the UI thread (`input_width`): the audio driver
+    /// is never asked synchronously on startup, device changes, or during an edit, as it can stall. While neither is
+    /// known, a background probe starts and the command counts as without a device. Only audio tracks take a
+    /// hardware input, so no other kind is told.
+    fn count_device_inputs(&mut self, id: &str, params: &Value) {
+        let audio = |row: &Value| {
+            row.get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| soundcraft_model::TrackKind::from_id(kind) == Some(soundcraft_model::TrackKind::Audio))
+        };
+        if id == "track.new" && params.get("rows").and_then(Value::as_array).map_or_else(|| audio(params), |rows| rows.iter().any(audio)) {
+            let channels = self.probe_input_width();
+            self.engine.device_inputs = (channels > 0).then_some(channels);
+        }
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -545,6 +589,7 @@ impl SoundApp {
             self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
+        self.count_device_inputs(id, &params);
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
@@ -627,8 +672,10 @@ impl SoundApp {
                     self.queue_restored_send_pre_fader(&before);
                     self.show_restored_params(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.end_undone_rides();
                     crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
+                self.keep_engine_preferences(id);
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
@@ -661,6 +708,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                self.report_merge_marker_skips(id, &v);
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
@@ -704,6 +752,11 @@ impl SoundApp {
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "markers.recall" => self.show_marker_gone_to(&v),
+                    "markers.next" | "markers.previous" => {
+                        self.show_marker_gone_to(&v);
+                        self.say_marker_gone_to(id == "markers.next", &v);
+                    }
                     "track.scroll_to" => {
                         self.run("view.scroll_into_view", serde_json::json!({"track": v["track"], "reveal": true}))?;
                     }
@@ -732,6 +785,14 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// The engine keeps the Sample Rate Conversion Quality, this computer's preference: keep the
+    /// saved one with it however `setup.src_quality` was reached (Preferences, an agent, a script).
+    fn keep_engine_preferences(&mut self, id: &str) {
+        if id == "setup.src_quality" {
+            self.ui.src_quality = self.engine.src_quality().id().into();
         }
     }
 
@@ -771,6 +832,40 @@ impl SoundApp {
                 }
             }
         }
+    }
+
+    /// Recalls a marker clicked in the timeline. The view stays where it is, so the second press of
+    /// a double-click lands on the marker the first one did.
+    pub(crate) fn recall_clicked_marker(&mut self, params: Value) -> Result<Value, String> {
+        let scroll = self.engine.session().edit.zoom.scroll;
+        let went = self.run("markers.recall", params);
+        self.marker_shown = None;
+        if self.engine.session().edit.zoom.scroll != scroll {
+            let _ = self.engine.execute("view.scroll", &serde_json::json!({ "to": scroll }));
+        }
+        went
+    }
+
+    /// Scrolls to the marker a command went to, if it is out of view. Playback has its own way of
+    /// following the playhead.
+    fn show_marker_gone_to(&mut self, result: &Value) {
+        if !self.engine.will_play()
+            && let Some(at) = result["at"].as_i64()
+        {
+            self.scroll_into_view(at, 0.25);
+            self.marker_shown = Some(at);
+        }
+    }
+
+    /// Says which marker Next or Previous Marker went to, or that there was none.
+    fn say_marker_gone_to(&mut self, next: bool, result: &Value) {
+        let s = self.engine.session();
+        let marker = result["at"].as_i64().and_then(|at| s.markers.iter().find(|m| m.start == at));
+        self.ui.status = match marker {
+            Some(m) => crate::edit_window::position_line(s, m),
+            None => crate::localization::text(if next { "No next marker" } else { "No previous marker" }).to_owned(),
+        };
+        self.ui.announce_status();
     }
 
     /// The zoom commands centre the playhead while playing, else the insertion point, on the timeline, whose width

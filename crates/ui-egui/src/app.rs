@@ -13,11 +13,12 @@ mod control;
 mod files;
 mod input;
 mod midi;
+pub(crate) use midi::RetroBuffer;
 mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{LowLatency, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -72,6 +73,10 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            auto_reopened: None,
+            reopen_pending: None,
+            clock_stop: None,
+            input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
             lost_refusal: None,
@@ -93,6 +98,7 @@ impl SoundApp {
             midi_take_sysex: Default::default(),
             midi_take_lost: 0,
             midi_preview: Default::default(),
+            retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,
@@ -105,6 +111,8 @@ impl SoundApp {
             take_just_ended: false,
             take_unsaved: false,
             ui: UiState::default(),
+            playback_engine_section: super::PlaybackEngineSection::default(),
+            playback_engine_section_request: None,
             document_command_status: None,
             status_seen: (String::new(), 0),
             copy_to_send_status: None,
@@ -151,6 +159,7 @@ impl SoundApp {
             pending_send_pre_fader: HashMap::new(),
             song_start_warning_doc: None,
             edit_scroll_into_view: None,
+            marker_shown: None,
             mix_scroll_into_view: None,
             mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
@@ -317,6 +326,8 @@ impl SoundApp {
         self.retire_player();
         self.audio_problem = None;
         self.player = None;
+        // The next player's input may be another device.
+        self.input_width.reset();
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
             player.set_auditions(self.engine.auditions());
@@ -366,6 +377,22 @@ impl SoundApp {
     pub(crate) fn end_agent_input(&mut self) {
         if !self.agent_input_hold && !crate::control::gesture_pending(self) {
             self.agent_input_roots = None;
+        }
+    }
+
+    /// Takes the saved preferences (`ui.json`) at start, and gives the engine the ones it keeps
+    /// itself: the Sample Rate Conversion Quality.
+    pub fn set_ui_state(&mut self, ui: UiState) {
+        self.ui = ui;
+        self.sync_src_quality();
+    }
+
+    /// Gives the engine the saved Sample Rate Conversion Quality (the default for an unknown one),
+    /// when it differs. Called when the preference is loaded or changed, not every frame.
+    pub(crate) fn sync_src_quality(&mut self) {
+        let q = preferences::src_quality(&self.ui.src_quality);
+        if q != self.engine.src_quality() {
+            self.engine.set_src_quality(q);
         }
     }
 
@@ -426,7 +453,9 @@ impl SoundApp {
         crate::control::expire_gestures(self, ctx);
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
-        crate::control::drain(self, ctx);
+        // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
+        edit_window::scroll::undo_pinched_press(self, ctx);
+        edit_window::scroll::drain(self, ctx);
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.

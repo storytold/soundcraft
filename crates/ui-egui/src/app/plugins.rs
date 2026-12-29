@@ -390,6 +390,10 @@ impl SoundApp {
             return;
         }
         let ((track, slot), keep) = (d.key, d.kept);
+        // An inactive track's plugins can't be opened: neither their window nor their own editor.
+        if self.engine.session().track(track).is_none_or(|t| t.inactive) {
+            return;
+        }
         if !d.window {
             if let Some(p) = &self.player
                 && p.has_editor(track, slot)

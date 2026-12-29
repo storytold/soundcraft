@@ -108,6 +108,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
+        "Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Memória: SoundCraft {}; áudio da sessão na memória {:.1} MB; leitura antecipada do disco {:.1} MB"
+        }
+        "{:.0} MB" => "{:.0} MB",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disco: {} arquivos reproduzidos do disco; {} amostras lidas com atraso, {} leituras com falha"
+        }
+        "not reported" => "não informada",
         "Delete" => "Excluir",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",
@@ -158,6 +166,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Level" => "Nível",
         "Load and edit sounds in the plugin's own editor." => "Carregue e edite sons no editor próprio do plugin.",
         "Load Sample…" => "Carregar amostra…",
+        "Fit to Grid" => "Encaixar na grade",
+        "{n} clip(s) were not looped: {reason}" => "{n} clipe(s) não foram repetidos: {reason}",
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",
@@ -260,6 +270,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select a MIDI clip." => "Selecione um clipe MIDI.",
         "Select an audio clip." => "Selecione um clipe de áudio.",
         "Select an instrument track" => "Selecione uma faixa de instrumento",
+        "Make the track active to use its instrument" => "Ative a faixa para usar o instrumento",
         "Select Tracks in Group" => "Selecionar faixas do grupo",
         "Semitones" => "Semitons",
         "Sensitivity" => "Sensibilidade",
@@ -639,6 +650,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI Live Mode" => "Modo MIDI ao vivo",
         "MIDI Operations Window" => "Janela de operações MIDI",
         "MIDI Studio..." => "Estúdio MIDI...",
+        "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them." => {
+            "O Estúdio MIDI ainda não está disponível neste sistema: o SoundCraft lista os dispositivos MIDI pelos nomes que o sistema lhes dá."
+        }
+        "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports." => {
+            "{} aberto: dê nomes aos seus dispositivos MIDI na janela MIDI Studio (Window > Show MIDI Studio). O SoundCraft lista as portas MIDI pelos nomes que o sistema informa."
+        }
+        "Could not open the system's MIDI studio setup: {}" => "Não foi possível abrir a configuração de estúdio MIDI do sistema: {}",
         "MIDI Thru" => "MIDI Thru",
         "MIDI Track Offsets" => "Deslocamentos de faixa MIDI",
         "MIDI..." => "MIDI...",
@@ -1347,8 +1365,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "59.94 Drop" => "59,94 Drop",
         "A bounce is already running" => "Já há um bounce em execução",
         "Audio files" => "Arquivos de áudio",
-        "Audio input: {what} {then}" => "Entrada de áudio: {what} {then}",
-        "Audio output: {cause} {then}" => "Saída de áudio: {cause} {then}",
+        "Audio input: {what}. {then}" => "Entrada de áudio: {what}. {then}",
+        "Audio output: {cause}. {then}" => "Saída de áudio: {cause}. {then}",
         "Automation mode" => "Modo de automação",
         "Bit depth" => "Profundidade de bits",
         "Bounce cancelled" => "Bounce cancelado",
@@ -1400,7 +1418,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Number of Places" => "Número de casas",
         "On" => "Ativado",
         "PREAMP" => "PRÉ-AMP",
-        "Playback stopped: {cause} {then}" => "Reprodução interrompida: {cause} {then}",
+        "Playback stopped: {cause}. {then}" => "Reprodução interrompida: {cause}. {then}",
         "Preset name" => "Nome do preset",
         "Processes the selected clips and replaces them with rendered audio." => {
             "Processa os clipes selecionados e os substitui por áudio renderizado."
@@ -1410,8 +1428,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
             "Reconecte-o e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
         "Recording from “{name}”: the default audio input did not open." => "Gravando de “{name}”: a entrada de áudio padrão não abriu.",
-        "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
-        "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
+        "Recording stopped: {cause}. The take is kept up to there. {then}" => {
+            "Gravação interrompida: {cause}. A gravação foi mantida até aqui. {then}"
+        }
+        "Recording stopped: {what}. The take is kept up to there. {then}" => "Gravação interrompida: {what}. A gravação foi mantida até aqui. {then}",
         "Remove configuration" => "Remover configuração",
         "Render Clip Gain" => "Renderizar ganho do clipe",
         "SENDS A-E" => "ENVIOS A-E",
@@ -1442,6 +1462,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Without a name, the clips keep their names." => "Sem nome, os clipes mantêm seus nomes.",
         "audio on" => "áudio ativado",
         "is unavailable" => "está indisponível",
+        "stopped providing audio at its configured rate" => "parou de fornecer áudio na taxa configurada",
+        "asked to be reopened" => "pediu para ser reaberto",
+        "SoundCraft reopened it." => "O SoundCraft o reabriu.",
+        "SoundCraft reopened the device. The input opens again when you record or monitor." => {
+            "O SoundCraft reabriu o dispositivo. A entrada abre novamente ao gravar ou monitorar."
+        }
+        "SoundCraft reopens it in a moment." => "O SoundCraft o reabrirá em instantes.",
+        "is available again" => "está disponível novamente",
+        "SoundCraft reopens it when it is back." => "O SoundCraft o reabrirá quando ele voltar.",
         "marker" => "marcador",
         "modified" => "modificado",
         "movie offline" => "filme indisponível",
