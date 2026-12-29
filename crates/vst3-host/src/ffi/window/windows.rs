@@ -3,17 +3,22 @@ use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, RDW_ALLCHILDREN,
+    RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessIoCounters, IO_COUNTERS};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GCLP_WNDPROC, GW_OWNER, GWL_EXSTYLE,
-    GWL_STYLE, GWLP_HINSTANCE, GWLP_USERDATA, GWLP_WNDPROC, GetClassInfoExW, GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect,
+    AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GCLP_WNDPROC, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GWLP_HINSTANCE, GWLP_USERDATA, GWLP_WNDPROC, GetClassInfoExW, GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect, GetCursorPos,
     GetPropW, GetWindow, GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow,
     IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
     SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
@@ -116,6 +121,12 @@ fn app_window(h: HWND) -> Option<HWND> {
     std::iter::successors(owner(&h), owner).last()
 }
 
+/// Whether the app window is minimized.
+fn app_minimized(h: HWND) -> bool {
+    // SAFETY: the app window is a live window of this thread.
+    app_window(h).is_some_and(|app| unsafe { IsIconic(app) } != 0)
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -150,7 +161,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
             if let Some(s) = window_sizer(hwnd) {
                 let (w, h) = (f64::from((lparam & 0xFFFF) as u16), f64::from(((lparam >> 16) & 0xFFFF) as u16));
-                s.user_resized(w, h, |cw, ch| resize(hwnd, cw, ch));
+                // The user placed the window: a resize they drag never moves it.
+                s.user_resized(w, h, |cw, ch| resize_without_moving(hwnd, cw, ch));
             }
         }
         // The plugin made a window inside: it may take the keyboard before the next frame.
@@ -232,6 +244,10 @@ impl HostWindow {
         let class = class_name().ok_or_else(|| "cannot register the editor window class".to_string())?;
         let title = wide(title);
         let (ow, oh) = outer_size(STYLE, 0, w, h);
+        // #1448: land inside the work area of the monitor under the pointer — the slot that was
+        // clicked — rather than wherever Windows happens to cascade the window. The size stays
+        // the caller's; shrinking it here would clip the editor's controls.
+        let (x, y) = opening_pos(ow, oh);
         // SAFETY: main thread; the active window (or null) of this thread's queue.
         let owner = unsafe { GetActiveWindow() };
         // SAFETY: registered class and NUL-terminated strings that outlive the call; the
@@ -242,8 +258,8 @@ impl HostWindow {
                 class.as_ptr(),
                 title.as_ptr(),
                 STYLE,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                x,
+                y,
                 ow,
                 oh,
                 owner,
@@ -352,7 +368,7 @@ impl HostWindow {
                 }
                 ShowWindow(h, SW_HIDE);
             }
-        } else if !aside && is_aside(h) && !app_window(h).is_some_and(|app| unsafe { IsIconic(app) } != 0) {
+        } else if !aside && is_aside(h) && !app_minimized(h) {
             mark_aside(h, false);
             // SAFETY: as above.
             unsafe { ShowWindow(h, SW_SHOWNA) };
@@ -381,15 +397,204 @@ impl HostWindow {
     }
 }
 
-/// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
-pub fn resize(window: *mut c_void, w: f64, h: f64) {
+/// Adds the work area of one monitor found by `EnumDisplayMonitors` to the vector in `data`.
+unsafe extern "system" fn collect_work_area(monitor: HMONITOR, _dc: HDC, _rect: *mut RECT, data: LPARAM) -> i32 {
+    // SAFETY: zero is a valid bit pattern for this plain Win32 struct before `cbSize` is set.
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    // SAFETY: `monitor` is live for this enumeration callback and `info` is valid, writable memory.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        // SAFETY: `data` is the `Vec<RECT>` passed to `EnumDisplayMonitors`; the vector outlives
+        // the enumeration and the callback does not retain the pointer.
+        unsafe { &mut *(data as *mut Vec<RECT>) }.push(info.rcWork);
+    }
+    1
+}
+
+/// The work areas of the monitors `rect` intersects.
+fn work_areas_intersecting(rect: RECT) -> Vec<RECT> {
+    let mut areas = Vec::new();
+    // SAFETY: `rect` is readable for the call, `areas` is writable and outlives the enumeration,
+    // and the callback does not retain its data pointer.
+    let _ = unsafe { EnumDisplayMonitors(std::ptr::null_mut(), &rect, Some(collect_work_area), (&mut areas as *mut Vec<RECT>) as LPARAM) };
+    areas
+}
+
+/// An outer rectangle at `x`,`y` with dimensions `w`×`h`.
+fn rect_at(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) }
+}
+
+/// Whether every part of `rect` lies in at least one of the monitor work areas. This is stronger
+/// than a bounding-box check: gaps between monitors and vertically staggered monitor layouts do not
+/// count as covered.
+fn rect_covered_by_work_areas(rect: RECT, areas: &[RECT]) -> bool {
+    if areas.is_empty() {
+        return false;
+    }
+    let mut xs = vec![rect.left, rect.right];
+    for area in areas {
+        if area.left < rect.right && rect.left < area.right && area.top < rect.bottom && rect.top < area.bottom {
+            xs.push(area.left.clamp(rect.left, rect.right));
+            xs.push(area.right.clamp(rect.left, rect.right));
+        }
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    for slab in xs.windows(2) {
+        let (left, right) = (slab[0], slab[1]);
+        if left == right {
+            continue;
+        }
+        let mut vertical: Vec<(i32, i32)> = areas
+            .iter()
+            .filter(|area| area.left < right && left < area.right && area.top < rect.bottom && rect.top < area.bottom)
+            .map(|area| (area.top.max(rect.top), area.bottom.min(rect.bottom)))
+            .collect();
+        if vertical.is_empty() {
+            return false;
+        }
+        vertical.sort_unstable();
+        let mut covered_to = rect.top;
+        for (top, bottom) in vertical {
+            if bottom <= covered_to {
+                continue;
+            }
+            if top > covered_to {
+                return false;
+            }
+            covered_to = bottom;
+            if covered_to >= rect.bottom {
+                break;
+            }
+        }
+        if covered_to < rect.bottom {
+            return false;
+        }
+    }
+    true
+}
+
+/// Where a resize anchored at `x`,`y` should go: kept there while the resized window remains
+/// covered by the monitors it spans, or fitted into `work` when it would leave the visible desktop.
+fn resize_position(x: i32, y: i32, w: i32, h: i32, areas: &[RECT], work: RECT) -> (i32, i32) {
+    if rect_covered_by_work_areas(rect_at(x, y, w, h), areas) { (x, y) } else { place_inside(x, y, w, h, work) }
+}
+
+/// The work area (screen minus taskbar and docked bars) of the monitor nearest `pt`.
+fn work_area_at(pt: POINT) -> RECT {
+    let unclamped = RECT { left: i32::MIN / 2, top: i32::MIN / 2, right: i32::MAX / 2, bottom: i32::MAX / 2 };
+    // SAFETY: `monitor` is null or a monitor handle; `info` is valid, writable memory.
+    unsafe {
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 { unclamped } else { info.rcWork }
+    }
+}
+
+/// The work area of the monitor `window` is mostly on.
+fn work_area_of(window: HWND) -> RECT {
+    let unclamped = RECT { left: i32::MIN / 2, top: i32::MIN / 2, right: i32::MAX / 2, bottom: i32::MAX / 2 };
+    // SAFETY: as for `work_area_at`.
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 { unclamped } else { info.rcWork }
+    }
+}
+
+/// Where a `w`×`h` window opens: at the pointer inside that monitor's work area; centered on the
+/// primary monitor's work area when the pointer cannot be read (#1448).
+fn opening_pos(w: i32, h: i32) -> (i32, i32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: `pt` is valid, writable memory.
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        return place_inside(pt.x, pt.y, w, h, work_area_at(pt));
+    }
+    let work = work_area_at(pt);
+    let x = work.left + ((work.right - work.left - w) / 2).max(0);
+    let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
+    place_inside(x, y, w, h, work)
+}
+
+/// A `w`×`h` window's top-left inside `work` (#1448): fully inside when it fits. A window wider
+/// than the work area may sit anywhere that still covers the work area's full width, so an
+/// oversized editor's controls can be dragged into view (and stay there across host resizes)
+/// rather than clipped away; one at the pointer opens at the work area's left edge. A taller one
+/// stays at the work area's top, so the title bar remains reachable either way.
+fn place_inside(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
+    let span = work.right.saturating_sub(w);
+    let x = x.clamp(span.min(work.left), span.max(work.left));
+    let y = y.clamp(work.top, work.top.max(work.bottom.saturating_sub(h)));
+    (x, y)
+}
+
+/// The outer size and current outer rectangle for a host window resize, or `None` when the
+/// handle is not a live window of the main thread.
+fn resize_geometry(window: *mut c_void, w: f64, h: f64) -> Option<(i32, i32, RECT)> {
     // SAFETY: `IsWindow` accepts any value.
     if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
-        return;
+        return None;
     }
     let (ow, oh) = outer_for(window, w, h);
-    // SAFETY: a live window of this thread; only the size changes.
-    unsafe { SetWindowPos(window, std::ptr::null_mut(), 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    let mut rect = RECT::default();
+    // SAFETY: a live window of this thread; `rect` is valid, writable memory.
+    if unsafe { GetWindowRect(window, &mut rect) } == 0 {
+        return None;
+    }
+    Some((ow, oh, rect))
+}
+
+/// Where the resized window should go, or its current position when no correction is needed.
+fn corrected_position(work: RECT, ow: i32, oh: i32, rect: RECT) -> (i32, i32) {
+    let candidate = rect_at(rect.left, rect.top, ow, oh);
+    resize_position(rect.left, rect.top, ow, oh, &work_areas_intersecting(candidate), work)
+}
+
+/// Resizes a host window's client area, optionally correcting its position in the same call.
+fn resize_window(window: *mut c_void, w: f64, h: f64, correct_position: bool) {
+    let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
+    let (x, y) = if correct_position { corrected_position(work_area_of(window), ow, oh, rect) } else { (rect.left, rect.top) };
+    // SAFETY: a live window of this thread; the window keeps its negotiated size.
+    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
+/// The negotiated size itself is kept; only the position is corrected when the resized window
+/// would otherwise leave the visible monitor work areas (#1448).
+pub fn resize(window: *mut c_void, w: f64, h: f64) {
+    resize_window(window, w, h, true);
+}
+
+/// Resizes a host window's client area without moving it yet. Plugin-initiated VST3 resizes use
+/// this until `onSize` accepts, so a refusal can restore the size without losing the position.
+pub fn resize_without_moving(window: *mut c_void, w: f64, h: f64) {
+    resize_window(window, w, h, false);
+}
+
+/// The work area of the monitor a host window is mostly on, read before the window changes size
+/// (a grown window may be mostly on a neighbouring monitor); `None` when the handle is not a live
+/// window of the main thread. Pass it to [`correct_resize_position`].
+pub fn work_area(window: *mut c_void) -> Option<RECT> {
+    // SAFETY: `IsWindow` accepts any value.
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return None;
+    }
+    Some(work_area_of(window))
+}
+
+/// Corrects the position of a host window whose client resize was accepted, leaving its size alone.
+/// `work` is the work area read by [`work_area`] before the resize.
+pub fn correct_resize_position(window: *mut c_void, w: f64, h: f64, work: RECT) {
+    let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
+    let (x, y) = corrected_position(work, ow, oh, rect);
+    if (x, y) == (rect.left, rect.top) {
+        return;
+    }
+    // SAFETY: a live window of this thread; only its position changes.
+    unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 /// See [`crate::Repainter`].
@@ -657,16 +862,34 @@ unsafe extern "system" fn in_front(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 /// it freed, and the plugin crashes. Messages of the app and of other plugins stay where they are, and
 /// so do those for windows a plugin gets from another library, unless they sit inside one of its own.
 pub fn deliver_waiting(code: *const c_void) {
+    // A window that keeps sending itself messages must not hold the app up, nor use up the time
+    // of the ones after it: each gets what a plugin leaves waiting for one, whatever the time.
+    deliver(code, &windows_of_thread(), 16, DELIVER_FOR);
+}
+
+/// The same between two blocks of an offline render, where no message loop runs: some instruments
+/// load their sounds through these messages and stay silent without them. A render calls it for every
+/// plugin after every block, so it looks for new windows only every [`LOOK_AGAIN`], and hands messages
+/// out for [`DELIVER_BETWEEN_BLOCKS`]; what is left waits for the next block. Each window gets one
+/// whatever the time, or a slow one could keep those after it from ever getting any.
+pub fn deliver_between_blocks(code: *const c_void) {
+    thread_local! {
+        static KNOWN: RefCell<Option<(std::time::Instant, Vec<HWND>)>> = const { RefCell::new(None) };
+    }
+    // Taken out for the time a plugin runs, which may get back here through a message loop of its own.
+    let known = KNOWN.take().filter(|(looked, _)| looked.elapsed() < LOOK_AGAIN);
+    let (looked, windows) = known.unwrap_or_else(|| (std::time::Instant::now(), windows_of_thread()));
+    deliver(code, &windows, 1, DELIVER_BETWEEN_BLOCKS);
+    KNOWN.set(Some((looked, windows)));
+}
+
+/// This thread's top-level and message-only windows. Goes through the message-only windows of all
+/// programs, some hundreds, which takes about a quarter of a millisecond.
+fn windows_of_thread() -> Vec<HWND> {
     unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> i32 {
         // SAFETY: `out` is the vector passed to `EnumThreadWindows` below, which outlives the call.
         unsafe { (*(out as *mut Vec<HWND>)).push(h) };
         1
-    }
-    let mut module = std::ptr::null_mut();
-    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    // SAFETY: with `FROM_ADDRESS` the second argument is an address, only looked up; `module` is writable.
-    if unsafe { GetModuleHandleExW(flags, code.cast(), &mut module) } == 0 {
-        return;
     }
     // SAFETY: takes no arguments and cannot fail.
     let thread = unsafe { GetCurrentThreadId() };
@@ -691,21 +914,35 @@ pub fn deliver_waiting(code: *const c_void) {
             }
             break;
         }
-        windows.push(h);
+        // SAFETY: accepts any handle, also one of a window that is gone by now.
+        if unsafe { GetWindowThreadProcessId(h, std::ptr::null_mut()) } == thread {
+            windows.push(h);
+        }
     }
+    windows
+}
+
+/// Hands the plugin whose code holds `code` the messages waiting for those of `windows` that are its
+/// own and hidden: `always` of them for each window, and more until `time` is up.
+fn deliver(code: *const c_void, windows: &[HWND], always: usize, time: std::time::Duration) {
+    let mut module = std::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: with `FROM_ADDRESS` the second argument is an address, only looked up; `module` is writable.
+    if unsafe { GetModuleHandleExW(flags, code.cast(), &mut module) } == 0 {
+        return;
+    }
+    // SAFETY: takes no arguments and cannot fail.
+    let thread = unsafe { GetCurrentThreadId() };
     let started = std::time::Instant::now();
-    for h in windows {
+    for &h in windows {
         // SAFETY: these accept any handle, also one of a window that is gone by now.
         let own = unsafe {
             GetWindowThreadProcessId(h, std::ptr::null_mut()) == thread
                 && GetWindowLongPtrW(h, GWLP_HINSTANCE) == module as isize
                 && IsWindowVisible(h) == 0
         };
-        // A window that keeps sending itself messages must not hold the app up, nor use up the time
-        // of the ones after it: each gets what a plugin leaves waiting for one, whatever the time.
-        const ALWAYS: usize = 16;
         let mut done = 0;
-        while own && done < 1000 && (done < ALWAYS || started.elapsed() < DELIVER_FOR) && dispatch(h, 0, 1) {
+        while own && done < 1000 && (done < always || started.elapsed() < time) && dispatch(h, 0, 1) {
             done += 1;
         }
     }
@@ -713,6 +950,13 @@ pub fn deliver_waiting(code: *const c_void) {
 
 /// The longest [`deliver_waiting`] keeps handing out messages.
 const DELIVER_FOR: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The longest [`deliver_between_blocks`] goes on to a next message: a plugin that never stops sending
+/// itself some must not make a render take many times as long.
+const DELIVER_BETWEEN_BLOCKS: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// How long [`deliver_between_blocks`] goes by the windows it found.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Dispatches up to `limit` messages waiting on this thread for `hwnd` (null: any window), only
 /// those numbered `only` unless that is 0. False once none is waiting.
@@ -735,6 +979,13 @@ fn dispatch(hwnd: HWND, only: u32, limit: usize) -> bool {
         }
     }
     true
+}
+
+/// How many times this process has read from files and devices, on any thread. `None` when Windows doesn't say.
+pub fn reads_of_process() -> Option<u64> {
+    let mut counters = IO_COUNTERS::default();
+    // SAFETY: the handle stands for this process and needs no closing; `counters` is writable.
+    (unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) } != 0).then_some(counters.ReadOperationCount)
 }
 
 /// The longest [`pump_timers`] goes on to a next timer.
@@ -799,6 +1050,75 @@ mod tests {
             app.close();
         });
         assert!(t.expect("spawn").join().is_ok());
+    }
+
+    const WORK: RECT = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+    const RIGHT_WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+    #[test]
+    fn resize_position_keeps_a_window_covered_across_two_monitors() {
+        let areas = [WORK, RIGHT_WORK];
+        let (x, y) = (-100, 100);
+        assert!(rect_covered_by_work_areas(rect_at(x, y, 300, 300), &areas));
+        assert_eq!(resize_position(x, y, 300, 300, &areas, WORK), (x, y), "a covered span moved");
+    }
+
+    #[test]
+    fn work_area_coverage_rejects_gaps_and_staggered_monitor_layouts() {
+        let gapped_right = RECT { left: 100, top: 0, right: 2020, bottom: 1040 };
+        assert!(!rect_covered_by_work_areas(rect_at(-100, 100, 300, 300), &[WORK, gapped_right]));
+
+        let staggered_right = RECT { left: 0, top: 200, right: 1920, bottom: 1200 };
+        assert!(!rect_covered_by_work_areas(rect_at(-100, 0, 200, 1200), &[WORK, staggered_right]));
+    }
+
+    #[test]
+    fn place_inside_keeps_oversized_windows_draggable() {
+        // A window that cannot shrink keeps its size and, at the pointer, sits at the work area's
+        // left edge and top, so its clipped-side controls are reached by dragging, not lost (#1448).
+        assert_eq!(place_inside(500, 500, 4000, 2000, WORK), (WORK.left, WORK.top));
+        // A window wider than the work area may be dragged sideways and keeps that x while it
+        // still covers the work area's full width.
+        assert_eq!(place_inside(WORK.left - 500, 500, 4000, 2000, WORK).0, WORK.left - 500);
+        // A fitting window still lands fully inside near the pointer.
+        let (x, y) = place_inside(-50, 1000, 400, 300, WORK);
+        assert!(x >= WORK.left && y >= WORK.top && x + 400 <= WORK.right && y + 300 <= WORK.bottom);
+    }
+
+    /// A plugin resize is applied at the negotiated size, but not at a position outside every
+    /// monitor's work area. This exercises the real Win32 path: before the fix the resize kept
+    /// the far-off-screen position with `SWP_NOMOVE`.
+    #[test]
+    fn resize_pulls_an_offscreen_window_back_into_the_work_area() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                let window = HostWindow::new("offscreen resize test", 320.0, 240.0).expect("host window");
+                let h = window.raw() as HWND;
+                let mut before = RECT::default();
+                // SAFETY: a live window of this thread; `before` is valid, writable memory.
+                assert_ne!(unsafe { GetWindowRect(h, &mut before) }, 0);
+                let (width, height) = (before.right - before.left, before.bottom - before.top);
+                let work = work_area_of(h);
+                let x = work.right.saturating_add(100_000);
+                let y = work.bottom.saturating_add(100_000);
+                // SAFETY: a live window of this thread; only its position changes.
+                assert_ne!(unsafe { SetWindowPos(h, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }, 0);
+
+                resize(h, 320.0, 240.0);
+
+                let mut r = RECT::default();
+                // SAFETY: as above.
+                assert_ne!(unsafe { GetWindowRect(h, &mut r) }, 0);
+                let work = work_area_of(h);
+                assert!(r.left >= work.left && r.top >= work.top && r.right <= work.right && r.bottom <= work.bottom);
+                assert_eq!((r.right - r.left, r.bottom - r.top), (width, height), "the negotiated size changed");
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
     }
 
     static FIRED: AtomicUsize = AtomicUsize::new(0);
@@ -1247,6 +1567,7 @@ mod tests {
                 assert!(FIRED.load(Ordering::Relaxed) > 0, "service() did not dispatch WM_TIMER");
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
+                // SAFETY: `SetTimer` created timer 1 for this still-live window on this thread.
                 unsafe { KillTimer(h, 1) };
                 window.close();
             })

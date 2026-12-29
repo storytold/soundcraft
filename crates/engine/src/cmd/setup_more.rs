@@ -1,9 +1,9 @@
 //! More Options toggles, the Setup menu (hardware, playback engine, I/O, timecode, click,
 //! shortcuts, MIDI setup) and File › Import › Session Data.
-use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
+use super::{CommandSpec, always, bad, command_specs, i64_or, list_param, not_a_list, str_param, track_param, tracks_param};
 
 use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
-use crate::{Engine, EngineError, Result, cmd};
+use crate::{Engine, EngineError, Result, SrcQuality, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::{TimeFormat, Timecode};
@@ -67,6 +67,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
+        cmd!(
+            noundo "setup.src_quality",
+            "Sample Rate Conversion Quality",
+            [],
+            None,
+            "{quality?: low|medium|good|better|best} — how audio at another sample rate is converted to the session's as it comes in (import, session open, sampler load, recorded take); returns {quality}. This computer's setting, not saved in the session; the desktop app sets it from Preferences › Processing, and a new engine starts at better",
+            always,
+            src_quality
+        ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
         cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default, which goes by how much memory the computer has} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
         cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
@@ -102,7 +111,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"shortcuts": rows}))
         }),
-        cmd!(noundo "setup.midi_studio", "MIDI Studio...", ["Setup", "MIDI"], None, "{devices?: [names]} — the MIDI devices in the studio", always, |e, p| {
+        cmd!(noundo "setup.midi_studio", "MIDI Studio...", ["Setup", "MIDI"], None, "{devices?: [names], open?: bool} — device names kept in the session; the desktop app also reports the MIDI input ports as the system names them (`ports`) and, with `open` or from the menu, opens the system's MIDI studio setup (macOS: Audio MIDI Setup)", always, |e, p| {
+            // Only the desktop app can open the system's MIDI setup (its `run_ui_command` takes this command first).
+            if p.get("open").and_then(Value::as_bool) == Some(true) {
+                return Err(bad("setup.midi_studio", "opening the system's MIDI studio setup needs the desktop app"));
+            }
             let s = e.session_mut();
             if let Some(a) = p.get("devices").and_then(Value::as_array) {
                 let names: Vec<&str> = a.iter().filter_map(Value::as_str).take(64).collect();
@@ -144,6 +157,16 @@ pub fn specs() -> Vec<CommandSpec> {
             import_session_data
         ),
     ]
+}
+
+/// `setup.src_quality`: sets the engine's conversion quality, or reads it back. The document is
+/// not touched, so the session is not modified and there is nothing to undo.
+fn src_quality(e: &mut Engine, p: &Value) -> Result<Value> {
+    if let Some(v) = p.get("quality") {
+        let q = v.as_str().and_then(SrcQuality::parse).ok_or_else(|| bad("setup.src_quality", "`quality` is low, medium, good, better or best"))?;
+        e.set_src_quality(q);
+    }
+    Ok(json!({"quality": e.src_quality().id()}))
 }
 
 fn prepare_dpe(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -425,6 +448,18 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(id, format!("an output named `{name}` exists")));
             }
             check_name_free_of_busses(s, &name)?;
+            // The first path is the main output, which carries at most `MAX_MAIN_CHANNELS`.
+            if s.outputs.is_empty() && format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS {
+                return Err(bad(
+                    id,
+                    format!(
+                        "the main output must have 2 to {} channels (`{}` has {})",
+                        soundcraft_mix::MAX_MAIN_CHANNELS,
+                        format.label(),
+                        format.channels()
+                    ),
+                ));
+            }
             let first = output_first_channel(i64_or(p, "first_channel", 0), format)?;
             s.outputs.push(OutputPath { name, first_channel: first, format });
         }
@@ -870,12 +905,12 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let text_v = crate::io::read_session_text(&path)?;
     let mut other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     crate::no_input::upgrade_legacy_inputs(&mut other);
-    let names: Option<Vec<String>> =
-        p.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
-    let picked: Vec<soundcraft_model::Track> = match &names {
+    let names = list_param(p, id, "tracks", "track names")?;
+    let picked: Vec<soundcraft_model::Track> = match names {
         Some(ns) => {
             let mut v = Vec::new();
             for n in ns {
+                let n = n.as_str().ok_or_else(|| not_a_list(id, "tracks", "track names"))?;
                 v.push(other.track_by_name(n).cloned().ok_or_else(|| bad(id, format!("`{path}` has no track named `{n}`")))?);
             }
             v
@@ -899,6 +934,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
+    let from = other.sample_rate.hz();
+    let mut spans = std::collections::HashMap::new();
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
@@ -922,14 +959,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                 missing.push(why);
             }
         }
+        spans.insert(src.id, (crate::edit::audio_frames_at(src, from), crate::edit::audio_frames_at(&ns, sr)));
         map.insert(src.id.0, ns.id);
         s.sources.push(ns);
     }
     let (movies, gone) = import_movies(s, &mut other, Path::new(&path), &picked);
     missing.extend(gone);
     let mut out = Vec::new();
-    // Times count samples: a session at another rate has other numbers for the same places.
-    let from = other.sample_rate.hz();
     // The donor's Auto Rename schemes come along under new keys, shared as they were.
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
     let rate = s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0);
@@ -949,6 +985,11 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for pl in &mut tr.playlists {
             crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
             for c in &mut pl.clips {
+                // Stretch can round the donor length down before the two ends change rate.
+                // Once converted, a short whole recording looks exactly like an end trim.
+                let whole = c.source().and_then(|id| spans.get(&id)).and_then(|&(before, after)| {
+                    (c.source_offset() == 0 && c.length == crate::edit::whole_audio_length(&other, c, before)).then_some(after)
+                });
                 let effects = crate::ClipEffects::of(&other, c.id);
                 let donor_clip = std::mem::replace(&mut c.id, s.new_clip_id());
                 // The performance that Restore Performance goes back to is kept beside the clip, by its number.
@@ -966,6 +1007,11 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                     *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
                 }
                 crate::edit::clip_at_rate(c, from, s);
+                if let Some(frames) = whole
+                    && c.length != crate::edit::whole_audio_length(s, c, frames)
+                {
+                    crate::edit::remember_whole(s, c);
+                }
                 c.auto_name = c.auto_name.and_then(|k| {
                     let scheme = other.auto_names.get(&k)?;
                     Some(*names.entry(k).or_insert_with(|| {
@@ -1052,8 +1098,9 @@ fn import_movies(
 
 /// A donor track's route to the output path `name` in this session, as Import Session Data
 /// brings its busses: the donor's main path is the main output here, the same path here is used,
-/// a path missing here is copied from the donor, and anything else (a different path of that
-/// name, a bus of that name, or a name the donor has no path for) is reported in `missing` and
+/// a path missing here is copied from the donor (unless this session has no paths and the copy,
+/// as the main output, would be wider than the main mix carries), and anything else (a different
+/// path of that name, a bus of that name, or a name the donor has no path for) is reported in `missing` and
 /// becomes no output, so it is never routed silently.
 fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Route, missing: &mut Vec<String>) -> Route {
     let Route::Hardware(name) = &route else { return route };
@@ -1066,7 +1113,12 @@ fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Rou
         (Some(local), Some(donor)) if local.first_channel == donor.first_channel && local.format == donor.format => {
             return Route::Hardware(local.name.clone());
         }
-        (None, Some(donor)) if s.bus_by_name(name).is_none() && super::track::built_in_route(name).is_none() => {
+        // With no path here the copy becomes the first one, which is the main output: no wider than the main mix carries.
+        (None, Some(donor))
+            if s.bus_by_name(name).is_none()
+                && super::track::built_in_route(name).is_none()
+                && !(s.outputs.is_empty() && donor.format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) =>
+        {
             s.outputs.push(donor.clone());
             return Route::Hardware(donor.name.clone());
         }
@@ -1166,6 +1218,19 @@ fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_studio_refuses_to_open_without_the_desktop_app() {
+        let mut e = Engine::default();
+        assert!(e.execute("setup.midi_studio", &json!({"open": true})).is_err());
+        assert_eq!(e.execute("setup.midi_studio", &json!({"devices": ["Synth"]})).unwrap()["devices"], json!(["Synth"]));
+    }
+    #[test]
+    fn headless_midi_studio_reply_has_only_devices() {
+        // `ports` and `opened` come from the desktop app's wrapper (docs/midi-input.md).
+        let mut e = Engine::default();
+        assert_eq!(e.execute("setup.midi_studio", &json!({"devices": ["Synth"]})).unwrap(), json!({"devices": ["Synth"]}));
+    }
     #[test]
     fn option_flags_toggle() {
         let mut e = Engine::default();
@@ -1361,9 +1426,9 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
         e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
-        assert!(e.execute("track.input", &json!({"track": "Vox", "input": "phones"})).is_err());
+        assert!(e.execute("track.input", &json!({"track": "Vox", "input": "phones", "create_bus": true})).is_err());
         assert!(e.session().busses.is_empty());
-        e.execute("track.input", &json!({"track": "Vox", "input": "Drums"})).unwrap();
+        e.execute("track.input", &json!({"track": "Vox", "input": "Drums", "create_bus": true})).unwrap();
         assert!(e.session().bus_by_name("Drums").is_some(), "any other name still makes a bus");
     }
 
@@ -1404,6 +1469,34 @@ mod tests {
         assert_eq!(paths, [("Out 1-2", 0), ("Cue", 6), ("Out 9-10", 8), ("Phones", 2)]);
         let missing = r["missing"].to_string();
         assert!(missing.contains("Gone") && missing.contains("Cue"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no output path here, a copied path would be the main output: a donor path wider than the main mix
+    /// carries is reported and the track left with no output, while a later path may be copied at any width.
+    #[test]
+    fn import_session_data_does_not_make_a_wide_donor_path_the_main_output() {
+        let dir = std::env::temp_dir().join(format!("sc-import-wide-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = Engine::default();
+        donor.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let wide = ChannelFormat::Ambisonics(7).label();
+        donor.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": wide})).unwrap();
+        donor.execute("track.output", &json!({"track": "Vox", "output": "Wide"})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        let mut e = Engine::default();
+        e.session_mut().outputs.clear();
+        let r = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.output, Route::None);
+        assert!(e.session().outputs.is_empty(), "no wide path became the main output");
+        assert!(r["missing"].to_string().contains("Wide"), "{r}");
+
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.output, Route::Hardware("Wide".into()));
+        assert_eq!(e.session().outputs[1].format, ChannelFormat::Ambisonics(7));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1497,6 +1590,22 @@ mod tests {
         e.session_mut().outputs.clear();
         assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
         assert!(e.session().outputs.is_empty());
+    }
+
+    /// The first path is the main output: a format wider than the main mix carries is refused,
+    /// while a later path may be as wide as any format.
+    #[test]
+    fn the_first_output_path_is_no_wider_than_the_main_mix_carries() {
+        let mut e = Engine::default();
+        e.session_mut().outputs.clear();
+        for format in ChannelFormat::ALL.into_iter().filter(|f| f.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) {
+            let result = e.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": format.label()}));
+            assert!(result.unwrap_err().to_string().contains("2 to 16"), "{}", format.label());
+            assert!(e.session().outputs.is_empty());
+        }
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Main"})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": ChannelFormat::Ambisonics(7).label()})).unwrap();
+        assert_eq!(e.session().outputs[1].format, ChannelFormat::Ambisonics(7));
     }
 
     /// Default on a session saved with no output paths makes the main path on channels 1-2
@@ -1836,7 +1945,7 @@ mod tests {
         crate::io::save_session(&mut donor, &path).unwrap();
         let mut e = Engine::default();
         e.execute("track.new", &json!({"count": 2})).unwrap();
-        e.execute("track.group", &json!({"name": "Rhythm", "tracks": "all"})).unwrap();
+        e.execute("track.group", &json!({"name": "Rhythm"})).unwrap();
         let own = e.session().groups.clone();
         let import = json!({"path": path, "tracks": ["Kick", "Keys"]});
         e.execute("file.import_session_data", &import).unwrap();
@@ -1872,7 +1981,7 @@ mod tests {
         crate::io::save_session(&mut donor, &path).unwrap();
         let mut e = Engine::default();
         e.execute("track.new", &json!({"count": 2})).unwrap();
-        e.execute("track.group", &json!({"name": "Mine", "tracks": "all"})).unwrap();
+        e.execute("track.group", &json!({"name": "Mine"})).unwrap();
         e.execute("file.import_session_data", &json!({"path": path})).unwrap();
         let groups: Vec<_> = e.session().groups.iter().map(|g| (g.name.as_str(), g.letter)).collect();
         assert_eq!(groups, [("Mine", 'a'), ("Drums", 'd'), ("Low", 'b'), ("Music", 'c')]);
@@ -1892,7 +2001,7 @@ mod tests {
         crate::io::save_session(&mut donor, &path).unwrap();
         let mut e = Engine::default();
         e.execute("track.new", &json!({"count": 2})).unwrap();
-        e.execute("track.group", &json!({"name": "Mine", "tracks": "all"})).unwrap();
+        e.execute("track.group", &json!({"name": "Mine"})).unwrap();
         let letters = |e: &Engine| e.session().groups.iter().map(|g| g.letter).collect::<String>();
 
         e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Snare"]})).unwrap();
@@ -1993,6 +2102,22 @@ mod tests {
         let mut again = Engine::default();
         assert_eq!(crate::io::open_session(&mut again, saved).unwrap(), Vec::<String>::new());
         assert!(again.session().pool.get(again.session().sources[0].id).is_some());
+    }
+
+    #[test]
+    fn import_session_data_refuses_tracks_that_are_no_list_of_names() {
+        let dir = std::env::temp_dir().join(format!("sc-import-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut crate::demo::demo_engine(), &path).unwrap();
+        let mut e = Engine::default();
+        let before = e.session().clone();
+        for tracks in [json!("Kick"), json!(["Kick", 1])] {
+            let refused = e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap_err();
+            assert!(refused.to_string().ends_with("`tracks` must be a list of track names"), "{tracks}: {refused}");
+            assert_eq!(*e.session(), before, "{tracks} brought other tracks");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

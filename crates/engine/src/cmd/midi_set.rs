@@ -193,9 +193,14 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
         *n = new;
     }
     // Only a start trim keeps the ends, and then the aftertouch keeps its time.
+    let ctrls_before = sequence.ctrls.clone();
     super::midi::pressure_follows(&mut sequence.ctrls, &before, &sequence.notes, start_add.is_some());
+    let (after, ctrls_after) = (sequence.notes.clone(), sequence.ctrls.clone());
     let mut indices = sort_marked(&mut sequence, marked);
-    if !store(e, id, sequence) {
+    if store(e, id, sequence) {
+        // The notes Step Swing moved are known by what they are now: a new pitch or length changes that.
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before, &after), (&ctrls_before, &ctrls_after));
+    } else {
         // Nothing was written, so the notes are where they were.
         indices = idx.into_iter().take_while(|i| *i < marked_len).collect();
     }

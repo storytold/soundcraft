@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn regroup(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.regroup", p)?;
     if ids.len() < 2 {
         return Err(bad("clip.regroup", "select two or more clips"));
     }
@@ -195,7 +195,7 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
         Some("flatten") => false,
         Some(m) => return Err(bad(id, format!("unknown mode `{m}`"))),
     };
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let s = e.session_mut();
     // All the loops are found before any is changed: what a loop is made of depends on the other clips of the track, and
     // taking the copies of one away must not change what another one is.
@@ -238,7 +238,7 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_set(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_set", p)?;
     let params = p.get("params").and_then(Value::as_object).ok_or_else(|| bad("clip.effects_set", "`params` must be an object of numbers"))?;
     let vals: Vec<(String, f64)> = params
         .iter()
@@ -258,7 +258,7 @@ fn effects_set(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_bypass", p)?;
     if ids.is_empty() {
         return Err(bad("clip.effects_bypass", "select a clip"));
     }
@@ -272,7 +272,7 @@ fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_render", p)?;
     let mut n = 0;
     for id in &ids {
         if crate::io::render_clip_gain(e, "clip.effects_render", *id, true)? {
@@ -300,7 +300,7 @@ struct Conformed {
 
 fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.conform_to_tempo";
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let given = p.get("source_bpm").and_then(Value::as_f64).filter(|b| b.is_finite());
     if let Some(b) = given
         && !(5.0..=1000.0).contains(&b)
@@ -330,6 +330,10 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         let whole = ((len0 * ratio).round() as Samples).max(1);
         let same_speed = (ratio - c.stretch).abs() <= 1e-9;
         clip.length = if same_speed { c.length } else { whole };
+        if !same_speed {
+            let by = ratio / speed(&c);
+            crate::edit::move_marks(&mut clip, |at| soundcraft_time::to_samples(at as f64 * by));
+        }
         out.push(json!({"clip": cid, "source_bpm": src_bpm, "bpm": now, "stretch": ratio}));
         if let Some(out) = out.last_mut().filter(|_| clip.length < whole) {
             out["shortened"] = json!(true);
@@ -362,10 +366,15 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": out}))
 }
 
+/// The stretch the mixer plays a clip at.
+pub(super) fn speed(c: &Clip) -> f64 {
+    if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 }
+}
+
 /// How long a clip is at the speed of its file. The length that the first conform recorded is exact, however often the
 /// clip was conformed since, but only counts while nothing has cut or trimmed the clip.
 fn unstretched_len(s: &Session, c: &Clip) -> f64 {
-    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let stretch = speed(c);
     let value = |key: &str| s.edit.values.get(&format!("clip.{key}.{}", c.id.0)).copied();
     // Sessions saved before `conformed_len` was recorded have only `len0`.
     let whole = |len0: &f64| value("conformed_len").unwrap_or_else(|| (len0 * stretch).round()) == c.length as f64;
@@ -472,7 +481,7 @@ fn overwrite(s: &mut Session, track: TrackId, range: Range, layers: &mut HashMap
 
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.remove_pitch_shift";
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut n = 0;
@@ -488,6 +497,8 @@ fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.stretch = 1.0;
         replace_clip(s, t, cid, nc);
         super::more_util::audio_rendered(s, &c, c.length);
+        // A warped clip's points stay on its sound, which is now in the new file.
+        super::clip::rendered_anew(s, &c, 1.0);
         n += 1;
     }
     Ok(json!({"clips": n}))
@@ -1122,6 +1133,55 @@ mod tests {
         e.execute("event.tempo", &json!({"bpm": 100.0})).unwrap();
         e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
         assert_eq!(spans(&e, t)[0], (0, 96_000));
+    }
+
+    /// Clip gain and the sync point are set on a place in the sound, and stay there.
+    #[test]
+    fn clip_gain_and_the_sync_point_stay_on_the_sound() {
+        let (mut e, t, id) = steady(96_000);
+        let line = vec![(0, 0.0), (48_000, 0.0), (48_001, -60.0), (96_000, -60.0)];
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        (c.gain_env, c.sync_point) = (line.clone(), 48_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        for (bpm, half) in [(240.0, 24_000), (60.0, 96_000), (120.0, 48_000)] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+            let c = e.session().find_clip(id).unwrap().1;
+            assert_eq!((c.length, c.sync_point), (half * 2, half), "at {bpm}");
+            assert!(c.env_db_at(half - half / 10) > -1.0 && c.env_db_at(half + half / 10) < -59.0, "at {bpm}: {:?}", c.gain_env);
+            assert_eq!(c.gain_env.len(), line.len(), "at {bpm}: no point is lost");
+        }
+        // And in what is heard: the second half is the quiet one.
+        e.execute("event.tempo", &json!({"bpm": 240.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        let heard = |r| soundcraft_mix::render_clips(e.session(), t, r).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(heard(Range::new(1_000, 20_000)) > 0.1);
+        assert!(heard(Range::new(28_000, 47_000)) < 0.01);
+    }
+
+    /// A slower tempo stops a clip short at the next one. A sync point past that place is kept for a faster one.
+    #[test]
+    fn a_sync_point_past_where_the_next_clip_stops_a_clip_comes_back() {
+        let (mut e, t, id) = steady(96_000);
+        let s = e.session_mut();
+        let source = s.find_clip(id).unwrap().1.source().unwrap();
+        let next = s.new_clip_id();
+        crate::edit::place_clip(s, t, Clip::audio(next, "next", source, 0, 96_000, 96_000));
+        s.find_clip_mut(id).unwrap().sync_point = 60_000;
+        let conform = |e: &mut Engine, bpm: f64| {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clips": [id.0, next.0]})).unwrap();
+            let c = e.session().find_clip(id).unwrap().1;
+            (c.length, c.sync_point)
+        };
+        assert_eq!(conform(&mut e, 120.0), (96_000, 60_000));
+        assert_eq!(conform(&mut e, 60.0), (96_000, 120_000));
+        assert_eq!(conform(&mut e, 120.0), (96_000, 60_000));
+        // Such a clip can still be duplicated.
+        conform(&mut e, 60.0);
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 0, "end": 96_000})).unwrap();
+        let clips = e.session().track(t).unwrap().clips();
+        assert!(clips.iter().any(|c| c.start == 96_000 && c.sync_point == 120_000), "{clips:?}");
     }
 
     /// Three pieces of a clip that was conformed first; the first one still has the clip's own id.

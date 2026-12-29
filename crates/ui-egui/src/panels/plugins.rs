@@ -36,7 +36,7 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
     egui::pos2(x, window.min.y)
 }
 
-/// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
+/// Draw plugin windows for instrument and insert slots that still exist on active tracks, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
 pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
@@ -56,7 +56,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let (tid, slot) = at;
         // The instrument slot (an instrument track's instrument) or an insert slot.
         let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
-        let Some(ins) = app.engine.session().track(tid).and_then(|t| {
+        let Some(ins) = app.engine.session().track(tid).filter(|t| !t.inactive).and_then(|t| {
             let ins = if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
             ins.map(window_view)
         }) else {

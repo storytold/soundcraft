@@ -444,3 +444,76 @@ fn inactive_mono_send_lanes_match_independent_static_controls() {
         }
     }
 }
+
+fn prepared_pcm(prepared: &soundcraft_mix::PreparedSendSession, sizes: &[usize]) -> Vec<Vec<f32>> {
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![], vec![]];
+    let mut offset = 0;
+    let mut k = 0;
+    while offset < LEN {
+        let n = sizes[k % sizes.len()].min(LEN - offset);
+        let mut block = vec![vec![0.0; n]; 2];
+        eng.render_prepared(prepared, offset as i64, n, &mut block);
+        for (out, block) in out.iter_mut().zip(block) {
+            out.extend(block);
+        }
+        offset += n;
+        k += 1;
+    }
+    out
+}
+
+#[test]
+fn prepared_send_validation_matches_independent_pcm_and_budget_fallback() {
+    use soundcraft_mix::PreparedSendSession;
+    let (s, _, _) = automated();
+    let sizes = [37, 128, 31, 512];
+    let expected = chunks(&mut MixEngine::new(48_000.0, 512), &s, 0, LEN, &sizes);
+    check(&expected, 0, LEN, PanLaw::Minus3, 1.0);
+    for prepared in [
+        PreparedSendSession::owned(Arc::new(s.clone())),
+        PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 0),
+        PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 1),
+    ] {
+        assert_eq!(prepared_pcm(&prepared, &sizes), expected);
+    }
+    assert!(PreparedSendSession::owned(Arc::new(s.clone())).is_prepared());
+    assert!(!PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 1).is_prepared());
+    assert!(!PreparedSendSession::owned_with_budget(Arc::new(s.clone()), 0).is_prepared());
+}
+
+#[test]
+fn prepared_send_validation_preserves_first_invalid_duplicate_and_snapshot_identity() {
+    use soundcraft_mix::PreparedSendSession;
+    let (mut s, t, _) = automated();
+    let mut malformed = AutomationLane::new(AutoParam::SendPan(0));
+    malformed.points.push(AutomationPoint { at: 20, value: f32::NAN });
+    s.track_mut(t).unwrap().automation.insert(0, malformed);
+    let initial = Arc::new(s);
+    let prepared = PreparedSendSession::owned(Arc::clone(&initial));
+    let sizes = [32, 512];
+    let ordinary_invalid = chunks(&mut MixEngine::new(48_000.0, 512), &initial, 0, LEN, &sizes);
+    assert_eq!(prepared_pcm(&prepared, &sizes), ordinary_invalid);
+
+    let mut next = (*initial).clone();
+    next.track_mut(t).unwrap().automation.remove(0);
+    let replacement = PreparedSendSession::owned(Arc::new(next));
+    let ordinary_valid = chunks(&mut MixEngine::new(48_000.0, 512), replacement.source(), 0, LEN, &sizes);
+    assert_ne!(ordinary_invalid, ordinary_valid);
+    assert_eq!(prepared_pcm(&replacement, &sizes), ordinary_valid);
+    assert_eq!(prepared_pcm(&prepared, &sizes), ordinary_invalid);
+}
+
+#[test]
+fn prepared_send_validation_matches_extreme_and_unsorted_knots() {
+    use soundcraft_mix::PreparedSendSession;
+    let (mut s, t, _) = automated();
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::SendPan(0));
+    lane.points = vec![AutomationPoint { at: i64::MIN, value: -f32::MAX }, AutomationPoint { at: i64::MAX, value: f32::MAX }];
+    let sizes = [16, 233, 512];
+    let expected = chunks(&mut MixEngine::new(48_000.0, 512), &s, 0, LEN, &sizes);
+    assert_eq!(prepared_pcm(&PreparedSendSession::owned(Arc::new(s.clone())), &sizes), expected);
+    s.track_mut(t).unwrap().lane_mut(&AutoParam::SendPan(0)).points.reverse();
+    let expected = chunks(&mut MixEngine::new(48_000.0, 512), &s, 0, LEN, &sizes);
+    assert_eq!(prepared_pcm(&PreparedSendSession::owned(Arc::new(s.clone())), &sizes), expected);
+}
