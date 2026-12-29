@@ -188,6 +188,10 @@ pub struct UiState {
     /// as the last one is heard again.
     #[serde(skip)]
     pub announcements: u64,
+    /// The status line text the last Merge Markers that skipped markers left, so a later one that
+    /// skips none can take it back without touching another message.
+    #[serde(skip)]
+    pub merge_markers_warning: String,
     /// Announcements that stay a live region for a while even when the status line moves on
     /// ([`UiState::say_for_sure`]).
     #[serde(skip)]
@@ -313,6 +317,9 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    /// Preferences › Processing › Sample Rate Conversion Quality, by id (`ui.src_quality`): how
+    /// audio imported or recorded at another rate is converted to the session's.
+    pub src_quality: String,
 }
 
 /// An announcement of [`UiState::say_for_sure`].
@@ -388,6 +395,7 @@ impl Default for UiState {
             status_error: None,
             announcement: String::new(),
             announcements: 0,
+            merge_markers_warning: String::new(),
             kept_announcements: Vec::new(),
             show_automation: false,
             show_color_palette: false,
@@ -460,6 +468,7 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            src_quality: soundcraft_dsp::offline::SrcQuality::default().id().into(),
         }
     }
 }
@@ -605,6 +614,13 @@ pub enum Gesture {
         fade_in: bool,
         to: Samples,
     },
+    /// A crossfade pulled out from the boundary between two clips that touch.
+    Crossfade {
+        track: TrackId,
+        /// The clips before and after the boundary.
+        clips: (soundcraft_model::ClipId, soundcraft_model::ClipId),
+        to: Samples,
+    },
     FadeCurve {
         clip: soundcraft_model::ClipId,
         fade_in: bool,
@@ -730,6 +746,9 @@ struct TakeEnd {
     /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
     /// record offset changed during the tail cannot place the take earlier than its input covers.
     record_offset: Samples,
+    /// The record offset as the user set it then, for the status: a take recorded at half speed is
+    /// placed by half of it.
+    offset_set: Samples,
     /// A jump ended the pass: the takes of a pass in a line are trimmed at `stopped_at` too.
     cut: bool,
     /// The pass got to the start of its punch or loop range (see `SoundApp::punch_reached`).
