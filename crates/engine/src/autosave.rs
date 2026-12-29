@@ -914,6 +914,11 @@ struct SavedRecording {
 struct TakeFile {
     id: (u32, u64),
     created: Option<Duration>,
+    // Two volumes mounted under the same name can reuse both the file
+    // number and the creation time. Only local recovery plans carry this.
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
     // A Linux FAT mount can assign a new inode. Keep the offset and digest of a
     // small piece of already-written audio, never the changing size fields.
     #[cfg(unix)]
@@ -934,9 +939,19 @@ impl TakeFile {
         Ok(Self {
             id,
             created,
+            #[cfg(target_os = "macos")]
+            volume: None,
             #[cfg(unix)]
             audio: None,
         })
+    }
+
+    fn on_another_volume(&self, _folder: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(id) = &self.volume {
+            return volume_id(_folder).as_ref() != Some(id);
+        }
+        false
     }
 
     /// Read the same bytes on recovery, even if the take grew after the checkpoint.
@@ -1005,7 +1020,13 @@ impl TakeFile {
                             return None;
                         }
                         let m = std::fs::symlink_metadata(&t.path).ok().filter(|m| m.is_file())?;
-                        entry.insert(Self::identify(&t.path, &m).ok()?)
+                        let file = Self::identify(&t.path, &m).ok()?;
+                        #[cfg(target_os = "macos")]
+                        let file = Self {
+                            volume: if folder.is_absolute() && crate::file_access::check_read(folder).is_ok() { volume_id(folder) } else { None },
+                            ..file
+                        };
+                        entry.insert(file)
                     }
                 };
                 // A first checkpoint can precede the first audio. Only add evidence
@@ -1698,8 +1719,8 @@ fn fresh_copy_name(audio_dir: &Path, name: &str, next: &mut u64) -> Result<Strin
     }
 }
 
-// st_dev is assigned at mount time. Read the persistent identifier only at
-// creation and when a dead descriptor suggests that a drive has returned.
+// st_dev is assigned at mount time. Use a persistent identifier when
+// recording or checking the identity of an autosave folder or an allocated take.
 #[cfg(target_os = "macos")]
 fn volume_id(dir: &Path) -> Option<String> {
     use objc2_foundation::{NSArray, NSString, NSURL};
@@ -2885,6 +2906,7 @@ fn unfinished_takes(
         // Match the recovered track's destination before following any symlinks.
         let mut allowed = folders.clone();
         let mut allocated = false;
+        let original = recording.files.iter().find(|(track, _)| *track == t.track).map(|(_, id)| id);
         let selected = destinations.get(t.track, &t.path).cloned().unwrap_or_else(|| crate::io::allocation(s, t.track));
         if let Some(folder) = selected
             && s.track(t.track).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Audio)
@@ -2903,6 +2925,7 @@ fn unfinished_takes(
             // or consume the plan. Check only the chosen path, not the hint.
             if folder.is_absolute()
                 && (destinations.original_drive_away(t.track, &t.path, &folder)
+                    || original.is_some_and(|f| f.on_another_volume(&folder))
                     || (crate::io::allocation(s, t.track).as_ref() == Some(&folder) && !crate::io::allocation_online(s, t.track, &folder)))
             {
                 keep_plan.get_or_insert(PlanKept::Away);
@@ -2919,7 +2942,6 @@ fn unfinished_takes(
                 }
             }
         }
-        let original = recording.files.iter().find(|(track, _)| *track == t.track).map(|(_, id)| id);
         if allocated && left.number != 0 && !left.latest && original.is_none() {
             // Older custom plans without an identity cannot prove this name is still theirs.
             skipped.push(format!("{}: cannot verify the original recording", t.path.display()));
@@ -5609,6 +5631,41 @@ mod tests {
     #[test]
     fn a_retired_take_name_can_be_used_for_a_new_recording() {
         checkpoint_across_outage(false, true);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_volume_with_the_same_take_name_and_file_metadata_is_left_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Autosave");
+        let drive = temp.path().join("Drive");
+        std::fs::create_dir(&drive).unwrap();
+        let path = drive.join("Vox_01.wav");
+        let mut e = Engine::default();
+        let track = soundcraft_model::TrackId(e.execute("track.new", &json!({"name":"Vox","format":"mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.execute("setup.disk_allocation", &json!({"path":drive})).unwrap();
+        let takes = vec![crate::io::Take { track, path: path.clone(), channels: 1, bus: false }];
+        let mut destinations = crate::io::TakeDestinations::default();
+        destinations.capture(e.session(), &takes, &root, true);
+        let plan =
+            Recording { start: 48_000, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes, new_playlists: false };
+        let bytes = [take_header(1, 48_000, 100).unwrap(), 0.25f32.to_le_bytes().repeat(480)].concat();
+        std::fs::write(&path, &bytes).unwrap();
+
+        // Two FAT volumes can give files the same number and creation time.
+        // Change only the recorded volume so the file otherwise matches exactly.
+        let mut files = serde_json::to_value(TakeFile::capture(&plan, &destinations, &mut BTreeMap::new())).unwrap();
+        files[0][1]["volume"] = json!("another-volume");
+        let saved = SavedRecording { plan, take_folders: None, destinations: Some(destinations), files: serde_json::from_value(files).unwrap() };
+        let mut writer = Autosave::create(&root, "Vox").unwrap();
+        writer.write(e.session(), None, Some(&saved)).unwrap();
+        drop(writer);
+
+        let mut back = Engine::default();
+        let (_, kept) = recover_with_status(&mut back, &leftovers(&root).remove(0)).unwrap();
+        assert!(back.session().track(track).unwrap().clips().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(kept, Some(PlanKept::Away), "the original drive can return");
     }
 
     /// Simulate a remount that reassigns inode numbers. The data can grow after

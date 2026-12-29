@@ -30,9 +30,9 @@ That directory must exist when recording starts. On Unix, choosing an absolute
 folder on a mounted drive records its mount point. If the drive goes away
 and leaves a writable folder behind, recording is refused. Choose the folder
 again to accept a new location. Older settings without a remembered mount
-only check the folder. Another drive mounted at the identical mount point
-cannot be distinguished. Keep that drive
-available when reopening a session or recovering a recording. A relative setting
+only check the folder. The mount point alone cannot distinguish another
+drive with the same name. Keep the original drive available when reopening
+a session or recovering a recording. A relative setting
 selects the folder for future recordings. Recordings within the saved session
 folder move with the session folder and are gathered by Save Session Copy In.
 External recording folders retain their links when a session moves. Undo and
@@ -40,8 +40,10 @@ Redo preserve the selected session folder and current surviving track overrides.
 Recovery holds the plan when a remembered recording drive is unavailable, even
 if the mount directory is left behind. Once an autosave has identified a take,
 later autosaves keep that identity until the recording is finished or cancelled.
-If a different file appears under the same name while the drive is away,
-reconnect the original drive before recovering the take.
+On macOS, when the drive provides a volume ID, recovery checks it before
+repairing a take in an absolute folder. If the ID is different or cannot
+be read again, the take waits for the original drive. Older checkpoints
+can lack this ID. Reconnect the original drive before recovering a take.
 
 This connects the existing command to capture planning. It does not add automatic
 round-robin volume selection, volume roles, free-space reservation, or a dedicated allocation
