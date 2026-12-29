@@ -1337,10 +1337,10 @@ fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock):
 /// [`follow_automation`] for a Shuffle trim: the points from `from` (the cut, or the clip's start when it comes out)
 /// up to the clip's old end move by `head` with its audio, and those from there up to the lock by `by`, each by where it
 /// was before the trim. The points under a trimmed head or the last `-tail` of the clip go, but where only the end is
-/// trimmed and nothing after it moves the lane stays as it is. When the start moves, or a locked clip stops what moves
-/// right, each stretch that moves by its own amount (before the clip, its kept audio, what was after it up to the lock, and the
-/// lock on) keeps the values heard at its edges, as for [`cut_time_from_lane`], so every sample that stays is heard at
-/// the level it had. The new audio of a start pulled out has the clip's level at its start.
+/// trimmed and nothing after it moves the lane stays as it is. Each stretch that moves by its own amount (before the clip,
+/// its kept audio, what was after it up to the lock, and the lock on) keeps the values heard at its edges, as for
+/// [`cut_time_from_lane`], so every sample that stays is heard at the level it had. The new audio of an edge pulled out
+/// has the clip's level at that edge.
 fn follow_trim_automation(
     s: &mut Session,
     track: TrackId,
@@ -1361,7 +1361,7 @@ fn follow_trim_automation(
     for l in t.automation.iter_mut().filter(|l| !l.points.is_empty()) {
         // What is heard at the edges of each stretch, and where that is after the trim.
         let mut edges = Vec::new();
-        for &(a, b, by) in kept.iter().filter(|k| (head != 0 || reach < lock) && k.0 < k.1) {
+        for &(a, b, by) in kept.iter().filter(|k| k.0 < k.1) {
             if a != Samples::MIN {
                 edges.push((a.saturating_add(by), l.value_at(a, 0.0)));
             }
@@ -1371,6 +1371,10 @@ fn follow_trim_automation(
         }
         if head > 0 {
             edges.push((start, l.value_at(from, 0.0)));
+        }
+        if tail > 0 {
+            let last = end.saturating_sub(1);
+            edges.push((last.saturating_add(head).saturating_add(tail), l.value_at(last, 0.0)));
         }
         edges.retain(|e| e.0 >= 0);
         if head < 0 {
