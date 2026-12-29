@@ -9479,3 +9479,46 @@ fn an_inactive_copy_cannot_confirm_the_queued_clap_restore() {
     assert_eq!(reader.save_base_state(), None);
     assert_eq!(reader.save_state(), Some(gain_state(1.5)));
 }
+
+/// The live parameter list and the copy's can differ. Model a copy that will
+/// take Mode but not the other held parameter, using the fixture's invalid ID.
+#[test]
+fn a_partly_accepted_copy_does_not_report_the_driven_state_as_corrected() {
+    clap_fixture::fixture_dir();
+    let data = gain_state(1.5);
+    let mut live = soundcraft_mix::create_instance("clap:org.soundcraft.test.invalid_id", Some(&data), 48_000., BLOCK, 2).unwrap();
+    let plugin = live.plugin.as_mut();
+    let mut reader = callback::capture_reader(plugin, 48_000., 2).unwrap();
+    let params = plugin.info().params;
+    let invalid = u32::MAX.to_string();
+    let refused = params.iter().position(|p| p.id == invalid).unwrap();
+    let mode = params.iter().position(|p| p.id == "3").unwrap();
+    plugin.publish_automation_base(refused, Some(0.5));
+    assert_eq!(reader.save_base_state(), Some(data.clone()), "no accepted targets keeps the old fallback");
+    plugin.publish_automation_base(mode, Some(1.0));
+    assert_eq!(reader.save_base_state(), None, "only one base would be applied");
+    assert_eq!(reader.save_state(), Some(data), "the live plugin is untouched");
+}
+
+#[test]
+fn an_applied_base_the_copy_cannot_serialize_is_unread() {
+    clap_fixture::fixture_dir();
+    let data = gain_state(1.5);
+    let mut control = soundcraft_mix::create_instance("clap:org.soundcraft.test.invalid_id", Some(&data), 48_000., BLOCK, 2).unwrap();
+    let p = control.plugin.as_mut();
+    assert_eq!(p.admit_param("3", 2.0), ParamAdmission::Accepted);
+    p.process(&mut [vec![0.0; BLOCK], vec![0.0; BLOCK]], BLOCK);
+    assert!(p.restored_params_applied());
+    assert_eq!(p.state_reader().unwrap().save_state(), None, "the fixture fails only at serialization");
+    let mut live = soundcraft_mix::create_instance("clap:org.soundcraft.test.invalid_id", Some(&data), 48_000., BLOCK, 2).unwrap();
+    let plugin = live.plugin.as_mut();
+    let mut reader = callback::capture_reader(plugin, 48_000., 2).unwrap();
+    let mode = plugin.info().params.iter().position(|p| p.id == "3").unwrap();
+    plugin.publish_automation_base(mode, Some(1.0));
+    let mut expected = data.clone();
+    expected[8..].copy_from_slice(&1.0_f64.to_le_bytes());
+    assert_eq!(reader.save_base_state(), Some(expected), "Mode B can be applied and serialized");
+    plugin.publish_automation_base(mode, Some(2.0));
+    assert_eq!(reader.save_base_state(), None, "the copy accepts Mode C but refuses to save it");
+    assert_eq!(reader.save_state(), Some(data), "live state is still readable");
+}

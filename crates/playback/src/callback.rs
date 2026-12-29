@@ -2568,18 +2568,22 @@ impl PluginStateReader for BaseReader {
 }
 
 /// Keep the live state when copying is unsupported. Once a copy accepts targets,
-/// an unconsumed batch makes the read unreliable and must be reported to the caller.
+/// a failed batch or an unreadable corrected state must be reported to the caller.
 fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data: Vec<u8>, mut held: Vec<(&'static str, f32)>) -> Option<Vec<u8>> {
     let Some(mut copy) = soundcraft_mix::create_instance(info.id, Some(&data), rate, BLOCK, ch) else { return Some(data) };
     if copy.refused_state {
         return Some(data);
     }
     let mut silence = vec![vec![0.; BLOCK]; ch];
+    let mut accepted = false;
     while !held.is_empty() {
         let before = held.len();
         let mut rejected = false;
         held.retain(|&(id, value)| match copy.plugin.admit_param(id, value) {
-            ParamAdmission::Accepted => false,
+            ParamAdmission::Accepted => {
+                accepted = true;
+                false
+            }
             ParamAdmission::Retry => true,
             ParamAdmission::Rejected => {
                 rejected = true;
@@ -2587,7 +2591,9 @@ fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data:
             }
         });
         if rejected || before == held.len() {
-            return Some(data);
+            // The original bytes are the fallback only when the copy took no
+            // targets. A partial correction would silently save a driven value.
+            return (!accepted).then_some(data);
         }
         for samples in &mut silence {
             samples.fill(0.);
@@ -2597,7 +2603,7 @@ fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data:
             return None;
         }
     }
-    copy.plugin.state_reader().and_then(|mut reader| reader.save_state()).or(Some(data))
+    copy.plugin.state_reader()?.save_state()
 }
 
 /// The reader of `plugin`'s state, one that can also give the state without the values held under lanes (see [`BaseReader`])

@@ -947,6 +947,8 @@ pub struct SoundApp {
     /// The last unread-settings notice from a stems export. A later successful
     /// export may clear it only if nothing else has been announced since.
     stems_note: Option<(u64, String)>,
+    /// Unread plugin names held for the completion of a background Bounce Mix.
+    bounce_settings_warning: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -1248,7 +1250,6 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
-    bounce_settings_warning: Option<String>,
     /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
     pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
     /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.

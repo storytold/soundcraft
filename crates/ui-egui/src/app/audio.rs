@@ -760,11 +760,8 @@ impl SoundApp {
 
     /// Says which plugins save command `id` wrote with older settings, because the current ones of those in `unread`
     /// could not be read: on the status line, where screen readers hear it, and in the command's `reply`
-    /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands.
+    /// (`unread_plugins`, and a sentence in `warning`). Call only after a settings capture.
     pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(soundcraft_model::TrackId, usize)], reply: &mut serde_json::Value) {
-        if !super::commands::stores_plugin_settings(id) {
-            return;
-        }
         self.report_settings_from(id, &self.engine.session_arc(), unread, reply);
     }
 

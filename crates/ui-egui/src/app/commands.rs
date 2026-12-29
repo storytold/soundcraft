@@ -3,7 +3,7 @@ use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_targe
 use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the plugins are set to.
-pub(super) fn stores_plugin_settings(id: &str) -> bool {
+fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
@@ -300,7 +300,8 @@ impl SoundApp {
 
     /// Capture updates the whole session. For a preset or selected-track export, only warn
     /// about unread plugins on tracks that went into the file.
-    fn keep_unread_in_file(&self, id: &str, params: &Value, reply: &Value, unread: &mut Vec<(TrackId, usize)>) {
+    fn report_unread_in_file(&mut self, id: &str, params: &Value, reply: &mut Value, unread: Option<Vec<(TrackId, usize)>>) {
+        let Some(mut unread) = unread else { return };
         if id == "track.save_preset" {
             // The preset names the first requested track in its reply.
             unread.retain(|(track, _)| reply["track"] == track.0);
@@ -312,6 +313,7 @@ impl SoundApp {
                 keep.contains(track) || self.engine.session().track(*track).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Master)
             });
         }
+        self.report_settings_not_saved(id, &unread, reply);
     }
 
     /// Says what an import or a save that went through could not do.
@@ -618,17 +620,19 @@ impl SoundApp {
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
-        let mut unread = Vec::new();
-        if !stored && stores_plugin_settings(id) {
+        // None means this command didn't capture settings. A successful capture
+        // with no unread plugins must still clear a previous warning.
+        let unread = if !stored && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
             // the newer state. A deliberate save: a parameter held under an unstored lane is stored at the value it returns to.
             self.apply_last_editor_edits();
-            unread = self.capture_plugin_states_for_save();
+            Some(self.capture_plugin_states_for_save())
         } else {
             self.store_taken_plugin_states(id, &params)?;
-        }
+            None
+        };
         let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
@@ -757,8 +761,7 @@ impl SoundApp {
                 bounce::explain_what_is_missing(self, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
                 self.expire_song_start_warning();
-                self.keep_unread_in_file(id, &params, &v, &mut unread);
-                self.report_settings_not_saved(id, &unread, &mut v);
+                self.report_unread_in_file(id, &params, &mut v, unread);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
                     "edit.trim_block" => self.announce_block_trim(&v),

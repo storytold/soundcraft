@@ -201,11 +201,34 @@ impl Curve {
     }
 }
 
+/// One bit per parameter in this group of 64. A release survives a failed
+/// block until a successful block actually carries that parameter. No queue
+/// searches or allocations are needed when many lanes end together.
+#[derive(Clone, Copy, Default)]
+struct BaseBatch {
+    queued: u64,
+    releasing: u64,
+}
+
+impl BaseBatch {
+    fn delivered(&mut self, group: usize, sent: u64, bases: &soundcraft_dsp::AutomationBases) {
+        let mut cleared = self.releasing & sent;
+        self.releasing &= !cleared;
+        while cleared != 0 {
+            bases.set(group * 64 + cleared.trailing_zeros() as usize, None);
+            cleared &= cleared - 1;
+        }
+    }
+}
+
 /// A hosted VST3 plugin. Parameter ids are VST3 `ParamID`s as decimal strings ("0", "17", …);
 /// values are plain (display) values with their names and ranges in `info().params`.
 pub struct Vst3Plugin {
     inst: Hosted,
     bases: soundcraft_dsp::AutomationBases,
+    base_batches: Vec<BaseBatch>,
+    /// The last block carrying host parameters succeeded.
+    params_delivered: bool,
     info: &'static PluginInfo,
     /// VST3 id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -309,6 +332,8 @@ impl Vst3Plugin {
         let units: Vec<String> = ids.iter().map(|id| reported.iter().find(|p| p.id == *id).map(|p| p.units.clone()).unwrap_or_default()).collect();
         let mut p = Vst3Plugin {
             bases: Default::default(),
+            base_batches: vec![BaseBatch::default(); ids.len().div_ceil(64)],
+            params_delivered: false,
             info,
             values: info.params.iter().map(|p| p.default).collect(),
             normalized: vec![None; ids.len()],
@@ -448,6 +473,12 @@ impl Vst3Plugin {
             self.read_value(i);
         }
         self.pending.clear();
+        // The loaded state supersedes even a release the processor refused.
+        for (group, batch) in self.base_batches.iter_mut().enumerate() {
+            batch.queued = 0;
+            batch.delivered(group, u64::MAX, &self.bases);
+        }
+        self.params_delivered = false;
         self.driven_waiting = false;
         self.host_set.fill(false);
         self.edits.clear();
@@ -458,6 +489,28 @@ impl Vst3Plugin {
         self.written.fill(order);
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
+        }
+    }
+
+    fn mark_queued(&mut self, index: usize) {
+        if let Some(batch) = self.base_batches.get_mut(index / 64) {
+            batch.queued |= 1 << (index % 64);
+        }
+    }
+
+    /// A processing error can follow a partial read. Keep the existing queue
+    /// policy, but never report the discarded batch as applied to the component.
+    fn finish_params(&mut self, delivered: bool) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.params_delivered = delivered;
+        self.pending.clear();
+        for (group, batch) in self.base_batches.iter_mut().enumerate() {
+            let sent = std::mem::take(&mut batch.queued);
+            if delivered {
+                batch.delivered(group, sent, &self.bases);
+            }
         }
     }
 
@@ -472,7 +525,7 @@ impl Vst3Plugin {
     /// untouched ones would play CC 121 "reset all controllers" and CC 123 "all notes off" at the
     /// start of the block, after anything the host sends in it.
     fn requeue_all_values(&mut self) {
-        self.pending.clear();
+        self.finish_params(false);
         // Every parameter, stopping only when the queue is full: the ones left out do not use up room.
         for i in 0..self.ids.len() {
             if self.pending.len() >= PARAM_QUEUE_CAP {
@@ -484,6 +537,7 @@ impl Vst3Plugin {
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_for(i, v))) {
                 let order = self.written.get(i).copied().unwrap_or(0);
                 self.pending.push((id, n, order));
+                self.mark_queued(i);
                 self.driven_waiting |= flag(&self.midi_driven, i);
             }
         }
@@ -541,6 +595,7 @@ impl Vst3Plugin {
         let order = self.calls.wrapping_add(1);
         let admission = queue_param(&mut self.pending, vid, normalized, order);
         if admission == ParamAdmission::Accepted {
+            self.mark_queued(i);
             self.calls = order;
             if let Some(w) = self.written.get_mut(i) {
                 *w = order;
@@ -732,6 +787,23 @@ impl Plugin for Vst3Plugin {
         Some(&mut self.bases)
     }
 
+    fn publish_automation_base(&mut self, index: usize, value: Option<f32>) {
+        if let Some(batch) = self.base_batches.get_mut(index / 64) {
+            let bit = 1 << (index % 64);
+            if value.is_none() && batch.queued & bit != 0 {
+                batch.releasing |= bit;
+                return;
+            }
+            // A new hold can start before the previous release is consumed.
+            batch.releasing &= !bit;
+        }
+        self.bases.set(index, value);
+    }
+
+    fn restored_params_applied(&self) -> bool {
+        self.is_ready() && self.pending.is_empty() && self.params_delivered
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }
@@ -889,7 +961,7 @@ impl Plugin for Vst3Plugin {
                     *held = sounding;
                 }
             }
-            self.pending.clear();
+            self.finish_params(complete);
             // Not before the block: a session's stored values are set in one go, and the untouched
             // defaults among them stay unsent also when a stand-in before them did change.
             self.controller_played |= std::mem::take(&mut self.driven_waiting) || !self.controls.is_empty();
@@ -930,7 +1002,7 @@ impl Plugin for Vst3Plugin {
             project_time: self.position,
             transport: self.transport.as_ref(),
         });
-        self.pending.clear();
+        self.finish_params(r.is_ok());
         if let Err(e) = r {
             log::debug!("{}: {e}", self.info.id);
         }
