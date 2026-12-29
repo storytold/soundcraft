@@ -410,6 +410,8 @@ pub struct Player {
     #[cfg(all(windows, feature = "asio"))]
     asio_recovery: Option<asio_recovery::native::Recovery>,
     pub device_name: String,
+    /// The audio system (cpal host name) the device was opened on (`None` for the silent clock).
+    pub audio_system: Option<String>,
     /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
     /// (empty for the silent clock, and when the system gives none).
     pub device_id: String,
@@ -524,6 +526,8 @@ struct OpenOutput {
     fault: Arc<Fault>,
     load: Arc<load::LoadMeter>,
     name: String,
+    /// For [`Player::audio_system`].
+    audio_system: Option<String>,
     /// For [`Player::device_id`].
     id: String,
     config: cpal::StreamConfig,
@@ -871,6 +875,7 @@ impl Player {
                 fault,
                 load,
                 name,
+                audio_system: None,
                 id,
                 config,
                 extras: extra::Extras::default(),
@@ -984,6 +989,7 @@ impl Player {
                     fault,
                     load,
                     name,
+                    audio_system,
                     id,
                     config,
                     extras,
@@ -1020,6 +1026,7 @@ impl Player {
                     #[cfg(all(windows, feature = "asio"))]
                     asio_recovery: recovery,
                     device_name: name,
+                    audio_system,
                     device_id: id,
                     device_rate: config.sample_rate,
                     device_channels: u16::try_from(extras.width(usize::from(config.channels))).unwrap_or(config.channels),
@@ -1126,6 +1133,7 @@ impl Player {
             #[cfg(all(windows, feature = "asio"))]
             asio_watch: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
+            audio_system: None,
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
@@ -1161,6 +1169,7 @@ impl Player {
             returned: mpsc::channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
+            audio_system: None,
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
@@ -2056,6 +2065,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
     } = opened;
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
+    devices::keep_opened(&device, true, is_default && i < expected);
+    let audio_system = devices::system_of(&device);
     let id = devices::device_id(&device);
     if !devices::one_device(&device) {
         shared.one_device.store(false, Ordering::Relaxed);
@@ -2072,6 +2083,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         fault,
         load,
         name,
+        audio_system,
         id,
         config,
         extras,
