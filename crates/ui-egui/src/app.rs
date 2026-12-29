@@ -269,6 +269,7 @@ impl SoundApp {
             freeze: None,
             freeze_storing: false,
             stems: None,
+            mix_export: None,
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]

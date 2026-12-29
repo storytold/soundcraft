@@ -56,6 +56,9 @@ send again. Any other `timeout` means it had started and may still apply, so ins
 `file.bounce_stems` renders over many frames behind the bounce progress window and is answered when its last file is written.
 Requests behind it wait. If it is cancelled or fails, the stems already written stay.
 
+`file.bounce_mix` with `realtime` is rendered and answered in the same way, since it takes as long as the audio plays. One that
+takes longer than the time for a reply gets a `timeout`, and goes on until its file is written.
+
 ### Signing in
 
 Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only

@@ -47,6 +47,34 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     true
 }
 
+/// Who asked for the running mix bounce over a control channel, and gets its answer when it ends.
+pub(crate) struct MixExport {
+    answer: soundcraft_engine::cmd::BounceReply,
+    reply: std::sync::mpsc::Sender<Value>,
+}
+
+/// Starts a bounce of the mix as [`start`] does, with the answer of `file.bounce_mix` sent to `reply` when it ends. An
+/// error means it didn't start.
+pub(crate) fn start_mix(app: &mut SoundApp, params: &Value, reply: std::sync::mpsc::Sender<Value>) -> Result<(), String> {
+    // As in [`start_stems`]: a control request gets past the question about unsaved changes.
+    if app.opening.pending() {
+        app.ui.say(crate::opening::wait_for_it().into());
+        return Err(app.ui.status.clone());
+    }
+    if !start(app, params) {
+        return Err(app.ui.status.clone());
+    }
+    let Some(job) = &app.bounce else { return Err(app.ui.status.clone()) };
+    match soundcraft_engine::cmd::BounceReply::new(job, params) {
+        Ok(answer) => app.mix_export = Some(MixExport { answer, reply }),
+        Err(error) => {
+            app.bounce = None;
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
 /// A stems bounce asked for over a control channel: [`step`] renders its stems one after another as [`SoundApp::bounce`].
 /// Each stem has plugins of its own to make and let go of, so the frames in between keep them from piling up.
 pub(crate) struct StemsExport {
@@ -105,8 +133,9 @@ fn stop(app: &mut SoundApp, why: &str) {
     app.bounce_close_pending = false;
     app.bounce_close_decided = false;
     app.ui.say(crate::localization::text(why).to_owned());
-    if let Some(export) = app.stems.take() {
-        let _ = export.reply.send(crate::control::err(why));
+    let replies = [app.stems.take().map(|export| export.reply), app.mix_export.take().map(|export| export.reply)];
+    for reply in replies.into_iter().flatten() {
+        let _ = reply.send(crate::control::err(why));
     }
 }
 
@@ -190,6 +219,10 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         }
         Ok(Some(done)) => {
             succeeded = true;
+            if let Some(export) = app.mix_export.take() {
+                ctx.request_repaint();
+                let _ = export.reply.send(crate::control::ok(export.answer.of(&done)));
+            }
             let bounced = crate::localized_format!(
                 "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)",
                 job.path().file_name().unwrap_or_default().to_string_lossy(),
@@ -203,9 +236,10 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             Some([missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" "))
         }
         Err(e) => {
-            if let Some(export) = app.stems.take() {
+            let replies = [app.stems.take().map(|export| export.reply), app.mix_export.take().map(|export| export.reply)];
+            for reply in replies.into_iter().flatten() {
                 ctx.request_repaint();
-                let _ = export.reply.send(crate::control::err(&e));
+                let _ = reply.send(crate::control::err(&e));
             }
             Some(crate::localization::error_text(&e.to_string()))
         }
@@ -238,10 +272,10 @@ pub(crate) fn refuse_during_publication(app: &mut SoundApp) -> bool {
     true
 }
 
-/// Holds a close back while a bounce is published, and for all of a stems bounce: whoever asked for it over a control
+/// Holds a close back while a bounce is published, and for all of one that somebody waits for: whoever asked for it over a control
 /// channel waits for its files. Its window can cancel it.
 pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
-    if app.stems.is_some() {
+    if app.stems.is_some() || app.mix_export.is_some() {
         app.ui.say(crate::localization::text("Finish or cancel the bounce first").to_owned());
     } else if !refuse_during_publication(app) {
         return false;

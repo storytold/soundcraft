@@ -945,6 +945,8 @@ pub struct Bounce {
     bus: Option<BusId>,
     fold: Option<ChannelFormat>,
     normalize: bool,
+    /// Renders no faster than playback (see [`Bounce::with_real_time`]).
+    real_time: bool,
     /// Loudness normalization instead (see [`Bounce::with_loudness`]).
     loudness: Option<LoudnessTarget>,
     /// Measuring the peak or the loudness to normalize to, the first of two passes.
@@ -1124,6 +1126,7 @@ impl Bounce {
             bus,
             fold,
             normalize,
+            real_time: false,
             loudness: None,
             measuring: normalize,
             gain_db: 0.0,
@@ -1165,6 +1168,16 @@ impl Bounce {
     fn with_alignment(mut self, a: soundcraft_mix::Alignment) -> Self {
         self.alignment = a.clone();
         self.render.set_alignment(a);
+        self
+    }
+
+    /// Renders no faster than playback when `on` ([`soundcraft_mix::RangeRender::set_real_time`]), both passes of a
+    /// normalized bounce included. Call before the first step.
+    pub fn with_real_time(mut self, on: bool) -> Self {
+        if on && self.done == 0 {
+            self.real_time = true;
+            self.render.set_real_time();
+        }
         self
     }
 
@@ -1277,6 +1290,9 @@ impl Bounce {
                     self.delivered_at = 0;
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(self.session.source(), self.bus, self.range, 1024);
+                    if self.real_time {
+                        self.render.set_real_time();
+                    }
                     self.render.set_alignment(self.alignment.clone());
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
@@ -2242,6 +2258,7 @@ pub struct StemBounce {
     range: Range,
     opts: EncodeOptions,
     fold_stereo: bool,
+    real_time: bool,
     /// Each track that gets a stem, with its name and whether it is muted: that one gets a stem only if it plays sound.
     stems: Vec<(TrackId, String, bool)>,
     /// How many of them were handed out, or left out as silent.
@@ -2276,12 +2293,25 @@ impl StemBounce {
             range: r,
             opts: opts.clone(),
             fold_stereo,
+            real_time: false,
             stems,
             started: 0,
             alignment: None,
             written: Vec::new(),
             out: Stems::default(),
         })
+    }
+
+    /// Renders the stems no faster than playback when `on`, see [`Bounce::with_real_time`]. Call before the first.
+    pub fn with_real_time(mut self, on: bool) -> Self {
+        self.real_time = on;
+        self
+    }
+
+    /// The timing of the whole session, measured the first time.
+    fn alignment(&mut self) -> soundcraft_mix::Alignment {
+        let measure = if self.real_time { soundcraft_mix::Alignment::in_real_time } else { soundcraft_mix::Alignment::of };
+        self.alignment.get_or_insert_with(|| measure(&self.session, self.range)).clone()
     }
 
     /// The next stem to render, or `None` after the last. Give what came of it to [`Self::finish_stem`] before asking
@@ -2292,16 +2322,18 @@ impl StemBounce {
 
     fn make_stem(&mut self) -> Result<Option<Bounce>> {
         let (solo, name) = loop {
-            let Some((id, name, muted)) = self.stems.get(self.started) else { return Ok(None) };
+            let Some((id, name, muted)) = self.stems.get(self.started).cloned() else { return Ok(None) };
             self.started += 1;
-            let solo = stem_session(&self.session, *id, self.range);
-            if *muted {
-                let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
-                if !plays_sound(&solo, self.range, alignment, name, &mut self.out)? {
+            let solo = stem_session(&self.session, id, self.range);
+            // Listening for sound in real time would hold the caller up for as long as the range plays, and a faster
+            // render may miss it: a muted track that sends gets its stem then, silent or not.
+            if muted && !self.real_time {
+                let alignment = self.alignment();
+                if !plays_sound(&solo, self.range, alignment, &name, &mut self.out)? {
                     continue;
                 }
             }
-            break (solo, name.clone());
+            break (solo, name);
         };
         let path = self.free_path(&name)?;
         // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
@@ -2311,9 +2343,9 @@ impl StemBounce {
         // The plugins of the tracks a stem leaves out are not made for it, but the ones it plays keep their timing: an
         // aux's chorus or an automated knob would otherwise land elsewhere than in the mix, and the stems not add up to
         // it. Measuring that makes every plugin of the session, so it waits until there is a file to write.
-        let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
+        let alignment = self.alignment();
         let job = Bounce::new(Arc::new(solo), &path, self.range, &self.opts, None, false, self.fold_stereo)?;
-        Ok(Some(job.with_alignment(alignment).with_replace(replace)))
+        Ok(Some(job.with_real_time(self.real_time).with_alignment(alignment).with_replace(replace)))
     }
 
     /// Where the stem of the track called `track` goes.

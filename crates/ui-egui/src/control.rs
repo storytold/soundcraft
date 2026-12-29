@@ -500,8 +500,8 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
         // gesture is about to change. The request stays in the bounded transport queue. The same goes for a menu bar
         // row an agent's applied input may have picked, which runs in that agent's folders at the start of the next
         // frame (`SoundApp::end_agent_input`): a request in a later pass of this frame would replace them.
-        // Nor one behind a stems bounce, which answers when its last file is written.
-        if gesture_pending(app) || app.stems.is_some() || (app.agent_input_roots.is_some() && !app.agent_input_hold) {
+        // Nor one behind a bounce that runs over many frames and answers when its last file is written.
+        if gesture_pending(app) || app.stems.is_some() || app.mix_export.is_some() || (app.agent_input_roots.is_some() && !app.agent_input_hold) {
             break;
         }
         // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
@@ -644,6 +644,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             let params = p.get("params").cloned().unwrap_or(json!({}));
             if id == soundcraft_engine::io::BOUNCE_STEMS_ID {
                 return crate::bounce::start_stems(app, &params, req.reply.clone()).err().map(err);
+            }
+            // Any other bounce is done within this call. This one takes as long as the audio plays.
+            if id == "file.bounce_mix" && params.get("realtime") == Some(&Value::Bool(true)) {
+                return crate::bounce::start_mix(app, &params, req.reply.clone()).err().map(err);
             }
             match app.run(id, params.clone()) {
                 Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
