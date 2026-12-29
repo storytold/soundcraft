@@ -236,7 +236,15 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
 /// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list.
-const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
+const REPEATING: [&str; 7] = [
+    "view.zoom_in",
+    "view.zoom_out",
+    "view.waveform_zoom",
+    "ui.midi_zoom_in",
+    "ui.midi_zoom_out",
+    "ui.midi_zoom_in_vertical",
+    "ui.midi_zoom_out_vertical",
+];
 
 /// Whether a text field has the keyboard, one of egui's or of craft-ui's.
 fn text_has_keyboard(ctx: &egui::Context) -> bool {
@@ -512,7 +520,15 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let ran = if repeat {
             let key = bracket_typing_plus(key, physical, mods, mac).unwrap_or(named);
-            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            match roll_zoom(app, press, mac) {
+                Some(id) => {
+                    if REPEATING.contains(&id) {
+                        let _ = app.run(id, json!({}));
+                    }
+                    true
+                }
+                None => repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some(),
+            }
         } else {
             dispatch(app, press, mac, windows)
         };
@@ -623,6 +639,10 @@ fn dispatch(app: &mut SoundApp, press: Press, mac: bool, windows: bool) -> bool 
     // The MIDI editor's own cut, copy, paste, duplicate, split and join run instead of the clip ones, and so does its
     // delete by a key given to Clear.
     if notes_take(app, press, mac, windows) || given_to_command(press, mac) && deletes_notes(press, mac) && editor_has_notes(app) {
+        return true;
+    }
+    if let Some(id) = roll_zoom(app, press, mac) {
+        let _ = app.run(id, json!({}));
         return true;
     }
     let Press { key, physical, mods } = press;
@@ -1194,6 +1214,45 @@ fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_js
         }
         _ => None,
     }
+}
+
+/// The MIDI Editor's zoom command a press runs with the pointer over the piano roll: the one that does there what the
+/// Edit window's command on these keys does elsewhere. It goes by the keys the zoom commands have now, as [`note_key`]
+/// does for the note commands, so keys given to another command run that one.
+fn roll_zoom(app: &SoundApp, Press { key, physical, mods }: Press, mac: bool) -> Option<&'static str> {
+    if !roll_zooms(app) {
+        return None;
+    }
+    let key = bracket_typing_plus(key, physical, mods, mac).unwrap_or_else(|| rebound_key(key, physical, mods, mac));
+    let (id, params) = match rebound_for(key, mods, mac) {
+        Some(id) => (id, json!({})),
+        None => {
+            let own = if released(key, mods, mac) { None } else { zoom_key(key, mods, mac) };
+            own.or_else(|| command_for(key, mods, mac).map(|id| (id, json!({}))))?
+        }
+    };
+    match id {
+        "view.zoom_in" => Some("ui.midi_zoom_in"),
+        "view.zoom_out" => Some("ui.midi_zoom_out"),
+        "view.zoom_fit" => Some("ui.midi_fit"),
+        // The waveform zoom's keys change the height of the rows.
+        "view.waveform_zoom" => {
+            Some(if params["factor"].as_f64().is_some_and(|f| f < 1.0) { "ui.midi_zoom_out_vertical" } else { "ui.midi_zoom_in_vertical" })
+        }
+        _ => None,
+    }
+}
+
+/// Whether the zoom keys are the piano roll's: it is drawn with a clip, and the pointer is over it and not over a
+/// window that floats above it.
+fn roll_zooms(app: &SoundApp) -> bool {
+    midi_editor_drawn(app)
+        && piano_roll_has_pointer(app)
+        && app
+            .docking_context
+            .as_ref()
+            .is_some_and(|c| c.pointer_hover_pos().and_then(|p| c.layer_id_at(p)).is_none_or(|layer| layer.order == egui::Order::Background))
+        && crate::panels::midi_editor::target_clip(app).is_some()
 }
 
 /// F1–F4 (and Alt+1–4) choose Shuffle, Slip, Spot and Grid; F4 in Grid switches between Absolute and
@@ -2168,6 +2227,18 @@ mod tests {
                     assert!(!taken, "{shortcut:?}, mac: {mac}");
                 }
             }
+        }
+    }
+
+    /// The keys [`the_keys_of_a_command_run_that_command`] leaves out, as commands share them on purpose: another command
+    /// with them would show keys that never run it.
+    #[test]
+    fn no_other_command_joins_the_keys_that_are_shared_on_purpose() {
+        for (keys, sharing) in
+            [("Space", ["transport.play", "transport.stop", "transport.toggle"]), ("Cmd+=", ["window.mix", "window.edit", "window.toggle_mix_edit"])]
+        {
+            let with_keys = crate::keymap::commands().filter(|c| c.3.is_some_and(|k| crate::keymap::same_chord(k, keys)));
+            assert_eq!(with_keys.map(|c| c.0).collect::<Vec<_>>(), sharing, "{keys}");
         }
     }
 

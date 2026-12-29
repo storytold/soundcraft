@@ -769,6 +769,15 @@ struct TakeEnd {
     stopped_at: Samples,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryRetention {
+    Normal,
+    /// Keep work opened by `session.recovery.open` until the first save, even on a scripted discard.
+    UnsavedCommand,
+    /// A scoped save succeeded, but the writer still holds the only confirmed recovery copy.
+    PendingSave,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -863,6 +872,11 @@ pub struct SoundApp {
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
     stall: Option<app::Stall>,
+    /// The audio output was lost, and none has run since (see `panels::lost_output` and
+    /// `SoundApp::watch_output`).
+    lost_output: bool,
+    /// What the status line was told when the output was lost, to be taken away once one runs again.
+    loss_said: Option<String>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
@@ -958,8 +972,7 @@ pub struct SoundApp {
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
-    /// The open session is work `session.recovery.open` brought back, not saved since.
-    pub(crate) recovered_by_command: bool,
+    recovery_retention: RecoveryRetention,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.

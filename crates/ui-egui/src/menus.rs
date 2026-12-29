@@ -54,6 +54,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
+    // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
+    // these instead (`shortcuts::roll_zoom`), so they have none of their own.
+    ("ui.midi_view", "Set MIDI Editor View", "", None),
+    ("ui.midi_zoom", "Zoom MIDI Editor", "", None),
+    ("ui.midi_fit", "Fit Clip in MIDI Editor", "", None),
+    ("ui.midi_zoom_in", "MIDI Editor Zoom In", "", None),
+    ("ui.midi_zoom_out", "MIDI Editor Zoom Out", "", None),
+    ("ui.midi_zoom_in_vertical", "MIDI Editor Taller Rows", "", None),
+    ("ui.midi_zoom_out_vertical", "MIDI Editor Shorter Rows", "", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
     ("window.video_separate", "Video in Separate Window", "", None),
@@ -105,6 +114,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("midi.keyboard_send", "MIDI Keyboard Note", "", None),
     ("ui.tuner", "Tuner Input, Reference and Reading", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
@@ -1130,13 +1140,7 @@ fn reset_playback_engine_section(app: &mut SoundApp, toggled: bool) {
     }
 }
 
-pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if id == "ui.agent_settings" {
-        return Some(agent_settings(app, p));
-    }
-    if id == "window.import_aaf" {
-        return Some(crate::aaf_import::command(app, p));
-    }
+fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if let Some(r) = window_command(app, id, p) {
         return Some(r);
     }
@@ -1152,24 +1156,31 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
     }
-    if id == "ui.plugin_slot" {
-        return Some(plugin_slot_command(app, p));
-    }
-    if id == "ui.audio_device" {
-        return Some(crate::windows::audio_device_command(app, p));
-    }
-    if id == "ui.tuner" {
-        return Some(crate::panels::tuner::command(app, p));
-    }
-    if id == "ui.audio_load" {
-        return Some(crate::windows::audio_load_command(app, p));
-    }
-    // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
-    // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
-    if matches!(id, "setup.playback_engine" | "setup.hardware") {
-        return Some(crate::windows::setup_audio_command(app, id, p));
+    match id {
+        "ui.plugin_slot" => return Some(plugin_slot_command(app, p)),
+        "midi.keyboard_send" => return Some(crate::windows::midi_keyboard_command(app, p)),
+        "ui.audio_device" => return Some(crate::windows::audio_device_command(app, p)),
+        "ui.tuner" => return Some(crate::panels::tuner::command(app, p)),
+        "ui.audio_load" => return Some(crate::windows::audio_load_command(app, p)),
+        // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
+        // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
+        "setup.playback_engine" | "setup.hardware" => return Some(crate::windows::setup_audio_command(app, id, p)),
+        _ => {}
     }
     if let Some(r) = midi_input_command(app, id, p) {
+        return Some(r);
+    }
+    crate::midi_editor::command(app, id, p)
+}
+
+pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.agent_settings" {
+        return Some(agent_settings(app, p));
+    }
+    if id == "window.import_aaf" {
+        return Some(crate::aaf_import::command(app, p));
+    }
+    if let Some(r) = run_delegated_ui_command(app, id, p) {
         return Some(r);
     }
     let toggle = |v: &mut bool| {
