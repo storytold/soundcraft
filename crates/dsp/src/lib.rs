@@ -389,6 +389,11 @@ pub trait Plugin: Send {
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
     }
+    /// Can a state capture rely on the last silent processing block? A queued host
+    /// that retains targets on a failed process must also check its queue.
+    fn restored_params_applied(&self) -> bool {
+        self.is_ready()
+    }
     /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
     /// is first given its stored parameters. A plugin may skip a value that is its own untouched
     /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or

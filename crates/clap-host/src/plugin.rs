@@ -398,6 +398,10 @@ impl Plugin for ClapPlugin {
         self.inst.is_active() && self.max_block > 0
     }
 
+    fn restored_params_applied(&self) -> bool {
+        self.is_ready() && !self.queue.iter().any(|event| matches!(event, Event::Param { .. }))
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // A short offline render cannot defer part of its initial parameter map to another
         // block: there may be no next block. Before prepare, reserve enough for every listed

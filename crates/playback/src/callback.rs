@@ -2563,19 +2563,16 @@ impl PluginStateReader for BaseReader {
         if held.is_empty() {
             return Some(data);
         }
-        // A plugin that can't make another instance or take the values on it keeps what it gave: the state of a
-        // read that is not corrected, as before.
-        let corrected = put_bases_back(info, self.rate, self.ch, &data, held);
-        Some(corrected.unwrap_or(data))
+        put_bases_back(info, self.rate, self.ch, data, held)
     }
 }
 
-/// `data` (a state of the plugin `info`) with `held` (parameter id, value to return to) written on another instance of
-/// it, on silent blocks. `None` when the plugin doesn't make, restore or take them.
-fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data: &[u8], mut held: Vec<(&'static str, f32)>) -> Option<Vec<u8>> {
-    let mut copy = soundcraft_mix::create_instance(info.id, Some(data), rate, BLOCK, ch)?;
+/// Keep the live state when copying is unsupported. Once a copy accepts targets,
+/// an unconsumed batch makes the read unreliable and must be reported to the caller.
+fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data: Vec<u8>, mut held: Vec<(&'static str, f32)>) -> Option<Vec<u8>> {
+    let Some(mut copy) = soundcraft_mix::create_instance(info.id, Some(&data), rate, BLOCK, ch) else { return Some(data) };
     if copy.refused_state {
-        return None;
+        return Some(data);
     }
     let mut silence = vec![vec![0.; BLOCK]; ch];
     while !held.is_empty() {
@@ -2590,14 +2587,17 @@ fn put_bases_back(info: &soundcraft_dsp::PluginInfo, rate: f32, ch: usize, data:
             }
         });
         if rejected || before == held.len() {
-            return None;
+            return Some(data);
         }
         for samples in &mut silence {
             samples.fill(0.);
         }
         copy.plugin.process(&mut silence, BLOCK);
+        if !copy.plugin.restored_params_applied() {
+            return None;
+        }
     }
-    copy.plugin.state_reader()?.save_state()
+    copy.plugin.state_reader().and_then(|mut reader| reader.save_state()).or(Some(data))
 }
 
 /// The reader of `plugin`'s state, one that can also give the state without the values held under lanes (see [`BaseReader`])

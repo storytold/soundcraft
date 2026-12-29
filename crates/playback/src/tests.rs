@@ -9466,3 +9466,16 @@ fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
     assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
     opened.stop();
 }
+
+#[test]
+fn an_inactive_copy_cannot_confirm_the_queued_clap_restore() {
+    clap_fixture::fixture_dir();
+    let mut live = soundcraft_mix::create_instance("clap:org.soundcraft.test.gain", Some(&gain_state(1.5)), 48_000., BLOCK, 2).unwrap();
+    let plugin = live.plugin.as_mut();
+    // The fixture refuses activation above 768 kHz. Only the temporary copy sees this rate.
+    let mut reader = callback::capture_reader(plugin, 800_000., 2).unwrap();
+    let index = plugin.info().params.iter().position(|p| p.id == "7").unwrap();
+    plugin.publish_automation_base(index, Some(0.5));
+    assert_eq!(reader.save_base_state(), None);
+    assert_eq!(reader.save_state(), Some(gain_state(1.5)));
+}
