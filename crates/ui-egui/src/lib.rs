@@ -810,6 +810,8 @@ pub struct SoundApp {
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    /// The takes of busses in the record pass under way.
+    bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     pub tuner: panels::tuner::Tuner,
     /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
     tuner_opened_input: bool,

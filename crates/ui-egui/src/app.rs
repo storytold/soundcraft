@@ -57,6 +57,7 @@ impl SoundApp {
             engine,
             player: None,
             recorder: None,
+            bus_recorders: Vec::new(),
             tuner: Default::default(),
             tuner_opened_input: false,
             tuner_only_input: false,

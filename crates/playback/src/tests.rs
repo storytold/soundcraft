@@ -5862,6 +5862,26 @@ fn what_is_played_after_record_and_before_the_transport_starts_is_at_the_start_o
     }
 }
 
+/// The audio thread still plays a selection to its end when Stop is pressed and a pass is begun further on.
+#[test]
+fn what_is_played_before_the_transport_starts_is_kept_while_an_earlier_playback_with_an_end_still_runs() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(24_000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    feed.begin_pass_from(48_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    // It takes in what was played before it reads the Stop.
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.data1, e.at)).collect::<Vec<_>>(), [(60, 48_000)]);
+}
+
 /// Play and Stop read by one callback and the end of the pass by the next: it never ran either.
 #[test]
 fn a_pass_whose_end_is_read_a_callback_after_its_stop_never_ran() {
@@ -8057,7 +8077,7 @@ fn rejected_publication_preserves_live_editor_and_shadow() {
     assert!(closed.lock().unwrap().is_none());
 }
 
-fn test_shared() -> Arc<Shared> {
+pub(super) fn test_shared() -> Arc<Shared> {
     Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
