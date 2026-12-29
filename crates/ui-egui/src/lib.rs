@@ -861,7 +861,8 @@ pub struct SoundApp {
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
     stall: Option<app::Stall>,
-    /// The audio output was lost, and none has run since (see `panels::lost_output`).
+    /// The audio output was lost, and none has run since (see `panels::lost_output` and
+    /// `SoundApp::watch_output`).
     lost_output: bool,
     /// What the status line was told when the output was lost, to be taken away once one runs again.
     loss_said: Option<String>,

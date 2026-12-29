@@ -9,14 +9,10 @@ use crate::theme::Tokens;
 
 /// Shows the notice in the window being drawn, `window` telling the two apart, when there is something to say.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWindow) {
-    let Some(player) = app.player() else { return };
-    let lost = player.lost();
-    if lost {
-        app.lost_output = true;
-    } else if !player.silent {
-        app.lost_output = false;
-    }
-    if !app.lost_output {
+    let lost = app.output_missing();
+    // A device that asked to be reopened is, on the next frame: no notice that comes and goes.
+    let none = app.lost_output && app.player().is_some_and(|p| p.silent);
+    if !(lost || none) || app.reopen_pending.is_some() {
         return;
     }
     let said = match app.player() {
@@ -43,5 +39,9 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWindow) {
     }
     if choose {
         let _ = app.run("window.playback_engine", json!({"value": true}));
+        // It opens in the Edit window, which a Mix window of its own may cover.
+        if window == crate::MainWindow::Mix {
+            crate::mix_window::bring_forward(app, crate::MainWindow::Edit);
+        }
     }
 }

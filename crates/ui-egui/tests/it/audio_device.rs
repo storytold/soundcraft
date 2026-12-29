@@ -374,7 +374,7 @@ fn a_lost_output_is_said_in_both_main_windows_until_one_runs() {
 /// The status line stops saying that the output is unavailable once one runs again. Anything else it says stays.
 #[test]
 fn the_status_line_lets_go_of_a_lost_output_once_one_runs() {
-    for other in [None, Some("Something else")] {
+    for (line, left) in [("LOST", ""), ("Something else", "Something else"), ("A take. LOST A file.", "A take. A file.")] {
         let mut app = new_app();
         app.run("ui.audio_device", json!({"buffer_size": 256})).unwrap();
         let mut h = playback_engine_harness_for(app);
@@ -382,9 +382,8 @@ fn the_status_line_lets_go_of_a_lost_output_once_one_runs() {
         let mut open = std::mem::replace(h.state_mut().player_mut().unwrap(), gone);
         h.run_steps(5);
         assert!(h.state().ui.status.contains("UFX"), "{}", h.state().ui.status);
-        if let Some(other) = other {
-            h.state_mut().ui.status = other.into();
-        }
+        let said = line.replace("LOST", &h.state().ui.status);
+        h.state_mut().ui.status = said;
         let lost = h.state().ui.status.clone();
         open.silent = true;
         *h.state_mut().player_mut().unwrap() = open;
@@ -392,7 +391,7 @@ fn the_status_line_lets_go_of_a_lost_output_once_one_runs() {
         assert_eq!(h.state().ui.status, lost, "a Reconnect that finds no output is not one");
         h.state_mut().player_mut().unwrap().silent = false;
         h.run_steps(3);
-        assert_eq!(h.state().ui.status, other.unwrap_or_default());
+        assert_eq!(h.state().ui.status, left);
     }
 }
 

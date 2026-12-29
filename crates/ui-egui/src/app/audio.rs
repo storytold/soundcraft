@@ -284,6 +284,12 @@ impl SoundApp {
     /// soon (`reopen_after_reset`), and an idle ASIO output whose clock ran too slow is rebuilt
     /// (`Player::recover_idle_asio`), with the status line saying what happened.
     pub(super) fn watch_output(&mut self) {
+        // Before anything replaces the player, and also while no window draws the notice.
+        if self.output_missing() {
+            self.lost_output = true;
+        } else if self.player.as_ref().is_some_and(|p| !p.silent) {
+            self.lost_output = false;
+        }
         if let Some(pending) = self.reopen_pending.take() {
             self.reopen_devices(true);
             let silent = self.player.as_ref().is_none_or(|p| p.silent);
@@ -348,10 +354,14 @@ impl SoundApp {
             return;
         }
         let Some(trouble) = p.trouble() else {
-            // An output runs again: the line stops saying that it doesn't, unless it says something else by now, such as
-            // what became of a take.
-            if !p.silent && p.output_works() && self.loss_said.take().is_some_and(|said| said == self.ui.status) {
-                self.ui.status.clear();
+            // An output runs again: the line stops saying that it doesn't. What else it says, such as what became of a
+            // take, stays.
+            if !p.silent
+                && !self.output_missing()
+                && let Some(said) = self.loss_said.take()
+                && let Some((before, after)) = self.ui.status.split_once(&said)
+            {
+                self.ui.status = format!("{} {}", before.trim(), after.trim()).trim().to_owned();
             }
             // Once the main output is lost, that is what the status line says.
             if p.output_works()
@@ -364,6 +374,12 @@ impl SoundApp {
         };
         let name = p.device_name.clone();
         self.output_failed(trouble, &name);
+    }
+
+    /// Whether there is no output although the player was opened on one: it was lost, or it is away while an idle ASIO
+    /// device is reopened.
+    pub(crate) fn output_missing(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.lost() || p.awaiting_asio_output())
     }
 
     /// What [`Self::watch_output`] does once the output, the device `name`, can't go on.
@@ -418,7 +434,8 @@ impl SoundApp {
             self.with_stop_note(output_status(true, note_playing, &cause, then))
         } else {
             let lost = output_status(false, note_playing, &cause, then);
-            self.loss_said = Some(lost.clone());
+            // A slow clock stops the transport, but the output still counts as running: nothing would mark its return.
+            self.loss_said = (trouble != OutputTrouble::ClockTooSlow).then(|| lost.clone());
             self.with_shown_stop_note(if note_playing { lost } else { self.after_take_notice(lost) })
         };
         self.say_audio_problem(said, note_recording);
@@ -2009,6 +2026,37 @@ mod reset_tests {
             app.clock_stop = Some((true, true, old));
             app.watch_output();
             assert!(app.clock_stop.is_none(), "expired stop notice is cleared");
+        }
+        close(&mut app);
+    }
+
+    /// The output still counts as running then, so nothing would say why playback stopped.
+    #[test]
+    fn a_clock_that_ran_too_slow_stays_on_the_status_line() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.silent = false;
+        app.player = Some(player);
+        app.output_failed(OutputTrouble::ClockTooSlow, "UFX");
+        let said = app.ui.status.clone();
+        app.watch_output();
+        assert!(said.contains("UFX") && app.ui.status == said, "{said} / {}", app.ui.status);
+        close(&mut app);
+    }
+
+    /// A device lost while no window draws, and replaced by none, is still said when a window is back.
+    #[test]
+    fn a_loss_no_window_drew_is_remembered_until_an_output_runs() {
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let mut other = soundcraft_playback::Player::new(app.engine.session_arc());
+        app.player = Some(soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", false));
+        app.watch_output();
+        for silent in [true, false] {
+            other.silent = silent;
+            std::mem::swap(app.player.as_mut().unwrap(), &mut other);
+            app.watch_output();
+            assert_eq!(app.lost_output, silent);
+            std::mem::swap(app.player.as_mut().unwrap(), &mut other);
         }
         close(&mut app);
     }
