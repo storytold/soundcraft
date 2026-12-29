@@ -30,7 +30,9 @@
 //!   the port held end there. Recorded events that do not fit the queue to the UI thread are
 //!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports
 //!   (a SysEx placeholder is counted as a dropped SysEx message instead: no note was lost).
-//!   The UI reports a take with either as incomplete.
+//!   The UI reports a take with either as incomplete, except for the mark of the MIDI Keyboard
+//!   window's port, which loses its input when the user closes the window
+//!   ([`MidiFeed::set_keyboard_open`]): its notes end there, but nothing was dropped.
 //!
 //! # A MIDI system that does not answer
 //!
@@ -79,6 +81,13 @@ use std::time::Instant;
 pub(crate) const INCOMING: usize = 1024;
 /// Recorded events waiting for the UI thread, which collects every frame.
 const RECORDED: usize = 16_384;
+/// Events played outside a record pass while the transport ran, waiting for the UI thread's
+/// retrospective buffer.
+const RETRO: usize = 4096;
+/// Room in the retrospective queue that played events and round marks leave free, for the marks the audio thread
+/// puts among them ([`RetroMidi::PLAY`], [`RetroMidi::STOP`]): a full queue loses what was played,
+/// never where a playback began or ended.
+const RETRO_MARKS: usize = 8;
 /// Most bytes of SysEx kept for one record pass, waiting in the feed or collected by the UI (the
 /// budget the Standard MIDI File reader allows a file).
 pub const MAX_SYSEX_BYTES: usize = 16 << 20;
@@ -124,6 +133,12 @@ impl Ring {
         true
     }
 
+    /// How many more entries fit. For the one writer: the reader only makes more room.
+    fn room(&self) -> usize {
+        let n = self.events.len();
+        n.saturating_sub(self.write.load(Ordering::Relaxed).wrapping_sub(self.read.load(Ordering::Acquire)))
+    }
+
     fn pop(&self) -> Option<(i64, u32)> {
         let n = self.events.len();
         let r = self.read.load(Ordering::Relaxed);
@@ -161,7 +176,8 @@ pub struct RecordedMidi {
 impl RecordedMidi {
     /// The `status` of an entry that stands for dropped events instead of a message: events of
     /// `port` (of every port when it is `u8::MAX`) were lost at `at`. Notes those ports held end
-    /// there, and the take is incomplete.
+    /// there, and the take is incomplete; on the MIDI Keyboard window's port it is the user
+    /// closing the window, which ends its notes but leaves the take complete.
     pub const LOST: u8 = 0xFF;
 
     /// The `status` of an entry that says loop recording went back to the start of the loop
@@ -181,6 +197,50 @@ impl RecordedMidi {
     /// Whether this entry marks the loop going round.
     pub fn is_wrap(&self) -> bool {
         self.status == Self::WRAP
+    }
+}
+
+/// A MIDI message played outside a record pass while the transport ran, for Retrospective Record;
+/// or, by its `status`, a mark the audio thread put among them: the loop went round
+/// ([`Self::WRAP`]), it applied a Play ([`Self::PLAY`]) or a Stop ([`Self::STOP`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetroMidi {
+    /// The timeline position the player was hearing when it arrived. For a mark of Play, the
+    /// number of that Play ([`crate::Player::play`]).
+    pub at: i64,
+    /// Index into the feed's [`MidiPorts`].
+    pub port: u8,
+    pub status: u8,
+    pub data1: u8,
+    pub data2: u8,
+}
+
+impl RetroMidi {
+    /// The `status` of a mark that says the loop went round: what follows was heard in a later
+    /// round. It goes in before the next event, by the round that event was heard in, one for
+    /// each round between, two at most (two say that a key held across them was held for a
+    /// whole round), at the loop end.
+    pub const WRAP: u8 = 0xFE;
+    /// The `status` of a mark that says the audio thread applied a Stop (or the transport stopped
+    /// at the end of what it played): everything played before it is in the queue ahead of it.
+    pub const STOP: u8 = 0xFD;
+    /// The `status` of a mark that says the audio thread applied Play number `at`: what follows
+    /// was played after it, and what is ahead of it belongs to what played before.
+    pub const PLAY: u8 = 0xFC;
+
+    /// Whether this entry marks the loop going round.
+    pub fn is_wrap(&self) -> bool {
+        self.status == Self::WRAP
+    }
+
+    /// Whether this entry marks a Stop the audio thread applied.
+    pub fn is_stop(&self) -> bool {
+        self.status == Self::STOP
+    }
+
+    /// The number of the Play this entry marks, if it is such a mark.
+    pub fn play(&self) -> Option<u64> {
+        (self.status == Self::PLAY).then(|| u64::try_from(self.at).unwrap_or(0))
     }
 }
 
@@ -311,11 +371,17 @@ pub struct MidiFeed {
     /// Ports whose last connection was closed, or is being closed ([`midi_port_bit`]).
     closed: AtomicU64,
     recorded: Ring,
+    /// Played outside a record pass while the transport ran, at the timeline position heard
+    /// ([`Self::take_retro`]). Full: the newest events are dropped and counted in `retro_lost`.
+    retro_played: Ring,
+    retro_lost: AtomicU32,
     /// When the feed was made. Not on the web: there is no MIDI input there, and no clock in std.
     #[cfg(not(target_arch = "wasm32"))]
     epoch: Instant,
     /// Open input ports.
     connected: AtomicUsize,
+    /// The MIDI Keyboard window is open: it plays in like a connected port.
+    keyboard: AtomicBool,
     /// Events received so far (low 32 bits: the last one), for the "is my keyboard seen" readout.
     activity: AtomicU64,
     /// Ports ([`midi_port_bit`]) whose events did not all reach the audio thread, until it asks.
@@ -380,9 +446,12 @@ impl Default for MidiFeed {
             heard: AtomicU64::new(0),
             closed: AtomicU64::new(0),
             recorded: Ring::new(RECORDED),
+            retro_played: Ring::new(RETRO),
+            retro_lost: AtomicU32::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
             connected: AtomicUsize::new(0),
+            keyboard: AtomicBool::new(false),
             activity: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
@@ -423,6 +492,26 @@ impl MidiFeed {
 
     pub(crate) fn set_connected(&self, ports: usize) {
         self.connected.store(ports, Ordering::Relaxed);
+    }
+
+    /// Say whether the MIDI Keyboard window is open: it sends what is played through
+    /// [`Self::receive`], so the audio thread plays live MIDI while it is, with or without a
+    /// device (#1752). Closing it lets go of what its port holds, as a device port that closes
+    /// does, so no note it sent keeps sounding while a device keeps live MIDI on.
+    pub fn set_keyboard_open(&self, open: bool) {
+        if self.keyboard.swap(open, Ordering::Relaxed) && !open {
+            self.port_lost(self.ports.assign(KEYBOARD_PORT));
+        }
+    }
+
+    /// Whether the MIDI Keyboard window is open, as [`Self::set_keyboard_open`] last said.
+    pub fn keyboard_open(&self) -> bool {
+        self.keyboard.load(Ordering::Relaxed)
+    }
+
+    /// Whether live MIDI can come in: an input port is open, or the MIDI Keyboard window is.
+    pub fn live(&self) -> bool {
+        self.connected() > 0 || self.keyboard_open()
     }
 
     /// Microseconds since the feed was made.
@@ -1052,6 +1141,43 @@ impl MidiFeed {
         self.recorded_lost.swap(0, Ordering::Relaxed)
     }
 
+    /// Audio thread: an event played outside a record pass while the transport runs, for
+    /// Retrospective Record, at `at`, the timeline position the player was hearing when it arrived;
+    /// after `wraps` marks of the loop going round ([`RetroMidi::WRAP`], at `wrap_at`), for the
+    /// rounds between the last event kept and this one. False when they do not fit: the event is
+    /// counted as lost and no mark is written (the rounds stay owed to the next event).
+    pub(crate) fn retro(&self, at: Samples, e: &LiveMidi, wraps: u8, wrap_at: Samples) -> bool {
+        if self.retro_played.room() <= usize::from(wraps) + RETRO_MARKS {
+            self.retro_lost.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let wrap = pack(&LiveMidi { offset: 0, port: 0, status: RetroMidi::WRAP, data1: 0, data2: 0 });
+        for _ in 0..wraps {
+            self.retro_played.push(wrap_at, wrap);
+        }
+        self.retro_played.push(at, pack(e))
+    }
+
+    /// Audio thread: a mark for Retrospective Record ([`RetroMidi::PLAY`] or
+    /// [`RetroMidi::STOP`]) at `at`. It may use
+    /// the room events leave free.
+    pub(crate) fn retro_mark(&self, at: i64, status: u8) {
+        if !self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 })) {
+            self.retro_lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// UI thread: move what was played outside record passes since the last call to the end of
+    /// `out`, oldest first, with the marks among it ([`RetroMidi`]); and how many events did not
+    /// fit the queue meanwhile.
+    pub fn take_retro(&self, out: &mut Vec<RetroMidi>) -> u32 {
+        while let Some((at, e)) = self.retro_played.pop() {
+            let e = unpack(e);
+            out.push(RetroMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2 });
+        }
+        self.retro_lost.swap(0, Ordering::Relaxed)
+    }
+
     /// UI thread: move the recorded events so far to the end of `out`. SysEx messages are left
     /// out ([`Self::take_recorded_sysex`] keeps them).
     pub fn take_recorded(&self, out: &mut Vec<RecordedMidi>) {
@@ -1113,6 +1239,19 @@ pub struct MidiPort {
     pub enabled: bool,
     /// Connected and delivering events.
     pub open: bool,
+}
+
+/// The port the MIDI Keyboard window plays through ([`MidiFeed::receive`]), and the device a
+/// track that listens to the window keeps in its input route (`MIDI:<channel>:<this>`). It is an
+/// id, not a name to show: the app shows the window's localized name for it. No device port goes
+/// by it (a port the system calls that is listed as "soundcraft:midi-keyboard (2)"), so a
+/// device called "MIDI Keyboard" stays a source of its own.
+pub const KEYBOARD_PORT: &str = "soundcraft:midi-keyboard";
+
+/// `name`, unless it is [`KEYBOARD_PORT`]: a device port that would go by it is called
+/// "<name> (2)" instead.
+fn device_port_name(name: &str) -> String {
+    if name == KEYBOARD_PORT { format!("{name} (2)") } else { name.to_string() }
 }
 
 /// Devices that went away or came back since the UI last asked ([`MidiInputs::take_news`]), by
@@ -1303,8 +1442,11 @@ impl MidiInputs {
             Some(names) => Ok(names
                 .iter()
                 .map(|name| {
-                    let enabled = !self.disabled.contains(name);
-                    MidiPort { name: name.clone(), enabled, open: enabled }
+                    let name = device_port_name(name);
+                    let enabled = !self.disabled.contains(&name);
+                    // Give the port its index, as connecting to a device does.
+                    self.feed.ports().assign(&name);
+                    MidiPort { name, enabled, open: enabled }
                 })
                 .collect()),
             None => match self.service.ask(&self.disabled, afresh, &self.feed) {
@@ -1676,8 +1818,8 @@ fn through_number(name: &str) -> Option<&str> {
 /// second as "Keys (2)", connected, and the tracks that listen to it still do.
 ///
 /// A new port gets its tidy name ([`port_base_names`]), made unique among the names in use: a
-/// second "Keys" becomes "Keys (2)". `known` holds `(identity, name)` and loses the
-/// ports that went away.
+/// second "Keys" becomes "Keys (2)", and one that would go by [`KEYBOARD_PORT`] gets a number too.
+/// `known` holds `(identity, name)` and loses the ports that went away.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -> Vec<String> {
     known.retain(|(identity, _)| found.iter().any(|(f, _)| f == identity));
@@ -1688,7 +1830,7 @@ fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -
         }
         let mut name = base.clone();
         let mut n = 2;
-        while known.iter().any(|(_, used)| *used == name) {
+        while name == KEYBOARD_PORT || known.iter().any(|(_, used)| *used == name) {
             name = format!("{base} ({n})");
             n += 1;
         }
@@ -2332,6 +2474,18 @@ mod tests {
             unique_names(["Midi Through:Midi Through Port-0 14:0".to_string(), "Midi Through:Midi Through Port-1 14:1".into()]),
             ["Midi Through 0", "Midi Through 1"]
         );
+    }
+
+    /// No device port goes by the MIDI Keyboard window's id, whatever the system calls it; a
+    /// device called "MIDI Keyboard" keeps that name.
+    #[test]
+    fn no_device_port_takes_the_midi_keyboard_window_id() {
+        let raw = [KEYBOARD_PORT.to_string(), format!("soundcraft:{KEYBOARD_PORT}"), "MIDI Keyboard".into()];
+        let named = unique_names(raw.clone());
+        assert_eq!(named, [format!("{KEYBOARD_PORT} (2)"), format!("{KEYBOARD_PORT} (3)"), "MIDI Keyboard".to_string()]);
+        let stand_in = MidiInputs::with_port_names(Vec::new(), raw[..1].to_vec());
+        assert_eq!(stand_in.ports().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [format!("{KEYBOARD_PORT} (2)")]);
+        assert_ne!(stand_in.feed().ports().assign(KEYBOARD_PORT), stand_in.feed().ports().assign(&named[0]));
     }
 
     #[test]

@@ -54,6 +54,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
+    // The MIDI Editor's view. With the pointer over the piano roll, the keys of the Edit window's zoom commands run
+    // these instead (`shortcuts::roll_zoom`), so they have none of their own.
+    ("ui.midi_view", "Set MIDI Editor View", "", None),
+    ("ui.midi_zoom", "Zoom MIDI Editor", "", None),
+    ("ui.midi_fit", "Fit Clip in MIDI Editor", "", None),
+    ("ui.midi_zoom_in", "MIDI Editor Zoom In", "", None),
+    ("ui.midi_zoom_out", "MIDI Editor Zoom Out", "", None),
+    ("ui.midi_zoom_in_vertical", "MIDI Editor Taller Rows", "", None),
+    ("ui.midi_zoom_out_vertical", "MIDI Editor Shorter Rows", "", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
     ("window.video_separate", "Video in Separate Window", "", None),
@@ -105,6 +114,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("midi.keyboard_send", "MIDI Keyboard Note", "", None),
     ("ui.tuner", "Tuner Input, Reference and Reading", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
@@ -278,6 +288,9 @@ const DEFERRED_LABELS: &[&str] = &["AudioSuite > Pitch Shift > Pitch Shift Legac
 
 /// Display names come from our processor registry; paths remain legacy automation keys.
 fn display_menu_label(path: &str, fallback: &str) -> String {
+    if path == "Setup > Preferences..." {
+        return SETTINGS_MENU_LABEL.into();
+    }
     if DEFERRED_LABELS.contains(&path) {
         return fallback.to_string();
     }
@@ -399,6 +412,17 @@ fn add_insert_sections(roots: &mut [MenuNode]) {
             }
         }
     }
+}
+
+pub const SETTINGS_MENU_LABEL: &str = "Settings...";
+
+/// On macOS Settings belongs to the application menu, outside the catalog tree.
+pub fn menu_tree(mac: bool) -> Vec<MenuNode> {
+    let mut roots = tree();
+    if mac && let Some(setup) = roots.iter_mut().find(|node| node.path == "Setup") {
+        setup.children.retain(|node| node.path != "Setup > Preferences...");
+    }
+    roots
 }
 
 /// The in-window menu bar, drawn through the shared craft-menu bar (`crate::menubar`).
@@ -536,7 +560,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     if is_not_available_yet(path) {
         return (false, false);
     }
-    let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
+    let recovery_modal = !app.leftovers.is_empty() && app.docking_context.as_ref().is_some_and(|ctx| crate::os_dialog::take_modal(ctx).is_some());
+    let enabled = if app.ui.show_preferences || recovery_modal || says_not_available_yet(path, id) {
         false
     } else {
         match id {
@@ -558,10 +583,29 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     (enabled, checked_state(app, path, id))
 }
 
-/// Preferences cannot replace audio resources while transport is active or another Preferences
-/// instance is already modal.
+/// Preferences cannot replace audio resources while transport is active, and opens over no other modal dialog (nor
+/// another Preferences, nor Recover Unsaved Work, which `app.leftovers` holds): the menu bar's ⌘, reaches it past the
+/// dialog's window.
 pub(crate) fn preferences_menu_enabled(app: &SoundApp) -> bool {
-    !app.ui.show_preferences && !app.is_playing() && !app.engine.transport.recording
+    !app.ui.show_preferences
+        && app.dialogs.open.is_none()
+        && app.framework_dialogs.is_empty()
+        && app.leftovers.is_empty()
+        && !app.opening.pending()
+        && !app.is_playing()
+        && !app.engine.transport.recording
+}
+
+fn preferences_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    let open = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_preferences);
+    if open && !app.ui.show_preferences && !preferences_menu_enabled(app) {
+        return Err("Preferences are not available now".into());
+    }
+    app.ui.show_preferences = open;
+    if !open {
+        crate::preferences::discard_drafts(app);
+    }
+    Ok(json!({"value": open}))
 }
 
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
@@ -688,14 +732,14 @@ fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
     // The agent settings choose those folders, so only the person changes them.
     if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
-        return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
+        return Err("the agent settings choose the folders agents may use; only the person can change them, in Settings › AI Agents".into());
     }
     // Who lets agents in is the person's own choice: never a control request (any program that can
     // read the `--control` token could send it) nor the input one queued (a click on the page).
     let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
     if consent && (app.remote_request || crate::control::gesture_pending(app)) {
         return Err(
-            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
+            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Settings › AI Agents"
                 .into(),
         );
     }
@@ -814,6 +858,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    // Setup › MIDI › MIDI Studio opens the system's MIDI setup, as Pro Tools does (p.196).
+    if id == "setup.midi_studio" {
+        let _ = app.run(id, json!({"open": true}));
+        return;
+    }
     // Search lists this setting: picking it opens Preferences where it is set, when the
     // Preferences menu itself is enabled (not while playing or recording).
     if id == "ui.src_quality" {
@@ -831,6 +880,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         && w.starts_with("window.")
     {
         let _ = app.run(w, json!({"value": true}));
+        let section = match path {
+            "Setup > Hardware..." => Some(crate::PlaybackEngineSection::Hardware),
+            "Setup > Playback Engine..." => Some(crate::PlaybackEngineSection::PlaybackEngine),
+            "Setup > MIDI > MIDI Input Devices..." => Some(crate::PlaybackEngineSection::MidiInputs),
+            _ => None,
+        };
+        if let Some(section) = section {
+            app.playback_engine_section = section;
+            app.playback_engine_section_request = Some(section);
+        }
         return;
     }
     if id == "audiosuite.process" {
@@ -944,6 +1003,12 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if refuse_while_recording(app, id).is_some() {
         return true;
     }
+    if id == "setup.preferences" {
+        if preferences_menu_enabled(app) {
+            let _ = app.run(id, json!({"value": true}));
+        }
+        return true;
+    }
     (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
@@ -1046,13 +1111,36 @@ fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if id == "ui.agent_settings" {
-        return Some(agent_settings(app, p));
+/// The commands that act on the MIDI inputs themselves.
+fn midi_input_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    match id {
+        // From what was played on the MIDI inputs, unless a script passes the notes.
+        "event.retrospective_record" if p.get("notes").is_none() => Some(app.retro_record_command(p)),
+        "setup.midi_studio" => Some(crate::windows::midi_studio_command(app, p)),
+        // The devices themselves, not only the session's list (#1753).
+        "setup.midi_input_devices" => Some(app.midi_input_devices_command(p)),
+        _ => None,
     }
-    if id == "window.import_aaf" {
-        return Some(crate::aaf_import::command(app, p));
+}
+
+/// `window.playback_engine`: opens or closes the window on its combined view.
+fn toggle_playback_engine(app: &mut SoundApp, p: &Value) -> Value {
+    let open = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_playback_engine);
+    app.ui.show_playback_engine = open;
+    app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+    app.playback_engine_section_request = open.then_some(crate::PlaybackEngineSection::Combined);
+    json!({"value": open})
+}
+
+/// A `ui.set` patch that opens or closes the playback engine window resets its section.
+fn reset_playback_engine_section(app: &mut SoundApp, toggled: bool) {
+    if toggled {
+        app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+        app.playback_engine_section_request = None;
     }
+}
+
+fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if let Some(r) = window_command(app, id, p) {
         return Some(r);
     }
@@ -1068,26 +1156,32 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
     }
-    if id == "ui.plugin_slot" {
-        return Some(plugin_slot_command(app, p));
+    match id {
+        "ui.plugin_slot" => return Some(plugin_slot_command(app, p)),
+        "midi.keyboard_send" => return Some(crate::windows::midi_keyboard_command(app, p)),
+        "ui.audio_device" => return Some(crate::windows::audio_device_command(app, p)),
+        "ui.tuner" => return Some(crate::panels::tuner::command(app, p)),
+        "ui.audio_load" => return Some(crate::windows::audio_load_command(app, p)),
+        // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
+        // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
+        "setup.playback_engine" | "setup.hardware" => return Some(crate::windows::setup_audio_command(app, id, p)),
+        _ => {}
     }
-    if id == "ui.audio_device" {
-        return Some(crate::windows::audio_device_command(app, p));
+    if let Some(r) = midi_input_command(app, id, p) {
+        return Some(r);
     }
-    if id == "ui.tuner" {
-        return Some(crate::panels::tuner::command(app, p));
+    crate::midi_editor::command(app, id, p)
+}
+
+pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.agent_settings" {
+        return Some(agent_settings(app, p));
     }
-    if id == "ui.audio_load" {
-        return Some(crate::windows::audio_load_command(app, p));
+    if id == "window.import_aaf" {
+        return Some(crate::aaf_import::command(app, p));
     }
-    // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
-    // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
-    if matches!(id, "setup.playback_engine" | "setup.hardware") {
-        return Some(crate::windows::setup_audio_command(app, id, p));
-    }
-    // The devices themselves, not only the session's list (#1753).
-    if id == "setup.midi_input_devices" {
-        return Some(app.midi_input_devices_command(p));
+    if let Some(r) = run_delegated_ui_command(app, id, p) {
+        return Some(r);
     }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
@@ -1204,16 +1298,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.input_quantize" => toggle(&mut app.ui.show_input_quantize),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
         "window.midi_track_offsets" => toggle(&mut app.ui.show_midi_offsets),
-        "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
+        "window.playback_engine" => toggle_playback_engine(app, p),
         // The engine catalog already exposes this command. Handling it here keeps the menu,
         // control channel and scripted callers on the same public command id.
-        "setup.preferences" => {
-            let result = toggle(&mut app.ui.show_preferences);
-            if !app.ui.show_preferences {
-                crate::preferences::discard_drafts(app);
-            }
-            result
-        }
+        "setup.preferences" => return Some(preferences_command(app, p)),
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
         "window.color_palette_hold" => {
@@ -1449,6 +1537,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         crate::look::check_state(app, &mut ns, p.get("look_id").is_some());
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
+                        // Only a patch that opens or closes the window resets its section.
+                        let toggled_playback_engine = app.ui.show_playback_engine != ns.show_playback_engine;
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         // So is whether the tuner is open.
@@ -1465,6 +1555,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.show_tuner = tuner;
                         crate::panels::workspace::after_command(app);
+                        reset_playback_engine_section(app, toggled_playback_engine);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // At once, so a sampler load later in the same batch converts at it.
@@ -1496,6 +1587,23 @@ pub fn parity() -> Value {
 mod tests {
     use super::*;
     use crate::{Services, SoundApp};
+
+    #[test]
+    fn settings_menu_follows_the_platform() {
+        let aliases = ui_aliases();
+        for mac in [true, false] {
+            let roots = menu_tree(mac);
+            let setup = roots.iter().find(|node| node.path == "Setup").unwrap();
+            let settings: Vec<_> =
+                setup.children.iter().filter(|node| command_for_path(&node.path, &aliases).as_deref() == Some("setup.preferences")).collect();
+            if mac {
+                assert!(settings.is_empty(), "the application menu already opens Settings");
+            } else {
+                assert_eq!(settings.len(), 1, "Setup must keep Settings reachable");
+                assert_eq!(settings[0].label, "Settings...");
+            }
+        }
+    }
 
     /// Options › Solo Mode ticks the solo mode and the latch choice in effect, and picking one of
     /// them leaves the other alone. AFL, PFL and Momentary aren't available, so they are disabled.

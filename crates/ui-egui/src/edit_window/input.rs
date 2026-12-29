@@ -12,8 +12,12 @@ use super::{
 
 /// Apply snapping when the current edit mode or Snap to Grid option enables it.
 pub(super) fn snap(s: &Session, at: Samples) -> Samples {
-    let on = s.edit.edit_mode.is_grid() || s.edit.flag(ops::SNAP_TO_GRID);
-    if on { s.snap_to_grid(at) } else { at }
+    if snapping(s) { s.snap_to_grid(at) } else { at }
+}
+
+/// Whether positions snap to the grid: Grid mode, or Snap to Grid in another mode.
+pub(super) fn snapping(s: &Session) -> bool {
+    s.edit.edit_mode.is_grid() || s.edit.flag(ops::SNAP_TO_GRID)
 }
 
 pub(super) fn clip_at(track: &Track, at: Samples) -> Option<&Clip> {
@@ -889,7 +893,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
 fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
     let mut button = egui::Button::new(crate::localization::text(label));
     let mac = ui.ctx().os().is_mac();
-    let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(&s, mac));
+    let shortcut = crate::keymap::shortcut_on(cmd, mac).map(|s| crate::shortcuts::display_shortcut(&s, mac));
     // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the
     // item's accessible name.
     if same_as_shortcut && let Some(text) = shortcut.filter(|t| !t.is_empty()) {

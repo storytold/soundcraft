@@ -52,6 +52,11 @@ update fails or a take is still pending recovery, files may remain in the
 recording folder. Check recovery before removing them manually. SoundCraft
 does not queue a later deletion by name because the file could have changed.
 
+An earlier recovery checkpoint can still list a cancelled recording. SoundCraft
+checks the original file identity before repairing an allocated take. If it
+cannot verify the file in an earlier checkpoint, it skips that take and reports
+it. Check the recording folder before importing the audio manually.
+
 ## Before switching to an older build
 
 Recover pending takes recorded to custom folders in the newer build. Check
