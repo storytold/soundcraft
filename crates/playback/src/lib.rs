@@ -1034,6 +1034,11 @@ impl Player {
         }
     }
 
+    /// What the open editor window of a slot shows now. Main thread only.
+    pub fn editor_picture(&self, track: TrackId, slot: usize) -> Option<soundcraft_dsp::WindowPicture> {
+        self.side().editors.get_mut(&(track, slot)).filter(|e| e.is_open())?.picture()
+    }
+
     pub fn any_editor_open(&self) -> bool {
         self.side().editors.values().any(|e| e.is_open())
     }

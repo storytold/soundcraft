@@ -231,6 +231,10 @@ impl HostWindow {
         }
     }
 
+    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+        None
+    }
+
     pub fn close(self) {
         if let Some(w) = self.get() {
             w.setDelegate(None);

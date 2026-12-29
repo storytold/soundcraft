@@ -12,7 +12,7 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(process) = app.ui.audiosuite.clone() else { return };
     let mut open = true;
     let title = soundcraft_dsp::plugin_info(&process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string());
-    let shown = egui::Window::new(crate::localized_format!("AudioSuite · {title}", title = crate::localization::text(&title)))
+    let shown = crate::window_style::window(crate::localized_format!("AudioSuite · {title}", title = crate::localization::text(&title)))
         .open(&mut open)
         .default_width(360.0)
         .show(ctx, |ui| {

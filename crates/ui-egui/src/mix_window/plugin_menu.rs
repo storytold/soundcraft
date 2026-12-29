@@ -44,6 +44,10 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
+        if ui.button(crate::localization::text("Take a Picture of the Plugin")).clicked() {
+            crate::plugin_pictures::take(app, (id, slot));
+            ui.close();
+        }
         crate::panels::hosted_menus(app, ui, id, slot);
         move_or_copy_menus(app, ui, id, slot);
         ui.separator();

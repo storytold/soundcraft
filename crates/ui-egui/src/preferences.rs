@@ -780,7 +780,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ui.allocate_exact_size(screen.size(), egui::Sense::CLICK | egui::Sense::DRAG);
     });
 
-    let mut window = egui::Window::new(crate::localization::text("Orion-Studio Preferences"))
+    let mut window = crate::window_style::window(crate::localization::text("Orion-Studio Preferences"))
         .id(egui::Id::unique("preferences_window"))
         .open(&mut open)
         .order(egui::Order::Foreground)

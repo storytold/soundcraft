@@ -188,7 +188,7 @@ fn arming(app: &mut SoundApp, ctx: &egui::Context) {
     if !open_now {
         return;
     }
-    let window = egui::Window::new(text("Machine Track Arming"))
+    let window = crate::window_style::window(text("Machine Track Arming"))
         .id(egui::Id::unique("Machine Track Arming"))
         .default_pos(ctx.content_rect().center() - egui::vec2(220.0, -20.0));
     let shown = window.open(&mut open_now).default_width(420.0).show(ctx, |ui| {
@@ -244,7 +244,7 @@ fn profiles(app: &mut SoundApp, ctx: &egui::Context) {
     if !open_now {
         return;
     }
-    let window = egui::Window::new(text("Machine Track Arming Profiles"))
+    let window = crate::window_style::window(text("Machine Track Arming Profiles"))
         .id(egui::Id::unique("Machine Track Arming Profiles"))
         .default_pos(ctx.content_rect().center() - egui::vec2(220.0, 280.0));
     let shown = window.open(&mut open_now).default_width(420.0).show(ctx, |ui| {

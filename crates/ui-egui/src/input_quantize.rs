@@ -62,7 +62,7 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(crate::localization::text("Input Quantize"))
+    let shown = crate::window_style::window(crate::localization::text("Input Quantize"))
         .id(egui::Id::unique("Input Quantize"))
         .open(&mut open)
         .resizable(false)

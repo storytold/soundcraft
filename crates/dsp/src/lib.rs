@@ -478,6 +478,14 @@ pub trait Plugin: Send {
     }
 }
 
+/// A picture of a plugin's own window: its size in pixels, and red, green and blue for each, by rows from the top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowPicture {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+}
+
 /// A plugin's editor (GUI), driven from the main (UI) thread. Obtained from
 /// [`Plugin::editor`]; the plugin instance may meanwhile run on the audio thread (plugin formats
 /// allow GUI calls on the main thread concurrently with processing on the audio thread).
@@ -492,6 +500,10 @@ pub trait PluginEditor: Send {
     /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
     /// editor whose window can go behind SoundCraft's ignores it. Main thread only.
     fn set_aside(&mut self, _aside: bool) {}
+    /// What the open window shows now. `None` where the system gives no picture of it. Main thread only.
+    fn picture(&mut self) -> Option<WindowPicture> {
+        None
+    }
     /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
     /// gives a playing plugin its main-thread time (the callbacks and restarts it asked for, after
     /// which [`Plugin::latency`] may differ), services the plugin's GUI requests, notices a window the user closed, finishes a close

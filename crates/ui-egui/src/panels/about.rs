@@ -6,7 +6,7 @@ pub(super) fn about(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(crate::localization::text("About Orion-Studio"))
+    let shown = crate::window_style::window(crate::localization::text("About Orion-Studio"))
         .id(egui::Id::unique("About Orion-Studio"))
         .open(&mut open)
         .default_size(vec2(360.0, 120.0))
@@ -25,7 +25,7 @@ pub(super) fn session_info(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(crate::localization::text("Session Info"))
+    let shown = crate::window_style::window(crate::localization::text("Session Info"))
         .id(egui::Id::unique("Session Info"))
         .open(&mut open)
         .default_size(vec2(480.0, 360.0))

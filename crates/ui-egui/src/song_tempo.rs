@@ -157,7 +157,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     app.follow_song_tempo(ctx);
     let mut open = app.song_tempo.open;
-    let shown = egui::Window::new(text("Song Tempo"))
+    let shown = crate::window_style::window(text("Song Tempo"))
         .id(egui::Id::unique("Song Tempo"))
         .open(&mut open)
         .resizable(false)

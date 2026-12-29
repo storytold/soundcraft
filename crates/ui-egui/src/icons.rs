@@ -332,6 +332,14 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.line_segment([p(r, x, 0.86), p(r, x, top)], Stroke::new(s.width * 1.8, c));
             }
         }
+        "camera" => {
+            let k = r.width() / 24.0;
+            let at = |x: f32, y: f32| r.min + vec2(x, y) * k;
+            let line = Stroke::new((1.8 * k).max(1.2), c);
+            let outline = [(2.5, 7.0), (7.0, 7.0), (9.0, 4.0), (15.0, 4.0), (17.0, 7.0), (21.5, 7.0), (21.5, 20.0), (2.5, 20.0)];
+            painter.add(Shape::closed_line(outline.iter().map(|(x, y)| at(*x, *y)).collect(), line));
+            painter.circle_stroke(at(12.0, 13.0), 4.0 * k, line);
+        }
         "gear" => {
             painter.circle_stroke(r.center(), r.width() * 0.2, s);
             for i in 0..8 {

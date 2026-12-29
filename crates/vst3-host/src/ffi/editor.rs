@@ -368,6 +368,12 @@ impl EditorLink {
         }
     }
 
+    /// What the open window shows. Main thread only.
+    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+        let g = self.lock();
+        if g.closing { None } else { g.window.as_ref()?.picture() }
+    }
+
     /// Main-thread housekeeping: delivers queued `component ↔ controller` messages (#1358)
     /// and tears the view down when the user closed its window.
     pub fn idle(&self) {

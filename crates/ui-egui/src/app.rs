@@ -108,6 +108,7 @@ impl SoundApp {
             dialogs: dialogs::Dialogs::default(),
             plugin_manager: crate::plugin_manager::PluginManager::default(),
             plugin_browser: crate::plugin_browser::PluginBrowser::default(),
+            plugin_pictures: crate::plugin_pictures::PluginPictures::default(),
             workspace: Default::default(),
             plugin_slot: crate::plugin_slot::SlotPanel::default(),
             aaf_import: aaf_import::ImportState::default(),
@@ -552,6 +553,7 @@ impl SoundApp {
     /// Lay out the whole window. While an agent's queued input is applied, the commands it runs
     /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        crate::window_style::prepare(ui.ctx());
         let roots = self.agent_input_roots.clone();
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
@@ -790,6 +792,7 @@ impl SoundApp {
             let dt = self.last_rendered_tick.replace(now).map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f64()) as f32;
             self.frame_ms = self.frame_ms.mul_add(0.9, dt.clamp(0.0, 0.25) * 1000.0 * 0.1);
             crate::control::issue_screenshots(self, &ctx);
+            crate::plugin_pictures::serve(self, &ctx);
         }
         // Here, not in logic(): a covered or minimized window runs only logic(), with no vsync to pace it.
         if self.meters_live() {

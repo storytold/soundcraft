@@ -221,6 +221,18 @@ impl HostWindow {
     /// question asked there.
     pub fn set_aside(&self, _aside: bool) {}
 
+    /// What the window shows, the plugin's own window in it included. `None` when it is partly off the screen.
+    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+        use x11rb::protocol::xproto::ImageFormat;
+        let x = x().filter(|_| on_main_thread() && self.is_open())?;
+        let size = x.conn.get_geometry(self.id).ok()?.reply().ok()?;
+        let image = x.conn.get_image(ImageFormat::Z_PIXMAP, self.id, 0, 0, size.width, size.height, !0).ok()?.reply().ok()?;
+        let (width, height) = (usize::from(size.width), usize::from(size.height));
+        // Blue, green, red and an unused byte: what every screen of 24 or 32 bits has.
+        let rgb = image.data.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect::<Vec<_>>();
+        (rgb.len() == width * height * 3).then_some(soundcraft_dsp::WindowPicture { width, height, rgb })
+    }
+
     pub fn is_open(&self) -> bool {
         let Some(x) = x().filter(|_| on_main_thread()) else { return false };
         x.pump();

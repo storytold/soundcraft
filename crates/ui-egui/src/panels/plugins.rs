@@ -277,7 +277,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let eq = !instrument && ins.plugin == super::eq_panel::PLUGIN;
         let size = if eq { super::eq_panel::WINDOW } else { egui::vec2(width, 300.0) };
         let first = egui::Rect::from_min_size(egui::pos2(ctx.content_rect().width() - 380.0, 120.0), size);
-        let mut window = egui::Window::new(format!("{place} · {} · {role_name}", crate::mix_window::built_in_text(info, info.name)))
+        let mut window = crate::window_style::window(format!("{place} · {} · {role_name}", crate::mix_window::built_in_text(info, info.name)))
             .id(window_id(at))
             .open(&mut open)
             .default_width(width)
@@ -363,6 +363,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.ctx().request_repaint_after_secs(left as f32);
                 } else {
                     toggle.on_hover_text(crate::localization::text("A kept window stays open; the reusable one shows the next insert you click"));
+                }
+                if crate::plugin_pictures::button(ui).clicked() {
+                    crate::plugin_pictures::take(app, at);
                 }
                 // Bypass and presets act on insert slots.
                 if !instrument {

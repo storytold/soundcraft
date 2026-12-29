@@ -127,7 +127,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
         })
         .collect();
     let mut export = false;
-    let shown = egui::Window::new(egui::RichText::new(crate::localization::text("Renderer")).font(bold(13.0)))
+    let shown = crate::window_style::window(egui::RichText::new(crate::localization::text("Renderer")).font(bold(13.0)))
         .id(egui::Id::unique("Renderer"))
         .open(&mut open)
         .default_size(vec2(380.0, 440.0))
@@ -241,7 +241,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
     let t = Tokens::current();
     let l = if app.player.is_some() { app.meter_snapshot.loudness } else { Loudness::default() };
     let mut reset = false;
-    let shown = egui::Window::new(egui::RichText::new(crate::localization::text("Loudness")).font(bold(13.0)))
+    let shown = crate::window_style::window(egui::RichText::new(crate::localization::text("Loudness")).font(bold(13.0)))
         .id(egui::Id::unique("Loudness"))
         .open(&mut open)
         .default_size(vec2(300.0, 150.0))

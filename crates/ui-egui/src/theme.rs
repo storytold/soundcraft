@@ -812,7 +812,8 @@ pub(crate) fn builtin_theme() -> ThemeDef {
             light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
             dark: SeedOverrides::default(),
         },
-        shape: None,
+        // Rectangles with the corners the Dashboard gives them, not round-ended buttons.
+        shape: Some(craft_theme::ShapeSeed { radius: None, radius_offset: None, button_radius: Some(4.0), edge: None, knob: None, wells: None }),
         variants: Variants::Both,
         pins: ModePins { light: pins(l, Mode::Light), dark: pins(d, Mode::Dark) },
         high_contrast: ModePins::default(),
@@ -1038,6 +1039,9 @@ fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
     v.widgets.inactive.fg_stroke.color = t.text;
     v.window_corner_radius = egui::CornerRadius::same(6);
     v.menu_corner_radius = egui::CornerRadius::same(4);
+    for state in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        state.corner_radius = egui::CornerRadius::same(4);
+    }
     v
 }
 

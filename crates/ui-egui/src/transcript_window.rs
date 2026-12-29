@@ -62,8 +62,9 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if app.transcript.lines.as_ref().is_none_or(|(serial, revision, _)| (*serial, *revision) != as_of) {
         app.transcript.lines = Some((as_of.0, as_of.1, lines(app)));
     }
-    let window =
-        egui::Window::new(text("Transcript")).id(egui::Id::unique("Transcript")).default_pos(ctx.content_rect().center() - egui::vec2(260.0, 210.0));
+    let window = crate::window_style::window(text("Transcript"))
+        .id(egui::Id::unique("Transcript"))
+        .default_pos(ctx.content_rect().center() - egui::vec2(260.0, 210.0));
     let shown = window.open(&mut open).default_size(vec2(520.0, 420.0)).show(ctx, |ui| body(app, ui));
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_transcript = open;

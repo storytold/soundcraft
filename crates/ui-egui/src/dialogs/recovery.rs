@@ -32,7 +32,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if holds && crate::framework::escape_pressed(ctx) {
         open = false;
     }
-    let window = egui::Window::new(egui::RichText::new(crate::localization::text("Recover Unsaved Work")).font(bold(13.0)))
+    let window = crate::window_style::window(egui::RichText::new(crate::localization::text("Recover Unsaved Work")).font(bold(13.0)))
         .id(egui::Id::unique("Recover Unsaved Work"))
         .open(&mut open)
         .collapsible(false)

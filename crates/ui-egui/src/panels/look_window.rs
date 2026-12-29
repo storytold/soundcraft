@@ -70,7 +70,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+    let shown = crate::window_style::window(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)
         .default_size(vec2(700.0, 540.0))

@@ -900,6 +900,8 @@ enum Ask {
     Select(usize, Option<String>),
     Insert(usize, Option<String>),
     Mark(usize, &'static str),
+    Picture(usize),
+    RemovePicture(usize),
     SavePreset(usize, String),
     RenamePreset(usize, String, String),
     DeletePreset(usize, String),
@@ -1286,8 +1288,10 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 let colour = if p.favorite && !on { t.meter_yellow } else { dim };
                 painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(14.0), colour);
             }
-            let swatch = Rect::from_center_size(pos2(name_x + 5.0, r.center().y), vec2(10.0, 10.0));
-            painter.rect_filled(swatch, 2.0, tint(t, &p.category));
+            let swatch = Rect::from_center_size(pos2(name_x + 20.0, r.center().y), vec2(40.0, ROW - 4.0));
+            if !crate::plugin_pictures::draw(app, ui, &p.id, swatch) {
+                painter.rect_filled(Rect::from_center_size(swatch.center(), vec2(10.0, 10.0)), 2.0, tint(t, &p.category));
+            }
             let name_clip = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(maker_x - 8.0, r.max.y)));
             let name_rect = name_clip.text(pos2(swatch.max.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, &p.name, bold(12.0), fg);
             if let Some(preset) = &l.preset {
@@ -1342,6 +1346,15 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
                     ui.close();
                 }
+                if ui.button(crate::localization::text("Take a Picture of the Plugin")).clicked() {
+                    asks.push(Ask::Picture(l.plugin));
+                    ui.close();
+                }
+                let has = crate::plugin_pictures::has(app, &p.id);
+                if ui.add_enabled(has, egui::Button::new(crate::localization::text("Remove Its Picture"))).clicked() {
+                    asks.push(Ask::RemovePicture(l.plugin));
+                    ui.close();
+                }
             });
         }
     });
@@ -1352,6 +1365,8 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
 /// height (the window's old minimum, less the pane's padding).
 const TILE_HEIGHT: f32 = 110.0;
 const TILE_MIN: f32 = 28.0;
+/// The most height a picture of the plugin gets.
+const TILE_PICTURE: f32 = 190.0;
 const TILE_SPARE: f32 = 230.0;
 
 /// The right pane: the selected plugin's tile, details, Insert and favorite buttons, and its presets.
@@ -1362,14 +1377,22 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         ui.label(egui::RichText::new(crate::localization::text("Select a plugin to see its details and presets.")).color(t.text_dim));
         return;
     };
-    // The picture: a placeholder coloured by category, with the category named on it.
+    // The user's picture of the plugin; without one, a placeholder coloured by category, with the category named on it.
     // A pane too short for what follows (a window made low) gives the tile less room, not the presets.
-    let tile_height = (ui.available_height() - TILE_SPARE).clamp(TILE_MIN, TILE_HEIGHT);
+    let most = if crate::plugin_pictures::has(app, &p.id) { TILE_PICTURE } else { TILE_HEIGHT };
+    let tile_height = (ui.available_height() - TILE_SPARE).clamp(TILE_MIN, most);
     let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), tile_height), Sense::hover());
     let fill = tint(t, &p.category);
-    ui.painter().rect_filled(tile, 6.0, fill);
-    let label = crate::localization::text(category_label(&p.category));
-    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+    if !crate::plugin_pictures::draw(app, ui, &p.id, tile) {
+        ui.painter().rect_filled(tile, 6.0, fill);
+        let label = crate::localization::text(category_label(&p.category));
+        ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+    }
+    let corner = Rect::from_min_size(tile.right_top() + vec2(-34.0, 6.0), vec2(28.0, 22.0));
+    // Over the picture, so it takes no room of its own.
+    if crate::plugin_pictures::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(corner))).clicked() {
+        asks.push(Ask::Picture(at));
+    }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));
@@ -1548,6 +1571,16 @@ fn act(app: &mut SoundApp, ask: Ask) {
             b.selected = Some(p.id.clone());
             b.selected_preset.clone_from(&preset);
             insert(app, p, preset.as_deref());
+        }
+        Ask::Picture(i) => {
+            if let Some(p) = plugins.get(i) {
+                crate::plugin_pictures::take_open(app, &p.id);
+            }
+        }
+        Ask::RemovePicture(i) => {
+            if let Some(p) = plugins.get(i) {
+                crate::plugin_pictures::remove(app, &p.id);
+            }
         }
         Ask::Mark(i, command) => {
             if let Some(p) = plugins.get(i) {

@@ -189,7 +189,7 @@ fn fit(area: egui::Vec2, aspect: f32) -> egui::Vec2 {
 fn video(app: &mut SoundApp, ctx: &egui::Context) {
     let p = picture(app, ctx);
     let mut open = true;
-    let shown = egui::Window::new(crate::localization::text("Video"))
+    let shown = crate::window_style::window(crate::localization::text("Video"))
         .id(egui::Id::unique("Video"))
         .open(&mut open)
         .default_size(vec2(480.0, 480.0 / p.aspect + 28.0))
@@ -471,7 +471,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
     let pos = app.position();
     let mut open = true;
     let mut locate = None;
-    let shown = egui::Window::new(crate::localization::text("Video Universe"))
+    let shown = crate::window_style::window(crate::localization::text("Video Universe"))
         .id(egui::Id::unique("Video Universe"))
         .open(&mut open)
         .default_size(vec2(640.0, 90.0))

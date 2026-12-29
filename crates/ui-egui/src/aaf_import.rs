@@ -172,7 +172,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     if state.open {
         let mut open = true;
-        let shown = egui::Window::new(crate::localization::text("Import Session Data — AAF")).id(egui::Id::unique("import_aaf")).open(&mut open).default_size([1080.0,690.0]).min_size([850.0,560.0]).show(ctx,|ui| {
+        let shown = crate::window_style::window(crate::localization::text("Import Session Data — AAF")).id(egui::Id::unique("import_aaf")).open(&mut open).default_size([1080.0,690.0]).min_size([850.0,560.0]).show(ctx,|ui| {
             ui.horizontal(|ui| {
                 let label=ui.label(crate::localization::text("AAF file"));
                 let before=state.path.clone();
@@ -306,7 +306,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     if let Some(report) = &state.report {
         let mut open = true;
-        let shown = egui::Window::new(crate::localization::text("AAF Import Report"))
+        let shown = crate::window_style::window(crate::localization::text("AAF Import Report"))
             .id(egui::Id::unique("aaf_import_report"))
             .open(&mut open)
             .default_size([640.0, 400.0])

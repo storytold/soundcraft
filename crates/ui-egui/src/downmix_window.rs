@@ -11,7 +11,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let window = egui::Window::new(text("Trim and Downmix"))
+    let window = crate::window_style::window(text("Trim and Downmix"))
         .id(egui::Id::unique("Trim and Downmix"))
         .default_pos(ctx.content_rect().center() - egui::vec2(230.0, 260.0));
     let shown = window.open(&mut open).default_size(vec2(460.0, 420.0)).resizable(false).show(ctx, |ui| body(app, ui));

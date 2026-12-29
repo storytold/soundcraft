@@ -92,7 +92,8 @@ pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui:
     }
     // The title is translated for display, but the id keeps the English source so a language
     // switch does not move or resize the window.
-    let shown = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    let shown =
+        crate::window_style::window(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
     super::escape::window(ctx, &shown, open);
 }
 
@@ -463,7 +464,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     super::workspace::follow_input(app, ctx);
-    let shown = egui::Window::new(crate::localization::text("Workspace"))
+    let shown = crate::window_style::window(crate::localization::text("Workspace"))
         .id(super::workspace::window_id())
         .open(&mut open)
         .default_size(vec2(760.0, 480.0))

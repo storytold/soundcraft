@@ -28,6 +28,10 @@ impl HostWindow {
 
     pub fn set_aside(&self, _aside: bool) {}
 
+    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+        None
+    }
+
     pub fn is_open(&self) -> bool {
         false
     }

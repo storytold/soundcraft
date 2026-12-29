@@ -83,7 +83,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut go = false;
     let s = app.engine.session();
     let audio = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio && s.edit.selected_tracks.contains(&t.id)).count();
-    let shown = egui::Window::new(text("Export AAF/OMF"))
+    let shown = crate::window_style::window(text("Export AAF/OMF"))
         .id(egui::Id::unique("Export AAF/OMF"))
         .default_pos(ctx.content_rect().center() - egui::vec2(190.0, 140.0))
         .open(&mut open)

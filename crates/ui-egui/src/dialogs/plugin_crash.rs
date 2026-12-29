@@ -15,7 +15,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
     let mut open = true;
     // Taken, so the question a waiting session may ask in this pass doesn't get the same Escape.
     let mut seen = !esc_taken && crate::framework::take_escape(ctx);
-    egui::Window::new(egui::RichText::new(crate::localization::text("Orion-Studio Closed Unexpectedly")).font(bold(13.0)))
+    crate::window_style::window(egui::RichText::new(crate::localization::text("Orion-Studio Closed Unexpectedly")).font(bold(13.0)))
         .id(egui::Id::unique("Orion-Studio Closed Unexpectedly"))
         .open(&mut open)
         .collapsible(false)

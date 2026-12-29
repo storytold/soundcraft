@@ -30,7 +30,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     // never reaches a track of the new one with the same id.
     let doc = app.doc_epoch;
     let mut open = true;
-    let shown = egui::Window::new(crate::localized_format!("{name} · Output", name = name))
+    let shown = crate::window_style::window(crate::localized_format!("{name} · Output", name = name))
         .id(egui::Id::unique("output_window"))
         .open(&mut open)
         .auto_sized()

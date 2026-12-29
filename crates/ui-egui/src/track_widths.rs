@@ -20,7 +20,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let formats: Vec<String> =
         crate::menus::labels_under(MENU).into_iter().filter(|label| Some(label.as_str()) != ITEM.rsplit(" > ").next()).collect();
-    let window = egui::Window::new(text("Track Widths Shown"))
+    let window = crate::window_style::window(text("Track Widths Shown"))
         .id(egui::Id::unique("Track Widths Shown"))
         .default_pos(ctx.content_rect().center() - egui::vec2(160.0, 190.0));
     let shown = window.open(&mut open).default_size(vec2(320.0, 380.0)).show(ctx, |ui| {

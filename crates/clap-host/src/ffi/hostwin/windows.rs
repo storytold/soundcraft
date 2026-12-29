@@ -6,8 +6,14 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+    GetDIBits, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
@@ -364,6 +370,27 @@ impl HostWindow {
         }
     }
 
+    /// What the window shows inside its frame. Windows is asked for it as it composes it, with what the plugin draws by
+    /// the graphics card; where that gives one flat colour, it is copied from the screen.
+    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+        let h = self.live().filter(|_| self.is_open())?;
+        let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a live window of this thread; `c` is writable.
+        if unsafe { GetClientRect(h, &mut c) } == 0 || c.right <= 0 || c.bottom <= 0 {
+            return None;
+        }
+        let shot = |from_screen| {
+            let bgr = copy_window(h, c.right, c.bottom, from_screen)?;
+            let flat = bgr.as_chunks::<4>().0.iter().all(|p| p[..3] == bgr[..3]);
+            Some((bgr.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect::<Vec<_>>(), flat))
+        };
+        let rgb = match shot(false) {
+            Some((rgb, false)) => rgb,
+            _ => shot(true).filter(|(_, flat)| !flat)?.0,
+        };
+        Some(soundcraft_dsp::WindowPicture { width: c.right as usize, height: c.bottom as usize, rgb })
+    }
+
     /// Regular service on the main thread (#1447): while the transport plays eframe always keeps a
     /// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
     /// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
@@ -384,6 +411,43 @@ impl HostWindow {
             unsafe { DestroyWindow(h) };
         }
     }
+}
+
+/// The inside of a window, `w`×`h` pixels of blue, green, red and an unused byte, by rows from the top: as Windows
+/// composes it, or as the screen has it now.
+fn copy_window(h: HWND, w: i32, height: i32, from_screen: bool) -> Option<Vec<u8>> {
+    /// `PW_CLIENTONLY` and `PW_RENDERFULLCONTENT`.
+    const COMPOSED: u32 = 1 | 2;
+    let mut pixels = vec![0u8; usize::try_from(w).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)?];
+    // SAFETY: an all-zero header is valid; the fields that count are set below. A negative height means rows from the top.
+    let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    (info.bmiHeader.biWidth, info.bmiHeader.biHeight) = (w, -height);
+    (info.bmiHeader.biPlanes, info.bmiHeader.biBitCount) = (1, 32);
+    // SAFETY: a live window of this thread. Everything made here is released here, the bitmap once it is out of its
+    // context, and `GetDIBits` writes `height` rows of `w` 4-byte pixels, which is what `pixels` holds.
+    let copied = unsafe {
+        let window = GetDC(h);
+        let memory = CreateCompatibleDC(window);
+        let bitmap = CreateCompatibleBitmap(window, w, height);
+        let was = SelectObject(memory, bitmap);
+        // The window's own context leaves out the windows inside it, so the screen's is copied from.
+        let screen = GetDC(std::ptr::null_mut());
+        let mut at = POINT { x: 0, y: 0 };
+        let drawn = if from_screen {
+            ClientToScreen(h, &mut at) != 0 && BitBlt(memory, 0, 0, w, height, screen, at.x, at.y, SRCCOPY) != 0
+        } else {
+            PrintWindow(h, memory, COMPOSED) != 0
+        };
+        ReleaseDC(std::ptr::null_mut(), screen);
+        SelectObject(memory, was);
+        let read = GetDIBits(memory, bitmap, 0, height as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(h, window);
+        drawn && read == height
+    };
+    copied.then_some(pixels)
 }
 
 /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.

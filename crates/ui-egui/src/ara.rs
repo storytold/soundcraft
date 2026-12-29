@@ -52,7 +52,7 @@ pub(crate) fn window(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(text("ARA Plug-ins"))
+    let shown = crate::window_style::window(text("ARA Plug-ins"))
         .id(egui::Id::unique("ARA Plug-ins"))
         .default_pos(ctx.content_rect().center() - egui::vec2(180.0, 100.0))
         .open(&mut open)

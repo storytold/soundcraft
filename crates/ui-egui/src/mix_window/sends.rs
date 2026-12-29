@@ -290,7 +290,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let t = Tokens::current();
     let mut open = true;
-    let shown = egui::Window::new(crate::localized_format!("{name} · Send {letter}", name = name, letter = (b'A' + slot as u8) as char))
+    let shown = crate::window_style::window(crate::localized_format!("{name} · Send {letter}", name = name, letter = (b'A' + slot as u8) as char))
         .id(egui::Id::unique("send_window"))
         .open(&mut open)
         .auto_sized()

@@ -13,7 +13,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::current();
-    let shown = egui::Window::new(crate::localization::text("Transport"))
+    let shown = crate::window_style::window(crate::localization::text("Transport"))
         .id(egui::Id::unique("Transport"))
         .open(&mut open)
         .resizable(false)
@@ -173,7 +173,7 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown = egui::Window::new(crate::localization::text("Big Counter"))
+    let shown = crate::window_style::window(crate::localization::text("Big Counter"))
         .id(egui::Id::unique("Big Counter"))
         .open(&mut open)
         .default_size(vec2(520.0, 110.0))

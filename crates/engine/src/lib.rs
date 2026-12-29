@@ -1093,6 +1093,11 @@ impl Engine {
     /// them, under the automation roots in force for it; here only the folders the user added are read (where the
     /// roots in force allow, and without changing anything) and given to the plugin hosts, so the first scan of this
     /// run searches them. Nothing is scanned or loaded. Without a folder the marks last for this run only.
+    /// The folder of the user's settings, once it is known.
+    pub fn settings_dir(&self) -> Option<&std::path::Path> {
+        self.settings_dir.as_deref()
+    }
+
     pub fn set_settings_dir(&mut self, dir: &std::path::Path) {
         self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
         self.plugin_marks.sync_saved_folders();

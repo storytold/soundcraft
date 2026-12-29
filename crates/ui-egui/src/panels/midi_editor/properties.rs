@@ -60,7 +60,7 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
     // Taken, so the same Escape does not close a floating window too. A dialog or menu in front has it first.
     let escape = !crate::framework::overlay_open(app, ctx) && crate::framework::take_escape(ctx);
     let (mut open, mut apply, mut cancel) = (true, false, escape);
-    egui::Window::new(crate::localization::text("Note Properties"))
+    crate::window_style::window(crate::localization::text("Note Properties"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)

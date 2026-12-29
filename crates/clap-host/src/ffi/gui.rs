@@ -409,6 +409,12 @@ impl GuiLink {
         }
     }
 
+    /// What the open window shows. Main thread only.
+    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+        let g = self.lock();
+        if g.closing { None } else { g.window.as_ref()?.picture() }
+    }
+
     /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
     /// keeps the message queue busy (#1447). Main thread only.
     pub fn service_window(&self) {

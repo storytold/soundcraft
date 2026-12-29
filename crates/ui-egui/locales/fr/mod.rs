@@ -1778,6 +1778,17 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "RETURN" => "RETOUR",
         "MIX" => "MIXAGE",
         "The highest peak. Click: start again" => "La crête la plus haute. Clic : repartir de zéro",
+        "Take a Picture of the Plugin" => "Prendre le plug-in en photo",
+        "Take a picture of the plugin: it then shows in the plugin browser" => {
+            "Prendre le plug-in en photo : elle apparaît ensuite dans le navigateur de plug-ins"
+        }
+        "Remove Its Picture" => "Supprimer sa photo",
+        "Can't take a picture of this window: bring it fully onto the screen and try again." => {
+            "Impossible de prendre cette fenêtre en photo : amenez-la entièrement à l'écran, puis recommencez."
+        }
+        "Open the plugin's window first, then take its picture." => "Ouvrez d'abord la fenêtre du plug-in, puis prenez-le en photo.",
+        "The plugin's picture is in the plugin browser." => "La photo du plug-in est dans le navigateur de plug-ins.",
+        "Can't keep the picture: {error}" => "Impossible de garder la photo : {error}",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

@@ -114,7 +114,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = true;
     let mut listening = !bypassed;
     let (mut process, mut cancel, mut window) = (false, false, false);
-    egui::Window::new(crate::localized_format!("AudioSuite · {title}", title = s.name.as_str()))
+    crate::window_style::window(crate::localized_format!("AudioSuite · {title}", title = s.name.as_str()))
         .id(egui::Id::unique("audiosuite-own-plugin"))
         .open(&mut open)
         .resizable(false)

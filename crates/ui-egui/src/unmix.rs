@@ -227,8 +227,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let shown =
-        egui::Window::new(text("Unmix to Tracks")).id(egui::Id::unique("Unmix to Tracks")).open(&mut open).default_width(400.0).resizable(false);
+    let shown = crate::window_style::window(text("Unmix to Tracks"))
+        .id(egui::Id::unique("Unmix to Tracks"))
+        .open(&mut open)
+        .default_width(400.0)
+        .resizable(false);
     let shown = shown.show(ctx, |ui| body(app, ui));
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.unmix.open = open;

@@ -56,6 +56,7 @@ pub mod palette;
 pub mod panels;
 pub mod plugin_browser;
 pub mod plugin_manager;
+pub mod plugin_pictures;
 pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
@@ -77,6 +78,7 @@ pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
+mod window_style;
 
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, TransportRequest};
@@ -790,6 +792,7 @@ pub struct SoundApp {
     pub plugin_manager: plugin_manager::PluginManager,
     /// The Plugin Browser's filters, cards and keyboard place.
     pub plugin_browser: plugin_browser::PluginBrowser,
+    pub(crate) plugin_pictures: plugin_pictures::PluginPictures,
     pub plugin_slot: plugin_slot::SlotPanel,
     /// The Workspace window's chosen file and the one being listened to.
     pub workspace: panels::workspace::WorkspacePanel,

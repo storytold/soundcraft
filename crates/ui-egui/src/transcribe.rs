@@ -249,7 +249,8 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let window = egui::Window::new(text("Transcribe")).id(egui::Id::unique("Transcribe")).open(&mut open).default_width(400.0).resizable(false);
+    let window =
+        crate::window_style::window(text("Transcribe")).id(egui::Id::unique("Transcribe")).open(&mut open).default_width(400.0).resizable(false);
     let shown = window.show(ctx, |ui| body(app, ui));
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.transcriber.open = open;

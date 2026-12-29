@@ -2290,7 +2290,7 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
 
 /// The window of dialog `d`, titled `title`.
 fn window_of(ctx: &egui::Context, d: &Dialog, title: &str) -> egui::Window<'static> {
-    let window = egui::Window::new(egui::RichText::new(crate::localization::text(title)).font(bold(13.0)))
+    let window = crate::window_style::window(egui::RichText::new(crate::localization::text(title)).font(bold(13.0)))
         .id(egui::Id::unique(title))
         .collapsible(false)
         .resizable(false);

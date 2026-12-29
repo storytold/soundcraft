@@ -95,7 +95,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         p.gesture += 1;
     }
     let mut open = true;
-    let mut window = egui::Window::new(egui::RichText::new(text("Track Color")).font(crate::theme::bold(13.0)))
+    let mut window = crate::window_style::window(egui::RichText::new(text("Track Color")).font(crate::theme::bold(13.0)))
         .id(egui::Id::unique("track-color"))
         .open(&mut open)
         .collapsible(false)

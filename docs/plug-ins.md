@@ -3,7 +3,7 @@
 The desktop app offers free plug-ins by other authors in place of its built-in effects, in Audio Processing › Built-in
 Plugins, in the insert and instrument menus and in the plug-in panels. They are listed in `crates/engine/src/pack.rs`.
 
-- **Nothing of them is in this repository or compiled into the app.** They are files the CLAP and VST3 hosts load, from
+- **Nothing of them is compiled into the app**, and only what changes them is in this repository. They are files the CLAP and VST3 hosts load, from
   the folder `plug-ins` beside the app (or up to three folders above it, where a build of the source has it), or from the
   system's plug-in folders. The folder is not tracked by git.
 - **Licences.** The fifteen "Open …" plug-ins (<https://github.com/hamelatoire-plugins>) are GPL-3.0-or-later: a copy
@@ -19,8 +19,11 @@ Plugins, in the insert and instrument menus and in the plug-in panels. They are 
   online services is in it. Its name and logo aren't ours to use, so the rig has another name.
 - **Valvra**, the preamp of each mixer strip, is built in: its models are compiled from `crates/valvra` (GPL-3.0; see that
   crate's README for what this means for a copy of the app that is passed on).
-- **To update:** take `<name>-plugins-windows.zip` (or `-linux.zip`, `-macos-universal.zip`) from the latest release of
-  each project and put its `.clap` in the folder.
+- **They are changed for Orion-Studio** by `packaging/plug-ins/orion.py`: Orion-Studio's logo and a name without "Open" in
+  their windows, and no check for updates. Their sound, ids, presets folders and authors stay. To build them: clone the
+  fifteen projects in one folder, run the script, and build each with
+  `cargo build --release --lib` (`-Zbuild-std --target x86_64-pc-windows-gnu` for Windows from Linux); the library, renamed
+  to `.clap`, goes in the folder `plug-ins`.
 - **The built-in effects** they replace are no longer offered, but are still there: sessions that use them sound as they
   did, and clip effects and the console color use some of them. RELAY, the utilities, dither and the built-in
   instruments are still offered.

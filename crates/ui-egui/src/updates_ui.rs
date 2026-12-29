@@ -178,7 +178,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     if app.updates_rt.manual_window_open {
         let mut open = true;
-        let shown = egui::Window::new(crate::localization::text("Check for Updates"))
+        let shown = crate::window_style::window(crate::localization::text("Check for Updates"))
             .id(egui::Id::unique("Check for Updates"))
             .open(&mut open)
             .resizable(false)
