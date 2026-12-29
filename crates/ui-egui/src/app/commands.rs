@@ -515,6 +515,33 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Say that a Merge Markers left copied track markers out, on the status line and to screen
+    /// readers, and take that warning back when a later paste skips none. It is its own function so
+    /// the command dispatcher stays within its complexity budget.
+    fn report_merge_marker_skips(&mut self, id: &str, v: &Value) {
+        if id != "edit.paste_merge_markers" {
+            return;
+        }
+        let skipped = v["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            let warning = if skipped == 1 {
+                crate::localized_format!("1 copied track marker was skipped: its track is gone")
+            } else {
+                crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
+            };
+            self.ui.status = warning.clone();
+            self.ui.announcement = warning.clone();
+            self.ui.announcements += 1;
+            self.ui.merge_markers_warning = warning;
+        } else {
+            // A later paste that skips nothing takes back its own warning, not another message.
+            if self.ui.status == self.ui.merge_markers_warning {
+                self.ui.status.clear();
+            }
+            self.ui.merge_markers_warning.clear();
+        }
+    }
+
     /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
     /// The count is the open input's, or a cached answer probed off the UI thread (`input_width`): the audio driver
     /// is never asked synchronously on startup, device changes, or during an edit, as it can stall. While neither is
@@ -680,6 +707,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                self.report_merge_marker_skips(id, &v);
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);

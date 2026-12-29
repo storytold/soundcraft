@@ -2763,6 +2763,58 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// Merge Markers that leaves out a copied track marker says so on the status line.
+#[test]
+fn merge_markers_status_line_reports_skipped_track_markers() {
+    let mut session = soundcraft_model::Session::default();
+    let lane = session.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+    app.run("markers.add", json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+    app.run("edit.select", json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.engine.replace_session(soundcraft_model::Session::default());
+    app.ui.status.clear();
+    app.run("edit.paste_merge_markers", json!({"at": 100})).unwrap();
+    assert!(app.ui.status.contains("skipped"), "status: {}", app.ui.status);
+    assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear it");
+    assert_eq!(app.ui.announcements, 1);
+
+    let track = app.run("track.new", json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("markers.add", json!({"name": "Ruler", "at": 10})).unwrap();
+    app.run("edit.select", json!({"tracks": [track], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("edit.paste_merge_markers", json!({"at": 200})).unwrap();
+    assert!(app.ui.status.is_empty(), "a paste that skips nothing takes the warning back: {}", app.ui.status);
+}
+
+/// The status line keeps its Merge Markers warning across `ui.set` and a recalled configuration, and so does the
+/// record of whose warning it is, so a later paste that skips nothing still takes it back.
+#[test]
+fn merge_markers_warning_is_still_taken_back_after_the_ui_state_is_replaced() {
+    let mut session = soundcraft_model::Session::default();
+    let lane = session.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+    app.run("markers.add", json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+    app.run("markers.add", json!({"name": "Ruler", "at": 10})).unwrap();
+    app.run("edit.select", json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.engine.replace_session(soundcraft_model::Session::default());
+    app.run("edit.paste_merge_markers", json!({"at": 100})).unwrap();
+    assert!(app.ui.status.contains("skipped"), "status: {}", app.ui.status);
+    app.run("ui.set", json!({"undo_levels": 9})).unwrap();
+    assert!(app.ui.status.contains("skipped"), "ui.set keeps the status: {}", app.ui.status);
+    let saved = serde_json::to_value(&app.ui).unwrap();
+    crate::panels::windows::recall_configuration(&mut app, &saved).unwrap();
+    assert!(app.ui.status.contains("skipped"), "a recalled configuration keeps the status: {}", app.ui.status);
+
+    let track = app.run("track.new", json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("markers.add", json!({"name": "Ruler 2", "at": 10})).unwrap();
+    app.run("edit.select", json!({"tracks": [track], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("edit.paste_merge_markers", json!({"at": 200})).unwrap();
+    assert!(app.ui.status.is_empty(), "the warning is taken back: {}", app.ui.status);
+}
+
 /// A command's error leaves the status line when that command next succeeds, also after a settings
 /// change. Another command's success, or a message that has replaced the error, leaves the line as
 /// it is.

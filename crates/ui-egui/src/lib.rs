@@ -188,6 +188,10 @@ pub struct UiState {
     /// as the last one is heard again.
     #[serde(skip)]
     pub announcements: u64,
+    /// The status line text the last Merge Markers that skipped markers left, so a later one that
+    /// skips none can take it back without touching another message.
+    #[serde(skip)]
+    pub merge_markers_warning: String,
     /// Announcements that stay a live region for a while even when the status line moves on
     /// ([`UiState::say_for_sure`]).
     #[serde(skip)]
@@ -388,6 +392,7 @@ impl Default for UiState {
             status_error: None,
             announcement: String::new(),
             announcements: 0,
+            merge_markers_warning: String::new(),
             kept_announcements: Vec::new(),
             show_automation: false,
             show_color_palette: false,
