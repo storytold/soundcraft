@@ -114,6 +114,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("midi.keyboard_send", "MIDI Keyboard Note", "", None),
     ("ui.tuner", "Tuner Input, Reference and Reading", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
@@ -1137,6 +1138,7 @@ fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<R
     }
     match id {
         "ui.plugin_slot" => return Some(plugin_slot_command(app, p)),
+        "midi.keyboard_send" => return Some(crate::windows::midi_keyboard_command(app, p)),
         "ui.audio_device" => return Some(crate::windows::audio_device_command(app, p)),
         "ui.tuner" => return Some(crate::panels::tuner::command(app, p)),
         "ui.audio_load" => return Some(crate::windows::audio_load_command(app, p)),

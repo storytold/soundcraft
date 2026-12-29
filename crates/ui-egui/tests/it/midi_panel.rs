@@ -69,7 +69,9 @@ fn unlinked_step_entry_moves_only_the_edit_insertion() {
         );
     h.run_steps(4);
     // The keys are painted right above the hint.
-    let hint = h.get_by_label("Click keys to step-enter notes into the selected MIDI clip at the insertion point.").rect();
+    let hint = h.get_by_label(
+        "Click and hold keys to play the record-enabled or monitored instruments; while stopped, a click also step-enters the note into the selected MIDI clip at the insertion point.",
+    ).rect();
     let key = pos2(hint.min.x + 3.0, hint.min.y - 10.0);
     for _ in 0..2 {
         h.hover_at(key);

@@ -81,6 +81,8 @@ impl SoundApp {
             stop_note: Vec::new(),
             lost_refusal: None,
             stall: None,
+            lost_output: false,
+            loss_said: None,
             output_wait_said: false,
             audio_problem: None,
             presses_after_panels: Vec::new(),
@@ -124,7 +126,7 @@ impl SoundApp {
             fallback_take_dir: None,
             autosaver: None,
             autosaved_rev: 0,
-            recovered_by_command: false,
+            recovery_retention: crate::RecoveryRetention::Normal,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
             open_after_crash_notice: Vec::new(),
@@ -443,6 +445,8 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
+            // Nor hold a MIDI Keyboard window note: its release would only be seen by a UI pass.
+            crate::panels::windows::release_midi_keyboard(self, ctx);
         }
         // UI input time is stale on logic-only ticks and identical across passes of one frame.
         // Frame pacing and the transport simulation use a monotonic host clock instead.

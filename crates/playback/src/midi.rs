@@ -30,7 +30,9 @@
 //!   the port held end there. Recorded events that do not fit the queue to the UI thread are
 //!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports
 //!   (a SysEx placeholder is counted as a dropped SysEx message instead: no note was lost).
-//!   The UI reports a take with either as incomplete.
+//!   The UI reports a take with either as incomplete, except for the mark of the MIDI Keyboard
+//!   window's port, which loses its input when the user closes the window
+//!   ([`MidiFeed::set_keyboard_open`]): its notes end there, but nothing was dropped.
 //!
 //! # A MIDI system that does not answer
 //!
@@ -174,7 +176,8 @@ pub struct RecordedMidi {
 impl RecordedMidi {
     /// The `status` of an entry that stands for dropped events instead of a message: events of
     /// `port` (of every port when it is `u8::MAX`) were lost at `at`. Notes those ports held end
-    /// there, and the take is incomplete.
+    /// there, and the take is incomplete; on the MIDI Keyboard window's port it is the user
+    /// closing the window, which ends its notes but leaves the take complete.
     pub const LOST: u8 = 0xFF;
 
     /// The `status` of an entry that says loop recording went back to the start of the loop
@@ -377,6 +380,8 @@ pub struct MidiFeed {
     epoch: Instant,
     /// Open input ports.
     connected: AtomicUsize,
+    /// The MIDI Keyboard window is open: it plays in like a connected port.
+    keyboard: AtomicBool,
     /// Events received so far (low 32 bits: the last one), for the "is my keyboard seen" readout.
     activity: AtomicU64,
     /// Ports ([`midi_port_bit`]) whose events did not all reach the audio thread, until it asks.
@@ -446,6 +451,7 @@ impl Default for MidiFeed {
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
             connected: AtomicUsize::new(0),
+            keyboard: AtomicBool::new(false),
             activity: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
@@ -486,6 +492,26 @@ impl MidiFeed {
 
     pub(crate) fn set_connected(&self, ports: usize) {
         self.connected.store(ports, Ordering::Relaxed);
+    }
+
+    /// Say whether the MIDI Keyboard window is open: it sends what is played through
+    /// [`Self::receive`], so the audio thread plays live MIDI while it is, with or without a
+    /// device (#1752). Closing it lets go of what its port holds, as a device port that closes
+    /// does, so no note it sent keeps sounding while a device keeps live MIDI on.
+    pub fn set_keyboard_open(&self, open: bool) {
+        if self.keyboard.swap(open, Ordering::Relaxed) && !open {
+            self.port_lost(self.ports.assign(KEYBOARD_PORT));
+        }
+    }
+
+    /// Whether the MIDI Keyboard window is open, as [`Self::set_keyboard_open`] last said.
+    pub fn keyboard_open(&self) -> bool {
+        self.keyboard.load(Ordering::Relaxed)
+    }
+
+    /// Whether live MIDI can come in: an input port is open, or the MIDI Keyboard window is.
+    pub fn live(&self) -> bool {
+        self.connected() > 0 || self.keyboard_open()
     }
 
     /// Microseconds since the feed was made.
@@ -1215,6 +1241,19 @@ pub struct MidiPort {
     pub open: bool,
 }
 
+/// The port the MIDI Keyboard window plays through ([`MidiFeed::receive`]), and the device a
+/// track that listens to the window keeps in its input route (`MIDI:<channel>:<this>`). It is an
+/// id, not a name to show: the app shows the window's localized name for it. No device port goes
+/// by it (a port the system calls that is listed as "soundcraft:midi-keyboard (2)"), so a
+/// device called "MIDI Keyboard" stays a source of its own.
+pub const KEYBOARD_PORT: &str = "soundcraft:midi-keyboard";
+
+/// `name`, unless it is [`KEYBOARD_PORT`]: a device port that would go by it is called
+/// "<name> (2)" instead.
+fn device_port_name(name: &str) -> String {
+    if name == KEYBOARD_PORT { format!("{name} (2)") } else { name.to_string() }
+}
+
 /// Devices that went away or came back since the UI last asked ([`MidiInputs::take_news`]), by
 /// port name. A port the user switched off is not among them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1403,8 +1442,11 @@ impl MidiInputs {
             Some(names) => Ok(names
                 .iter()
                 .map(|name| {
-                    let enabled = !self.disabled.contains(name);
-                    MidiPort { name: name.clone(), enabled, open: enabled }
+                    let name = device_port_name(name);
+                    let enabled = !self.disabled.contains(&name);
+                    // Give the port its index, as connecting to a device does.
+                    self.feed.ports().assign(&name);
+                    MidiPort { name, enabled, open: enabled }
                 })
                 .collect()),
             None => match self.service.ask(&self.disabled, afresh, &self.feed) {
@@ -1776,8 +1818,8 @@ fn through_number(name: &str) -> Option<&str> {
 /// second as "Keys (2)", connected, and the tracks that listen to it still do.
 ///
 /// A new port gets its tidy name ([`port_base_names`]), made unique among the names in use: a
-/// second "Keys" becomes "Keys (2)". `known` holds `(identity, name)` and loses the
-/// ports that went away.
+/// second "Keys" becomes "Keys (2)", and one that would go by [`KEYBOARD_PORT`] gets a number too.
+/// `known` holds `(identity, name)` and loses the ports that went away.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -> Vec<String> {
     known.retain(|(identity, _)| found.iter().any(|(f, _)| f == identity));
@@ -1788,7 +1830,7 @@ fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -
         }
         let mut name = base.clone();
         let mut n = 2;
-        while known.iter().any(|(_, used)| *used == name) {
+        while name == KEYBOARD_PORT || known.iter().any(|(_, used)| *used == name) {
             name = format!("{base} ({n})");
             n += 1;
         }
@@ -2432,6 +2474,18 @@ mod tests {
             unique_names(["Midi Through:Midi Through Port-0 14:0".to_string(), "Midi Through:Midi Through Port-1 14:1".into()]),
             ["Midi Through 0", "Midi Through 1"]
         );
+    }
+
+    /// No device port goes by the MIDI Keyboard window's id, whatever the system calls it; a
+    /// device called "MIDI Keyboard" keeps that name.
+    #[test]
+    fn no_device_port_takes_the_midi_keyboard_window_id() {
+        let raw = [KEYBOARD_PORT.to_string(), format!("soundcraft:{KEYBOARD_PORT}"), "MIDI Keyboard".into()];
+        let named = unique_names(raw.clone());
+        assert_eq!(named, [format!("{KEYBOARD_PORT} (2)"), format!("{KEYBOARD_PORT} (3)"), "MIDI Keyboard".to_string()]);
+        let stand_in = MidiInputs::with_port_names(Vec::new(), raw[..1].to_vec());
+        assert_eq!(stand_in.ports().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [format!("{KEYBOARD_PORT} (2)")]);
+        assert_ne!(stand_in.feed().ports().assign(KEYBOARD_PORT), stand_in.feed().ports().assign(&named[0]));
     }
 
     #[test]
