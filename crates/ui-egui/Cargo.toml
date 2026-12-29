@@ -65,6 +65,7 @@ name = "plugin_reports"
 harness = false
 
 [dev-dependencies]
+zip.workspace = true
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 tempfile = "3"
 

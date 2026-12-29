@@ -7005,6 +7005,7 @@ dependencies = [
  "unicode-segmentation",
  "web-time",
  "zbus 6.3.0",
+ "zip",
 ]
 
 [[package]]

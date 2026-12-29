@@ -41,6 +41,7 @@ pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
+pub mod captures;
 pub mod extra_windows;
 pub mod impulse_window;
 pub(crate) mod look_window;

@@ -11,11 +11,11 @@ SoundCraft comes with no captures. You download the ones you like and load them.
 People share captures online, many of them free, for example on [TONE3000](https://www.tone3000.com).
 Each has its own terms: check them before you use one in a release.
 
-- Download the `.nam` file. If you get a `.zip` pack, unpack it first.
-- Keep the files in any folder you like. SoundCraft asks for the file and needs no special place for it.
+- Download a `.nam` file, or a `.zip` pack with several. A pack needs no unpacking.
+- For a few files, any folder will do. For more, let SoundCraft list them: see step 3.
 - The page or the file's name usually says what was recorded: **a pedal**, **an amp alone** (often
   "head", "amp only" or "DI"), or **an amp with its speaker** (often "full rig" or "cab"). That matters
-  in step 3.
+  in step 4.
 
 ## 2. Load it
 
@@ -27,7 +27,33 @@ Each has its own terms: check them before you use one in a release.
 
 The session keeps a copy of the file, so the song still plays if you move or delete the original.
 
-## 3. Add a speaker if the capture has none
+## 3. Keep your captures in one folder
+
+Choose one folder for everything you download, and the Captured Amp's window lists what is in it.
+
+1. Make an empty folder, for example `Captures` in your Music folder.
+2. In the Captured Amp's window, press **Captures Folder…** and choose it. SoundCraft remembers it for
+   every session.
+3. Press **Add Captures…** and choose what you downloaded, a `.zip` pack or a single file. A pack can also
+   be dropped on the window; a single file dropped there is played, but not put in the folder. A pack gets
+   a folder of its own there. Only captures are taken out of it, and nothing
+   that is there already is replaced. You can also copy files into the folder yourself and press
+   **Read Folder Again**. If adding a single file to an external drive is interrupted, a part of it may be
+   left there: delete it from the folder, and add the file again.
+
+The list is sorted by type: pedals, amps, amps with a speaker, and so on. Click one to play it, step
+through them with **Previous Capture** and **Next Capture**, or search by name, pack, make or type.
+Below the list stands what the file says about the capture that plays: the gear, its tone and who made it.
+
+The type comes from the file, or from words in the pack's name, such as "Fuzz". If it is wrong, choose
+another under **Type** while the capture plays, or write one of your own and press **Set Type**. **Whole
+pack** sets it for all the captures in the same folder, also those you gave a type of their own. The types are kept in a small file in the folder,
+`soundcraft-captures.json`, and the captures themselves are not changed.
+
+Impulse responses, the audio files that hold a speaker cabinet, a reverb or an echo, can lie in the same
+folder. The IR Reverb's window lists those in the same way.
+
+## 4. Add a speaker if the capture has none
 
 An amp alone sounds thin and fizzy without a speaker. Put an **IR Reverb** in the next insert, press
 **Load Impulse Response…**, choose a recording of a speaker cabinet (an audio file, also shared online),
@@ -50,7 +76,9 @@ another gain setting, load another capture.
 ## From the command line, or for an agent
 
 `mix.insert` with `captured_amp`, then `mix.load_plugin_preset {track, slot, path}`.
-`mix.plugin_presets {track, slot, folder}` lists the `.nam` files in a folder. See [mcp.md](mcp.md).
+`mix.capture_list {folder}` lists a folder of captures by type, `mix.capture_add` puts a pack or a file into
+it, `mix.capture_type` sets a type and `mix.capture_info` says what is fixed in one capture. See
+[control-protocol.md](control-protocol.md) and [mcp.md](mcp.md).
 
 ## Limits
 

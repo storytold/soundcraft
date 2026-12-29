@@ -294,6 +294,9 @@ pub struct UiState {
     /// The folder of impulse responses that the IR Reverb's window goes through: one for all
     /// sessions, and not part of the layout.
     pub impulse_folder: String,
+    /// The folder of captures that the Captured Amp's window lists, and the IR Reverb's too until it has a folder of
+    /// its own: one for all sessions, and not part of the layout.
+    pub capture_folder: String,
     /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
     pub workspace_sort: panels::workspace::Column,
     pub workspace_descending: bool,
@@ -456,6 +459,7 @@ impl Default for UiState {
             video_window_rect: None,
             workspace_dir: String::new(),
             impulse_folder: String::new(),
+            capture_folder: String::new(),
             workspace_sort: Default::default(),
             workspace_descending: false,
             workspace_volume: 0.0,
@@ -1086,7 +1090,10 @@ pub struct SoundApp {
     /// on the previous pass's stale input.
     pointer_down: bool,
     wants_keyboard: bool,
-    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    /// The folders of captures that were read for the effect windows.
+    pub(crate) captures: panels::captures::Captures,
+    /// Where a dropped audio file becomes an IR Reverb's response, and a dropped `.nam` file a Captured Amp's amp: the
+    /// window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,

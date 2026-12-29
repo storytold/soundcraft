@@ -868,6 +868,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.src_quality = app.ui.src_quality.clone();
     st.loop_record_new_playlists = app.ui.loop_record_new_playlists;
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
+    st.capture_folder.clone_from(&app.ui.capture_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;
     st.workspace_loop = app.ui.workspace_loop;

@@ -13,6 +13,7 @@ mod aaf;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
+pub mod captures;
 pub(crate) mod clap;
 mod clip;
 mod clip_list;
@@ -237,6 +238,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(sampler::specs());
         v.extend(impulse::specs());
         v.extend(impulse_library::specs());
+        v.extend(captures::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
