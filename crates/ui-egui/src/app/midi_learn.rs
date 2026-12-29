@@ -57,6 +57,16 @@ impl SoundApp {
         self.sync_midi_routes();
     }
 
+    /// Stop learning. Input captured for Learn is stale, but moves of assigned controls queued
+    /// meanwhile still reach the mixer: the feed is drained with Learn off, not cleared.
+    pub(super) fn cancel_midi_learn(&mut self) {
+        if self.midi_learn_target.take().is_some() {
+            self.ui.status.clear();
+        }
+        self.midi_route_revision = None;
+        self.service_midi_learn();
+    }
+
     fn start_midi_learn(&mut self, target: Target) -> Result<(), String> {
         if !target.available(self.engine.session()) {
             return Err(text("The mixer control is unavailable").to_owned());
@@ -86,7 +96,7 @@ impl SoundApp {
 
     pub(crate) fn midi_learn_command(&mut self, params: &Value) -> Result<Value, String> {
         if params["cancel"] == true {
-            self.reset_midi_learn();
+            self.cancel_midi_learn();
         } else if let Some(target) = params.get("target") {
             let target: Target = serde_json::from_value(target.clone()).map_err(|err| err.to_string())?;
             let mode: Option<ControlMode> =
@@ -120,7 +130,7 @@ impl SoundApp {
         }
         if self.midi_learn_target == Some(target) {
             if ui.button(text("Cancel MIDI Learn")).clicked() {
-                self.reset_midi_learn();
+                self.cancel_midi_learn();
                 ui.close();
             }
         } else {
@@ -152,7 +162,7 @@ impl SoundApp {
         }
         if binding.is_some() && ui.button(text("Forget MIDI Assignment")).clicked() {
             if self.midi_learn_target == Some(target) {
-                self.reset_midi_learn();
+                self.cancel_midi_learn();
             }
             let _ = self.run("midi.learn.remove", json!(target));
             ui.close();
@@ -924,6 +934,27 @@ mod tests {
         assert!(app.midi_learn_target.is_none());
         assert!(app.ui.status.contains("right-click"));
         assert!(app.run("ui.midi_learn", json!({})).is_ok());
+    }
+
+    #[test]
+    fn cancelling_midi_learn_keeps_assigned_moves_and_drops_learn_input() {
+        let (mut app, feed, id, port) = controller();
+        let original = app.engine.session().track(id).unwrap().mixer.volume_db;
+        for cancel in [0, 1] {
+            app.start_midi_learn(Target { track: id, parameter: Parameter::Pan(0) }).unwrap();
+            feed.receive(port, &[0xb0, 71, 20]);
+            feed.receive(port, &[0xb0, 21, 30]);
+            if cancel == 0 {
+                app.run("ui.midi_learn", json!({"cancel": true})).unwrap();
+            } else {
+                app.cancel_midi_learn();
+            }
+            assert!(app.midi_learn_target.is_none());
+            assert_ne!(app.engine.session().track(id).unwrap().mixer.volume_db, original, "the assigned move reached the mixer");
+            assert!(!midi_learn::bindings(app.engine.session()).any(|b| b.source.cc == 21), "the learn candidate was dropped");
+            assert!(!app.service_midi_learn(), "nothing is left queued");
+            app.run("mix.volume", json!({"track": id, "db": original})).unwrap();
+        }
     }
 
     #[test]

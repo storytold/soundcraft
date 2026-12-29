@@ -362,7 +362,7 @@ impl SoundApp {
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
         if self.midi_learn_target.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.reset_midi_learn();
+            self.cancel_midi_learn();
         }
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
