@@ -1299,6 +1299,8 @@ pub struct MidiInputs {
     service: backend::Service,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
+    /// Why the stand-in system's MIDI cannot be opened (see [`MidiInputs::set_unavailable`]).
+    stand_in_unavailable: Option<String>,
     /// Every connection is to be closed and opened again, and no scan has answered since.
     reconnecting: bool,
     /// The ports with a connection as of the last scan that answered, by name: also those switched off since, whose
@@ -1324,6 +1326,7 @@ impl MidiInputs {
             error: None,
             service: backend::Service::default(),
             stand_in: None,
+            stand_in_unavailable: None,
             followed: Vec::new(),
             reconnecting: false,
             live: Vec::new(),
@@ -1346,6 +1349,7 @@ impl MidiInputs {
             error: None,
             service: backend::Service::default(),
             stand_in: Some(names),
+            stand_in_unavailable: None,
             followed: Vec::new(),
             reconnecting: false,
             live: Vec::new(),
@@ -1361,6 +1365,15 @@ impl MidiInputs {
     pub fn set_port_names(&mut self, names: Vec<String>) {
         if let Some(n) = &mut self.stand_in {
             *n = names;
+        }
+    }
+
+    /// The MIDI of [`MidiInputs::with_port_names`] cannot be opened, for `reason` (as when the
+    /// system's MIDI service is not there), or can again with `None`; the next
+    /// [`MidiInputs::rescan`] sees it. Nothing happens on inputs that use the system's.
+    pub fn set_unavailable(&mut self, reason: Option<String>) {
+        if self.stand_in.is_some() {
+            self.stand_in_unavailable = reason;
         }
     }
 
@@ -1438,8 +1451,9 @@ impl MidiInputs {
             }
             self.shut_off();
         }
-        let found = match &self.stand_in {
-            Some(names) => Ok(names
+        let found = match (&self.stand_in, &self.stand_in_unavailable) {
+            (Some(_), Some(reason)) => Err(unavailable(reason)),
+            (Some(names), None) => Ok(names
                 .iter()
                 .map(|name| {
                     let name = device_port_name(name);
@@ -1449,7 +1463,7 @@ impl MidiInputs {
                     MidiPort { name, enabled, open: enabled }
                 })
                 .collect()),
-            None => match self.service.ask(&self.disabled, afresh, &self.feed) {
+            (None, _) => match self.service.ask(&self.disabled, afresh, &self.feed) {
                 Some(found) => found,
                 // Nothing else is known to have changed: the ports stay as they were.
                 None => {
@@ -1878,6 +1892,11 @@ pub(crate) fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String>
     let found: Vec<(String, String)> = raw.into_iter().enumerate().map(|(i, r)| (i.to_string(), r)).collect();
     assign_names(&mut Vec::new(), &found)
 }
+/// Why there is no MIDI input when the system's MIDI cannot be opened; `reason` is the system's.
+fn unavailable(reason: impl std::fmt::Display) -> String {
+    format!("MIDI is not available: {reason}")
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
     use super::{ANSWER_LIMIT, FailedPorts, Found, Gate, MidiFeed, MidiPort, Scan, Worker, assign_names};
@@ -2077,7 +2096,7 @@ mod backend {
 
         impl Scanner {
             pub(super) fn new() -> Result<Scanner, String> {
-                MidiInput::new(CLIENT).map(Scanner).map_err(|e| format!("MIDI is not available: {e}"))
+                MidiInput::new(CLIENT).map(Scanner).map_err(crate::midi::unavailable)
             }
 
             pub(super) fn ports(&self) -> Vec<Port> {

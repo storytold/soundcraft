@@ -349,6 +349,59 @@ fn a_midi_pass_without_a_connected_device_says_so() {
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
 }
 
+/// The MIDI inputs section speaks the interface's language, like the rest of the Playback Engine (#1751).
+#[test]
+fn the_midi_inputs_section_is_translated() {
+    let mut h = harness(&[]);
+    let shows = |h: &Harness<'_, SoundApp>, label: &str| h.query_all_by_label(label).count() > 0;
+    assert!(shows(&h, "MIDI inputs"), "English first");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    for shown in ["Entradas MIDI", "conectado", "Testar"] {
+        assert!(shows(&h, shown), "{shown} in pt-BR");
+    }
+    for english in ["MIDI inputs", "connected", "Test"] {
+        assert!(!shows(&h, english), "{english} left in English");
+    }
+}
+
+/// When the system's MIDI cannot be opened, the section says so in the interface's language too;
+/// the system's own reason is shown as it comes.
+#[test]
+fn the_midi_unavailable_line_is_translated() {
+    let mut h = harness(&[]);
+    let m = h.state_mut().midi_inputs.as_mut().unwrap();
+    m.set_unavailable(Some("no MIDI service".to_string()));
+    m.rescan();
+    h.run_steps(3);
+    let shows = |h: &Harness<'_, SoundApp>, label: &str| h.query_all_by_label(label).count() > 0;
+    assert!(shows(&h, "MIDI is not available: no MIDI service"), "English first");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    assert!(shows(&h, "MIDI não está disponível: no MIDI service"), "in pt-BR");
+    assert!(!shows(&h, "MIDI is not available: no MIDI service"), "left in English");
+}
+
+/// A device's last message follows a language switch even when another device sent the newest one.
+#[test]
+fn a_device_readout_follows_the_language_without_a_new_message() {
+    let mut h = harness(&[]);
+    for n in 0..2 {
+        h.query_all_by_label("Test").nth(n).unwrap().click();
+        h.run_steps(2);
+    }
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    feed.receive(feed.ports().assign("Keys"), &[0x92, 60, 100]);
+    h.run_steps(2);
+    feed.receive(feed.ports().assign("Drum Pad"), &[0xB0, 7, 64]);
+    h.run_steps(2);
+    h.get_by_label("Last received: note C3 on, velocity 100, channel 3 (message 1 of all devices)");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.run_steps(3);
+    h.get_by_label("Último recebido: nota C3 ligada, velocidade 100, canal 3 (mensagem 1 de todos os dispositivos)");
+    h.get_by_label("Último recebido: controlador 7 = 64, canal 1 (mensagem 2 de todos os dispositivos)");
+}
+
 /// The MIDI Keyboard window plays what is clicked through the live MIDI path, as a keyboard
 /// would: note on while a key is held, note off when it is let go (#1752).
 #[test]
