@@ -407,7 +407,10 @@ fn installed(system: &str) -> Option<Vec<String>> {
 }
 
 /// What is known of each audio system that lists only while idle: `(system, outputs, inputs)`.
-static LISTED: std::sync::Mutex<Vec<(String, Vec<DeviceInfo>, Vec<DeviceInfo>)>> = std::sync::Mutex::new(Vec::new());
+static LISTED: std::sync::Mutex<Listed> = std::sync::Mutex::new(Vec::new());
+
+/// The kept lists: `(system, outputs, inputs)`.
+type Listed = Vec<(String, Vec<DeviceInfo>, Vec<DeviceInfo>)>;
 
 /// What to show for `system`, which lists only while idle, given what it listed now; and keep
 /// what is known for the next time. `held`: one of its devices is open, so the list may have ended
@@ -422,13 +425,25 @@ fn remember(
     installed: Option<&[String]>,
 ) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
     let mut listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    store(&mut listed, system, outputs, inputs, held, installed)
+}
+
+/// [`remember`] under a `LISTED` guard the caller holds, so that what it read from the list and
+/// what it stores are one step.
+fn store(
+    listed: &mut Listed,
+    system: &str,
+    outputs: Vec<DeviceInfo>,
+    inputs: Vec<DeviceInfo>,
+    held: bool,
+    installed: Option<&[String]>,
+) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
     let (outputs, inputs) = match listed.iter().find(|(s, ..)| s == system) {
         Some((_, kept_out, kept_in)) if held => (remembered(kept_out, outputs), remembered(kept_in, inputs)),
         _ => (outputs, inputs),
     };
     listed.retain(|(s, ..)| s != system);
     listed.push((system.to_string(), outputs.clone(), inputs.clone()));
-    drop(listed);
     match installed {
         Some(names) if held => with_installed(outputs, inputs, names),
         _ => (outputs, inputs),
@@ -473,13 +488,13 @@ fn remember_opened(
     mut inputs: Vec<DeviceInfo>,
     default_of: Option<bool>,
 ) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
-    {
-        let listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, kept_out, kept_in)) = listed.iter().find(|(s, ..)| s == system) {
-            for (now, kept) in [(&mut outputs, kept_out), (&mut inputs, kept_in)] {
-                for d in now.iter_mut() {
-                    d.is_default = kept.iter().any(|k| k.name == d.name && k.is_default);
-                }
+    // One guard from reading the default marks to storing the list: a listing in between
+    // would otherwise be overwritten with marks from the older one.
+    let mut listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, kept_out, kept_in)) = listed.iter().find(|(s, ..)| s == system) {
+        for (now, kept) in [(&mut outputs, kept_out), (&mut inputs, kept_in)] {
+            for d in now.iter_mut() {
+                d.is_default = kept.iter().any(|k| k.name == d.name && k.is_default);
             }
         }
     }
@@ -489,7 +504,7 @@ fn remember_opened(
             d.is_default = true;
         }
     }
-    remember(system, outputs, inputs, true, None)
+    store(&mut listed, system, outputs, inputs, true, None)
 }
 
 /// The devices `kept` from a whole list, brought up to date with a list `now` that may have ended

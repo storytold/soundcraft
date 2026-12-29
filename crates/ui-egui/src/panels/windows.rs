@@ -677,17 +677,38 @@ fn systems_in_use(app: &SoundApp) -> Vec<&str> {
     output.into_iter().chain(input).collect()
 }
 
-/// Whether the open output is a driver the list `systems` holds by name only: what it offers is
-/// known since it opened, so the list is to be read again (a driver opened later shows its
-/// channels and rates without Refresh). Any other device, or no device, costs no new listing.
-fn opened_name_only(app: &SoundApp, systems: &[AudioSystem]) -> bool {
-    let Some(player) = app.player.as_ref().filter(|p| !p.silent) else { return false };
-    let Some(system) = player.audio_system.as_deref() else { return false };
-    systems
-        .iter()
-        .filter(|s| s.name.eq_ignore_ascii_case(system))
-        .flat_map(|s| s.outputs.iter().chain(&s.inputs))
-        .any(|d| d.name_only && d.name == player.device_name)
+/// The open output or input device (its system and name) that the list `systems` holds by name
+/// only: what it offers is known since it opened, so the list is to be read again. `None` for any
+/// other device, or no device. It reads the list, not the devices, so it is cheap to ask every frame.
+fn opened_name_only(app: &SoundApp, systems: &[AudioSystem]) -> Option<(String, String)> {
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| Some((p.audio_system.as_deref()?, p.device_name.as_str(), true)));
+    let input = app.recorder.as_ref().and_then(|r| Some((r.audio_system.as_deref()?, r.device_name.as_str(), false)));
+    [output, input].into_iter().flatten().find_map(|(system, name, is_output)| {
+        systems
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(system))
+            .flat_map(|s| if is_output { s.outputs.iter() } else { s.inputs.iter() })
+            .any(|d| d.name_only && d.name == name)
+            .then(|| (system.to_string(), name.to_string()))
+    })
+}
+
+/// `systems`, read again once when an open device is one the list holds by name only
+/// ([`opened_name_only`]): the driver then shows its channels and rates without Refresh, whether
+/// it opened on Apply, after a slow open (`await_output`), or for the input. Asked every frame; the
+/// listing is taken once per device (a device the list still holds by name only is not listed
+/// again each frame), and not while the output has not answered (`blocked`).
+fn reread_for_opened(ctx: &egui::Context, app: &SoundApp, systems: Arc<Vec<AudioSystem>>, blocked: bool) -> Arc<Vec<AudioSystem>> {
+    let id = egui::Id::unique("audio_systems_reread");
+    let Some(key) = opened_name_only(app, &systems) else {
+        ctx.data_mut(|d| d.remove_temp::<(String, String)>(id));
+        return systems;
+    };
+    if blocked || ctx.data(|d| d.get_temp::<(String, String)>(id)).as_ref() == Some(&key) {
+        return systems;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, key));
+    audio_systems(ctx, app, true, blocked)
 }
 
 /// The system a config means (its own, else the default one) in an enumeration.
@@ -881,17 +902,16 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
             d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
+            d.remove_temp::<(String, String)>(egui::Id::unique("audio_systems_reread"));
         });
         return;
     }
     // Pro Tools' Playback Engine is modal, so nothing else changes the device under its edits
     // (Reference Guide p. 109). This window is not: a change made elsewhere wins, and when it
     // replaces unapplied edits the window and the status line say so.
-    let mut changed_elsewhere = false;
     let mut draft = match ctx.data(|d| d.get_temp::<(AudioConfig, AudioConfig)>(draft_id)) {
         Some((from, draft)) if from == app.ui.audio => draft,
         Some((from, draft)) => {
-            changed_elsewhere = true;
             if draft != from && draft != app.ui.audio {
                 let note = crate::localization::text(REPLACED_EDITS);
                 app.ui.say_for_sure(note.to_string());
@@ -904,12 +924,10 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let mut refresh = false;
     let mut apply = false;
     let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-    let mut systems = audio_systems(ctx, app, false, waiting);
-    if changed_elsewhere && opened_name_only(app, &systems) {
-        // The choice was changed elsewhere and opened a driver the list holds by name only: what
-        // it offers is known since it opened (read again once, not every frame).
-        systems = audio_systems(ctx, app, true, waiting);
-    }
+    // A device opened since the list was read (by Apply, elsewhere, late, or the input) and held
+    // by name only shows what it offers (read again once, not every frame).
+    let systems = audio_systems(ctx, app, false, waiting);
+    let systems = reread_for_opened(ctx, app, systems, waiting);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -1078,11 +1096,10 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         match app.apply_audio_config(draft.clone()) {
             // A driver listed by name only may be the one opened now: what it offers is known
             // since it opened, so the list is read again (once, not every frame).
-            Ok(()) if opened_name_only(app, &systems) => {
+            Ok(()) => {
                 let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-                audio_systems(ctx, app, true, pending);
+                reread_for_opened(ctx, app, Arc::clone(&systems), pending);
             }
-            Ok(()) => {}
             Err(e) => app.ui.say(e),
         }
     }
@@ -1095,6 +1112,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
             d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
+            d.remove_temp::<(String, String)>(egui::Id::unique("audio_systems_reread"));
         });
     }
     app.ui.show_playback_engine = open;
