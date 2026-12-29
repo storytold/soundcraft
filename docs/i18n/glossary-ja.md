@@ -45,7 +45,7 @@ two terms once marked *open* (grid, Show / Hide) were confirmed by a native spea
   English, and every `{name}` / `{}` placeholder. Positional `{}` cannot be reordered, so a
   translation keeps the English order of its values.
 - Quotation marks are 「」.
-- Product, standard and format names stay as they are (Elastic Audio, Dyn3 Compressor/Limiter,
-  MusicXML, Broadcast Wave, VST3, CLAP).
+- Product, standard and format names stay as they are (AudioSuite, Elastic Audio,
+  Dyn3 Compressor/Limiter, MusicXML, Broadcast Wave, VST3, CLAP).
 - Keyboard names stay English (Cmd, Ctrl, Alt, Shift); arrow keys are drawn as ↑ ↓ ← →.
 - Short knob labels may be abbreviated (`コンプ`, `サチュ`) where the English is.
