@@ -454,6 +454,28 @@ mod tests {
         assert_eq!(app.engine.path.as_deref(), saved.song().to_str(), "{}", app.ui.status);
     }
 
+    /// Its stems render over many frames, and a session can't take over while they do.
+    #[test]
+    fn a_stems_bounce_asked_for_while_a_session_is_read_does_not_lose_that_session() {
+        let saved = Saved::new("stems");
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let tx = start(&mut app, &saved.song());
+        let (reply, _answer) = std::sync::mpsc::channel();
+        assert!(crate::bounce::start_stems(&mut app, &json!({"dir": saved.0.join("Stems")}), reply).is_err());
+        tx.send(saved.read()).unwrap();
+        settle(&mut app);
+        assert_eq!(app.engine.path.as_deref(), saved.song().to_str(), "{}", app.ui.status);
+
+        // Nor while it is read and waits for the answer about unsaved changes.
+        let mut app = asked(&saved);
+        let (reply, _answer) = std::sync::mpsc::channel();
+        assert!(crate::bounce::start_stems(&mut app, &json!({"dir": saved.0.join("Stems")}), reply).is_err());
+        app.dialogs.open = None;
+        answer(&mut app, "session.open", json!({"path": saved.song(), "replace": true})).unwrap();
+        settle(&mut app);
+        assert_eq!(app.engine.path.as_deref(), saved.song().to_str(), "{}", app.ui.status);
+    }
+
     #[test]
     fn a_session_opens_once_it_is_read_and_the_open_one_stays_until_then() {
         let saved = Saved::new("reads");
@@ -475,6 +497,8 @@ mod tests {
         assert!(app.run("session.save", json!({"path": saved.song(), "replace": true})).is_err());
         app.remote_request = false;
         assert!(app.run("session.new", json!({})).is_err(), "another session replaced the one being opened");
+        let recover = app.run("session.recovery.open", json!({"dir": "/nowhere"})).unwrap_err();
+        assert!(recover.contains("being opened"), "recovered work took its place: {recover}");
         tx.send(saved.read()).unwrap();
         step(&mut app);
         assert!(!app.opening.busy());
@@ -595,6 +619,35 @@ mod tests {
         app.run("track.new", json!({})).unwrap();
     }
 
+    /// The OK an agent presses in a position form meanwhile is refused with the reason, not with what the status line said
+    /// before, and closing the form takes only the reason away.
+    #[test]
+    fn a_position_form_an_agent_answers_meanwhile_says_why_it_is_refused() {
+        use egui_kittest::kittest::Queryable;
+        let saved = Saved::new("position-form");
+        let mut app = app();
+        crate::menus::invoke_menu(&mut app, "setup.video_sync_offset", "Setup > Video Sync Offset...");
+        let mut h = harness(app);
+        h.run_steps(4);
+        assert_eq!(h.state().dialogs.open_name(), Some("video_sync_offset"));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("3".into()));
+        h.run_steps(2);
+        let _reading = start(h.state_mut(), &saved.song());
+        h.state_mut().ui.status = "Saved Song".into();
+        h.state_mut().remote_request = true;
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click_accesskit();
+        h.run_steps(4);
+        let app = h.state_mut();
+        app.remote_request = false;
+        assert_eq!(app.dialogs.open_name(), Some("video_sync_offset"), "the form stays");
+        assert!(app.ui.status.contains("being opened"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status);
+        app.dialogs.open = None;
+        h.run_steps(2);
+        assert_eq!(h.state().ui.status, "", "the reason went with the form");
+    }
+
     /// A new request, not the answer to the question, reads the session for itself.
     #[test]
     fn only_the_answer_takes_the_session_read_before_the_question() {
@@ -615,7 +668,7 @@ mod tests {
         let mut app = asked(&saved);
         crate::dialogs::open_path(&mut app, &wav);
         app.dialogs.open = None;
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         settle(&mut app);
         assert!(app.engine.session().sources.is_empty(), "it followed a cancelled open");
         // It did open, and is replaced while the file still waits to be imported.
@@ -891,6 +944,58 @@ mod tests {
         assert_eq!(app.dialogs.open_name(), Some("save_changes"));
     }
 
+    /// The plugin on a frozen track is read when its window closes, in case something changed there. One that gives no
+    /// settings is asked about only when it said that something did.
+    #[test]
+    fn a_look_at_a_frozen_plugin_that_gives_no_settings_is_not_asked_about() {
+        struct Window {
+            open: bool,
+            changed: bool,
+        }
+        impl soundcraft_dsp::PluginEditor for Window {
+            fn open(&mut self) -> Result<(), String> {
+                self.open = true;
+                Ok(())
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn idle(&mut self) -> Vec<(String, f32)> {
+                Vec::new()
+            }
+            fn state_changed(&mut self) -> bool {
+                self.open && std::mem::take(&mut self.changed)
+            }
+        }
+        let saved = Saved::new("looked-at");
+        for changed in [false, true] {
+            let mut e = soundcraft_engine::demo::demo_engine();
+            e.execute("track.freeze", &json!({"tracks": ["Kick"], "value": true})).unwrap();
+            e.execute("session.save", &json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+            let kick = e.session().track_by_name("Kick").unwrap().id;
+            let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+            player.set_state_reader(kick, 0, Box::new(|| None));
+            player.set_editor(kick, 0, Box::new(Window { open: false, changed }));
+            let mut app = SoundApp::new(e, Some(player), Services::default());
+            let poll = |app: &mut SoundApp| {
+                app.editor_poll_due = true;
+                app.apply_editor_edits();
+            };
+            app.player().unwrap().open_editor(kick, 0).unwrap();
+            poll(&mut app);
+            app.player().unwrap().close_editor(kick, 0);
+            (0..8).for_each(|_| poll(&mut app));
+            assert!(!app.engine.is_dirty() && app.engine.session().track(kick).unwrap().frozen);
+            let tx = start(&mut app, &saved.song());
+            tx.send(saved.read()).unwrap();
+            step(&mut app);
+            assert_eq!(app.dialogs.open_name(), changed.then_some("save_changes"));
+        }
+    }
+
     /// The edit is in the session as the instrument's parameters, or a save took what it could: no question follows.
     #[test]
     fn a_plugin_edit_the_session_holds_in_its_parameters_or_a_save_took_is_not_asked_about() {
@@ -1013,5 +1118,65 @@ mod tests {
         h.key_press(egui::Key::Escape);
         h.run_steps(3);
         assert!(h.state().plugin_crash_notices.is_empty() && h.state().opening.busy(), "{}", h.state().ui.status);
+    }
+
+    /// The question about the open session's changes is about the session picked: the launch file leaves it up.
+    #[test]
+    fn the_launch_file_waits_for_the_question_about_another_session() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let (launch, picked) = (Saved::new("notice-asked-launch"), Saved::new("notice-asked-picked"));
+        let mut app = app();
+        app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        crate::dialogs::open_path(&mut app, &launch.song());
+        crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
+        assert!(asking(&app));
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.state_mut().plugin_crash_notices.clear();
+        h.run_steps(3);
+        assert_eq!(h.state().open_after_crash_notice.len(), 1, "it still waits");
+        let asked = format!("{:?}", h.state().dialogs.open);
+        let path = format!("{:?}", picked.song().to_string_lossy());
+        assert!(asked.contains(&path), "{asked}");
+    }
+
+    /// Escape cancels the question on top of the notice, and the notice stays for the next one: the launch file doesn't
+    /// take the question's place on the same key.
+    #[test]
+    fn escape_on_a_question_over_the_crash_notice_leaves_the_notice_up() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let (launch, picked) = (Saved::new("notice-esc-launch"), Saved::new("notice-esc-picked"));
+        let mut app = app();
+        app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        crate::dialogs::open_path(&mut app, &launch.song());
+        crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_none(), "{:?}", h.state().dialogs.open);
+        assert_eq!((h.state().plugin_crash_notices.len(), h.state().open_after_crash_notice.len()), (1, 1));
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().plugin_crash_notices.is_empty(), "the next Escape closes the notice");
+    }
+
+    /// The Escape that closes the notice doesn't answer the question the session that waited for it asks.
+    #[test]
+    fn escape_on_the_crash_notice_leaves_the_question_of_the_waiting_session_up() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let launch = Saved::new("notice-esc-asks");
+        let mut app = app();
+        app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        crate::dialogs::open_path(&mut app, &launch.song());
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().plugin_crash_notices.is_empty() && h.state().open_after_crash_notice.is_empty());
+        assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "the launch file asks about the changes");
     }
 }

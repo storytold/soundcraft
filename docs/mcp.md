@@ -60,6 +60,9 @@ sends to their dialogs; it can't close the shortcuts dialog over changes the per
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
+An agent can stop a take but not throw it away: `transport.cancel_take` is only for the person, and
+`transport.stop` keeps the take.
+
 While SoundCraft is closed and agents are let in, a call follows the saved *When SoundCraft is
 closed* choice (`whenAppClosed`, start SoundCraft by default) unless `--when-closed` overrides it:
 `launch` starts SoundCraft and waits for it, `headless` works without a window in the agent
@@ -118,12 +121,12 @@ works across the suite) keep the agent to the folders you give it:
 - Every file a command reads must lie inside a **read root**: `open_session`, `session.open`,
   `new_session` and `session.new` with a saved template's path, `import_audio` and
   `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
-  `file.import_session_data`, `track.load_preset`, `mix.sampler_load` and
-  `mix.impulse_load`. The media a session
+  `file.import_session_data`, `track.load_preset`, `mix.sampler_load`,
+  `mix.impulse_load`, `mix.impulse_step` and `mix.load_plugin_preset`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
-  root. `session.templates` lists only a folder inside a read root. `track.save_preset` writes, and
+  root. `session.templates` and `mix.impulse_list` list only a folder inside a read root. `track.save_preset` writes, and
   may also read the file of a sampler's sample or an IR Reverb's impulse response to record its
   identity at the file's own rate. An identity SoundCraft already has for that audio is recorded
   without reading the file again, wherever the file is. Where it would have to read a file outside
@@ -176,8 +179,9 @@ The flags confine the in-process server (and make plain `mcp` headless), so
 confined. A running app started with `soundcraft --control` is not confined. `--demo` is the
 operator's own choice and is built before the roots apply.
 
-Playback and bounce need no check of their own. SoundCraft decodes audio into the session when it
-enters it (import, open, sampler load), so rendering reads nothing from disk afterwards. Movies are
+Playback and bounce need no check of their own. A file is checked when its audio enters the session
+(import, open, sampler load). Short audio is decoded then, and a long file that plays from disk is
+kept open, so rendering opens no other file afterwards. Movies are
 the exception: a session only references them by path and the desktop app decodes pictures from
 that file, but the headless server never does, and the movie's path is checked when it is imported
 and when a session naming it is opened.
@@ -202,6 +206,42 @@ The checks hold for every thread of the server process. A path is checked, then 
 program that swaps a link in between can still win that race, so the roots keep an agent to the
 files it was given rather than guarding against other software on the computer.
 
+## Unsaved work
+
+A headless session is autosaved after every change, on a thread of its own. Saving it,
+or replacing it with `session.new`, `session.open`, `session.close` or `session.revert`, drops the
+autosave (recovered work keeps it until it is saved). When the server is killed, crashes, or its
+client disconnects with changes unsaved, the autosave stays, and the next session can recover it:
+
+- `session.recovery.list` finds the unsaved work and deletes nothing. `session_file_newer` marks work
+  whose session file was saved after it; the window deletes such work when it starts. Work a running
+  SoundCraft holds isn't listed. `searched` names the folders looked in, `not_searched` why one
+  couldn't be.
+- `session.recovery.open {dir}` opens it, unsaved. It is refused while the open session has unsaved
+  changes, unless `replace: true`. `path` is null when the session file may have changed since: save
+  it as a new session. The recovery folder goes once everything in it was found and is autosaved
+  again; otherwise it stays (`removed: false`), and so does one opened by `soundcraft-cli run`. Files
+  that couldn't be deleted then go when a later session ends. Until the recovered work is saved,
+  replacing it with another session keeps its autosave, so it can be recovered again. When the
+  recovered work couldn't be autosaved, the answer's `autosave_error` says why.
+- `session.recovery.discard {dir}` deletes it for good.
+
+Without automation roots the autosaves are in the app's own `Autosave` folder, so the window offers a
+headless session's unsaved work when it starts, and the commands find the window's. There is no such
+folder, and no autosave, with `SOUNDCRAFT_NO_PREFS`, or for a Nightly `soundcraft-cli` without
+`SOUNDCRAFT_CONFIG_DIR`. With roots the autosaves are in a `SoundCraft Autosave` folder in a write
+root, one that is also inside a read root when there is one; otherwise the work is kept, but the
+session can't read it back. That folder goes when nothing is in it.
+
+When an autosave fails, it is tried again with later calls (every two seconds at most) and when the
+session ends, and
+`autosave_error` says why, in `session.recovery.list` and in `inspect_session`. `autosaving` is false
+when there is nowhere to write. `soundcraft-cli run` and `script` don't autosave.
+
+In the open window the commands do what its recovery question does, and the status line reports
+failures. An agent in the window is kept to the agent folders there too: it can recover work agents
+left in them, but the window's own unsaved work is for the person at the window.
+
 ## Tools
 
 | Tool | Purpose |
@@ -210,7 +250,7 @@ files it was given rather than guarding against other software on the computer.
 | `execute` | Run one command with JSON params. |
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
 | `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
-| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing), and refuses to replace a dirty open session unless `replace` is true. `save_session` won't save over another existing file unless `replace` is true. |
+| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate), and refuses to replace a dirty open session unless `replace` is true. `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing), and refuses to replace a dirty open session unless `replace` is true. `save_session` won't save over another existing file unless `replace` is true. |
 | `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; `link` (play the files from where they are instead of copying them); and `media_folder` (copy them into that Media Folder instead of the session). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. `normalize` peaks at -0.1 dBFS; `target_lufs` (with `true_peak_ceiling_db`, default -1) normalizes the loudness instead, and the true peak never ends over that ceiling (audio too short, quiet or silent to measure is not normalized, only lowered to the ceiling when it is over it), and gives a `warning` when the ceiling kept it short of the target, when the written file still measures off target, or when the audio is silent, too short or too quiet to measure. A plugin that puts out invalid audio is left out from there on: the `warning` says so and `failed_plugins` lists each with its `plugin` and `track`. Audio whose file is missing is left out too: the `warning` says so and `missing_audio` lists each file with its `audio` name and `track`. |
 | `parity` | Feature-parity report. |
@@ -224,15 +264,19 @@ default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_
 the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
 positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
 
+Use `execute` with `{"command":"event.add_key_change","params":{"key":"A minor","at":48000}}`
+to set or replace a key signature at a position. Both detail levels of `inspect_session` return
+`key_signatures`, with each entry's `at` position in samples and its `key` name.
+
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
 - Headless, nothing plays or records: `transport.play`, `transport.record` and the other commands that
   start either fail and say they need the open window. `bounce_mix` renders without it.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
-- Tracks by name or id; clips by id.
+- Tracks by name or id; clips by id. `tracks` and `clips` take a list, also for a single one; `track` and `clip` take one. A value of another type is refused: it never means the selection. `null` for `tracks`, `clips` or `clip` is the same as leaving it out. The command then acts on the selection, unless it has a default of its own: `mix.insert` takes the first selected track, `track.group_modify` keeps the group's members and `file.export_midi` writes all MIDI and instrument tracks, for example. For `mix.insert` and `mix.insert_bypass`, `tracks` can also be `"selected"` or `"all"`.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.
-- Use `mix.plugin_presets` to find the preset files of the VST3 or Audio Unit plugin in a slot, and `mix.load_plugin_preset` to load one. Both read only inside the read roots: to use the presets installed on the computer, give each of their folders as one more `--automation-read-root` (on macOS `~/Library/Audio/Presets` for your own and `/Library/Audio/Presets` for shared ones); the list says which folders it skipped. CLAP presets aren't supported yet.
+- Use `mix.plugin_presets` to find the preset files of the VST3 or Audio Unit plugin in a slot, and `mix.load_plugin_preset` to load one. Both read only inside the read roots: to use the presets installed on the computer, give each of their folders as one more `--automation-read-root` (on macOS `~/Library/Audio/Presets` for your own and `/Library/Audio/Presets` for shared ones); the list says which folders it skipped. CLAP presets aren't supported yet. For the built-in Captured Amp (`captured_amp`) the same two commands list and load `.nam` files.
 - `mix.insert`, `mix.insert_param`, `mix.insert_params`, `mix.instrument` and `mix.instrument_param` accept a parameter value as a number or as text. A number is the stored value (`value` in `mix.plugin_params`). Text is read in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. `"29"` for 29 ms on a plugin that stores 0.028), or a built-in's display (e.g. `"-3 dB"`, `"1.2 kHz"`). Text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works).
 - A parameter key on those commands, and on `automation.set_point`, `automation.write_range`, `automation.clear`, `automation.write_to_current` and `edit.paste_to_current_automation`, may be an id, a number, or a name (case-insensitive; ids win), at most 200 characters. In a `params` object a numeric id is a string key, e.g. `"1575"`; JSON keys are strings. The session stores the id. An automation slot that is empty, or holds a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). `automation.clear` also removes a lane left behind by a replaced plugin when the key is its exact stored id.
 - Every command is undoable through `edit.undo` unless it is a query or a view setting.

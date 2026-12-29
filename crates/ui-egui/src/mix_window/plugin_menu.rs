@@ -40,6 +40,15 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         if ui.button(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
+        let insert = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::as_ref);
+        let active = insert.is_none_or(|i| i.active);
+        if ui.button(crate::localization::text(if active { "Make Inactive" } else { "Make Active" })).clicked() {
+            match app.run("mix.insert_active", json!({"track": id.0, "slot": slot})) {
+                Ok(_) => super::slots::say_insert_active(app, ui.ctx(), (id, slot)),
+                Err(e) => app.ui.status = crate::localization::error_text(&e),
+            }
+            ui.close();
+        }
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
@@ -274,10 +283,11 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
         ui.menu_button(label, |ui| {
             // Built only while the submenu is open.
             let s = app.engine.session();
+            let shown = super::find::shown(s, &app.mix_find);
             let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = s
                 .tracks
                 .iter()
-                .filter(|t| super::in_mix(s, t))
+                .filter(|t| super::in_mix(s, t) || shown.contains(&t.id))
                 .map(|t| {
                     let names = t
                         .mixer
@@ -347,7 +357,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                 }
             } else if ui.button(crate::localization::text("Open Plugin Editor")).clicked() {
                 if let Err(e) = p.open_editor(id, slot) {
-                    app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+                    app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                 }
                 ui.close();
             }
@@ -377,12 +387,20 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 }
 
 /// Loads the instrument picked in an insert's menu as the track's instrument, as the Instrument
-/// section does, and shows that section, where it now lives.
+/// section does, and shows that section, where it now lives: in the Edit window, its Instruments column.
 fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
     pick_instrument(app, id, plugin);
     let loaded = app.engine.session().track(id).and_then(|t| t.instrument.as_ref()).is_some_and(|i| i.plugin == plugin);
     if loaded && !app.ui.mix_views.iter().any(|v| v == "instruments") {
         app.ui.mix_views.push("instruments".into());
+    }
+    let in_mix = if app.ui.mix_separate { app.drawing_separate_mix } else { app.ui.window == crate::MainWindow::Mix };
+    if loaded
+        && !in_mix
+        && !crate::edit_window::edit_columns(app.engine.session()).iter().any(|c| c.0 == "instruments")
+        && let Err(e) = app.run("view.edit_instruments", json!({}))
+    {
+        app.ui.status = crate::localization::error_text(&e);
     }
     ui.close();
 }
@@ -459,7 +477,7 @@ pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
     if let Some(kept) = keep_held(app, id, slot, plugin) {
         let name = plugin_info(plugin).map_or(plugin, |p| p.name);
         let track = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
-        app.ui.status = crate::plugin_browser::kept_note(&kept, name, &track, slot);
+        app.ui.say(crate::plugin_browser::kept_note(&kept, name, &track, slot));
     } else if let Err(e) = app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
         app.ui.status = crate::localization::error_text(&e);
     }
@@ -561,6 +579,35 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
         app.ui.status = crate::localization::error_text(&e);
     }
     ui.close();
+}
+
+/// The instruments the in-window bar's Track › Instrument lists (`menubar`), as `(plugin id, label)`: those matching
+/// `query` (any case, in the name or the vendor), favorites first, then built-in, then hosted, each by name. Hidden
+/// plugins are left out unless `query` is set, when they show marked, as in the Mix window's picker. `id` keys the
+/// menu's host lists; `opened` reads the marks and the hosts' lists again, as when that picker opens.
+/// Also returns the host formats switched on that have not been scanned yet ("CLAP", "VST3"), whose plugins are
+/// missing from the list until they are.
+pub(crate) fn instrument_choices(app: &mut SoundApp, ui: &Ui, id: egui::Id, query: &str, opened: bool) -> (Vec<(String, String)>, Vec<&'static str>) {
+    let marks = MenuMarks::for_menu(app, ui, id, opened);
+    let unscanned = [("CLAP", marks.hosts.clap.is_none()), ("VST3", marks.hosts.vst3.is_none())]
+        .into_iter()
+        .filter(|(format, missing)| *missing && marks.on(format))
+        .map(|(format, _)| format)
+        .collect();
+    let query = query.trim().to_lowercase();
+    let searching = !query.is_empty();
+    let hit = |text: &str| text.to_lowercase().contains(&query);
+    let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
+        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument && hit(p.name)).collect();
+    built_in.sort_by_cached_key(|p| p.name.to_lowercase());
+    marks.arrange(&mut built_in, |p| p.id, searching);
+    let mut hosted: Vec<&Hosted> = marks.hosted().filter(|d| d.instrument && (hit(&d.name) || hit(&d.vendor))).collect();
+    hosted.sort_by_cached_key(|p| (p.name.to_lowercase(), p.format));
+    marks.arrange(&mut hosted, |p| p.id.as_str(), searching);
+    let built_in = built_in.into_iter().map(|p| (p.id.to_string(), marks.label(p.id, p.name)));
+    let hosted = hosted.into_iter().map(|p| (p.id.clone(), marks.label(&p.id, &p.full_name())));
+    let (favorite, rest): (Vec<_>, Vec<_>) = built_in.chain(hosted).partition(|(id, _)| marks.favorite(id));
+    (favorite.into_iter().chain(rest).collect(), unscanned)
 }
 
 /// One kind of plugin matching the search, arranged as the picker arranges it: hidden plugins

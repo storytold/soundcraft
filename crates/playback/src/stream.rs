@@ -1,6 +1,7 @@
 use super::callback::{AudioState, Fault, guarded_block};
+use super::extra::Feed;
 use super::load::{LoadMeter, LoadWindow};
-use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread, mpsc};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -37,11 +38,11 @@ pub(crate) struct Opened {
 /// sent back to the player, which drops it after closing the editors.
 pub(crate) struct ReturnedOnDrop {
     state: Option<AudioState>,
-    back: Sender<AudioState>,
+    back: mpsc::Sender<AudioState>,
 }
 
 impl ReturnedOnDrop {
-    pub(crate) fn new(state: AudioState, back: Sender<AudioState>) -> ReturnedOnDrop {
+    pub(crate) fn new(state: AudioState, back: mpsc::Sender<AudioState>) -> ReturnedOnDrop {
         ReturnedOnDrop { state: Some(state), back }
     }
 
@@ -77,6 +78,15 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// The buffer size `device` runs its output at now, read from a stream that is built at cpal's
+/// default buffer and dropped without starting. `None` when it cannot be read.
+pub(crate) fn buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let config = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config };
+    let stream = device.build_output_stream_raw(config, format, |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None).ok()?;
+    stream.buffer_size().ok()
+}
+
 /// What an output stream's callback shares with the player.
 pub(crate) struct Output<'a> {
     pub(crate) channels: usize,
@@ -85,6 +95,9 @@ pub(crate) struct Output<'a> {
     pub(crate) fault: &'a Arc<Fault>,
     pub(crate) shared: &'a Arc<Shared>,
     pub(crate) load: &'a Arc<LoadMeter>,
+    /// The mix's hardware outputs: the device's own, and those of the further devices.
+    pub(crate) width: usize,
+    pub(crate) feeds: Vec<Arc<Feed>>,
 }
 
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
@@ -102,31 +115,64 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
+    let (width, feeds) = (out.width.max(frame), out.feeds.clone());
     if let Some(state) = state.state() {
-        state.set_hardware_channels(frame);
+        state.set_outputs(width, frame);
     }
-    let mut scratch = vec![0.0f32; 8192 * frame];
-    let chunk = scratch.len();
+    let mut scratch = vec![0.0f32; 8192 * width];
+    let chunk = 8192 * frame;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
     let xruns = Arc::clone(out.load);
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
+    let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
     let hz = config.sample_rate;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut priority, give_back) = super::priority::AskOnce::new();
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
+            #[cfg(not(target_arch = "wasm32"))]
+            priority.ask(data.len() / frame, hz);
+            let report = crate::latency::output_report(info);
+            guard.output_latency.observe(crate::latency::report_of(host, report), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            for out in data.chunks_mut(chunk) {
-                let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
-                for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
+            // When this buffer is heard, for the external MIDI outputs' presentation timeline.
+            // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
+            // would go out uncompensated (`compensation` in the UI's `midi_sync`).
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let mut timing = stream_lead.observe(std::time::Instant::now(), report);
+            let frames = data.len() / frame;
+            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+            // callback is not timed, so no heard moment is stamped and takes are placed by the
+            // record offset alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.callback_at = Some(std::time::Instant::now());
+            }
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
+            state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
+            for (index, out) in data.chunks_mut(chunk).enumerate() {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                {
+                    timing.frame_offset = index * (chunk / frame);
+                    state.device_timing = Some(timing);
+                    state.device_buffer_frames = frames;
                 }
+                state.chunk_offset = index * (chunk / frame);
+                let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
+                guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
+                share(s, width, out, frame, &feeds);
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -141,20 +187,48 @@ where
         // broken): marked, so the logger hands the record off instead of writing it.
         move |e: cpal::Error| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            give_back.on_error(&e);
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
-            // route, and an xrun is transient, so neither counts as losing the stream.
+            // route (with no stream-clock time where that used the former device's latency, see
+            // `latency::clock_still_usable`), and an xrun is transient, so neither counts as
+            // losing the stream.
             if gone.note_stream_error(&e) {
                 xruns.note_xrun();
             }
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
             }
+            note_reroute(&lost, &e);
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             log::warn!("audio stream error: {e}");
         },
         None,
     )
+}
+
+/// Hands out the rendered `mix`, frames of `width` hardware outputs: the first ones to the device's
+/// own `out`, frames of `frame` channels, the others to the further devices.
+pub(crate) fn share<T: cpal::SizedSample + cpal::FromSample<f32>>(mix: &[f32], width: usize, out: &mut [T], frame: usize, feeds: &[Arc<Feed>]) {
+    for (out, mix) in out.chunks_exact_mut(frame).zip(mix.chunks_exact(width)) {
+        for (o, x) in out.iter_mut().zip(mix) {
+            *o = T::from_sample(*x);
+        }
+    }
+    for feed in feeds {
+        feed.write(mix, width);
+    }
+}
+
+/// The output went on with another device: it is no longer known to be the one the input is on.
+pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
+    if e.kind() == cpal::ErrorKind::DeviceChanged {
+        shared.one_device.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Why no candidate worked: whether any could be configured (then only its streams failed to
