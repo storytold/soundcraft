@@ -196,13 +196,14 @@ fn preferences_is_greyed_out_while_unsaved_work_is_offered() {
     let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
     let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
     assert!(preferences(&app));
-    app.leftovers.push(soundcraft_engine::autosave::Leftover {
-        dir: std::env::temp_dir(),
-        name: "Song".into(),
-        origin: None,
-        saved: std::time::SystemTime::now(),
-        recording: false,
-    });
+    let dir = tempfile::tempdir().unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(dir.path().to_path_buf());
+    writer.write(app.engine.session_arc(), None, None);
+    writer.close(true);
+    writer.flush().unwrap();
+    drop(writer);
+    app.leftovers.extend(soundcraft_engine::autosave::leftovers(dir.path()));
+    assert_eq!(app.leftovers.len(), 1);
     assert!(!preferences(&app), "Recover Unsaved Work is modal");
 }
 

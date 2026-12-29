@@ -5309,7 +5309,7 @@ mod tests {
                 let take = dir.path().join("New/Audio Files/Vocal_01.wav");
                 write_wav(&take, 48_000);
                 let track = next.engine.session().tracks[0].id;
-                next.begin_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }], None);
+                next.begin_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }], None);
                 next.autosaver.as_ref().unwrap().flush().unwrap();
                 next.cancel_take_requested();
                 assert!(!take.exists() && !next.engine.is_dirty());
@@ -6042,7 +6042,9 @@ mod tests {
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
         let track = app.engine.session().tracks[0].id;
-        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        // The silent clock: a real output that has reported its latency by now ends the take that much earlier.
+        let (_answer, answered) = std::sync::mpsc::channel();
+        app.player = Some(soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
         app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file, channels: 1, bus: false }], None);
         app.player.as_ref().unwrap().set_speed(0.5);
         app.engine.transport.position = 60_000;
@@ -7693,7 +7695,7 @@ mod tests {
         assert!(app.engine.transport.recording);
         if let Some(plan) = &mut app.take_plan {
             plan.rate = 48_000;
-            plan.takes.push(soundcraft_engine::io::Take { track: audio, path: take.to_path_buf(), channels: 1 });
+            plan.takes.push(soundcraft_engine::io::Take { track: audio, path: take.to_path_buf(), channels: 1, bus: false });
         }
         for &at in notes {
             play_note(app, at);
@@ -7868,7 +7870,7 @@ mod tests {
                 assert!(app.engine.transport.recording && app.punch.is_some(), "{what}: a punch");
                 if let Some(plan) = &mut app.take_plan {
                     plan.rate = 48_000;
-                    plan.takes.push(soundcraft_engine::io::Take { track: mic, path: take.clone(), channels: 1 });
+                    plan.takes.push(soundcraft_engine::io::Take { track: mic, path: take.clone(), channels: 1, bus: false });
                 }
                 let now = app.engine.transport.position;
                 app.handle_transport((pressed_at - now) as f32 / 48_000.0);
@@ -7911,7 +7913,7 @@ mod tests {
             app.punch = Some(Range::new(48_000, Samples::MAX));
             if let Some(plan) = app.take_plan.as_mut() {
                 plan.punch = app.punch;
-                plan.takes = vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1 }];
+                plan.takes = vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1, bus: false }];
             }
             app.sim = Some((pressed, None, None));
             app.engine.transport.position = pressed;
@@ -7953,7 +7955,7 @@ mod tests {
         app.engine.session_mut().edit.pre_roll = 24_000;
         app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
         let track = app.engine.session().tracks[0].id;
-        app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1 }], None);
+        app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1, bus: false }], None);
         let loop_range = Some(Range::new(48_000, 96_000));
         let plan = app.take_plan.as_ref().map(|p| (p.start, p.pass, p.punch));
         assert_eq!(plan, Some((24_000, Some(48_000), loop_range)), "the plan starts at the pre-roll");

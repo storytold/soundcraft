@@ -269,7 +269,7 @@ fn the_edit_cursor_is_visible_only_within_the_actual_clip_bounds() {
             }
             let body = panel(&ctx);
             let roll_left = body.left() + 48.0;
-            let roll_right = body.right() - 4.0;
+            let roll_right = roll_left + body.width() - BESIDE_ROLL;
             let cursor = drawn_midi_cursor(&ctx, &mut app, body);
             match expected_fraction {
                 Some(fraction) => {
