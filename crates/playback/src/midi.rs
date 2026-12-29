@@ -1539,7 +1539,13 @@ impl MidiInputs {
         }
         // A port that is no longer open sends no releases: let go of what it holds.
         for gone in closed_ports(&before, &self.ports) {
-            self.feed.port_lost(self.feed.ports().assign(gone));
+            // Only one that holds a key or pedal is marked: a take would be reported incomplete
+            // for one that held nothing. A connection closed by the scan has been marked already
+            // when it held something (its keys are let go of with that).
+            let port = self.feed.ports().assign(gone);
+            if self.feed.holds(port) {
+                self.feed.port_lost(port);
+            }
         }
         self.feed.set_connected(self.ports.iter().filter(|p| p.open).count());
         before != self.ports
@@ -1833,8 +1839,10 @@ fn list_steady<C, P>(
     (found, back)
 }
 
-/// Close the connections in `open` whose identity is in `ids`, telling `feed` that each of those
-/// ports lost its input, as [`retire`] does.
+/// Close the connections in `open` whose identity is in `ids` (ports left out of the list for a
+/// moment, opened again in the same scan): each is shut off, and marked as having lost its input
+/// only when it holds a key or pedal ([`MidiFeed::holds`]), as a take would be reported incomplete
+/// for it otherwise.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn retire_ids<C>(open: &mut Vec<(String, String, Gate, C)>, ids: &[String], feed: &MidiFeed) {
     if ids.is_empty() {
@@ -1843,7 +1851,10 @@ fn retire_ids<C>(open: &mut Vec<(String, String, Gate, C)>, ids: &[String], feed
     let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(open).into_iter().partition(|(id, ..)| ids.contains(id));
     *open = keep;
     for (_, name, gate, connection) in gone {
-        feed.close_port(&gate, feed.ports().assign(&name));
+        let port = feed.ports().assign(&name);
+        // Shut off first, then asked what it holds: nothing it sends gets in after that.
+        feed.shut_off_connection(&gate, port, false);
+        feed.not_reopened(port);
         drop(connection);
     }
 }
@@ -3715,6 +3726,20 @@ mod tests {
         let (_, back) = list_steady(&open, alive, 3, || vec!["syn"], |p: &&str| p, || pauses += 1);
         assert_eq!(pauses, 0);
         assert!(back.is_empty());
+    }
+
+    #[test]
+    fn a_port_left_out_of_the_list_is_released_only_when_it_holds_something() {
+        let feed = MidiFeed::default();
+        let (vout, syn) = (feed.ports().assign("VOUT"), feed.ports().assign("SYN"));
+        feed.receive(syn, &[0x90, 60, 100]);
+        let gate = || Arc::new(AtomicBool::new(true));
+        let mut open = vec![("vout".to_string(), "VOUT".to_string(), gate(), ()), ("syn".to_string(), "SYN".to_string(), gate(), ())];
+        retire_ids(&mut open, &["vout".to_string(), "syn".to_string()], &feed);
+        assert!(open.is_empty(), "both are closed, to be opened again");
+        assert_eq!(feed.take_lost(), midi_port_bit(syn), "VOUT ({vout}) held nothing: no loss, no drop in the take");
+        assert_eq!(feed.heard.load(Ordering::Acquire) & midi_port_bit(vout), 0, "nothing is left to release for VOUT");
+        assert_ne!(feed.closed.load(Ordering::Acquire) & midi_port_bit(vout), 0, "VOUT counts as closed until it opens again");
     }
 
     #[test]
