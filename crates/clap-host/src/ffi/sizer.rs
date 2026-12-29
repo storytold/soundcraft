@@ -219,15 +219,19 @@ impl GuiSizer {
             let last = self.last();
             let accepted = last == (aw, ah)
                 || match t.set_size {
-                    // SAFETY: live plugin with a created, parented GUI (the editor link takes the
-                    // target away before destroying it, deferred to here when that happens inside
-                    // this call); main thread.
-                    // A request for this size from inside the call (the plugin echoing it) is
-                    // dropped, or the next `idle` would apply it and call `set_size` again.
-                    Some(f) => match self.host.get() {
-                        Some(host) => host.tell_size(aw, ah, true, || unsafe { f(t.plugin, aw, ah) }),
-                        None => unsafe { f(t.plugin, aw, ah) },
-                    },
+                    Some(f) => {
+                        // SAFETY: live plugin with a created, parented GUI (the editor link takes the
+                        // target away before destroying it, deferred to here when that happens inside
+                        // this call); main thread.
+                        let set_size = || unsafe { f(t.plugin, aw, ah) };
+                        // A request for this size from inside the call (the plugin echoing it) is
+                        // dropped, or the next `idle` would apply it and call `set_size` again;
+                        // `tell_size` runs the closure within this call.
+                        match self.host.get() {
+                            Some(host) => host.tell_size(aw, ah, true, set_size),
+                            None => set_size(),
+                        }
+                    }
                     None => false,
                 };
             // So may `set_size`: the window is then left to the close, and the size forgotten.
