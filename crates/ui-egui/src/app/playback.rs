@@ -3302,7 +3302,7 @@ mod tests {
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
-            let (Trouble::Disk(what) | Trouble::Device(what) | Trouble::Bug(what)) = trouble.clone();
+            let (Trouble::Disk(what) | Trouble::Device(what) | Trouble::Reset(what) | Trouble::Bug(what)) = trouble.clone();
             app.input_failed(trouble);
             let status = app.ui.status.clone();
             app.close_autosave();
