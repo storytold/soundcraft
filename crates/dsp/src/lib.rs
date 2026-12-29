@@ -306,6 +306,11 @@ pub enum ParamAdmission {
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
+    /// Whether the last `prepare` left it able to play. A hosted plugin that didn't start, or not with this many
+    /// channels, passes audio through or, as an instrument, is silent.
+    fn is_ready(&self) -> bool {
+        true
+    }
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
     /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`, Audio
     /// Unit `OfflineRender`): some use better algorithms then, or wait for what they load instead
@@ -342,6 +347,13 @@ pub trait Plugin: Send {
     /// Synchronous setters (including Audio Units) have no host queue to drain.
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
+    }
+    /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
+    /// is first given its stored parameters. A plugin may skip a value that is its own untouched
+    /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or
+    /// automation) go through `admit_param` (or `set_param`), which always apply them.
+    fn admit_restored_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        self.admit_param(id, value)
     }
     fn param(&self, id: &str) -> Option<f32>;
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it

@@ -113,7 +113,7 @@ pub fn build(dir: &Path, audio_tracks: usize) -> Engine {
     }
 
     let aux = id_at(&run(&mut e, "track.new", json!({"kind": "aux", "name": "Plate"})), "/tracks/0");
-    run(&mut e, "track.input", json!({"tracks": [aux], "input": "Plate"}));
+    run(&mut e, "track.input", json!({"tracks": [aux], "input": "Plate", "create_bus": true}));
     run(&mut e, "mix.insert", json!({"track": aux, "slot": 0, "plugin": "plate_reverb"}));
     for (track, _) in [first, second] {
         run(&mut e, "mix.send", json!({"track": track, "bus": "Plate", "level_db": -12}));

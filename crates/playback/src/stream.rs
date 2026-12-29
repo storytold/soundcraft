@@ -1,4 +1,7 @@
+#[cfg(all(windows, feature = "asio"))]
+use super::Ordering;
 use super::callback::{AudioState, Fault, guarded_block};
+use super::extra::Feed;
 use super::load::{LoadMeter, LoadWindow};
 use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread, mpsc};
 
@@ -22,6 +25,8 @@ pub(crate) fn running_buffer(stream: &impl cpal::traits::StreamTrait) -> Option<
 
 /// A built output stream and the channels and fault flag its callback shares with the player.
 pub(crate) struct Opened {
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) recovery: Option<crate::asio_recovery::native::Recovery>,
     pub(crate) stream: cpal::Stream,
     pub(crate) tx: Sender<Cmd>,
     pub(crate) grx: Receiver<Vec<Box<dyn Plugin>>>,
@@ -59,6 +64,45 @@ impl Drop for ReturnedOnDrop {
     }
 }
 
+/// Where an output callback finds the audio state it renders.
+pub(crate) enum Source {
+    /// The stream owns it.
+    Own(ReturnedOnDrop),
+    /// Shared with the idle ASIO recovery, which opens a new stream on the same state in place of
+    /// a slow or lost one. Only the live stream renders it: a callback that finds it in use (a
+    /// retiring one) plays silence for that block.
+    #[cfg(all(windows, feature = "asio"))]
+    Shared(Arc<super::Mutex<ReturnedOnDrop>>),
+}
+
+/// The audio state a callback has in hand for one block.
+pub(crate) enum Access<'a> {
+    Own(&'a mut ReturnedOnDrop),
+    #[cfg(all(windows, feature = "asio"))]
+    Shared(std::sync::MutexGuard<'a, ReturnedOnDrop>),
+}
+
+impl Source {
+    /// The state to render a block with, or `None` when it cannot be had without waiting.
+    pub(crate) fn access(&mut self) -> Option<Access<'_>> {
+        match self {
+            Source::Own(own) => Some(Access::Own(own)),
+            #[cfg(all(windows, feature = "asio"))]
+            Source::Shared(shared) => shared.try_lock().ok().map(Access::Shared),
+        }
+    }
+}
+
+impl Access<'_> {
+    pub(crate) fn state(&mut self) -> Option<&mut AudioState> {
+        match self {
+            Access::Own(own) => own.state(),
+            #[cfg(all(windows, feature = "asio"))]
+            Access::Shared(guard) => guard.state(),
+        }
+    }
+}
+
 /// Build and start the attempts in order; the first that builds and starts wins. A build error or
 /// a stream that will not start is logged, and the next attempt is tried. `None` when none works.
 pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
@@ -77,6 +121,15 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// The buffer size `device` runs its output at now, read from a stream that is built at cpal's
+/// default buffer and dropped without starting. `None` when it cannot be read.
+pub(crate) fn buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let config = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config };
+    let stream = device.build_output_stream_raw(config, format, |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None).ok()?;
+    stream.buffer_size().ok()
+}
+
 /// What an output stream's callback shares with the player.
 pub(crate) struct Output<'a> {
     pub(crate) channels: usize,
@@ -85,16 +138,37 @@ pub(crate) struct Output<'a> {
     pub(crate) fault: &'a Arc<Fault>,
     pub(crate) shared: &'a Arc<Shared>,
     pub(crate) load: &'a Arc<LoadMeter>,
+    /// The mix's hardware outputs: the device's own, and those of the further devices.
+    pub(crate) width: usize,
+    pub(crate) feeds: Vec<Arc<Feed>>,
+}
+
+/// [`build_output`] in the device's sample `format`.
+pub(crate) fn build_format(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    state: Source,
+    out: &Output,
+    begin: impl FnMut(usize) + Send + 'static,
+) -> Result<cpal::Stream, cpal::Error> {
+    match format {
+        cpal::SampleFormat::I32 => build_output::<i32>(device, config, state, out, begin),
+        cpal::SampleFormat::I24 => build_output::<cpal::I24>(device, config, state, out, begin),
+        cpal::SampleFormat::I16 => build_output::<i16>(device, config, state, out, begin),
+        _ => build_output::<f32>(device, config, state, out, begin),
+    }
 }
 
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
 /// never allocates), converted to the device's sample type. Each callback is timed for the load
-/// meter.
+/// meter. `begin` is told each callback's frame count first.
 pub(crate) fn build_output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut state: ReturnedOnDrop,
+    mut state: Source,
     out: &Output,
+    mut begin: impl FnMut(usize) + Send + 'static,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -102,11 +176,14 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
-    if let Some(state) = state.state() {
-        state.set_hardware_channels(frame);
+    let (width, feeds) = (out.width.max(frame), out.feeds.clone());
+    if let Some(mut access) = state.access()
+        && let Some(state) = access.state()
+    {
+        state.set_outputs(width, frame);
     }
-    let mut scratch = vec![0.0f32; 8192 * frame];
-    let chunk = scratch.len();
+    let mut scratch = vec![0.0f32; 8192 * width];
+    let chunk = 8192 * frame;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
@@ -122,15 +199,28 @@ where
     let hz = config.sample_rate;
     #[cfg(not(target_arch = "wasm32"))]
     let (mut priority, give_back) = super::priority::AskOnce::new();
+    #[cfg(all(windows, feature = "asio"))]
+    let asio = device.id().is_ok_and(|id| id.host() == cpal::HostId::Asio);
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            #[cfg(all(windows, feature = "asio"))]
+            if asio {
+                failed.asio_frames.fetch_add((data.len() / frame) as u64, Ordering::Relaxed);
+            }
+            begin(data.len() / frame);
             #[cfg(not(target_arch = "wasm32"))]
             priority.ask(data.len() / frame, hz);
             let report = crate::latency::output_report(info);
             guard.output_latency.observe(crate::latency::report_of(host, report), data.len() / frame, hz);
-            let Some(state) = state.state() else { return };
+            // A stream opened in place of a slow one never waits on the retiring callback (see
+            // [`Source::access`]): it plays silence for that block.
+            let Some(mut access) = state.access() else {
+                data.fill(T::EQUILIBRIUM);
+                return;
+            };
+            let Some(state) = access.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
             // When this buffer is heard, for the external MIDI outputs' presentation timeline.
@@ -156,11 +246,9 @@ where
                     state.device_buffer_frames = frames;
                 }
                 state.chunk_offset = index * (chunk / frame);
-                let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill_part(d, channels, frames));
-                for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
-                }
+                let Some(s) = scratch.get_mut(..out.len() / frame * width) else { return };
+                guarded_block(&failed, &guard, s, |d| state.fill_part(d, width, frames));
+                share(s, width, out, frame, &feeds);
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -178,8 +266,9 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             give_back.on_error(&e);
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
-            // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
-            // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
+            // stream that must be rebuilt (`StreamInvalidated`), stops playback: a reset on a
+            // device still present is reopened automatically, a lost device waits for Reconnect;
+            // a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route (with no stream-clock time where that used the former device's latency, see
             // `latency::clock_still_usable`), and an xrun is transient, so neither counts as
             // losing the stream.
@@ -197,6 +286,43 @@ where
         },
         None,
     )
+}
+
+fn output_sample<T: cpal::SizedSample + cpal::FromSample<f32>>(sample: f32) -> T {
+    // The I24 conversion scales +1.0 to 0x800000, which is negative full scale
+    // when ASIO packs it into three bytes.
+    const I24_POSITIVE_FULL_SCALE: f32 = 8_388_607.0 / 8_388_608.0;
+    let sample = if T::FORMAT == cpal::SampleFormat::I24 {
+        if sample.is_finite() { sample.clamp(-1.0, I24_POSITIVE_FULL_SCALE) } else { 0.0 }
+    } else {
+        sample
+    };
+    T::from_sample(sample)
+}
+
+#[cfg(test)]
+#[test]
+fn output_sample_preserves_packed_i24_full_scale() {
+    assert_eq!(output_sample::<cpal::I24>(1.0).inner(), 8_388_607);
+    assert_eq!(output_sample::<cpal::I24>(-1.0).inner(), -8_388_608);
+    assert_eq!(output_sample::<cpal::I24>(0.5).inner(), 4_194_304);
+    assert_eq!(output_sample::<cpal::I24>(-1.5).inner(), -8_388_608);
+    assert_eq!(output_sample::<cpal::I24>(1.5).inner(), 8_388_607);
+    assert_eq!(output_sample::<cpal::I24>(f32::NAN).inner(), 0);
+    assert_eq!(output_sample::<f32>(1.0), 1.0);
+}
+
+/// Hands out the rendered `mix`, frames of `width` hardware outputs: the first ones to the device's
+/// own `out`, frames of `frame` channels, the others to the further devices.
+pub(crate) fn share<T: cpal::SizedSample + cpal::FromSample<f32>>(mix: &[f32], width: usize, out: &mut [T], frame: usize, feeds: &[Arc<Feed>]) {
+    for (out, mix) in out.chunks_exact_mut(frame).zip(mix.chunks_exact(width)) {
+        for (o, x) in out.iter_mut().zip(mix) {
+            *o = output_sample(*x);
+        }
+    }
+    for feed in feeds {
+        feed.write(mix, width);
+    }
 }
 
 /// The output went on with another device: it is no longer known to be the one the input is on.
@@ -281,7 +407,7 @@ pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
 }
 
 /// Configure `device` for output at the chosen rate (else the session rate) if possible, in the
-/// best sample format it offers (f32, else 32- or 16-bit integers), with as many channels as it
+/// best sample format it offers (f32, else 32-, 24-, or 16-bit integers), with as many channels as it
 /// offers up to [`output_width`] (`want_ch`, the main mix's width, except every channel up to the
 /// hardware path limit on Core Audio; at least stereo when available), and the chosen buffer size
 /// when the device allows it. On Core Audio the wider output keeps the rate the main mix's width
@@ -311,7 +437,7 @@ pub(crate) fn output_config(
         None => {
             let d = device.default_output_config().map_err(|e| e.to_string())?;
             let format = d.sample_format();
-            // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
+            // cpal 0.18's default can name a format these callbacks do not decode (e.g. F64);
             // open the same rate and channels in a format they do, rather than lose output.
             let c = if devices::format_rank(format).is_some() {
                 d
@@ -360,6 +486,17 @@ pub(crate) fn pick_device_output_config(
         None => current()?,
     };
     pick_output_config(configs, &[rate], width)
+}
+
+/// The rate the output device `cfg` chooses runs at now (its default output configuration), or
+/// `None` when the device or its configuration cannot be read. After a reset another application
+/// may have set this rate: a reopen at it leaves the device alone, where opening at the session
+/// rate would set it back on a system that changes the hardware rate with the stream (Core Audio).
+pub(crate) fn present_output_rate(cfg: &AudioConfig) -> Option<u32> {
+    use cpal::traits::DeviceTrait;
+    let (mut candidates, ..) = devices::candidates(cfg, true);
+    let device = candidates.next()?;
+    device.default_output_config().ok().map(|c| c.sample_rate())
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

@@ -48,15 +48,15 @@ pub(super) const METER_W: f32 = 8.0;
 
 /// The width of a track header's meter for `channels` channels.
 pub fn meter_width(channels: usize) -> f32 {
-    let n = channels.clamp(1, soundcraft_mix::MAX_CHANNELS) as f32;
+    let n = channels.clamp(1, crate::METER_BARS) as f32;
     (2.0 + 2.5 * n + (n - 1.0)).max(METER_W)
 }
 
 /// How many bars a track's header meter has: its own channels, or the main output's for the
-/// master fader (as on its Mix window strip).
+/// master fader (as on its Mix window strip), up to [`crate::METER_BARS`].
 pub fn meter_channels(s: &Session, t: &Track) -> usize {
     let format = if t.kind == soundcraft_model::TrackKind::Master { s.main_format() } else { t.format };
-    format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS)
+    format.channels().clamp(1, crate::METER_BARS)
 }
 
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
@@ -127,16 +127,34 @@ pub struct EditLayout {
     pub(super) fingers: super::scroll::Fingers,
     /// What was selected before the press on the timeline that goes on, and whether a pinch takes that press back.
     #[serde(skip)]
-    pub(super) selected_before: Option<(Vec<serde_json::Value>, bool)>,
+    pub(crate) selected_before: Option<(Vec<serde_json::Value>, bool)>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
+    /// Whether the active wheel/trackpad scroll gesture is Option/Alt-zooming the timeline.
+    #[serde(skip)]
+    pub(super) alt_zoom: bool,
+    /// Whether the last finger swipe Option/Alt-zoomed: the inertia after it keeps that.
+    #[serde(skip)]
+    pub(super) alt_swipe: bool,
+    /// Between the `Start` and `End` of a wheel/trackpad gesture (a mouse wheel has neither).
+    #[serde(skip)]
+    pub(super) in_touch: bool,
+    /// Whether the active scroll gesture switched to Shift horizontal panning mid-gesture.
+    #[serde(skip)]
+    pub(super) shift_pan: bool,
 }
 
 impl EditLayout {
     pub(crate) fn cancel_middle_pan(&mut self) {
         self.middle_pan = None;
         self.middle_pan_frame = false;
+        self.fingers.clear();
+    }
+
+    /// What is held down, and where a stop left the view, belong to the session that was replaced.
+    pub(crate) fn forget_presses(&mut self) {
+        (self.press_view, self.stopped, self.selected_before) = (None, None, None);
         self.fingers.clear();
     }
 
