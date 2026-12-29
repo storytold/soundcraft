@@ -1,6 +1,7 @@
 //! Track markers: memory locations that belong to one track, drawn in a thin lane under that
 //! track's main playlist while View > Marker Displays > Track Lane is on. The lane is for the
 //! pointer; Memory Locations lists every track marker with its track for the keyboard.
+use super::input::snap;
 use super::layout::{sample_at, x_of};
 use super::{Color32, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, pos2, regular, rgb};
 use egui::Pos2;
@@ -141,7 +142,7 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
                     let _ = app.dialogs.open_edit_marker(&app.engine, b.markers[0].id);
                 }
                 _ => {
-                    let _ = app.run("markers.add", json!({"at": sample_at(&s, tl, p.x).max(0), "track": track.id.0}));
+                    let _ = app.run("markers.add", json!({"at": snap(&s, sample_at(&s, tl, p.x).max(0)), "track": track.id.0}));
                 }
             }
         } else if resp.clicked()
@@ -152,8 +153,8 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
             if b.markers.len() > 1 {
                 open_picker(ui, pick_id, b, lane);
             } else {
-                let command = if modifiers.alt { "markers.delete" } else { "markers.recall" };
-                let _ = app.run(command, json!({"number": b.markers[0].number}));
+                let marker = json!({"number": b.markers[0].number});
+                let _ = if modifiers.alt { app.run("markers.delete", marker) } else { app.recall_clicked_marker(marker) };
             }
         }
     }
@@ -194,7 +195,7 @@ fn band_label(painter: &egui::Painter, clip: Rect, b: &Band, left: f32, right: f
     }
 }
 
-pub(super) fn position_line(s: &Session, m: &MemoryLocation) -> String {
+pub(crate) fn position_line(s: &Session, m: &MemoryLocation) -> String {
     let at = s.format_position(m.start, s.edit.main_counter);
     crate::localized_format!("{name} at {at}.", name = m.name, at = at)
 }

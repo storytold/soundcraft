@@ -227,7 +227,7 @@ pub fn stream_cache_default() -> u64 {
 /// lets the app use of it.
 fn installed_memory() -> Option<u64> {
     use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
-    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).ok()?;
     let total = system.total_memory();
     // The limits on the app's own cgroup and those above it, else the one at the root it sees,
     // which is a container's when its own path can't be followed.
@@ -337,6 +337,10 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    background_failed: AtomicU64,
+    /// Blocks whose background read failed and that no read has stored since, so the worker's retry
+    /// of one bad block is counted once. Held only briefly, never across a read.
+    background_failing: Mutex<std::collections::BTreeSet<u64>>,
     /// [`prime_streams`] couldn't read it since playback started, and leaves it to the worker.
     prime_failed: AtomicBool,
     whole_reads: AtomicU64,
@@ -390,7 +394,8 @@ impl StreamedAudio {
         &self.overview.peaks
     }
 
-    /// Whether the overview was loaded from a file ([`OverviewStore`]) instead of built by reading
+    /// Whether the overview was loaded from a file ([`OverviewStore`]) or summed up while the take
+    /// was recorded ([`RecordedOverview`](crate::RecordedOverview)), instead of built by reading
     /// the whole take.
     pub fn overview_loaded(&self) -> bool {
         self.overview_loaded
@@ -428,6 +433,12 @@ impl StreamedAudio {
         self.misses.load(Ordering::Relaxed)
     }
 
+    /// Counts a sample played as silence, on this stream and for [`disk_trouble`].
+    fn miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        STREAM_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A background read failed since this stream opened. Cache misses alone do not set this.
     pub fn playback_error(&self) -> bool {
         self.playback_error.load(Ordering::Relaxed)
@@ -435,6 +446,13 @@ impl StreamedAudio {
 
     pub fn read_failures(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Background (read-ahead) block reads that failed since this stream opened. A block that
+    /// stays unreadable is counted once, not on each retry, until it reads successfully again.
+    /// Not part of [`read_failures`](Self::read_failures), which exports charge.
+    pub fn background_failures(&self) -> u64 {
+        self.background_failed.load(Ordering::Relaxed)
     }
 
     /// Times the whole file was decoded into memory ([`decode_whole`](Self::decode_whole)).
@@ -486,6 +504,9 @@ impl StreamedAudio {
     /// the audio thread never frees one. [`ESSENTIAL`] blocks stay, also when there are more of them
     /// than the cache holds for the moment after a jump: evicting one would only have it read again.
     fn store(&self, idx: u64, block: Block, room: Room<'_>) {
+        // A block that is read now is no longer failing, whoever read it (the worker, a cue or an
+        // offline read): a later failure of it is a new one.
+        lock(&self.background_failing).remove(&idx);
         // Whoever read it, the block can be read again: a wait from an earlier failure is over.
         lock(&self.read_failed).retain(|f| f.0 != idx);
         let mut cache = lock(&self.cache);
@@ -875,7 +896,7 @@ impl Reader<'_> {
                     match found {
                         Some(at) => *last = at,
                         None => {
-                            st.misses.fetch_add(1, Ordering::Relaxed);
+                            st.miss();
                             return 0.0;
                         }
                     }
@@ -884,7 +905,7 @@ impl Reader<'_> {
             }
             Reader::Busy(st) => {
                 if x < st.frames {
-                    st.misses.fetch_add(1, Ordering::Relaxed);
+                    st.miss();
                 }
                 0.0
             }
@@ -896,6 +917,7 @@ impl Reader<'_> {
                     let b = st.load(idx);
                     if b.is_none() {
                         st.failed.fetch_add(1, Ordering::Relaxed);
+                        STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
                     }
                     *cur = Some((idx, b));
                 }
@@ -996,11 +1018,9 @@ pub fn read_failures_since(s: &soundcraft_model::Session, range: soundcraft_time
 fn sources_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
     s.tracks
         .iter()
-        .flat_map(|t| t.clips())
-        .filter(|c| range.is_none_or(|r| c.range().overlaps(&r)))
-        .filter_map(|c| match c.content {
-            soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
-            _ => None,
+        .flat_map(|t| {
+            let clips = t.clips().iter().filter(|c| range.is_none_or(|r| c.range().overlaps(&r)));
+            clips.filter_map(soundcraft_model::Clip::source).chain(crate::frozen_source(s, t))
         })
         .collect()
 }
@@ -1069,6 +1089,13 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
         let mut near: Vec<(usize, bool, Arc<StreamedAudio>, u64)> = Vec::new();
         for (n, &pos) in positions.iter().enumerate() {
             for t in &s.tracks {
+                // A frozen track plays its render from the start of the timeline, and none of its clips.
+                if let Some(st) = crate::frozen_source(s, t).and_then(|id| s.pool.get(id)).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) {
+                    near.push((n, false, st, pos.max(0) as u64));
+                    if !t.mixer.record_arm && !t.mixer.input_monitor {
+                        continue;
+                    }
+                }
                 for c in t.clips() {
                     let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
                     if pos >= c.end() || c.start > pos.saturating_add((AHEAD * STREAM_BLOCK as u64) as i64) {
@@ -1234,6 +1261,11 @@ fn worker_step() {
                 if st.read_block(idx, room).is_none() {
                     st.playback_error.store(true, Ordering::Relaxed);
                     st.note_failed(idx);
+                    // A block that stays unreadable is tried again on every pass: count it once.
+                    if lock(&st.background_failing).insert(idx) {
+                        st.background_failed.fetch_add(1, Ordering::Relaxed);
+                        STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
                     break;
                 }
             }
@@ -1256,6 +1288,15 @@ fn worker() {
         worker_step();
         std::thread::sleep(WORKER_PERIOD);
     }
+}
+
+/// Whether the file `dec` reads can be played from disk in a session at `rate`: PCM WAV or AIFF at
+/// that rate, of a known length and at least `min_samples` samples (frames × channels).
+pub fn can_stream(dec: &Decoder<'_>, rate: u32, min_samples: u64) -> bool {
+    let info = dec.info();
+    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
+    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
+    pcm && big && dec.length_known() && info.sample_rate == rate && (1..=MAX_STREAM_CHANNELS).contains(&info.channels)
 }
 
 /// Opens the PCM WAV or AIFF file at `path` to be played from disk, when it holds at least
@@ -1293,33 +1334,23 @@ fn open_streamed_file(
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
     let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
     let keep = store.map(|store| Keep { audio: &file, store });
-    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop, keep })
-}
-
-/// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
-/// With `keep`, its overview is kept as [`open_streamed_kept`] does.
-pub fn open_streamed_audio(
-    path: &Path,
-    rate: u32,
-    min_samples: u64,
-    file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
-    ext: Option<String>,
-    dec: Decoder<'static>,
-    keep: Option<Keep<'_>>,
-) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, Scan { stop: &|| false, keep })
+    open_streamed_audio(path, rate, min_samples, source, ext, dec, Scan { stop, keep, recorded: Some(&file) })
 }
 
 /// How a take's overview is made.
 #[derive(Clone, Copy)]
-struct Scan<'a> {
-    /// Asked between blocks whether to give up.
-    stop: &'a dyn Fn() -> bool,
-    keep: Option<Keep<'a>>,
+pub struct Scan<'a> {
+    /// Asked between blocks whether to give up, as [`open_streamed_until`] does.
+    pub stop: &'a dyn Fn() -> bool,
+    /// Where the overview is kept, as [`open_streamed_kept`] does.
+    pub keep: Option<Keep<'a>>,
+    /// The take's file, when it may be one just recorded: its overview summed up while recording
+    /// is then used if there is no `keep`.
+    pub recorded: Option<&'a std::fs::File>,
 }
 
-/// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
-fn open_streamed_audio_until(
+/// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
+pub fn open_streamed_audio(
     path: &Path,
     rate: u32,
     min_samples: u64,
@@ -1329,9 +1360,7 @@ fn open_streamed_audio_until(
     scan: Scan<'_>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
     let info = dec.info().clone();
-    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
-    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
-    if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
+    if !can_stream(&dec, rate, min_samples) {
         return Ok(None);
     }
     register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, scan)
@@ -1346,7 +1375,7 @@ pub fn open_streamed_mono(
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
     keep: Option<Keep<'_>>,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep })?
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep, recorded: None })?
         .ok_or_else(|| "could not start playback from disk".to_string())
 }
 
@@ -1406,7 +1435,10 @@ fn register(
         return Ok(None);
     }
     let kept = scan.keep.and_then(|keep| Kept::new(keep, rate, channels, length));
-    let loaded = kept.as_ref().and_then(Kept::load);
+    // With a store, a miss builds the overview and hands it over, as before: the one summed up
+    // while recording isn't in a form the store takes, so it is left for a take opened without one.
+    let recorded = || if scan.keep.is_some() { None } else { overview::take_recorded(path, scan.recorded?, rate, channels, length) };
+    let loaded = kept.as_ref().and_then(Kept::load).or_else(recorded);
     let overview_loaded = loaded.is_some();
     let (overview, frames) = match loaded {
         Some(overview) => (overview, length),
@@ -1442,6 +1474,8 @@ fn register(
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        background_failed: AtomicU64::new(0),
+        background_failing: Mutex::new(std::collections::BTreeSet::new()),
         prime_failed: AtomicBool::new(false),
         whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
@@ -1466,6 +1500,19 @@ static REGISTRY_MISSES: AtomicU64 = AtomicU64::new(0);
 /// for the samples each stream missed.
 pub fn registry_misses() -> u64 {
     REGISTRY_MISSES.load(Ordering::Relaxed)
+}
+
+/// Every stream's misses and failed reads in the whole run, kept here as well because a stream's
+/// own counts are out of reach once its file leaves the session.
+static STREAM_MISSES: AtomicU64 = AtomicU64::new(0);
+static STREAM_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// The late samples and failed reads of files played from disk in the whole run so far.
+pub fn disk_trouble() -> crate::DiskTrouble {
+    crate::DiskTrouble {
+        late_samples: STREAM_MISSES.load(Ordering::Relaxed).saturating_add(registry_misses()),
+        failed_reads: STREAM_FAILURES.load(Ordering::Relaxed),
+    }
 }
 
 #[cfg(test)]
@@ -1494,13 +1541,19 @@ fn render_round() -> u64 {
 /// audio thread for a clip that starts within a block after the one being rendered.
 pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip) {
     let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
-    let Some(audio) = s.pool.get(source).filter(|a| is_stub(a)) else { return };
-    if !crate::on_audio_thread() {
+    if let Some(audio) = s.pool.get(source) {
+        hint_audio(audio, offset);
+    }
+}
+
+/// Lets the worker read `audio` from `frame` on, which may play soon. Does nothing off the audio thread.
+pub(crate) fn hint_audio(audio: &std::sync::Arc<SourceAudio>, frame: i64) {
+    if !is_stub(audio) || !crate::on_audio_thread() {
         return;
     }
     let Ok(streams) = STREAMS.try_read() else { return };
     if let Some((_, st)) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), &**audio) && w.strong_count() > 0) {
-        st.hint(u64::try_from(offset).unwrap_or(0), false);
+        st.hint(u64::try_from(frame).unwrap_or(0), false);
     }
 }
 
@@ -1587,12 +1640,16 @@ mod tests {
         path
     }
 
+    /// How long a test waits for the others to leave the stream registry alone.
+    const BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// Runs `f` as the audio thread until a run sees no stream registry miss: another test that
     /// drops a source makes the worker change the registry, and the audio thread then plays
     /// silence on purpose ([`a_busy_registry_plays_silence_that_is_counted`]).
     fn on_audio_thread<T: Send + 'static>(f: impl Fn() -> T + Send + Sync + 'static) -> T {
         let f = Arc::new(f);
-        for _ in 0..50 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < BUSY_LIMIT {
             let before = registry_misses();
             let g = Arc::clone(&f);
             let out = std::thread::spawn(move || {
@@ -1604,6 +1661,7 @@ mod tests {
             if registry_misses() == before {
                 return out;
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the stream registry stayed busy");
     }
@@ -1782,6 +1840,7 @@ mod tests {
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
         let (s, t) = session(Arc::clone(&stub));
         assert_eq!(read_failures(&s), 0);
+        let before = disk_trouble().failed_reads;
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(4_096).unwrap();
         let st = streamed(&stub).unwrap();
@@ -1791,6 +1850,8 @@ mod tests {
         assert!(out.iter().flatten().all(|&v| v == 0.0));
         let n = read_failures(&s);
         assert!((1..=2).contains(&n), "a failure per block, not per sample: {n}");
+        drop((s, st, stub));
+        assert!(disk_trouble().failed_reads >= before + n, "kept for the run when the stream is gone");
     }
 
     #[test]
@@ -1809,6 +1870,7 @@ mod tests {
         .unwrap();
         let stream = streamed(&audio).unwrap();
         assert!(!stream.playback_error());
+        let before = disk_trouble().failed_reads;
         {
             // The reader thread, which runs beside every test, sees the hint the next time it takes this stream.
             let _paused = lock(&stream.gate);
@@ -1819,7 +1881,21 @@ mod tests {
         // That pass leaves the stream to the reader thread if it has it: then wait until it is done.
         drop(lock(&stream.gate));
         assert!(stream.playback_error());
+        let counted = stream.background_failures();
+        assert!(counted >= 1, "counted for System Usage");
+        assert!(disk_trouble().failed_reads >= before + counted, "and in the run's count");
         assert_eq!(stream.read_failures(), 0);
+        worker_step();
+        assert_eq!(stream.background_failures(), counted, "the same bad block, tried again, is not counted again");
+        // Once the file reads again and a block is cached (here by a cue or an offline read, not the
+        // worker), a failure of that block later is a new one.
+        broken.store(false, Ordering::Relaxed);
+        let failing: Vec<u64> = lock(&stream.background_failing).iter().copied().collect();
+        assert!(!failing.is_empty());
+        for idx in failing {
+            assert!(stream.load(idx).is_some());
+        }
+        assert!(lock(&stream.background_failing).is_empty(), "a block read since is not failing any more");
     }
 
     #[test]
@@ -2621,6 +2697,58 @@ mod tests {
         (block * STREAM_BLOCK as u64) as i64
     }
 
+    /// A soloed track makes a frozen return play live. When the solo ends, the return's delays are
+    /// filled from its render, which can be further back than the block before the playhead.
+    #[test]
+    fn a_frozen_return_keeps_what_its_delays_need_while_it_plays_live() {
+        struct Late(Box<dyn soundcraft_dsp::Plugin>);
+        impl soundcraft_dsp::Plugin for Late {
+            fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+                self.0.info()
+            }
+            fn prepare(&mut self, sr: f32, block: usize, ch: usize) {
+                self.0.prepare(sr, block, ch);
+            }
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+            fn set_param(&mut self, id: &str, v: f32) -> bool {
+                self.0.set_param(id, v)
+            }
+            fn param(&self, id: &str) -> Option<f32> {
+                self.0.param(id)
+            }
+            fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+                self.0.process(io, frames);
+            }
+            fn latency(&self) -> usize {
+                3 * STREAM_BLOCK
+            }
+        }
+        let dir = Scratch::new("frozen-return");
+        let (mut s, st) = shared_source(&dir, 60);
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let verb = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+        let slot = s.track_mut(vox).unwrap();
+        slot.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.late"));
+        slot.mixer.solo = true;
+        crate::set_frozen_source(&mut s, verb, Some(SourceId(7)));
+        let _paused = lock(&st.gate);
+        on_audio_thread(move || {
+            let mut eng = crate::MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            let mut gain = soundcraft_dsp::create("gain").unwrap();
+            gain.prepare(48_000.0, 512, 1);
+            eng.adopt(vec![crate::PreparedInstance { track: vox, slot: 0, id: "clap:test.late".into(), ch: 1, plugin: Box::new(Late(gain)) }]);
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            for n in 0..3 {
+                eng.render(&s, block_offset(50) + 512 * n, 512, &mut out);
+            }
+        });
+        let want = st.wanted();
+        assert!((47..=51).all(|b| want.contains(&b)), "{want:?}");
+    }
+
     /// Clips of one source playing in the same block each keep their read-ahead: one clip's
     /// hint does not push another's out. The clips are further apart than one clip's read-ahead,
     /// so each block wanted comes from its own clip's hint.
@@ -2646,7 +2774,7 @@ mod tests {
     #[test]
     fn a_clip_behind_a_punch_out_is_read_before_it_is_heard() {
         // (built anew on each attempt)
-        let silent_after = |armed: bool, option: bool, monitor: bool, direct: bool| {
+        let silent_after = |armed: bool, option: bool, monitor: bool, bus: bool, direct: bool| {
             on_audio_thread(move || {
                 let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n]), None).unwrap();
                 let st = streamed(&stub).unwrap();
@@ -2655,6 +2783,10 @@ mod tests {
                 s.edit.click = false;
                 let t = one_clip_tracks(&mut s, &[(0, 0)])[0];
                 s.edit.set_flag(crate::MONITOR_ARMED_INPUT, option);
+                if bus {
+                    let input = s.add_bus("Mix", ChannelFormat::Mono);
+                    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Bus(input);
+                }
                 let track = s.track_mut(t).unwrap();
                 track.playlist_mut().unwrap().clips[0].length = block_offset(12);
                 (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
@@ -2680,10 +2812,11 @@ mod tests {
                 out[0].iter().filter(|v| **v == 0.0).count()
             })
         };
-        assert_eq!(silent_after(false, false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(false, false, false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(true, true, false, true, false), 0, "an armed track monitoring its bus");
         for (armed, option, monitor) in [(true, false, false), (true, true, false), (false, false, true)] {
             for direct in [false, true] {
-                let silent = silent_after(armed, option, monitor, direct);
+                let silent = silent_after(armed, option, monitor, false, direct);
                 assert_eq!(silent, 0, "armed {armed}, option {option}, monitored {monitor}, by the interface {direct}");
             }
         }
@@ -2738,17 +2871,19 @@ mod tests {
         let mut s = Session::default();
         s.pool.insert(SourceId(7), Arc::clone(&stub));
         one_clip_tracks(&mut s, &[(2_000, 4 * STREAM_BLOCK as i64)]);
-        // A hint is skipped while another test's dropped source has the registry locked; the
-        // blocks before the clip each hint again, as playback renders them.
+        // A hint is skipped while another test has the registry locked, which can take long on a
+        // busy computer; the blocks before the clip each hint again, as playback renders them.
         let hinted = Arc::clone(&st);
         on_audio_thread(move || {
             let mut eng = crate::MixEngine::new(48_000.0, 512);
             let mut out = vec![vec![0.0; 512]; 2];
-            for pos in (0..1_536).step_by(512).cycle().take(300) {
+            let started = std::time::Instant::now();
+            for pos in (0..1_536).step_by(512).cycle().take_while(|_| started.elapsed() < BUSY_LIMIT) {
                 eng.render(&s, pos, 512, &mut out);
                 if hinted.wanted().contains(&4) {
                     break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
         assert!(st.wanted().contains(&4), "{:?}", st.wanted());

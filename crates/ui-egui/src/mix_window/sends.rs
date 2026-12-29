@@ -1,6 +1,6 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
-use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
+use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
     text_toggle, vec2,
@@ -56,6 +56,7 @@ const LETTER_WIDTH: f32 = 10.5;
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
+    let enabled = ui.is_enabled() && !track.inactive;
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
     let pre_fader = snd.as_ref().is_some_and(|send| send.pre_fader);
@@ -71,7 +72,11 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
     // A used send's letter is also its drag handle (see `send_drag`).
-    let route_sense = if snd.is_some() { Sense::click_and_drag() } else { Sense::click() };
+    let route_sense = match (enabled, snd.is_some()) {
+        (false, _) => Sense::hover(),
+        (true, true) => Sense::click_and_drag(),
+        (true, false) => Sense::click(),
+    };
     let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), route_sense);
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
     route_resp.widget_info(|| {
@@ -80,25 +85,36 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         } else {
             crate::localized_format!("{letter}, Send {which} for {track}", letter = letter, which = which, track = track.name)
         };
-        egui::WidgetInfo::selected(egui::Role::Button, true, muted, name)
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, muted, name)
     });
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&route_resp));
+    }
     let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted };
     match &snd {
         Some(s) => {
             let name = output_name(app, &s.target);
-            let level = soundcraft_model::fader_db_to_pos(s.level_db);
-            let color = if muted { t.mute } else { t.text };
-            used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
+            let shown_db = displayed_send_db(app, track, slot, s.level_db);
+            let level = soundcraft_model::fader_db_to_pos(shown_db);
+            // A send that cannot be used keeps its mute colour, dimmed.
+            let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
+            let color = dimmed(if muted { t.mute } else { t.text }, t.text_dim, enabled);
+            used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let shown = app.ui.send_window == Some((id, slot));
-            let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
+            let level_sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+            let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), level_sense);
             level_resp.widget_info(|| {
                 let label = if compact {
                     crate::localized_format!("Send {which} level for {track}", which = which, track = track.name)
                 } else {
                     crate::localized_format!("{dest}, Send {which} level for {track}", dest = name, which = which, track = track.name)
                 };
-                egui::WidgetInfo::selected(egui::Role::Button, true, muted, label)
+                egui::WidgetInfo::selected(egui::Role::Button, enabled, muted, label)
             });
+            if !enabled {
+                egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&level_resp));
+                return;
+            }
             if shown {
                 let mark_r = if compact { r } else { icon_r };
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
@@ -119,7 +135,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 // applying it to the already-updated value made trackpad adjustment accelerate.
                 // Ctrl (Command on a Mac) gives fine control, as on a fader, and so does Shift.
                 let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl));
-                let db = dragged_send_db(s.level_db, dy, fine);
+                let db = dragged_send_db(shown_db, dy, fine);
                 move_send_fader(app, id, slot, db);
             }
             let fine_drag = if mac { "⌘-drag" } else { "Ctrl-drag" };
@@ -128,7 +144,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options",
                 which = which,
                 name = name,
-                db = db_text(s.level_db),
+                db = db_text(shown_db),
                 fine_drag = fine_drag,
                 mute_key = mute_key
             );
@@ -138,10 +154,13 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             };
             let _ = level_resp.clone().on_hover_text(tip);
             if !level_mute {
-                level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
+                level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s, shown_db));
             }
         }
-        None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
+        None => empty_slot(ui.painter(), r, enabled && ui.rect_contains_pointer(r), mark),
+    }
+    if !enabled {
+        return;
     }
     show_focus(ui.painter(), route_resp.rect, &route_resp);
     super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
@@ -202,11 +221,13 @@ pub(crate) fn sync_rename_draft(app: &SoundApp, ctx: &egui::Context) -> Option<e
     popup_id
 }
 
-/// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
+/// Draw the floating send window while the track is active and the send still exists.
 fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     let popup_id = sync_rename_draft(app, ctx);
     let Some((id, slot)) = app.ui.send_window else { return };
-    let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
+    let Some((name, send)) =
+        app.engine.session().track(id).filter(|t| !t.inactive).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?)))
+    else {
         app.ui.send_window = None;
         return;
     };
@@ -325,12 +346,13 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 fresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, crate::localization::text("Send level")));
                 // Distinct from the strip's "Send A level for <track>" icon and from the slot's "Send level", so a
                 // label query while the window is open still picks one node.
-                if let Some(db) = fader(ui, fr, send.level_db, ui.scope_id().with("send_fader"), "Send level fader") {
+                let shown_db = app.engine.session().track(id).map_or(send.level_db, |t| displayed_send_db(app, t, slot, send.level_db));
+                if let Some(db) = fader(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader") {
                     move_send_fader(app, id, slot, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
-                let shown = db_text(send.level_db);
+                let shown = db_text(shown_db);
                 let (_, typed) = editable_readout(
                     ui,
                     rr,
@@ -338,7 +360,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     Readout {
                         name: &crate::localized_format!("{name} send level", name = name),
                         display: &shown,
-                        edit_initial: &format!("{:.1}", send.level_db),
+                        edit_initial: &format!("{shown_db:.1}"),
                         parse: parse_db,
                         reset: 0.0,
                     },
@@ -354,6 +376,35 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// The level a send's slot and its Send window show, as [`super::mixer_display_volume_db`] does for a fader: what its
+/// automation plays, or `stored`, its own level, while it is held or set by hand.
+fn displayed_send_db(app: &SoundApp, track: &Track, slot: usize, stored: f32) -> f32 {
+    let Ok(param) = u8::try_from(slot).map(soundcraft_model::AutoParam::SendLevel) else { return stored };
+    let id = track.id;
+    let grabbed = matches!(app.gesture, Some(crate::Gesture::SendFader { track: lead, slot: held })
+        if held == slot && (lead == id || super::carried_members(app, lead, Some(slot)).any(|t| t.id == id)));
+    let overrides = super::fader_overrides_automation(grabbed, track.mixer.automation_mode, app.touched_sends.contains(&(id, slot)))
+        || !app.is_playing() && app.stopped_send_overrides.contains(&(id, slot, super::control_instance(app, id, Some(slot))));
+    super::displayed_db(track, &param, stored, app.position(), overrides).clamp(-144.0, 12.0)
+}
+
+/// The level the linked sends follow a move to `db` from: the one on screen, except when the stored one already is `db`,
+/// as with a fader (see [`super::commit_volume`]).
+fn moved_from(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> Option<f32> {
+    let track = app.engine.session().track(id)?;
+    let stored = track.mixer.sends.get(slot)?.as_ref()?.level_db;
+    Some(if stored == db { stored } else { displayed_send_db(app, track, slot, stored) })
+}
+
+/// Parameters for `mix.send_level` with `group_from_db` only when the slot holds a send, so an empty slot reports that.
+fn send_level_params(app: &SoundApp, id: TrackId, slot: usize, db: f32, group_levels: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": group_levels});
+    if let Some(from) = moved_from(app, id, slot, db) {
+        params["group_from_db"] = json!(from);
+    }
+    params
+}
+
 /// Moves a send held with the mouse. When it is grabbed, the linked sends whose automation is written along move from
 /// the level they play, as grouped faders do: their stored level can be far from their curve. So does one that joins them
 /// while the send is held, at the next move. Also before Play, as the send may still be held then: a second move goes on
@@ -363,12 +414,15 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
         app.carried.clear();
     }
     let members: Vec<_> = super::ridden_members(app, id, Some(slot))
-        .filter(|t| t.mixer.sends.get(slot).is_some_and(Option::is_some))
-        .map(|t| (t.id, super::control_instance(app, t.id, Some(slot))))
+        // One whose send was removed during the ride stays listed with that send: Undo can bring it back.
+        .filter_map(|t| match t.mixer.sends.get(slot) {
+            Some(Some(_)) => Some((t.id, super::control_instance(app, t.id, Some(slot)))),
+            _ => app.carried.get(&t.id).map(|send| (t.id, *send)),
+        })
         // The held send itself is listed too: the ride the others join is the one of this send, not of what takes its slot.
         .chain([(id, super::control_instance(app, id, Some(slot)))])
         .collect();
-    let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked_levels(app, id, slot, true)});
+    let params = send_level_params(app, id, slot, db, linked_levels(app, id, slot, true));
     let before = app.engine.session_arc();
     let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
     if moved {
@@ -376,6 +430,7 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
         keep_stopped_send_levels(app, id, slot, &before);
     }
     app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
+    app.fader_gesture_in_mix = super::pass_is_separate(app);
 }
 
 /// The levels the curves of the linked sends play, for those that a move takes on from there: not one that was set while
@@ -384,7 +439,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
     let position = app.position();
     let stopped = !app.is_playing();
     super::ridden_members(app, id, Some(slot))
-        .filter(|t| !held || !super::carries(app, t.id, Some(slot)))
+        .filter(|t| !held || !super::carried_members(app, id, Some(slot)).any(|m| m.id == t.id))
         .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
         .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot, super::control_instance(app, t.id, Some(slot)))))
         .filter_map(|t| {
@@ -399,7 +454,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
 /// play, as in a drag; during playback nothing is written along, so they keep moving from their stored one.
 fn picked_send_level(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> serde_json::Value {
     let linked = if app.is_playing() { Vec::new() } else { linked_levels(app, id, slot, false) };
-    json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked})
+    send_level_params(app, id, slot, db, linked)
 }
 
 /// Sets a send to a level that was typed or picked, not dragged.
@@ -457,25 +512,29 @@ fn destination_channels(app: &SoundApp, target: &Route) -> usize {
 }
 
 /// Secondary controls live behind the amount readout, separate from the bus selector like Logic.
-fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, send: &soundcraft_model::SendSlot) {
+fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, send: &soundcraft_model::SendSlot, shown_db: f32) {
     ui.set_min_width(230.0);
     ui.strong(crate::localized_format!("Send {} · {}", (b'A' + slot as u8) as char, output_name(app, &send.target)));
-    let before = send.level_db.max(-60.0);
+    let before = shown_db.max(-60.0);
     let mut db = f64::from(before);
-    crate::widgets::FineSlider::new(&mut db, -60.0..=12.0).text(crate::localization::text("Level")).suffix(" dB").show(ui);
+    let resp = crate::widgets::FineSlider::new(&mut db, -60.0..=12.0).text(crate::localization::text("Level")).suffix(" dB").show(ui);
     let db = db as f32;
     if (db - before).abs() > f32::EPSILON {
-        let params = picked_send_level(app, id, slot, db);
-        let before = app.engine.session_arc();
-        if app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok() {
-            keep_stopped_send_levels(app, id, slot, &before);
+        if resp.dragged() {
+            move_send_fader(app, id, slot, db);
+        } else {
+            let params = picked_send_level(app, id, slot, db);
+            let before = app.engine.session_arc();
+            if app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok() {
+                keep_stopped_send_levels(app, id, slot, &before);
+            }
         }
     }
-    send_level_scale(ui, send.level_db);
+    send_level_scale(ui, shown_db);
     ui.horizontal(|ui| {
         for (label, delta) in [("−3", -3.0), ("−1", -1.0), ("+1", 1.0), ("+3", 3.0)] {
             if ui.small_button(label).clicked() {
-                let db = (send.level_db.max(-60.0) + delta).clamp(-60.0, 12.0);
+                let db = (shown_db.max(-60.0) + delta).clamp(-60.0, 12.0);
                 set_send_level(app, id, slot, db);
             }
         }
@@ -1440,6 +1499,100 @@ mod tests {
         assert!((level(&app) - -35.0).abs() < 0.01, "typed: {}", level(&app));
         move_send_fader(&mut app, kick, 0, -7.0);
         assert!((level(&app) - -37.0).abs() < 0.01, "then dragged: {}", level(&app));
+    }
+
+    /// The Send window's fader follows the send's automation, and a Touch ride starts from there and stays under the hand.
+    #[test]
+    fn a_touch_ride_on_a_send_starts_from_the_curve_on_screen() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut app, track) = app_with_send();
+        app.run("mix.send_level", json!({"track": track.0, "slot": 0, "db": 0.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [track.0], "mode": "touch"})).unwrap();
+        app.run("automation.set_point", json!({"track": track.0, "param": "send_a_level", "at": 0, "value": -30.0})).unwrap();
+        app.ui.send_window = Some((track, 0));
+        let mut h = send_harness(app);
+        h.state_mut().run("transport.play", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.state().is_playing());
+        let stored = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.sends[0].as_ref().unwrap().level_db;
+        let fader = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Slider, "Send level fader").accesskit_node().numeric_value().unwrap();
+        let readout = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Type Vox send level").accesskit_node().value();
+        assert_eq!((stored(&h), fader(&h)), (0.0, -30.0), "the fader shows the curve, not the send's own level");
+        assert_eq!(readout(&h).as_deref(), Some("-30.0"), "the readout shows the curve too");
+
+        let mut at = h.get_by_role_and_label(Role::Slider, "Send level fader").rect().center();
+        // The cap sits lower than the middle, but a drag anywhere on the fader moves it by as much.
+        h.hover_at(at);
+        h.step();
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.event(button(at, true));
+        h.step();
+        let mut ride = Vec::new();
+        for _ in 0..8 {
+            at.y -= 6.0;
+            h.hover_at(at);
+            h.step();
+            ride.push(stored(&h));
+        }
+        assert!(ride[1] < -15.0, "the ride starts at the curve: {ride:?}");
+        assert!(ride.windows(2).skip(1).all(|w| w[1] > w[0]), "and goes on from move to move: {ride:?}");
+        h.step();
+        assert!((fader(&h) - f64::from(stored(&h))).abs() < 0.01, "the held fader shows the hand");
+        h.event(button(at, false));
+        // The ride ends with the playback position, which a busy machine moves later than three frames.
+        for _ in 0..200 {
+            h.step();
+            if fader(&h) < f64::from(stored(&h)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(fader(&h) < f64::from(stored(&h)), "let go, it goes back to the curve");
+    }
+
+    /// A send dragged off its curve moves the linked ones by the move on screen, not by how far its own level was from
+    /// the curve.
+    #[test]
+    fn linked_sends_follow_a_send_from_the_curve_on_screen() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("mix.new_bus", json!({"name": "Aux"})).unwrap();
+        let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
+        let (kick, snare) = (id(&app, "Kick"), id(&app, "Snare"));
+        for (t, db) in [(kick, 0.0), (snare, -9.0)] {
+            app.run("mix.send", json!({"track": t.0, "slot": 0, "bus": "Aux", "level_db": db})).unwrap();
+        }
+        app.run("automation.set_point", json!({"track": kick.0, "param": "send_a_level", "at": 0, "value": -30.0})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_a_level"]})).unwrap();
+        let level = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.sends[0].as_ref().unwrap().level_db;
+        for (db, linked) in [(-28.0, -7.0), (-25.0, -4.0)] {
+            move_send_fader(&mut app, kick, 0, db);
+            assert!((level(&app) - linked).abs() < 0.01, "at {db} the linked send is at {}", level(&app));
+        }
+    }
+
+    /// The send slot's right-click menu starts from the curve on screen, so a +1 dB step nudges the send and its linked
+    /// sends by 1 dB rather than jumping from the stored level.
+    #[test]
+    fn send_menu_step_starts_from_the_curve_on_screen() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = kick_send_harness(true);
+        let app = &mut h.state_mut().0;
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.send", json!({"track": snare.0, "slot": 0, "bus": "Other"})).unwrap();
+        for (t, db) in [(kick, 0.0), (snare, -9.0)] {
+            app.run("mix.send_level", json!({"track": t.0, "slot": 0, "db": db})).unwrap();
+        }
+        app.run("automation.set_point", json!({"track": kick.0, "param": "send_a_level", "at": 0, "value": -30.0})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_a_level"]})).unwrap();
+        h.run();
+        h.get_by_label("Other, Send A level for Kick").click_secondary();
+        h.run();
+        h.get_by_label("+1").click();
+        h.run();
+        let (app, _) = h.state();
+        let levels = [kick, snare].map(|t| app.engine.session().track(t).unwrap().mixer.sends[0].as_ref().unwrap().level_db);
+        assert!((levels[0] - -29.0).abs() < 0.01 && (levels[1] - -8.0).abs() < 0.01, "got {levels:?}");
     }
 
     /// A send set with an Alt-click while stopped goes on from there when a linked one is moved next, not from its curve.

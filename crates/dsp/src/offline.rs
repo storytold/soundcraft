@@ -158,7 +158,7 @@ pub fn fade(ch: &mut [Vec<f32>], fade_in: usize, fade_out: usize, shape: FadeSha
 // ---------------------------------------------------------------------------------------------
 // Resampling (Kaiser-windowed sinc)
 
-fn bessel_i0(x: f64) -> f64 {
+pub(crate) fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
     let y = x * x / 4.0;
@@ -175,6 +175,49 @@ fn bessel_i0(x: f64) -> f64 {
 const SINC_ZC: f64 = 32.0;
 const SINC_RES: usize = 512;
 
+/// How carefully offline sample-rate conversion ([`resample_with`], [`StreamResampler::with_quality`])
+/// works: a longer kernel and a stronger window keep more of the top of the band and let less alias
+/// through, and take longer. The caller chooses it for each conversion; nothing here remembers one.
+/// [`SrcQuality::Better`] is the kernel [`resample`] always uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SrcQuality {
+    Low,
+    Medium,
+    Good,
+    #[default]
+    Better,
+    Best,
+}
+
+impl SrcQuality {
+    pub const ALL: [SrcQuality; 5] = [SrcQuality::Low, SrcQuality::Medium, SrcQuality::Good, SrcQuality::Better, SrcQuality::Best];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            SrcQuality::Low => "low",
+            SrcQuality::Medium => "medium",
+            SrcQuality::Good => "good",
+            SrcQuality::Better => "better",
+            SrcQuality::Best => "best",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<SrcQuality> {
+        SrcQuality::ALL.into_iter().find(|q| q.id() == id)
+    }
+
+    /// The kernel's zero crossings on each side and its Kaiser window's beta.
+    const fn kernel(self) -> (f64, f64) {
+        match self {
+            SrcQuality::Low => (8.0, 5.0),
+            SrcQuality::Medium => (16.0, 6.5),
+            SrcQuality::Good => (24.0, 8.0),
+            SrcQuality::Better => (SINC_ZC, 9.0),
+            SrcQuality::Best => (64.0, 12.0),
+        }
+    }
+}
+
 /// Precomputed one-sided windowed-sinc kernel for a given cutoff (fraction of input Nyquist).
 struct SincTable {
     table: Vec<f32>,
@@ -183,10 +226,14 @@ struct SincTable {
 
 impl SincTable {
     fn new(cutoff: f64) -> Self {
+        Self::with_quality(cutoff, SrcQuality::Better)
+    }
+
+    fn with_quality(cutoff: f64, quality: SrcQuality) -> Self {
+        let (zero_crossings, beta) = quality.kernel();
         let cutoff = cutoff.clamp(0.01, 1.0);
-        let half_width = SINC_ZC / cutoff;
+        let half_width = zero_crossings / cutoff;
         let n = (half_width * SINC_RES as f64).ceil() as usize + 2;
-        let beta = 9.0;
         let i0b = bessel_i0(beta);
         let table = (0..n)
             .map(|i| {
@@ -417,14 +464,19 @@ pub fn resampled_len(len: usize, from: u32, to: u32) -> usize {
     usize::try_from(converted_len(len as u64, from, to)).unwrap_or(usize::MAX).min(MAX_OFFLINE_SAMPLES)
 }
 
-/// High-quality windowed-sinc sample-rate conversion from `from` Hz to `to` Hz.
+/// Windowed-sinc sample-rate conversion from `from` Hz to `to` Hz at [`SrcQuality::Better`].
 pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
+    resample_with(ch, from, to, SrcQuality::Better)
+}
+
+/// Windowed-sinc sample-rate conversion from `from` Hz to `to` Hz at `quality`.
+pub fn resample_with(ch: &[Vec<f32>], from: u32, to: u32, quality: SrcQuality) -> Vec<Vec<f32>> {
     if from == 0 || to == 0 || from == to {
         return ch.to_vec();
     }
     let ratio = f64::from(to) / f64::from(from);
     let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
-    let table = SincTable::new(cutoff);
+    let table = SincTable::with_quality(cutoff, quality);
     let bank = Polyphase::new(from, to, &table);
     ch.iter()
         .map(|c| {
@@ -441,21 +493,22 @@ pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
 /// short wave at another rate, and half of that comes before it. A response that opens with its direct sound would lose
 /// that half, and with it 2.5 dB of the direct sound at twice the rate. A reverb can't play it earlier, so it is added to
 /// the first sample.
-pub(crate) fn resample_response(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
+pub fn resample_response(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
     if from == 0 || to == 0 || from == to {
         return ch.to_vec();
     }
-    // Silence in front, longer than the kernel reaches and a whole number of samples at both rates.
-    let common = gcd(from, to);
-    let (step, step_out) = ((from / common) as usize, (to / common) as usize);
-    let steps = (64 * from.div_ceil(to) as usize).div_ceil(step);
-    let padded: Vec<Vec<f32>> = ch.iter().map(|c| [&vec![0.0; steps * step], c.as_slice()].concat()).collect();
-    let mut out = resample(&padded, from, to);
-    for c in &mut out {
-        let early: f32 = c.drain(..(steps * step_out).min(c.len())).sum();
-        if let Some(first) = c.first_mut() {
-            *first += early;
-        }
+    let ratio = f64::from(to) / f64::from(from);
+    let table = SincTable::new(if ratio < 1.0 { ratio * 0.94 } else { 0.97 });
+    let mut out = resample(ch, from, to);
+    for (c, converted) in ch.iter().zip(&mut out) {
+        let Some(first) = converted.first_mut() else { continue };
+        // What output sample `-n` would be, `ahead` input samples before the first one.
+        let before = |n: u32| {
+            let ahead = f64::from(n) / ratio;
+            let heard = c.iter().take((table.half_width - ahead) as usize + 1);
+            heard.enumerate().map(|(j, v)| v * table.at(ahead + j as f64)).sum::<f32>()
+        };
+        *first += (1..=(table.half_width * ratio) as u32).map(before).sum::<f32>();
     }
     out
 }
@@ -472,13 +525,13 @@ enum StreamKernel {
 }
 
 impl StreamKernel {
-    fn new(from: u32, to: u32) -> StreamKernel {
+    fn new(from: u32, to: u32, quality: SrcQuality) -> StreamKernel {
         if from == 0 || to == 0 || from == to {
             return StreamKernel::Same;
         }
         let ratio = f64::from(to) / f64::from(from);
         let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
-        let table = SincTable::new(cutoff);
+        let table = SincTable::with_quality(cutoff, quality);
         match Polyphase::new(from, to, &table) {
             Some(bank) => StreamKernel::Bank(bank),
             None => StreamKernel::Table { table, ratio },
@@ -534,9 +587,15 @@ pub struct StreamResampler {
 }
 
 impl StreamResampler {
-    /// Converts `channels` channels from `from` Hz to `to` Hz.
+    /// Converts `channels` channels from `from` Hz to `to` Hz at [`SrcQuality::Better`].
     pub fn new(channels: usize, from: u32, to: u32) -> StreamResampler {
-        StreamResampler { from, to, kernel: StreamKernel::new(from, to), buf: vec![Vec::new(); channels], base: 0, received: 0, next_out: 0 }
+        StreamResampler::with_quality(channels, from, to, SrcQuality::Better)
+    }
+
+    /// Converts `channels` channels from `from` Hz to `to` Hz at `quality`.
+    pub fn with_quality(channels: usize, from: u32, to: u32, quality: SrcQuality) -> StreamResampler {
+        let kernel = StreamKernel::new(from, to, quality);
+        StreamResampler { from, to, kernel, buf: vec![Vec::new(); channels], base: 0, received: 0, next_out: 0 }
     }
 
     /// Adds the next block of input (one slice per channel; a missing channel reads as silence,
@@ -769,6 +828,58 @@ pub enum SpeedRampSelection {
     Extend,
 }
 
+/// Where [`speed_ramp`] reads its input, for whatever has to move with the audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeedRampMap {
+    change: SpeedRampChange,
+    total: f64,
+    first: f64,
+    played: f64,
+}
+
+impl SpeedRampMap {
+    /// The map for an input of `len` samples.
+    pub fn new(len: usize, change: SpeedRampChange, selection: SpeedRampSelection) -> Self {
+        let len = len as f64;
+        let (total, first, played) = match selection {
+            SpeedRampSelection::Extend => ((len * 1.5).round(), 0.0, len),
+            SpeedRampSelection::FitTo => {
+                let played = len * 2.0 / 3.0;
+                (len, if change == SpeedRampChange::SlowDown { 0.0 } else { len - played }, played)
+            }
+        };
+        SpeedRampMap { change, total, first, played }
+    }
+
+    /// The length of the result.
+    pub fn out_len(&self) -> usize {
+        (self.total as usize).min(MAX_OFFLINE_SAMPLES)
+    }
+
+    /// The input position read at output position `n`. It never goes back as `n` grows; at
+    /// [`out_len`](Self::out_len) it is the end of the played input.
+    pub fn source(&self, n: usize) -> f64 {
+        self.at(n).0
+    }
+
+    /// [`source`](Self::source), and the speed there (0 to 1).
+    fn at(&self, n: usize) -> (f64, f64) {
+        // An empty input is all at its start.
+        if self.total == 0.0 {
+            return (self.first, 0.0);
+        }
+        let u = n as f64 / self.total;
+        let (pos, speed) = match self.change {
+            SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
+            SpeedRampChange::SpeedUp => {
+                let r = 1.0 - u;
+                (1.0 - (3.0 * r - r * r * r) / 2.0, 1.0 - r * r)
+            }
+        };
+        (self.first + self.played * pos, speed)
+    }
+}
+
 /// Plays `ch` with the speed ramping between normal speed and a complete stop, so the pitch follows
 /// the speed. The speed is `1 - u²` for Slow Down and `1 - (1 - u)²` for Speed Up, where `u`
 /// runs from 0 to 1 over the result; both curves average 2/3 of normal speed. With `fades`, the
@@ -776,34 +887,17 @@ pub enum SpeedRampSelection {
 /// is read at the same positions, and a channel shorter than the others is silent past its end.
 pub fn speed_ramp(ch: &[Vec<f32>], change: SpeedRampChange, selection: SpeedRampSelection, fades: bool) -> Vec<Vec<f32>> {
     let len = max_len(ch) as f64;
-    let (total, first, played) = match selection {
-        SpeedRampSelection::Extend => ((len * 1.5).round(), 0.0, len),
-        SpeedRampSelection::FitTo => {
-            let played = len * 2.0 / 3.0;
-            (len, if change == SpeedRampChange::SlowDown { 0.0 } else { len - played }, played)
-        }
-    };
-    let out_len = (total as usize).min(MAX_OFFLINE_SAMPLES);
+    let map = SpeedRampMap::new(max_len(ch), change, selection);
+    let out_len = map.out_len();
     let table = SincTable::new(0.97);
     let hw = table.half_width;
-    // The fraction of the played input reached at `u`, and the speed there (0 to 1).
-    let at = |u: f64| -> (f64, f64) {
-        match change {
-            SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
-            SpeedRampChange::SpeedUp => {
-                let r = 1.0 - u;
-                (1.0 - (3.0 * r - r * r * r) / 2.0, 1.0 - r * r)
-            }
-        }
-    };
     // The interpolation reads the first or last sample of the input for taps before or after it.
     let last = (len as i64 - 1).max(0);
     ch.iter()
         .map(|x| {
             (0..out_len)
                 .map(|n| {
-                    let (pos, speed) = at(n as f64 / total);
-                    let t = first + played * pos;
+                    let (t, speed) = map.at(n);
                     let lo = (t - hw).ceil() as i64;
                     let hi = (t + hw).floor() as i64;
                     let mut acc = 0.0f32;
@@ -975,7 +1069,8 @@ fn attack_start(ch: &[Vec<f32>], frame: usize, n: usize, sr: f32) -> (usize, f64
 }
 
 /// Strip Silence: ranges `(start, end)` (end exclusive) of material whose peak across channels
-/// exceeds `threshold_db`. Silent gaps shorter than `min_len` samples do not split a region.
+/// exceeds `threshold_db`. Silent runs shorter than `min_len` samples are kept, including at the
+/// start and end of the input.
 /// Each region is padded by `pad_before`/`pad_after` (clamped to the buffer) and overlapping
 /// regions are merged.
 pub fn non_silent_ranges(ch: &[Vec<f32>], threshold_db: f32, min_len: usize, pad_before: usize, pad_after: usize) -> Vec<(usize, usize)> {
@@ -1015,7 +1110,7 @@ impl SilenceScan {
                     self.raw.push((s, self.last_loud.saturating_add(1)));
                     self.start = Some(i);
                 }
-                None => self.start = Some(i),
+                None => self.start = Some(if i < self.min_len { 0 } else { i }),
                 _ => {}
             }
             self.last_loud = i;
@@ -1031,7 +1126,10 @@ impl SilenceScan {
     /// The regions found, padded and merged (see [`non_silent_ranges`]).
     pub fn finish(mut self, pad_before: u64, pad_after: u64) -> Vec<(u64, u64)> {
         if let Some(s) = self.start {
-            self.raw.push((s, self.last_loud.saturating_add(1)));
+            let end = self.last_loud.saturating_add(1);
+            self.raw.push((s, if self.len - end < self.min_len { self.len } else { end }));
+        } else if self.len > 0 && self.len < self.min_len {
+            self.raw.push((0, self.len));
         }
         let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.raw.len());
         for (s, e) in self.raw {
@@ -1140,6 +1238,24 @@ mod tests {
     }
 
     #[test]
+    fn streamed_resampling_converts_at_the_chosen_quality() {
+        let x: Vec<f32> = (0..6_001).map(|i| (i as f32 * 0.37).sin() * 0.5).collect();
+        for q in SrcQuality::ALL {
+            for (from, to) in [(48_000, 44_100), (44_101, 96_000)] {
+                let whole = resample_with(std::slice::from_ref(&x), from, to, q).remove(0);
+                let mut r = StreamResampler::with_quality(1, from, to, q);
+                let mut got = Vec::new();
+                for part in x.chunks(1_000) {
+                    got.extend(r.push(&[part.to_vec()]).remove(0));
+                }
+                got.extend(r.finish().remove(0));
+                assert_eq!(got.len(), whole.len(), "{q:?} {from}->{to}");
+                assert!(got.iter().zip(&whole).all(|(a, b)| (a - b).abs() <= 1e-6), "{q:?} {from}->{to}");
+            }
+        }
+    }
+
+    #[test]
     fn an_exact_half_sample_gives_the_same_length_streamed_and_whole() {
         // 24 000 × 8 001 / 48 000 = 4 000.5, which a float product puts just below the half.
         let x = vec![0.25f32; 24_000];
@@ -1177,6 +1293,45 @@ mod tests {
         assert!(r.buf[0].len() < 2 * 4_096, "held {} samples", r.buf[0].len());
     }
 
+    /// Each step up in quality keeps a tone near the top of the band closer to the ideal and lets
+    /// less of a tone above the new Nyquist alias through; Better is the kernel resample always had.
+    #[test]
+    fn higher_src_quality_keeps_the_band_cleaner() {
+        let tone = |hz: f64, rate: f64, n: usize| -> Vec<f32> { (0..n).map(|i| (2.0 * PI * hz * i as f64 / rate).sin() as f32 * 0.5).collect() };
+        let rms = |x: &[f32]| (x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / x.len() as f64).sqrt();
+        let n = 48_000;
+        // A 19 kHz tone, 48 → 44.1 kHz: the error against the ideal tone, away from the edges.
+        let pass = |q| {
+            let out = resample_with(&[tone(19_000.0, 48_000.0, n)], 48_000, 44_100, q).remove(0);
+            let ideal = tone(19_000.0, 44_100.0, out.len());
+            let mid = 4_000..out.len() - 4_000;
+            let err: Vec<f32> = out[mid.clone()].iter().zip(&ideal[mid]).map(|(a, b)| a - b).collect();
+            rms(&err)
+        };
+        // A 23 kHz tone, above 44.1 kHz's Nyquist: what is left of it is aliasing.
+        let alias = |q| {
+            let out = resample_with(&[tone(23_000.0, 48_000.0, n)], 48_000, 44_100, q).remove(0);
+            rms(&out[4_000..out.len() - 4_000])
+        };
+        let errors: Vec<f64> = SrcQuality::ALL.iter().map(|q| pass(*q)).collect();
+        let aliases: Vec<f64> = SrcQuality::ALL.iter().map(|q| alias(*q)).collect();
+        for w in errors.windows(2) {
+            assert!(w[1] < w[0], "passband error falls with quality: {errors:?}");
+        }
+        for w in aliases.windows(2) {
+            assert!(w[1] < w[0], "aliasing falls with quality: {aliases:?}");
+        }
+        let x = tone(1_000.0, 48_000.0, 3_000);
+        assert_eq!(
+            resample_with(std::slice::from_ref(&x), 48_000, 44_100, SrcQuality::Better),
+            resample(std::slice::from_ref(&x), 48_000, 44_100),
+            "Better is the default"
+        );
+        for q in SrcQuality::ALL {
+            assert_eq!(SrcQuality::parse(q.id()), Some(q));
+        }
+    }
+
     #[test]
     fn outputs_computed_together_are_the_ones_computed_alone() {
         let mut x: Vec<f32> = (0..5_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 8) as f32 / 8_388_608.0 - 1.0).collect();
@@ -1185,7 +1340,7 @@ mod tests {
         x[3_000] = f32::INFINITY;
         x[4_000] = f32::MAX;
         for (from, to) in [(44_100, 48_000), (48_000, 44_100), (88_200, 48_000), (48_000, 192_000), (192_000, 48_000), (32_000, 44_100)] {
-            let StreamKernel::Bank(b) = StreamKernel::new(from, to) else { panic!("{from}->{to} has a bank") };
+            let StreamKernel::Bank(b) = StreamKernel::new(from, to, SrcQuality::Better) else { panic!("{from}->{to} has a bank") };
             assert!(!b.lanes.is_empty(), "{from}->{to}");
             for base in [0, 1, 777] {
                 let part = &x[base as usize..];

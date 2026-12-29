@@ -291,6 +291,50 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A question that ends without its action done (Cancel, or the action failing) is counted, so a
+/// caller that queued work behind it can drop that work.
+#[test]
+fn the_question_counts_a_canceled_or_failed_decision() {
+    let mut h = harness();
+    mute_kick(&mut h);
+    let gone = std::env::temp_dir().join(format!("soundcraft-save-changes-gone-{}", std::process::id())).join("Gone.scraft");
+    assert!(dialogs::ask_to_save(h.state_mut(), "session.open", &json!({"path": gone})));
+    steps(&mut h);
+    assert_eq!(h.state().dialogs.save_declined(), 0);
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().dialogs.save_declined(), 1);
+
+    assert!(dialogs::ask_to_save(h.state_mut(), "session.open", &json!({"path": gone})));
+    steps(&mut h);
+    click(&mut h, "Don't Save");
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().dialogs.save_declined(), 2, "Don't Save opened a session that is not there");
+}
+
+/// Don't Save drops a take even right after a save made while it recorded, so the question names it.
+#[test]
+fn the_question_names_a_recording_the_saved_session_does_not_hold() {
+    const LOST: &str = "The new recording isn't saved yet. If you don't save, it will be lost.";
+    let mut h = harness();
+    mute_kick(&mut h);
+    close_session(&mut h);
+    assert!(h.query_by_label(LOST).is_none(), "only a fader move is unsaved");
+    click(&mut h, "Cancel");
+
+    let dir = std::env::temp_dir().join(format!("soundcraft-save-changes-take-{}", std::process::id()));
+    let take = dir.join("Kick_01.wav");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut wav = craft_audio::wav_float_header(48_000, 1, 4_800).unwrap();
+    wav.extend((0..4_800).flat_map(|_| 0.25_f32.to_le_bytes()));
+    std::fs::write(&take, wav).unwrap();
+    let kick = h.state().engine.session().track_by_name("Kick").unwrap().id;
+    let clips = soundcraft_engine::io::add_recording(&mut h.state_mut().engine, 0, vec![(kick, take)], None);
+    assert_eq!(clips.len(), 1);
+    close_session(&mut h);
+    assert!(h.query_by_label(LOST).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The song is saved, then its audio goes missing and can't be written again: only memory has it. Saving fails,
 /// and from then on Close and Quit ask first and keep the song until a save has worked.
 #[test]

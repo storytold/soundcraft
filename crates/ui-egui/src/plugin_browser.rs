@@ -361,12 +361,11 @@ pub(crate) fn drop_target(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, ta
         return false;
     }
     let Some(drag) = resp.dnd_release_payload::<PluginDrag>() else { return false };
-    drop_plugin(app, &drag, target);
-    true
-}
-
-fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
-    let name = |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
+    let slot = match target {
+        DropTarget::Insert(t, slot) => Some((t, slot)),
+        DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        DropTarget::Track(t) => drag.instrument.then_some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+    };
     let refused = match (target, drag.instrument) {
         (DropTarget::Insert(..), true) => {
             Some(crate::localized_format!("{plugin} is an instrument: drop it on an instrument track's instrument slot", plugin = drag.name))
@@ -377,8 +376,16 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     if let Some(note) = refused {
         app.ui.status.clone_from(&note);
         app.plugin_browser.note = note;
-        return;
+        return true;
     }
+    let plugin = drag.plugin.clone();
+    app.pick_tried(&plugin, slot, move |app| drop_plugin(app, &drag, target));
+    true
+}
+
+/// Carries out a drop [`drop_target`] took.
+fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
+    let name = |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
     let held = match target {
         DropTarget::Insert(t, slot) => Some((t, slot)),
         DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
@@ -628,14 +635,75 @@ pub(crate) fn slot_letter(slot: usize) -> String {
 /// selected track: an effect in its first free insert, an instrument as the track's instrument. The result, or why
 /// not, goes to the live region and the status line.
 /// Returns whether the plugin went in, or was already there and is kept: false when that one couldn't be loaded again.
+///
+/// A hosted plugin that has to be tried first goes in once that is done, on the track or slot this pick was for (true).
 pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) -> bool {
-    let instrument = plugin.instrument();
-    if preset.is_some() && instrument {
-        app.plugin_browser.note =
-            crate::localization::text("Presets for instruments aren't supported yet: the engine applies presets to inserts only.").to_string();
-        app.ui.status.clone_from(&app.plugin_browser.note);
+    insert_with(app, plugin, preset, false)
+}
+
+fn insert_with(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>, borrowed: bool) -> bool {
+    let first = app.engine.target_tracks().first().copied();
+    if let Some(why) = cannot_insert(app, plugin, preset, first) {
+        // With no track selected only the browser says so: a screen reader would read it out twice.
+        if first.is_some() || app.plugin_browser.target.is_some() {
+            app.ui.status.clone_from(&why);
+        }
+        app.plugin_browser.note = why;
         return false;
     }
+    let (target, empty_only) = (app.plugin_browser.target, app.plugin_browser.empty_only);
+    let slot = match target {
+        Some(Target::Insert(t, slot)) => Some((t, slot)),
+        Some(Target::Instrument(t)) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        None => first.filter(|_| plugin.instrument()).map(|t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+    };
+    let (later, named) = (plugin.clone(), preset.map(str::to_string));
+    let waits = app.wait_for_try(&plugin.id, slot, move |app| {
+        finish_deferred_insert(app, target, empty_only, borrowed, &later, named.as_deref(), first);
+    });
+    if waits {
+        app.plugin_browser.note.clone_from(&app.ui.status);
+        return true;
+    }
+    insert_now(app, plugin, preset, first)
+}
+
+fn finish_deferred_insert(
+    app: &mut SoundApp,
+    target: Option<Target>,
+    empty_only: bool,
+    borrowed: bool,
+    plugin: &Plugin,
+    preset: Option<&str>,
+    first: Option<soundcraft_model::TrackId>,
+) {
+    let b = &mut app.plugin_browser;
+    let before = (std::mem::replace(&mut b.target, target), std::mem::replace(&mut b.empty_only, empty_only));
+    insert_now(app, plugin, preset, first);
+    // Another picker only borrowed the browser's target; or the browser was aimed elsewhere meanwhile: it stays so.
+    if borrowed || before != (target, empty_only) {
+        (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
+    }
+}
+
+/// Why this pick can't go in whatever its plugin's try says.
+fn cannot_insert(app: &SoundApp, plugin: &Plugin, preset: Option<&str>, first: Option<soundcraft_model::TrackId>) -> Option<String> {
+    let why = match (app.plugin_browser.target, plugin.instrument()) {
+        (_, true) if preset.is_some() => {
+            let why = "Presets for instruments aren't supported yet: the engine applies presets to inserts only.";
+            return Some(crate::localization::text(why).to_string());
+        }
+        (Some(Target::Insert(..)), true) => "an instrument goes in an instrument slot",
+        (Some(Target::Instrument(_)), false) => "an effect goes in an insert slot",
+        (None, _) if first.is_none() => "select a track first",
+        _ => return None,
+    };
+    Some(crate::localized_format!("{plugin} not inserted: {why}", plugin = plugin.name, why = crate::localization::text(why)))
+}
+
+/// [`insert`], with `first` the track for a browser aimed at no slot.
+fn insert_now(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>, first: Option<soundcraft_model::TrackId>) -> bool {
+    let instrument = plugin.instrument();
     // Handed over as an empty slot: filled meanwhile, a pick would replace what is there now.
     if let (Some(Target::Insert(t, slot)), false, true) = (app.plugin_browser.target, instrument, app.plugin_browser.empty_only) {
         let filled = app.engine.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).is_some_and(Option::is_some);
@@ -651,7 +719,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         (Some(Target::Insert(t, slot)), false) if preset.is_none() => Some((t, slot)),
         (Some(Target::Instrument(t)), true) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
         // `mix.instrument` without a track takes the first of these.
-        (None, true) => app.engine.target_tracks().first().map(|&t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+        (None, true) => first.map(|t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
         _ => None,
     };
     if let Some((t, slot)) = held
@@ -668,17 +736,11 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         return true;
     }
     let command = if instrument { "mix.instrument" } else { "mix.insert" };
-    let params = match (app.plugin_browser.target, instrument) {
-        (Some(Target::Insert(t, slot)), false) => json!({"plugin": plugin.id, "track": t.0, "slot": slot}),
-        (Some(Target::Instrument(t)), true) => json!({"plugin": plugin.id, "track": t.0}),
-        (Some(_), _) => {
-            let why = if instrument { "an instrument goes in an instrument slot" } else { "an effect goes in an insert slot" };
-            app.plugin_browser.note =
-                crate::localized_format!("{plugin} not inserted: {why}", plugin = plugin.name, why = crate::localization::text(why));
-            app.ui.status.clone_from(&app.plugin_browser.note);
-            return false;
-        }
-        (None, _) => json!({"plugin": plugin.id}),
+    let params = match (app.plugin_browser.target, first) {
+        (Some(Target::Insert(t, slot)), _) => json!({"plugin": plugin.id, "track": t.0, "slot": slot}),
+        (Some(Target::Instrument(t)), _) => json!({"plugin": plugin.id, "track": t.0}),
+        (None, Some(t)) => json!({"plugin": plugin.id, "track": t.0}),
+        (None, None) => json!({"plugin": plugin.id}),
     };
     let (result, mut warnings) = run_noted(app, command, params);
     let v = match result {
@@ -727,13 +789,13 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
 pub(crate) fn insert_for(app: &mut SoundApp, target: Option<Target>, plugin: &Plugin, preset: Option<&str>) -> bool {
     let b = &mut app.plugin_browser;
     let before = (std::mem::replace(&mut b.target, target), std::mem::take(&mut b.empty_only));
-    let done = insert(app, plugin, preset);
+    let done = insert_with(app, plugin, preset, true);
     (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
     done
 }
 
 /// The stored name of the factory default, as the insert's preset menu stores it.
-const FACTORY_DEFAULT: &str = "<factory default>";
+pub(crate) const FACTORY_DEFAULT: &str = "<factory default>";
 
 fn preset_label(name: &str) -> &str {
     if name == FACTORY_DEFAULT { crate::localization::text("Default") } else { name }
@@ -1770,6 +1832,58 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_preset_of_a_built_in_plugin_loads_or_is_refused() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-damaged-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let info = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.params.len() > 2).unwrap();
+        let folder = dir.join(crate::preset_folder_name(info.id));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(dir.clone());
+        let track = app.run("track.new", json!({"kind": "audio"})).unwrap();
+        let track = app.engine.session().tracks.last().map(|t| t.id).unwrap_or_else(|| panic!("no track: {track}"));
+        app.run("mix.insert", json!({"track": track.0, "slot": 0, "plugin": info.id})).unwrap();
+        let insert =
+            |app: &crate::SoundApp| serde_json::to_value(app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap()).unwrap();
+        let good: serde_json::Map<String, serde_json::Value> = info.params.iter().map(|p| (p.id.to_string(), json!(p.max))).collect();
+        let good = json!({"params": good});
+        // Without this, every file could be refused (a wrong folder, say) and the checks below would never run.
+        std::fs::write(folder.join("Hall.json"), good.to_string()).unwrap();
+        super::apply_preset(&mut app, info.id, track, 0, "Hall").unwrap();
+        let before = insert(&app);
+        let mut files: Vec<String> = Vec::new();
+        let text = good.to_string();
+        files.extend((0..text.len()).step_by(7).map(|n| text[..n].to_string()));
+        let refused_from_here = files.len();
+        for value in [json!(1e300), json!(-1e300), json!(null), json!("loud"), json!([])] {
+            for p in info.params {
+                let mut v = good.clone();
+                v["params"][p.id] = value.clone();
+                files.push(v.to_string());
+            }
+        }
+        for (i, text) in files.iter().enumerate() {
+            std::fs::write(folder.join("Hall.json"), text).unwrap();
+            let loaded = super::apply_preset(&mut app, info.id, track, 0, "Hall");
+            if i < refused_from_here {
+                assert!(loaded.is_err(), "a preset cut short is refused: {text}");
+                assert_eq!(insert(&app), before, "and leaves the plugin's settings alone");
+            } else {
+                // A value that isn't a number is replaced by the default, so none of these is refused.
+                assert!(loaded.is_ok(), "a preset with a damaged value loads: {loaded:?} from {text}");
+                let session = app.engine.session();
+                let insert = session.track(track).unwrap().mixer.inserts[0].as_ref().unwrap();
+                for p in info.params {
+                    if let Some(v) = insert.params.get(p.id) {
+                        assert!((p.min..=p.max).contains(v), "{} = {v} from {text}", p.id);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_rename_onto_an_existing_preset_keeps_the_one_selected() {
         let dir = std::env::temp_dir().join(format!("sc-browser-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2097,5 +2211,30 @@ mod tests {
         h.run_steps(2);
         assert_eq!(head(&h), during, "the list doesn't move when the progress goes");
         assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
+    }
+
+    /// A deferred Slot panel insert (`borrowed == true`) always restores the Browser's target even when both aimed at
+    /// the same empty slot with `empty_only == false`, while the Browser's own pick still clears it.
+    #[test]
+    fn a_deferred_slot_panel_insert_keeps_the_browsers_matching_target() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let gain = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
+
+        app.plugin_browser.target = Some(super::Target::Insert(track, 0));
+        app.plugin_browser.empty_only = false;
+        super::finish_deferred_insert(&mut app, Some(super::Target::Insert(track, 0)), false, true, &gain, None, Some(track));
+        assert!(app.engine.session().track(track).unwrap().mixer.inserts[0].is_some());
+        assert_eq!(app.plugin_browser.target, Some(super::Target::Insert(track, 0)));
+        assert!(!app.plugin_browser.empty_only);
+
+        app.plugin_browser.target = Some(super::Target::Insert(track, 1));
+        app.plugin_browser.empty_only = false;
+        super::finish_deferred_insert(&mut app, Some(super::Target::Insert(track, 1)), false, false, &gain, None, Some(track));
+        assert!(app.engine.session().track(track).unwrap().mixer.inserts[1].is_some());
+        assert_eq!(app.plugin_browser.target, None);
     }
 }

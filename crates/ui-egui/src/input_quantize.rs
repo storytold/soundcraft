@@ -1,10 +1,11 @@
 //! Input Quantize: the Edit toolbar's key with its menu, and the window behind Event › MIDI Operations › Input
 //! Quantize. All of them set `event.input_quantize`, so agents and the command line can do the same.
 
-use crate::theme::{Tokens, bold, mono};
-use crate::widgets::key;
+use crate::theme::{Tokens, bold, paint_numerals};
+use crate::toolbar;
 use crate::{SoundApp, icons};
-use egui::{Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use craft_ui::contract::Props as _;
+use egui::{Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::Session;
 use soundcraft_time::TICKS_PER_QUARTER;
@@ -114,7 +115,7 @@ pub(crate) fn menu_open(ctx: &egui::Context) -> bool {
 
 /// Whether the group fits beside the rest of the toolbar (`others` wide) in a window `width` wide.
 pub fn fits(ui: &Ui, others: f32, width: f32) -> bool {
-    others + group_width(ui) + crate::toolbar::GAP <= width
+    others + toolbar::section_width(group_width(ui)) <= width
 }
 
 /// Whether the toolbar shows the group even where it doesn't fit: while Input Quantize is on or its menu is open.
@@ -124,7 +125,7 @@ pub fn in_use(app: &SoundApp, ui: &Ui) -> bool {
 
 fn focus_ring(ui: &Ui, resp: &egui::Response, t: &Tokens) {
     if resp.has_focus() {
-        ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+        ui.painter().rect_stroke(resp.rect.expand(1.0), 0.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
     }
 }
 
@@ -132,27 +133,25 @@ fn focus_ring(ui: &Ui, resp: &egui::Response, t: &Tokens) {
 pub fn toolbar_group(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let on = is_on(app);
-    let (r, _) = ui.allocate_exact_size(vec2(group_width(ui), 64.0), Sense::hover());
-    ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
+    toolbar::section(ui, group_width(ui), |ui, r| {
+        let r = toolbar::readout(ui, r, toolbar::TWO_LINES[0], toolbar::TWO_LINES[1]);
 
-    let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 8.0), pos2(r.max.x - 6.0, r.min.y + 26.0));
-    let resp = ui.interact(cell, ui.scope_id().with("input_quantize"), Sense::click());
-    let name = crate::localization::text("Input Quantize");
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, name));
-    key(ui.painter(), cell, &resp, if on { t.mode_on } else { t.counter_off });
-    ui.painter().text(cell.center(), Align2::CENTER_CENTER, name, bold(11.0), if on { t.mode_on_text } else { t.mode_off_text });
-    focus_ring(ui, &resp, &t);
-    if resp.on_hover_text(crate::localization::text("Put MIDI notes on the grid as they are recorded")).clicked() {
-        let _ = app.run(COMMAND, json!({"enabled": !on}));
-    }
+        let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 5.0), pos2(r.max.x - 6.0, r.min.y + 20.0));
+        let name = crate::localization::text("Input Quantize");
+        let button = toolbar::keys::button(ui.scope_id().with("input_quantize"), name)
+            .tooltip(crate::localization::text("Put MIDI notes on the grid as they are recorded"));
+        if toolbar::keys::readout_key(ui, button, cell, cell, name, 11.0, on).clicked() {
+            let _ = app.run(COMMAND, json!({"enabled": !on}));
+        }
 
-    let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 34.0), pos2(r.max.x - 4.0, r.min.y + 54.0));
-    let resp = ui.interact(cell, ui.scope_id().with("input_quantize_grid"), Sense::click());
-    let grid = grid_label(app.engine.session());
-    ui.painter().text(pos2(cell.max.x - 14.0, cell.center().y), Align2::RIGHT_CENTER, &grid, mono(11.0), t.counter_text);
-    icons::draw(ui.painter(), Rect::from_center_size(pos2(cell.max.x - 6.0, cell.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
-    focus_ring(ui, &resp, &t);
-    menu(app, ui, resp, &grid);
+        let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
+        let resp = ui.interact(cell, ui.scope_id().with("input_quantize_grid"), Sense::click());
+        let grid = grid_label(app.engine.session());
+        paint_numerals(ui.painter(), pos2(cell.max.x - 14.0, cell.center().y), &grid, 11.0, t.counter_text);
+        icons::draw(ui.painter(), Rect::from_center_size(pos2(cell.max.x - 6.0, cell.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+        focus_ring(ui, &resp, &t);
+        menu(app, ui, resp, &grid);
+    });
 }
 
 /// The settings under the toolbar's grid value `resp`.

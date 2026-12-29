@@ -1,5 +1,6 @@
-//! Grips on the roll's two top corners that trim or extend the clip being edited, by dragging or, with the keyboard on
-//! one, by a grid step with the left and right arrow keys.
+//! Grips at the top of the clip's two ends that trim or extend the clip being edited, by dragging or, with the keyboard
+//! on one, by a grid step with the left and right arrow keys. On a clip shown whole they are in the roll's top corners;
+//! zoomed in, an end that is scrolled out of the roll has no grip until it is back in view.
 
 use super::{Roll, target_clip};
 use crate::SoundApp;
@@ -45,8 +46,13 @@ fn key_steps(ui: &Ui, id: egui::Id) -> Option<i64> {
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let color = crate::theme::Tokens::current().text;
     let ends =
-        [(true, g.roll.min.x, 1.0, crate::localization::text("Clip Start")), (false, g.roll.max.x, -1.0, crate::localization::text("Clip End"))];
-    for (start, x, inward, name) in ends {
+        [(true, g.x_of(0), 1.0, crate::localization::text("Clip Start")), (false, g.x_of(g.len_ticks), -1.0, crate::localization::text("Clip End"))];
+    for (start, end_x, inward, name) in ends {
+        // Rounding can leave an end that is in view a hair outside.
+        let x = end_x.clamp(g.roll.min.x, g.roll.max.x);
+        if (end_x - x).abs() > 0.5 {
+            continue;
+        }
         let rect = Rect::from_two_pos(pos2(x, g.roll.min.y), pos2(x + inward * GRIP.x, g.roll.min.y + GRIP.y));
         let resp = ui.interact(rect, ui.scope_id().with(("clip-edge", cid.0, start)), Sense::drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
@@ -58,7 +64,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             let by = g.grid_ticks.max(1).saturating_mul(steps);
             (steps != 0).then(|| landing(by, start, g.len_ticks, g.grid_ticks))
         }) {
-            trim(app, cid, start, to);
+            trim_in_view(app, cid, start, to);
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(name);
         // A bracket facing into the clip, filled so it stays visible over notes.
@@ -83,7 +89,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
                 if let Some((_, to)) = app.midi.edge_drag {
                     // Past the roll's edge the line is not drawn, but the drag still counts.
                     let at = g.x_of(to);
-                    painter.line_segment([pos2(at, g.roll.min.y), pos2(at, g.roll.max.y)], Stroke::new(1.0, color));
+                    painter.with_clip_rect(g.roll).line_segment([pos2(at, g.roll.min.y), pos2(at, g.roll.max.y)], Stroke::new(1.0, color));
                 }
             }
         }
@@ -93,9 +99,17 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             && end == start
             && !crate::framework::escape_pressed(ui.ctx())
         {
-            trim(app, cid, end, to);
+            trim_in_view(app, cid, end, to);
         }
     }
+}
+
+/// [`trim`], keeping that end on screen: zoomed in, the clip's new length moves it, and a grip that
+/// went out of view would lose the keyboard.
+fn trim_in_view(app: &mut SoundApp, cid: ClipId, start: bool, to: i64) {
+    trim(app, cid, start, to);
+    // Past the last place the view can start, which it is held to.
+    let _ = app.run("ui.midi_view", json!({"left_tick": if start { 0 } else { to }}));
 }
 
 /// Move one end of the clip to note tick `to`.
