@@ -3588,6 +3588,30 @@ fn click_only_during_record_follows_recording() {
     assert!(rec.iter().any(|c| c.iter().any(|x| x.abs() > 0.1)));
 }
 
+#[test]
+fn the_mono_output_is_heard_alike_on_both_sides_and_leaves_bounces_alone() {
+    let (mut s, _) = multichannel_session(ChannelFormat::Stereo, ChannelFormat::Stereo, 9600);
+    let wide = render_playback(&s, 9600, 512, false);
+    assert!((wide[0][5000] - wide[1][5000]).abs() > 0.05);
+    let bounced = render_range(&s, Range::new(0, 9600), 512);
+    s.edit.set_flag(mono::MONO_OUTPUT, true);
+    let heard = render_playback(&s, 9600, 512, false);
+    for i in 512..9600 {
+        let middle = 0.5 * (wide[0][i] + wide[1][i]);
+        assert!((heard[0][i] - middle).abs() < 1e-6 && (heard[1][i] - middle).abs() < 1e-6, "{i}");
+    }
+    assert_eq!(render_range(&s, Range::new(0, 9600), 512), bounced);
+}
+
+#[test]
+fn a_muted_master_silences_the_mix() {
+    let (mut s, _) = multichannel_session(ChannelFormat::Stereo, ChannelFormat::Stereo, 9600);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, Some("Main"));
+    assert!(render_playback(&s, 9600, 512, false)[0][5000].abs() > 0.05);
+    s.track_mut(master).unwrap().mixer.mute = true;
+    assert!(render_playback(&s, 9600, 512, false).iter().flatten().all(|x| *x == 0.0));
+}
+
 /// A session with one track of `fmt` playing a distinct DC level per channel (0.1, 0.2, …).
 fn multichannel_session(fmt: ChannelFormat, main: ChannelFormat, frames: usize) -> (Session, TrackId) {
     let mut s = Session::default();

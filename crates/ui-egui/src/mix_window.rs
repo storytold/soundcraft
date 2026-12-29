@@ -338,13 +338,15 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             let session = app.engine.session_arc();
             let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
             let color = app.ui.mix_views.iter().any(|v| v == "color");
+            let strip_w = strip_width(app.ui.narrow_mix) - 2.0 * STRIP_MARGIN;
+            let pan_h = ids.iter().filter_map(|id| tracks.get(id)).map(|t| pan_height(app, t, strip_w)).fold(PAN_KNOBS_H, f32::max);
             let drawn: Vec<StripLayout> = ids
                 .iter()
                 .zip(&chains)
                 .zip(&sides)
                 .map(|((id, chain), frame_sides)| {
                     let bands = color.then(|| tracks.get(id).map(|track| band_colours(&tracks, track, chain))).flatten();
-                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands }, scroll_to == Some(*id), deep_top, h)
+                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands, pan_h }, scroll_to == Some(*id), deep_top, h)
                 })
                 .collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
@@ -715,6 +717,8 @@ struct StripCtx<'a> {
     deep_top: f32,
     /// The comments box's height, from [`comments_box_h`].
     comments_box_h: f32,
+    /// The room every strip keeps for its pan, whatever it has there, so that the faders are level.
+    pan_h: f32,
 }
 
 impl StripCtx<'_> {
@@ -741,6 +745,8 @@ struct StripPlace<'a> {
     chain: &'a [TrackId],
     frame_sides: (f32, f32),
     bands: Option<([Color32; BAND_ROWS], usize)>,
+    /// See [`StripCtx::pan_h`].
+    pan_h: f32,
 }
 
 struct StripLayout {
@@ -755,7 +761,7 @@ struct StripLayout {
 /// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour bands at its top and
 /// foot take their height from the controls' area, so the fader gives it up.
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
-    let StripPlace { chain, frame_sides, bands } = place;
+    let StripPlace { chain, frame_sides, bands, pan_h } = place;
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
@@ -822,6 +828,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
         frame_sides,
         deep_top,
         comments_box_h: comments_box_h(ui),
+        pan_h,
     };
     // Preamp and instrument rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
@@ -1280,19 +1287,34 @@ fn group_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
 /// The start of the undo key of a surround panner.
 const PANNER_KEY: &str = "span:";
 
+/// The height of the pan knobs with their numbers.
+const PAN_KNOBS_H: f32 = 54.0;
+
+fn surround_panner_size(inner_w: f32) -> f32 {
+    (inner_w - 4.0).min(88.0)
+}
+
+/// The height that the pan of `track` needs in a strip whose controls are `inner_w` wide.
+fn pan_height(app: &SoundApp, track: &Track, inner_w: f32) -> f32 {
+    if !surround_panned(app, track) {
+        return PAN_KNOBS_H;
+    }
+    let rows = if output_format(app, track).has_height() { 2.0 } else { 1.0 };
+    surround_panner_size(inner_w) + rows * 11.0 + 6.0
+}
+
 /// Pan: a surround panner when the output is multichannel, else the stereo knobs.
-fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
     let StripCtx { track, id, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     // Pan: a surround panner when the output is multichannel, else the stereo knobs.
     let out_fmt = output_format(app, track);
     if surround_panned(app, track) {
-        let size = (inner_w - 4.0).min(88.0);
+        let size = surround_panner_size(inner_w);
         let sp = track.mixer.surround.unwrap_or_else(|| {
             SurroundPan::from_stereo(if track.mixer.pan.len() == 1 { track.mixer.pan.first().copied().unwrap_or(0.0) } else { 0.0 })
         });
-        let rows = if out_fmt.has_height() { 2.0 } else { 1.0 };
-        let pr = Rect::from_min_size(pos2(x0 + (inner_w - size) * 0.5, y), vec2(size, size + rows * 11.0));
+        let pr = Rect::from_min_size(pos2(x0 + (inner_w - size) * 0.5, y), vec2(size, pan_height(app, track, inner_w) - 6.0));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(pr).layout(egui::Layout::top_down(egui::Align::Min)));
         c.spacing_mut().item_spacing.y = 1.0;
         let speakers = panner_speakers(out_fmt);
@@ -1316,9 +1338,7 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         if gesture.clicked && app.engine.merge_key() == Some(merge.as_str()) {
             app.engine.end_merge();
         }
-        y += size + rows * 11.0 + 6.0;
     } else if !track.mixer.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind) {
-        // A track with nothing to pan, such as a master, has a taller fader instead.
         let n = track.mixer.pan.len().min(2);
         let ks = if n == 2 { (inner_w / 2.0 - 6.0).min(32.0) } else { 34.0 };
         for i in 0..n {
@@ -1350,15 +1370,43 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
         }
-        y += 54.0;
     }
-    y
+    y + cx.pan_h
+}
+
+/// A master's keys, in the rows where the other strips have theirs: the output in mono or stereo, and Mute.
+fn master_keys(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
+    let StripCtx { track, id, x0, inner_w, narrow, .. } = *cx;
+    let t = Tokens::current();
+    let key = |ui: &mut Ui, y: f32| ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 18.0))));
+    let size = vec2(inner_w, 18.0);
+    let mono = app.engine.session().edit.flag(soundcraft_mix::mono::MONO_OUTPUT);
+    let shown = match (mono, narrow) {
+        (true, _) => crate::localization::text("MONO"),
+        (false, false) => crate::localization::text("STEREO"),
+        (false, true) => "ST",
+    };
+    let tip = crate::localization::text("Mono output: hear the mix in mono. Bounces stay in stereo");
+    if text_toggle(&mut key(ui, y), size, shown, mono, t.solo, tip).clicked() {
+        let _ = app.run("options.mono_output", json!({"value": !mono}));
+    }
+    let label = crate::localized_format!("Mute for {}", track.name);
+    if text_toggle(&mut key(ui, y + 22.0), size, "M", track.mixer.mute, t.mute, &label).clicked() {
+        let mods = ui.input(|i| i.modifiers);
+        if mods.any() || !fader_select::switch(app, id, "mix.mute", track.mixer.mute, |_| true) {
+            crate::solo_mute::mute_click(app, id, mods);
+        }
+    }
+    y + 48.0
 }
 
 /// Rec / Input / Solo / Mute.
 fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
+    if track.kind == TrackKind::Master {
+        return master_keys(app, ui, cx, y);
+    }
     // Rec / Input / Solo / Mute.
     let bw = (inner_w - 6.0) / 2.0;
     let mut row = ui.new_child(
@@ -1390,36 +1438,30 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             }
         }
     }
-    // Solo and mute are level on every strip that has them; a master has neither row, and a taller fader.
-    if track.kind != TrackKind::Master {
-        y += 22.0;
-    }
+    y += 22.0;
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0))).layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
     row.spacing_mut().item_spacing.x = 6.0;
-    if track.kind != TrackKind::Master {
-        let solo_label = crate::localized_format!("Solo for {}", track.name);
-        let solo = text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label);
-        if track.mixer.solo_safe {
-            crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
-        }
-        let mods = row.input(|i| i.modifiers);
-        let momentary = app.engine.session().edit.solo_mode.contains("momentary");
-        let not_master = |t: &Track| t.kind != TrackKind::Master;
-        if mods.any() || momentary || !solo.clicked() || !fader_select::switch(app, id, "mix.solo", track.mixer.solo, not_master) {
-            crate::solo_mute::solo_button(app, id, &solo, mods);
-        }
-        let mute_label = crate::localized_format!("Mute for {}", track.name);
-        if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
-            let mods = row.input(|i| i.modifiers);
-            if mods.any() || !fader_select::switch(app, id, "mix.mute", track.mixer.mute, not_master) {
-                crate::solo_mute::mute_click(app, id, mods);
-            }
-        }
-        y += 26.0;
+    let solo_label = crate::localized_format!("Solo for {}", track.name);
+    let solo = text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label);
+    if track.mixer.solo_safe {
+        crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
     }
-    y
+    let mods = row.input(|i| i.modifiers);
+    let momentary = app.engine.session().edit.solo_mode.contains("momentary");
+    let not_master = |t: &Track| t.kind != TrackKind::Master;
+    if mods.any() || momentary || !solo.clicked() || !fader_select::switch(app, id, "mix.solo", track.mixer.solo, not_master) {
+        crate::solo_mute::solo_button(app, id, &solo, mods);
+    }
+    let mute_label = crate::localized_format!("Mute for {}", track.name);
+    if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
+        let mods = row.input(|i| i.modifiers);
+        if mods.any() || !fader_select::switch(app, id, "mix.mute", track.mixer.mute, |_| true) {
+            crate::solo_mute::mute_click(app, id, mods);
+        }
+    }
+    y + 26.0
 }
 
 /// The fader and its meter.

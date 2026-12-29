@@ -42,6 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         option!("options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
         option!("options.low_latency_monitoring", "Low Latency Monitoring", "options.low_latency_monitoring"),
+        option!("options.mono_output", "Mono Output", "options.mono_output"),
         // Off by default: arming a track does not feed its input to the outputs (#42). The flag is
         // `soundcraft_mix::MONITOR_ARMED_INPUT`.
         option!("options.monitor_record_enabled_input", "Monitor Input on Record-Enabled Tracks", "options.monitor_record_enabled_input"),

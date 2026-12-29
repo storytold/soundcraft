@@ -44,12 +44,47 @@ fn mix_strips_of_masters_and_vcas_have_no_pan_and_no_sends() {
     }
 }
 
+/// Every fader starts and ends at the same height, whatever the strip has above it.
+fn assert_level(h: &Harness<'_, SoundApp>) {
+    let faders = ["Vox", "Main", "Lead"].map(|name| h.get_by_label(&format!("{name} level")).rect().y_range());
+    assert!(faders.iter().all(|f| (f.min - faders[0].min).abs() < 0.1 && (f.max - faders[0].max).abs() < 0.1), "{faders:?}");
+}
+
 #[test]
-fn a_masters_fader_takes_the_room_of_the_controls_it_lacks() {
-    let h = harness(MainWindow::Mix);
-    let (master, audio) = (h.get_by_label("Main level").rect(), h.get_by_label("Vox level").rect());
-    assert_eq!(master.max.y, audio.max.y);
-    assert!(master.min.y < audio.min.y - 90.0, "{master:?} {audio:?}");
+fn faders_are_level_on_every_strip_however_the_sections_are_sized() {
+    let mut h = harness(MainWindow::Mix);
+    assert_level(&h);
+    let tall = |h: &Harness<'_, SoundApp>| h.get_by_label("Main level").rect().height();
+    let before = tall(&h);
+    h.state_mut().ui.mix_views = ["all".to_owned()].to_vec();
+    for (section, rows) in [("inserts_ae", 2), ("sends_ae", 1), ("io", 0)] {
+        h.state_mut().run("view.mix_rows", json!({"section": section, "rows": rows})).unwrap();
+        h.run_steps(4);
+        assert_level(&h);
+    }
+    h.state_mut().ui.mix_views = ["io".to_owned()].to_vec();
+    h.run_steps(4);
+    assert_level(&h);
+    assert!(tall(&h) > before + 100.0, "less above gives every fader more room");
+    // Surround panners are taller than the knobs, and only some strips have one.
+    h.state_mut().run("setup.main_format", json!({"format": "5.1"})).unwrap();
+    h.run_steps(6);
+    assert_level(&h);
+}
+
+#[test]
+fn a_master_switches_the_output_to_mono_and_mutes_the_mix() {
+    let mut h = harness(MainWindow::Mix);
+    let mono = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.flag("options.mono_output");
+    for on in [true, false] {
+        h.get_by_label_contains("Mono output:").click();
+        h.run_steps(3);
+        assert_eq!(mono(&h), on);
+    }
+    h.get_by_label("Mute for Main").click();
+    h.run_steps(3);
+    let muted = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().track_by_name(name).unwrap().mixer.mute;
+    assert!(muted(&h, "Main") && !muted(&h, "Vox"));
 }
 
 #[test]

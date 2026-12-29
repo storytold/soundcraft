@@ -82,6 +82,7 @@ mod lfe;
 mod live_midi;
 mod meter;
 mod midi;
+pub mod mono;
 mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 mod overview;
@@ -267,6 +268,7 @@ pub struct MixEngine {
     listen_share: f32,
     /// The main output on fewer speakers ([`downmix`]).
     fold: downmix::MonitorFold,
+    mono: mono::MonoOutput,
     /// A stem: a track that the solo mutes puts nothing into the busses, not even by a pre-fader send.
     stem: bool,
     /// When and how late each strip is rendered, worked out with `order`.
@@ -425,6 +427,7 @@ impl MixEngine {
             listens: false,
             listen_share: 0.0,
             fold: Default::default(),
+            mono: mono::MonoOutput::default(),
             plan: key::Plan::default(),
             targets: Vec::new(),
             latency: 0,
@@ -1443,9 +1446,10 @@ impl MixEngine {
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.
                 let clock = blk.clock(age);
-                let level = volume_level(t);
+                let level = if t.mixer.mute { Level::Fixed(-144.0) } else { volume_level(t) };
                 let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], clock, frames);
                 copy_with_gain(&[level, ramp], clock, 0..frames, f32::INFINITY, &strip.buf, &mut self.main);
+                strip::gate_mute_automation(t, None, clock, &mut self.main, frames);
                 let m = self.meters.entry(t.id).or_default();
                 m.measure(&self.main, frames, strip.gr);
                 m.plugin_failures = strip.failures;
@@ -1517,6 +1521,11 @@ impl MixEngine {
                     *d = if v.is_finite() { v } else { 0.0 };
                 }
             }
+        }
+        // For the ears alone, as the metronome is: what is written to a file keeps its width.
+        if !self.offline {
+            let on = self.metronome && s.edit.flag(mono::MONO_OUTPUT);
+            self.mono.play(s, on, self.listen_step(true), frames, out);
         }
         self.listen_share = (from + step * frames as f32).clamp(0.0, 1.0);
         self.main_meter.measure(&self.main, frames, 0.0);

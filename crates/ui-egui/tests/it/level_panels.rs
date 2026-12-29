@@ -76,17 +76,16 @@ fn one_measure_at_a_time_is_chosen_and_the_true_peak_stays() {
     assert!(h.state_mut().run("meters.measure", json!({"value": "loud"})).is_err());
 }
 
-/// The strips have no loudness; a master, which has nothing to pan, solo or record, has a taller fader.
+/// The strips have no loudness, and a master's fader is level with those of the tracks.
 #[test]
-fn the_master_strip_is_all_fader() {
+fn the_master_strip_has_a_fader_like_the_others() {
     let mut h = harness();
     h.state_mut().run("window.mix", json!({})).unwrap();
     h.run_steps(6);
     assert!(h.query_by_role_and_label(Role::ComboBox, "Loudness measure").is_none());
     let fader = |name: &str| h.get_by_role_and_label(Role::Slider, &format!("{name} level")).rect();
     let (master, kick) = (fader("Master 1"), fader("Kick"));
-    assert_eq!((master.max.y, master.width()), (kick.max.y, kick.width()));
-    assert!(master.min.y <= kick.min.y - 90.0, "{master:?} {kick:?}");
+    assert_eq!((master.y_range(), master.width()), (kick.y_range(), kick.width()));
 }
 
 #[test]

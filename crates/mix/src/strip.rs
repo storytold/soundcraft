@@ -1216,11 +1216,11 @@ pub(crate) fn mute_automation_at<'a>(t: &'a Track, vca: Option<&'a Track>) -> Op
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy. The lane is read by the
 /// fader's clock.
-fn gate_mute_automation(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+pub(crate) fn gate_mute_automation(t: &Track, vca: Option<&Track>, clock: Clock, buf: &mut [Vec<f32>], frames: usize) {
     if let Some(muted) = mute_automation_at(t, vca) {
         for i in 0..frames {
-            if muted(strip.clock.at(i)) {
-                for channel in strip.buf.iter_mut() {
+            if muted(clock.at(i)) {
+                for channel in buf.iter_mut() {
                     if let Some(sample) = channel.get_mut(i) {
                         *sample = 0.0;
                     }
@@ -1346,7 +1346,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     strip.clock = blk.clock(strip.send_post_age);
     let vca = active_vca(s, t);
     apply_fader(t, vca, strip, frames);
-    gate_mute_automation(t, vca, strip, frames);
+    gate_mute_automation(t, vca, strip.clock, &mut strip.buf, frames);
 }
 
 /// Silences a block the plugin filled with NaN or infinity and takes the plugin out until the

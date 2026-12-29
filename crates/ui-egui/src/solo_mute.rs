@@ -98,7 +98,8 @@ pub(crate) fn release_held_solo(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// A click on `track`'s Mute button, with the modifiers held.
 pub(crate) fn mute_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
-    let _ = if mods.alt {
+    let master = app.engine.session().track(track).is_some_and(|t| t.kind == TrackKind::Master);
+    let _ = if mods.alt && !master {
         let muted = app.engine.session().track(track).is_some_and(|t| t.mixer.mute);
         let tracks = all_tracks(app);
         app.run("mix.mute", json!({"tracks": tracks, "value": !muted}))
