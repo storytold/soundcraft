@@ -491,10 +491,10 @@ impl Tokens {
         name_field_sel: Color32::from_rgb(232, 232, 232),
         ruler_bg: Color32::from_rgb(40, 40, 41),
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
-        ruler_text: Color32::from_rgb(178, 178, 180),
+        ruler_text: Color32::from_rgb(150, 150, 152),
         ruler_tick: Color32::from_rgb(96, 96, 98),
-        tempo_ruler: Color32::from_rgb(46, 116, 78),
-        meter_ruler: Color32::from_rgb(44, 108, 140),
+        tempo_ruler: Color32::from_rgb(38, 100, 66),
+        meter_ruler: Color32::from_rgb(36, 94, 122),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
@@ -542,7 +542,7 @@ impl Tokens {
         big_counter_bg: Color32::from_rgb(0, 0, 0),
         header_selected: Color32::from_rgb(52, 58, 66),
         strip_selected: Color32::from_rgb(54, 58, 64),
-        marker_text: Color32::from_rgb(236, 236, 236),
+        marker_text: Color32::from_rgb(214, 214, 214),
         playlist_lane: Color32::from_rgb(30, 30, 31),
         universe_bg: Color32::from_rgb(18, 18, 19),
         universe_view: Color32::from_rgb(255, 255, 255),
@@ -1870,6 +1870,8 @@ mod tests {
                 ("an idle counter key", t.mode_off_text, t.counter_off),
                 ("the tempo ruler", t.marker_text, t.tempo_ruler),
                 ("the meter ruler", t.marker_text, t.meter_ruler),
+                ("a ruler's name", t.ruler_text, t.panel_bg),
+                ("a ruler's numbers", t.ruler_text, t.ruler_bg),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);

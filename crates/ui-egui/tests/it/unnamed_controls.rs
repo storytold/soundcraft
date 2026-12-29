@@ -274,3 +274,24 @@ fn a_clip_effect_says_its_value_with_its_unit() {
         assert_eq!(focused.accesskit_node().value().as_deref(), Some(typed));
     }
 }
+
+#[test]
+fn the_keys_beside_the_ruler_names_work_from_the_keyboard() {
+    let mut h = harness();
+    let editor = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.flag("view.ruler.tempo_editor");
+    assert!(!editor(&h));
+    press(&mut h, Role::Button, "Tempo Editor");
+    assert!(editor(&h), "Enter opens the tempo editor");
+    assert!(on(&h, Role::Button, "Tempo Editor"), "the key says it is open");
+    press(&mut h, Role::Button, "Tempo Editor");
+    assert!(!editor(&h));
+    for add in ["Add Tempo Change", "Add Marker"] {
+        assert!(h.state().dialogs.open_name().is_none(), "{add}");
+        press(&mut h, Role::Button, add);
+        assert!(h.state().dialogs.open_name().is_some(), "{add} opens its dialog");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+    }
+    press(&mut h, Role::Button, "Add Meter Change");
+    assert!(h.state().ui.show_time_ops);
+}
