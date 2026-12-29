@@ -384,6 +384,12 @@ fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
 
 /// Puts what a command's `reply` says is missing from what it rendered on the status line.
 pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
+    if let Some(status) = render_warning(reply) {
+        app.ui.say(status);
+    }
+}
+
+pub(crate) fn render_warning(reply: &Value) -> Option<String> {
     let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
         let all = reply[list].as_array().into_iter().flatten();
         all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
@@ -392,9 +398,7 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
     let missing = missing_plugins(&listed("missing_plugins", "plugin"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
     let status: Vec<String> = [audio, missing, failed].into_iter().flatten().collect();
-    if !status.is_empty() {
-        app.ui.say(status.join(" "));
-    }
+    (!status.is_empty()).then(|| status.join(" "))
 }
 
 /// Refuses to replace the session while a bounce or a freeze holds its own copy, or another session is being

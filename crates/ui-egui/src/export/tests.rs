@@ -657,6 +657,38 @@ fn a_refused_capture_is_reported_after_background_bounces() {
 }
 
 #[test]
+fn stems_keep_the_render_warning_when_plugin_settings_cannot_be_read() {
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+    let dir = Folder::new();
+    let (mut app, track) = fixture();
+    let s = app.engine.session_mut();
+    s.track_mut(track).unwrap().instrument = None;
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 32]; 2] };
+    let source = soundcraft_engine::io::add_source(s, "Vox", audio, None, soundcraft_model::FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "Vox", source, 0, 0, 32);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    let before = Before::new(&app);
+    let export = |app: &mut SoundApp, name: &str| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        crate::bounce::start_stems(app, &json!({"dir":dir.path(name),"start":0,"end":32}), reply).unwrap();
+        finish_background_bounce(app);
+        answer.try_recv().unwrap()["result"].clone()
+    };
+    let first = export(&mut app, "missing");
+    let rendered = app.ui.status.clone();
+    assert!(rendered.contains("could not be loaded"), "{rendered}");
+    app.captured_states_for_test = Some(vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])]);
+    let both = export(&mut app, "both");
+    assert_eq!(both["missing_plugins"], first["missing_plugins"]);
+    assert_eq!(both["unread_plugins"][0]["plugin"], "clap:owned.export-state");
+    assert_eq!(both["warning"].as_str().unwrap().lines().next(), first["warning"].as_str());
+    assert!(app.ui.status.starts_with(&format!("{rendered} ")) && app.ui.status.contains("as last saved"), "{}", app.ui.status);
+    assert_eq!(app.ui.announcement, app.ui.status);
+    before.check(&app);
+}
+
+#[test]
 fn stems_report_the_track_name_at_start_even_after_undo() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
