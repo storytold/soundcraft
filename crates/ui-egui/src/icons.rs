@@ -22,6 +22,20 @@ pub(crate) fn pencil_cursor(ctx: &egui::Context, tip: Pos2) {
     ctx.set_cursor_icon(egui::CursorIcon::None);
 }
 
+/// The pointer where a drag pulls out a crossfade: two crossing fades, centred on `at`.
+pub(crate) fn crossfade_cursor(ctx: &egui::Context, at: Pos2) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("crossfade_cursor")));
+    let r = Rect::from_center_size(at, vec2(18.0, 12.0));
+    let lines = [[r.left_bottom(), r.right_top()], [r.left_top(), r.right_bottom()]];
+    // Dark around white, so it reads on light and dark clips.
+    for stroke in [Stroke::new(4.5, Color32::BLACK), Stroke::new(2.0, Color32::WHITE)] {
+        for line in lines {
+            painter.line_segment(line, stroke);
+        }
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+}
+
 /// Draw icon `name` inside `r` with colour `c`.
 pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
     let s = Stroke::new((r.width() / 14.0).clamp(1.2, 2.4), c);
