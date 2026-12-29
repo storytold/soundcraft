@@ -882,6 +882,13 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    /// Protect recovered audio even when opening an earlier version or
+    /// keeping an incomplete recording plan rules out retiring the history.
+    pub(crate) protect_recovered_streams: bool,
+    pub(crate) recovered: Option<autosave::Recovery>,
+    /// Directories created by a recovery save while its autosave couldn't record them.
+    /// A retry must still confirm their parents even if the directories now exist.
+    pub(crate) unconfirmed_dirs: BTreeSet<std::path::PathBuf>,
     /// What recording placed in the document since the session was opened, saved or not. Undo and
     /// Redo move it with the document.
     takes: Arc<Vec<RecordedTake>>,
@@ -1151,6 +1158,9 @@ impl Engine {
             src_quality: SrcQuality::default(),
             plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
+            protect_recovered_streams: false,
+            recovered: None,
+            unconfirmed_dirs: BTreeSet::new(),
             takes: Arc::default(),
             saved_takes: Arc::default(),
             next_take: 0,
@@ -1492,6 +1502,8 @@ impl Engine {
     /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
     /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
+        self.protect_recovered_streams = false;
+        self.recovered = None;
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
@@ -1916,6 +1928,12 @@ impl Engine {
         self.kept_doc_arcs().map(Arc::as_ref)
     }
 
+    /// A scoped save can leave the document clean without confirming a
+    /// replacement for the only remaining recovery copy in the active writer.
+    pub fn needs_recovery_copy(&self) -> bool {
+        matches!(self.recovered, Some(autosave::Recovery::Replaced(_)))
+    }
+
     /// Whether the open session, or one Undo or Redo can bring back, has an import that plays its
     /// original from disk and is not saved yet: the autosave's copy may be all that is left of it
     /// once that file is gone, so the autosave is kept while this holds.
@@ -2041,16 +2059,18 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
-    /// nor the MIDI Editor's view, tool and the other tracks it shows, nor how Input Quantize is set.
+    /// nor the MIDI Editor's view, tool, scale and the other tracks it shows, nor how Input Quantize is set.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize"];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
+        let scale = cmd::scale_setting(&from.edit);
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
         let ed = &self.doc.edit;
         if (ed.tool, ed.edit_mode) != (from.edit.tool, from.edit.edit_mode)
             || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f))
             || values.iter().any(|k| ed.values.get(*k) != from.edit.values.get(*k))
+            || cmd::scale_setting(ed) != scale
             || !reference.is_empty()
         {
             let ed = &mut Arc::make_mut(&mut self.doc).edit;
@@ -2064,6 +2084,7 @@ impl Engine {
                     None => ed.values.remove(k),
                 };
             }
+            cmd::set_scale_setting(ed, scale.as_deref());
             for (flag, shown) in reference {
                 ed.set_flag(&flag, shown);
             }
