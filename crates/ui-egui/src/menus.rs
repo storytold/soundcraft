@@ -1055,6 +1055,17 @@ fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     Ok(())
 }
 
+/// The commands that act on the MIDI inputs themselves.
+fn midi_input_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    match id {
+        // From what was played on the MIDI inputs, unless a script passes the notes.
+        "event.retrospective_record" if p.get("notes").is_none() => Some(app.retro_record_command(p)),
+        // The devices themselves, not only the session's list (#1753).
+        "setup.midi_input_devices" => Some(app.midi_input_devices_command(p)),
+        _ => None,
+    }
+}
+
 fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if let Some(r) = window_command(app, id, p) {
         return Some(r);
@@ -1079,9 +1090,10 @@ fn run_delegated_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<R
         // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
         // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
         "setup.playback_engine" | "setup.hardware" => return Some(crate::windows::setup_audio_command(app, id, p)),
-        // The devices themselves, not only the session's list (#1753).
-        "setup.midi_input_devices" => return Some(app.midi_input_devices_command(p)),
         _ => {}
+    }
+    if let Some(r) = midi_input_command(app, id, p) {
+        return Some(r);
     }
     crate::midi_editor::command(app, id, p)
 }
