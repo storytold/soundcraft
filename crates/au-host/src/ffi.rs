@@ -225,7 +225,8 @@ impl HostTime {
         let bar = f64::from(self.numerator.load(Ordering::Relaxed)) * 4.0 / f64::from(self.denominator.load(Ordering::Relaxed).max(1));
         let bar_start = load_f64(&self.bar_start);
         if bar > 0.0 && quarters >= bar_start + bar {
-            self.bar_start.store((bar_start + bar).to_bits(), Ordering::Relaxed);
+            let bars = ((quarters - bar_start) / bar).floor();
+            self.bar_start.store((bar_start + bars * bar).to_bits(), Ordering::Relaxed);
         }
         self.samples.fetch_add(i64::try_from(frames).unwrap_or(0), Ordering::Relaxed);
         self.quarters.store(quarters.to_bits(), Ordering::Relaxed);
