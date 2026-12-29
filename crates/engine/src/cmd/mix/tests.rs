@@ -2114,6 +2114,34 @@ fn overlapping_groups_move_a_shared_member_once() {
     assert_eq!([track(&e, "A").mixer.volume_db, track(&e, "B").mixer.volume_db, track(&e, "C").mixer.volume_db], [-3.0, -3.0, -3.0]);
 }
 
+/// An ordinary grouped move must not alter a relative Trim fader's base.
+#[test]
+fn trim_enabled_group_member_keeps_its_base_volume() {
+    let mut e = Engine::default();
+    for (name, db) in [("A", -10.0), ("B", -8.0), ("C", -6.0)] {
+        e.execute("track.new", &json!({"name":name,"format":"mono"})).unwrap();
+        e.execute("mix.volume", &json!({"track":name,"db":db})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks":["A","B","C"],"attributes":["volume"]})).unwrap();
+    e.execute("mix.automation_mode", &json!({"track":"B","mode":"latch"})).unwrap();
+    e.execute("mix.volume_trim", &json!({"track":"B","enabled":true})).unwrap();
+    let b = track(&e, "B").id;
+    let c = track(&e, "C").id;
+    e.execute(
+        "mix.volume",
+        &json!({"track":"A","db":-7.0,"group_from_db":-10.0,
+        "group_levels":[{"track":b.0,"db":-20.0},{"track":c.0,"db":-6.0}]}),
+    )
+    .unwrap();
+    assert_eq!(track(&e, "A").mixer.volume_db, -7.0);
+    assert_eq!(track(&e, "B").mixer.volume_db, -8.0);
+    assert_eq!(track(&e, "C").mixer.volume_db, -3.0);
+    assert!(track(&e, "B").lane(&crate::cmd::trim_param()).is_none());
+    // Explicit base-level commands remain available to scripts.
+    e.execute("mix.volume", &json!({"track":"B","db":-9.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.volume_db, -9.0);
+}
+
 /// Relative links keep each member's offset, stop at the control's end, and leave other slots alone.
 #[test]
 fn relative_links_keep_offsets_clamp_and_stay_in_their_slot() {
@@ -3817,6 +3845,79 @@ fn a_drag_to_the_end_and_back_keeps_a_grouped_vca_master() {
 }
 
 #[test]
+fn trim_points_offset_a_ride_and_coalescing_preserves_audio() {
+    let (mut e, t) = tone_session(&[(0, -10.0), (3500, -6.0), (8192, -8.0)]);
+    e.execute("track.view", &json!({"tracks":[t.0],"view":"plugin:255:trim"})).unwrap();
+    assert_eq!(soundcraft_model::parse_auto_param(&e.session().track(t).unwrap().view), Some(crate::cmd::trim_param()));
+    let before = rendered(e.session());
+    for (at, value) in [(0, 2.0), (4096, 2.0), (6144, -1.0), (8192, -1.0)] {
+        e.execute("automation.set_point", &json!({"track":t.0, "param":"volume_trim", "at":at, "value":value})).unwrap();
+    }
+    let trimmed = rendered(e.session());
+    assert!((rms_db(&before[..4096], &trimmed[..4096]) - 2.0).abs() < 0.02);
+    assert!((rms_db(&before[6144..], &trimmed[6144..]) + 1.0).abs() < 0.02);
+    let tr = e.session().track(t).unwrap();
+    assert_eq!(tr.lane(&AutoParam::Volume).unwrap().value_at(3500, 0.0), -6.0);
+    e.execute("track.coalesce_trim", &json!({"tracks":[t.0]})).unwrap();
+    let after = rendered(e.session());
+    assert!(e.session().track(t).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    assert!(after.iter().zip(&trimmed).all(|(a, b)| (a - b).abs() < 1e-5));
+    e.undo();
+    e.execute("automation.clear", &json!({"track":t.0,"param":"volume_trim","start":0,"end":8193})).unwrap();
+    assert_eq!(before, rendered(e.session()));
+}
+
+#[test]
+fn automation_off_ignores_live_trim_in_the_rendered_mix_but_preserves_legacy() {
+    let (mut e, id) = tone_session(&[(0, -10.0)]);
+    e.execute("mix.automation_mode", &json!({"track":id.0,"mode":"off"})).unwrap();
+    let dry = rendered(e.session());
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    let legacy = rendered(e.session());
+    assert!((rms_db(&dry, &legacy) - 3.0).abs() < 0.01, "a saved range-written offset still plays in Off");
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    assert!(rms_db(&dry, &rendered(e.session())).abs() < 0.01, "Off bypasses both rides with live Trim enabled");
+    e.undo();
+    e.execute("track.coalesce_trim", &json!({"track":id.0})).unwrap();
+    assert!(rms_db(&legacy, &rendered(e.session())).abs() < 0.01, "coalescing the old offset must retain its audible level");
+}
+
+#[test]
+fn write_trim_renders_the_original_ride_and_exits_in_one_edit() {
+    let (mut e, id) = tone_session(&[(0, -10.0), (4096, -6.0), (8192, -9.0)]);
+    let base = rendered(e.session());
+    e.execute("mix.automation_mode", &json!({"track":id.0,"mode":"write"})).unwrap();
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    assert_eq!(crate::inspect::track(&e, id).unwrap()["volume_trim_enabled"], true);
+    assert_eq!(crate::inspect::session(&e, false)["trim_coalesce"], "exit");
+    let ride = rendered(e.session());
+    assert!((rms_db(&base, &ride) - 3.0).abs() < 0.01);
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":false})).unwrap();
+    assert!(rendered(e.session()).iter().zip(&ride).all(|(a, b)| (a - b).abs() < 1e-6));
+    assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    assert!(e.undo());
+    assert_eq!(crate::inspect::track(&e, id).unwrap()["volume_trim_enabled"], true);
+    assert_eq!(rendered(e.session()), ride);
+}
+
+#[test]
+fn trim_vca_attenuation_does_not_make_a_clipped_fold_safe() {
+    let max = soundcraft_model::AutoParam::Volume.range().1;
+    let (mut e, id) = tone_session(&[(0, 0.0), (4096, max), (8192, 0.0)]);
+    e.execute("track.new", &json!({"name":"Control","kind":"vca"})).unwrap();
+    let v = e.session().track_by_name("Control").unwrap().id;
+    e.session_mut().track_mut(id).unwrap().mixer.vca = Some(v.0);
+    e.session_mut().track_mut(v).unwrap().mixer.volume_db = -10.0;
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    let before = rendered(e.session());
+    assert!(e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":false})).is_err());
+    assert_eq!(rendered(e.session()), before);
+    assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_some());
+}
+
+#[test]
 fn remove_point_takes_a_plugin_parameter_by_name_like_the_other_lane_commands() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({})).unwrap();
@@ -3844,6 +3945,20 @@ fn remove_point_preserves_legacy_lanes_when_another_track_cannot_resolve() {
     let removed = e.execute("automation.remove_point", &json!({"track": a.0, "param": "plugin:a:LegacyParam", "at": 10})).unwrap();
     assert_eq!(removed["removed"], 1);
     assert_eq!(e.session().track(a).and_then(|tr| tr.lane(&stored)).map(|l| l.points.len()), Some(0));
+}
+
+#[test]
+fn trim_fold_down_to_silence_preserves_rendered_audio() {
+    for command in ["mix.volume_trim", "track.coalesce_trim"] {
+        let (mut e, id) = tone_session(&[(0, -10.0), (4096, -144.0), (8192, -10.0)]);
+        e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+        e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":-2.0})).unwrap();
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track":id.0,"enabled":false})).unwrap();
+        let after = rendered(e.session());
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 0.00025));
+        assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    }
 }
 
 /// Two takes that overlap from 3000 to 5000, with the crossfade between them on their gain lines, as an edit that cuts

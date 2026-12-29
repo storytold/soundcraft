@@ -25,6 +25,10 @@ impl SoundApp {
         self.ops.identify_meter_sel = None;
         self.edit_layout.forget_presses();
         self.stopped_volume_overrides.clear();
+        self.volume_trim.clear();
+        self.trim_entries.clear();
+        self.preferences.forget_session_policy();
+        self.reset_trim_pass();
         self.stopped_send_overrides.clear();
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.

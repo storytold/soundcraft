@@ -248,6 +248,22 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
         return;
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
+    let trim = crate::app::volume_trim_param();
+    let locked = match &app.gesture {
+        Some(Gesture::Breakpoint { track, param, .. }) => *param == trim && app.trim_lane_owned(*track),
+        Some(Gesture::Pencil { track, .. }) => {
+            s.track(*track).and_then(super::automation::shown_automation) == Some(trim.clone()) && app.trim_lane_owned(*track)
+        }
+        _ => false,
+    };
+    if locked {
+        // Cancel the gesture so the warning is not announced every frame,
+        // and releasing the pointer cannot commit a refused preview later.
+        app.gesture = None;
+        ctx.stop_dragging();
+        app.ui.say(crate::localization::text("Finish the automation pass before changing this track").into());
+        return;
+    }
     let rows = &app.edit_layout.rows;
     let to_track = track_under(rows, tl, p);
     let mut invalid_fade = false;
@@ -323,6 +339,9 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                     match app.engine.execute_merged("automation.set_point", &json!({"track": track.0, "param": pid, "at": to, "value": value}), &key)
                     {
                         Ok(_) => {
+                            if *param == crate::app::volume_trim_param() {
+                                app.write_pass.returning.retain(|((id, lane), _, _)| *id != *track || lane != "volume_trim");
+                            }
                             if to != *from {
                                 let clear = json!({"track": track.0, "param": pid, "start": *from, "end": from.saturating_add(1)});
                                 let _ = app.engine.execute_merged("automation.clear", &clear, &key);
@@ -434,6 +453,10 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
             if let Some(param) = s.track(track).and_then(super::automation::shown_automation) {
+                if param == crate::app::volume_trim_param() && app.trim_lane_owned(track) {
+                    app.ui.say(crate::localization::text("Finish the automation pass before changing this track").into());
+                    return;
+                }
                 write_stroke(app, track, &automation_id(&param), &points);
             }
         }
@@ -475,6 +498,7 @@ pub(super) fn stroke_curve(points: &[(Samples, f32)]) -> BTreeMap<Samples, f32> 
 /// Puts a Pencil stroke in the place of the breakpoints under it, in one undo step.
 fn write_stroke(app: &mut SoundApp, track: TrackId, param: &str, points: &[(Samples, f32)]) {
     let key = format!("pencil:{}", track.0);
+    let trim = soundcraft_model::parse_auto_param(param) == Some(crate::app::volume_trim_param());
     let mut last = None;
     for (at, value) in stroke_curve(points) {
         // Nothing lies between a point and itself, so the first one takes no others away.
@@ -483,6 +507,9 @@ fn write_stroke(app: &mut SoundApp, track: TrackId, param: &str, points: &[(Samp
         if let Err(e) = app.engine.execute_merged("automation.set_point", &point, &key) {
             app.ui.say(crate::localization::error_text(&e.to_string()));
             return;
+        }
+        if trim {
+            app.write_pass.returning.retain(|((id, lane), _, _)| *id != track || lane != "volume_trim");
         }
     }
 }

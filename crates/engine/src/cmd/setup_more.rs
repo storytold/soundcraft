@@ -970,7 +970,14 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
     let rate = s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0);
     for mut tr in picked {
+        // The switch belongs to the source ID. A missing switch would arm
+        // ordinary Write over the imported base ride on the next Play.
+        let trim = soundcraft_model::volume_trim_enabled(&other, &tr);
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
+        if trim {
+            s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, tr.id.0), true);
+        }
+        super::track_more::protect_copied_trim(&mut tr, trim);
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
         // The MIDI output lives in the donor's edit flags under its track id, not in the track.
         let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);
@@ -1931,6 +1938,32 @@ mod tests {
         assert_eq!(e.session().track_by_name("Keys").unwrap().clips().len(), 1);
         assert!(e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Nope"]})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_session_data_preserves_recorded_write_trim_without_arming_it() {
+        use soundcraft_model::AutomationMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        for name in ["Kick", "Snare"] {
+            donor.execute("mix.automation_mode", &json!({"track":name,"mode":"write"})).unwrap();
+            donor.execute("mix.volume_trim", &json!({"track":name,"enabled":true})).unwrap();
+        }
+        donor.execute("automation.set_point", &json!({"track":"Kick","param":"volume_trim","at":0,"value":3.0})).unwrap();
+        donor.execute("automation.set_point", &json!({"track":"Kick","param":"volume_trim","at":48000,"value":-2.0})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path":path,"tracks":["Kick","Snare"]})).unwrap();
+        let kick = e.session().track_by_name("Kick").unwrap();
+        assert!(soundcraft_model::volume_trim_enabled(e.session(), kick));
+        assert_eq!(kick.mixer.automation_mode, AutomationMode::Read);
+        let trim = kick.lane(&crate::cmd::trim_param()).unwrap();
+        assert_eq!(trim.value_at(0, 0.0), 3.0);
+        assert_eq!(trim.value_at(48000, 0.0), -2.0);
+        let snare = e.session().track_by_name("Snare").unwrap();
+        assert!(soundcraft_model::volume_trim_enabled(e.session(), snare));
+        assert_eq!(snare.mixer.automation_mode, AutomationMode::Write, "an empty Trim ride is safe to leave armed");
     }
 
     #[test]

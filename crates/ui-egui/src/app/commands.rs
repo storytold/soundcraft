@@ -21,7 +21,215 @@ pub(crate) fn shown_section_text(inserted: &Value) -> Option<String> {
     })
 }
 
+/// Clear Special includes the reserved Trim lane in these two commands.
+fn clears_trim_special(id: &str) -> bool {
+    matches!(id, "edit.clear_all_automation" | "edit.clear_plugin_automation")
+}
+
+/// These automation edits can reach Trim via the shown lane or all existing lanes.
+fn indirect_trim_writer(id: &str) -> bool {
+    matches!(
+        id,
+        "automation.write_to_current"
+            | "automation.write_to_all"
+            | "edit.automation_trim_to_current"
+            | "edit.automation_trim_to_all"
+            | "edit.automation_glide_to_current"
+            | "edit.automation_glide_to_all"
+            | "automation.thin"
+            | "automation.thin_all"
+    )
+}
+
 impl SoundApp {
+    pub(super) fn reset_trim_offset(&mut self, id: TrackId) {
+        if let Some(db) = self.volume_trim.get_mut(&id) {
+            *db = 0.0;
+            self.trim_entries.remove(&id);
+            self.trim_dirty = true;
+        }
+    }
+
+    /// Resolve the same track selection as the command, before it can remove a lane.
+    fn trim_targets(&self, id: &str, params: &Value) -> Result<Vec<TrackId>, String> {
+        let clear = id == "track.clear_trim_automation";
+        let fold = id == "track.coalesce_trim";
+        let lane_clear = id == "automation.clear" && soundcraft_engine::cmd::clears_trim_lane(params);
+        let special_clear = clears_trim_special(id);
+        let copying = self.is_playing() && matches!(id, "track.split_into_mono" | "track.duplicate" | "track.commit" | "track.bounce");
+        let preset = id == "track.load_preset";
+        let writer = soundcraft_engine::cmd::edits_trim_lane(id, params);
+        let indirect_writer = indirect_trim_writer(id);
+        if !writer
+            && !indirect_writer
+            && !matches!(id, "mix.volume_trim" | "mix.automation_mode")
+            && !clear
+            && !fold
+            && !lane_clear
+            && !special_clear
+            && !copying
+            && !preset
+        {
+            return Ok(Vec::new());
+        }
+        let mut tracks = if id == "automation.thin_all" {
+            // Thin All visits every track, irrespective of selection.
+            self.engine.session().tracks.iter().map(|t| t.id).collect()
+        } else {
+            soundcraft_engine::cmd::tracks_required(&self.engine, id, params).map_err(|e| e.to_string())?
+        };
+        if copying {
+            // A newly created Write Trim track would begin a new zero-offset
+            // pass on the next tick, not inherit the source's held value.
+            if tracks.iter().any(|id| {
+                self.engine
+                    .session()
+                    .track(*id)
+                    .is_some_and(|t| self.volume_trim_active(t) && t.mixer.automation_mode == soundcraft_model::AutomationMode::Write)
+            }) {
+                return Err(crate::localization::text("Stop playback or leave Write mode before copying this track").into());
+            }
+            return Ok(Vec::new());
+        }
+        if indirect_writer {
+            tracks.retain(|track| self.engine.session().track(*track).is_some_and(|t| soundcraft_engine::cmd::writes_current_trim(id, t)));
+        }
+        if preset && tracks.iter().any(|t| self.volume_trim.contains_key(t) && self.trim_locked(*t)) {
+            // A track preset replaces the mixer, including automation mode.
+            // Do not change who owns a Trim pass by loading a preset.
+            return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+        }
+        if preset {
+            return Ok(tracks);
+        }
+        if id == "mix.automation_mode" {
+            tracks = tracks.into_iter().flat_map(|t| soundcraft_engine::cmd::grouped_ids(self.engine.session(), t, "automation_mode")).collect();
+        }
+        if clear || fold || lane_clear || special_clear {
+            let range = (lane_clear || special_clear)
+                .then(|| soundcraft_engine::cmd::range_param(&self.engine, id, params))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let param = super::volume_trim_param();
+            // A live write or pending Touch return can own points which are
+            // absent from the current lane but will be restored at Stop.
+            // Check ownership before filtering by currently visible points.
+            if (lane_clear || special_clear) && tracks.iter().any(|id| self.trim_lane_owned(*id)) {
+                return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+            }
+            tracks.retain(|id| {
+                self.engine.session().track(*id).and_then(|t| t.lane(&param)).is_some_and(|lane| {
+                    clear || lane.points.iter().any(|pt| range.is_none_or(|r| (lane_clear && r.is_empty()) || (r.start <= pt.at && pt.at < r.end)))
+                })
+            });
+        }
+        if tracks.iter().any(|t| {
+            if writer || indirect_writer || clear || special_clear || (lane_clear && params["param"].is_string()) {
+                self.trim_lane_owned(*t)
+            } else {
+                (id != "mix.automation_mode" || self.volume_trim.contains_key(t) || params["mode"] == "trim") && self.trim_locked(*t)
+            }
+        }) {
+            return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+        }
+        if id == "automation.remove_point" && writer {
+            // Only reset the audition if an existing lane subsequently becomes empty.
+            tracks.retain(|id| {
+                self.engine.session().track(*id).and_then(|t| t.lane(&super::volume_trim_param())).is_some_and(|l| !l.points.is_empty())
+            });
+        }
+        Ok(tracks)
+    }
+
+    fn refresh_trim_after_command(&mut self, id: &str, params: &Value, targets: Vec<TrackId>) {
+        if soundcraft_engine::cmd::edits_trim_lane(id, params)
+            || indirect_trim_writer(id)
+            || matches!(id, "automation.clear" | "track.clear_trim_automation" | "track.coalesce_trim")
+            || clears_trim_special(id)
+        {
+            // A finished return no longer owns the lane. Once it is edited explicitly,
+            // a subsequent grab must not use the obsolete pre-edit curve as its baseline.
+            self.write_pass.returning.retain(|((track, lane), _, _)| lane != "volume_trim" || !targets.contains(track));
+        }
+        if id == "automation.remove_point" {
+            for &track in &targets {
+                if self.engine.session().track(track).and_then(|t| t.lane(&super::volume_trim_param())).is_none_or(|l| l.points.is_empty()) {
+                    self.reset_trim_offset(track);
+                }
+            }
+        }
+        if matches!(id, "track.coalesce_trim" | "track.clear_trim_automation" | "automation.clear") || clears_trim_special(id) {
+            for &track in &targets {
+                self.reset_trim_offset(track);
+            }
+        }
+        if matches!(
+            id,
+            "mix.volume_trim"
+                | "mix.automation_mode"
+                | "edit.undo"
+                | "edit.redo"
+                | "track.delete"
+                | "track.duplicate"
+                | "track.split_into_mono"
+                | "track.commit"
+                | "track.bounce"
+                | "file.import_session_data"
+                | "track.load_preset"
+        ) {
+            if matches!(id, "edit.undo" | "edit.redo" | "track.delete") {
+                // Undo can rewind the allocator. Retire missing participants now,
+                // before a new track can claim their IDs on the next command.
+                let s = self.engine.session();
+                let alive = |id: TrackId| s.track(id).is_some();
+                let pass = &mut self.write_pass;
+                pass.writing.retain(|(id, _), _| alive(*id));
+                pass.began.retain(|(id, _), _| alive(*id));
+                pass.newest.retain(|(id, _), _| alive(*id));
+                pass.levels.retain(|(id, _), _| alive(*id));
+                pass.returning.retain(|((id, _), _, _)| alive(*id));
+                pass.send_gens.retain(|(id, _), _| alive(*id));
+                pass.restored_trim.retain(|id| alive(*id));
+                pass.parked.retain(|(id, _, _), _| alive(*id));
+                self.touched.retain(|id| alive(*id));
+                self.touched_sends.retain(|(id, _)| alive(*id));
+                if matches!(self.gesture, Some(crate::Gesture::Fader { track, .. } | crate::Gesture::SendFader { track, .. }) if !alive(track)) {
+                    self.gesture = None;
+                }
+            }
+            if matches!(id, "edit.undo" | "edit.redo") {
+                // History has restored the saved curves. A previous Latch grab,
+                // return glide or pending fold must not write into that snapshot.
+                let pass = &mut self.write_pass;
+                if self.engine.transport.playing {
+                    pass.restored_trim.extend(pass.began.keys().filter(|(_, p)| p == "volume_trim").map(|(id, _)| *id));
+                }
+                pass.writing.retain(|(_, p), _| p != "volume_trim");
+                pass.began.retain(|(_, p), _| p != "volume_trim");
+                pass.newest.retain(|(_, p), _| p != "volume_trim");
+                pass.returning.retain(|((_, p), _, _)| p != "volume_trim");
+                self.touched.retain(|t| !self.volume_trim.contains_key(t));
+                self.cancel_trim_audition();
+                if matches!(self.gesture, Some(crate::Gesture::Fader { track, .. }) if self.volume_trim.contains_key(&track)) {
+                    self.gesture = None;
+                }
+                self.trim_entries.clear();
+                self.volume_trim.values_mut().for_each(|db| *db = 0.0);
+            }
+            let old: super::HashSet<_> = self.volume_trim.keys().copied().collect();
+            self.reset_trim_pass();
+            for track in targets {
+                if matches!(id, "mix.automation_mode" | "track.load_preset") {
+                    self.trim_entries.remove(&track);
+                }
+                if old.contains(&track) != self.volume_trim.contains_key(&track) {
+                    self.touched.remove(&track);
+                }
+            }
+            self.trim_dirty = true;
+        }
+    }
+
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard, and how much automation didn't come along.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -675,10 +883,12 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
+        let trim_targets = self.trim_targets(id, &params).inspect_err(|message| self.ui.say(message.clone()))?;
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.clear_command_error(id);
                 self.hand_off_audition(id, &mut v);
+                self.refresh_trim_after_command(id, &params, trim_targets);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {

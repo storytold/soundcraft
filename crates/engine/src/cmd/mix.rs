@@ -263,7 +263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|volume_trim|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
@@ -273,7 +273,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Write Automation",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             write_range
         ),
@@ -282,7 +282,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Automation",
             [],
             None,
-            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, length?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). Without start, end or length, a track the edit selection is on is cleared within the selected time, if there is any; otherwise the whole lane is cleared.",
+            "{track?, param?: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, length?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). Without start, end or length, a track the edit selection is on is cleared within the selected time, if there is any; otherwise the whole lane is cleared.",
             has_selection,
             clear_lane
         ),
@@ -445,7 +445,7 @@ pub fn group_members(s: &Session, t: TrackId, send: Option<usize>) -> Vec<TrackI
 /// `t` plus the members of its active mix groups that share `attr`.
 /// `t` and its active mix-group siblings that share `attr`. A basic folder has no audio path, so
 /// it neither leads a group change nor follows one.
-fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
+pub fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
     let audible = |id: &TrackId| s.track(*id).is_none_or(|tr| tr.kind != TrackKind::BasicFolder);
     if !audible(&t) {
         return Vec::new();
@@ -697,6 +697,9 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     if let [target] = tracks.as_slice() {
         let members = grouped_ids(s, *target, "volume");
         for (id, db) in levels.into_iter().filter(|(id, _)| id != target && members.contains(id)) {
+            if s.track(id).is_some_and(|tr| soundcraft_model::volume_trim_enabled(s, tr)) {
+                continue;
+            }
             if let Some(tr) = s.track_mut(id) {
                 tr.mixer.volume_db = db;
             }
@@ -728,7 +731,9 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         };
         let d = new - from.unwrap_or(cur);
         for id in grouped_ids(s, *t, "volume") {
-            if done.contains(&id) {
+            // A relative fader is not an implicit base-volume group member.
+            // Explicit command targets still set their base level.
+            if done.contains(&id) || (!tracks.contains(&id) && s.track(id).is_some_and(|tr| soundcraft_model::volume_trim_enabled(s, tr))) {
                 continue;
             }
             if let Some(tr) = s.track_mut(id)
@@ -2419,7 +2424,44 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"send": out}))
 }
 
+/// Range writers that are available to scripts alongside interactive edits.
+pub const AUTOMATION_RANGE_WRITE: &str = "automation.write_range";
+pub const TRIM_RANGE_WRITE: &str = "track.trim_automation_write";
+
+/// Does the command edit the reserved offset lane? Use the same lane parser
+/// as the writer so the named and plugin-slot forms have identical ownership.
+pub fn edits_trim_lane(cmd: &str, p: &Value) -> bool {
+    cmd == TRIM_RANGE_WRITE
+        || (matches!(cmd, "automation.set_point" | "automation.remove_point" | AUTOMATION_RANGE_WRITE)
+            && parsed_lane(p, cmd).is_ok_and(|lane| lane == super::trim_param()))
+}
+
+/// Whether the indirect range writer writes the reserved Trim lane on this
+/// track, using the same stored-view parser and existing-lane selection as the writer.
+pub fn writes_current_trim(cmd: &str, track: &soundcraft_model::Track) -> bool {
+    let trim = super::trim_param();
+    let shown = || soundcraft_model::parse_auto_param(&track.view).is_some_and(|param| param == trim);
+    // Trim/Glide only touch enabled existing lanes (unlike Write).
+    let enabled = || track.lane(&trim).is_some_and(|lane| lane.enabled);
+    match cmd {
+        "automation.write_to_all" | "automation.thin" | "automation.thin_all" => track.lane(&trim).is_some(),
+        "automation.write_to_current" => shown(),
+        "edit.automation_trim_to_all" | "edit.automation_glide_to_all" => enabled(),
+        "edit.automation_trim_to_current" | "edit.automation_glide_to_current" => enabled() && shown(),
+        _ => false,
+    }
+}
+
+/// The clear command accepts either a specific lane (using the writer's parser)
+/// or all lanes when no parameter string is supplied.
+pub fn clears_trim_lane(p: &Value) -> bool {
+    str_param(p, "param").is_none() || parsed_lane(p, "automation.clear").is_ok_and(|lane| lane == super::trim_param())
+}
+
 fn parsed_lane(p: &Value, cmd: &str) -> Result<AutoParam> {
+    if str_param(p, "param") == Some("volume_trim") {
+        return Ok(super::trim_param());
+    }
     str_param(p, "param")
         .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
@@ -2459,6 +2501,9 @@ pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -
         Err(_) if tr.lane(&param).is_some() => param,
         resolved => resolved?,
     };
+    if lane == super::trim_param() {
+        return Ok("plugin:255:trim".into());
+    }
     Ok(match lane {
         AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param } => format!("plugin:instrument:{param}"),
         AutoParam::Plugin { slot, param } => format!("plugin:{}:{param}", char::from(b'a'.saturating_add(slot))),
@@ -2526,7 +2571,7 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
-    let cmd = "automation.write_range";
+    let cmd = AUTOMATION_RANGE_WRITE;
     let tracks = tracks_required(e, cmd, p)?;
     let parsed = parsed_lane(p, cmd)?;
     let r = range_param(e, cmd, p)?;
@@ -2547,6 +2592,9 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
 /// The static (non-automated) value of a parameter on a track. A plugin parameter the insert
 /// does not store uses the default the plugin reports. That default is not written onto the plugin.
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
+    if *param == super::trim_param() {
+        return 0.0;
+    }
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
         AutoParam::Pan(i) => tr.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),

@@ -1510,22 +1510,25 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.send_post_age = send_age;
 }
 
-/// The levels a strip's fader applies: its volume and that of `vca`, its active VCA Master, and the trim
-/// automation (an offset on top of the volume curve).
-fn fader_levels<'a>(t: &'a Track, vca: Option<&'a Track>) -> ([Level<'a>; 2], Level<'a>) {
-    ([volume_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], trim_level(t))
+/// The fader's base volume, relative Trim and active VCA offset. A live
+/// Trim projection carries one held point and is smoothed like a static fader.
+fn fader_levels<'a>(s: &Session, t: &'a Track, vca: Option<&'a Track>) -> [Level<'a>; 3] {
+    let trim = match trim_level(s, t) {
+        Level::Lane(lane, _) if lane.points.len() == 1 && soundcraft_model::volume_trim_enabled(s, t) => Level::Fixed(lane.points[0].value),
+        level => level,
+    };
+    [crate::automation::track_volume_level(s, t), trim, vca.map_or(Level::Fixed(0.0), volume_level)]
 }
 
-/// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master:
-/// its fader offsets the member's, and its mute mutes the member.
-fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
-    let (faders, trim) = fader_levels(t, vca);
+/// Fader gain, read at every sample; an active VCA master's mute also mutes the member.
+fn apply_fader(s: &Session, t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+    let faders = fader_levels(s, t, vca);
     strip.muted |= vca.is_some_and(|v| v.mixer.mute);
     let ramp = fader_ramp(&mut strip.fader_db, faders, strip.clock, frames);
     let levels = if strip.muted {
         [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)]
     } else {
-        [faders[0], trim, faders[1], ramp]
+        [faders[0], faders[1], faders[2], ramp]
     };
     apply_gain(&levels, strip.clock, frames, crate::FADER_MAX_DB, &mut strip.buf);
 }
@@ -1796,10 +1799,10 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: B
             return;
         }
         super::freeze::play(audio, from(n.saturating_add(late)), n, bufs);
-        let (faders, trim) = fader_levels(t, vca);
+        let faders = fader_levels(s, t, vca);
         // By the clock the fader has in every block: that of the sound.
         let clock = Block { pos: from(n), ..blk }.clock(strip.frozen_age.delayed(late));
-        apply_gain(&[faders[0], trim, faders[1]], clock, n, crate::FADER_MAX_DB, bufs);
+        apply_gain(&faders, clock, n, crate::FADER_MAX_DB, bufs);
         gate_mute_automation(t, vca, clock, n, bufs);
     });
     if !reads_bus(t) && t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
@@ -1823,7 +1826,7 @@ fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     // A frozen track's sound is as late as its render plays, whatever its plugins' delay was.
     strip.clock = blk.clock(strip.send_post_age);
     let vca = active_vca(s, t);
-    apply_fader(t, vca, strip, frames);
+    apply_fader(s, t, vca, strip, frames);
     gate_mute_automation(t, vca, strip.clock, frames, &mut strip.buf);
 }
 

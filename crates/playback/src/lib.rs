@@ -1186,7 +1186,7 @@ impl Player {
     /// moved while it is auditioned). False when the output is gone or failed: the player then keeps the instances it
     /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`.
     pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
-        if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
+        if !self.can_accept_session() {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
             // of plugins removed or replaced meanwhile still go.
@@ -1199,6 +1199,11 @@ impl Player {
             side.revision = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
         }
         side.publish_session(&self.tx, s, gens, auditions)
+    }
+
+    /// Whether a session snapshot can still be delivered to this player.
+    pub fn can_accept_session(&self) -> bool {
+        !self.output_released() && !self.output_stopped()
     }
 
     /// The third-party plugins that didn't start as the session has them, of those the player was to start since the

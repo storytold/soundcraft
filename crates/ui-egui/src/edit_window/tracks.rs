@@ -471,7 +471,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
             Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id => Some(points.as_slice()),
             _ => None,
         };
-        draw_automation(&painter, &s, track, &p, tl, lane, stroke);
+        draw_automation(&painter, &s, track, &p, (tl, lane), stroke, app.trim_writing(track.id));
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
     if let Some(span) = selection_span(app, &s, track, tl, lane) {
@@ -682,6 +682,9 @@ pub(super) fn view_label(track: &Track, v: &str) -> String {
 /// What a lane automates. A plugin's knob goes by the name its window gives it (a hosted plugin's id for it is only a
 /// number), the name first as the selector cuts off a long one; its id stands in when the plugin isn't there to ask.
 pub(super) fn param_label(track: &Track, p: &AutoParam) -> String {
+    if *p == crate::app::volume_trim_param() {
+        return crate::localization::text("Volume Trim").into();
+    }
     if let AutoParam::Plugin { slot, param } = p
         && let Some(info) = track.plugin_at(*slot).and_then(|ins| crate::mix_window::plugin_info(&ins.plugin))
         && let Some(knob) = info.param(param)
@@ -704,7 +707,12 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     } else if track.kind.has_playlist() {
         opts.extend(["waveform", "blocks", "clip_gain", "playlists"]);
     }
-    opts.extend(["volume", "pan"]);
+    opts.push("volume");
+    let trim_view = super::automation::automation_id(&crate::app::volume_trim_param());
+    if crate::app::supports_trim(track) {
+        opts.push(&trim_view);
+    }
+    opts.push("pan");
     // A stereo track has a panner for each channel: `pan` is the left one's lane, `pan2` the right one's. The mix
     // doesn't pan a master fader or a VCA.
     if track.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(track.kind) {
@@ -940,6 +948,18 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
         // After the single-track Rename, which stays the first item a keyboard-opened menu focuses.
         if cmd == "ui.rename_track" {
             crate::batch_rename::context_menu(app, ui, id, opener, selected);
+        }
+    }
+    let has_trim = !app.is_playing()
+        && selection.iter().any(|&tid| {
+            app.engine.session().track(TrackId(tid)).and_then(|t| t.lane(&crate::app::volume_trim_param())).is_some_and(|l| !l.points.is_empty())
+        });
+    if has_trim {
+        ui.separator();
+        for (label, cmd) in [("Coalesce Trim Automation", "track.coalesce_trim"), ("Clear Trim Automation", "track.clear_trim_automation")] {
+            if ui.button(crate::localization::text(label)).clicked() {
+                let _ = app.run(cmd, json!({"tracks":selection}));
+            }
         }
     }
     let folders: Vec<(u64, String)> = app

@@ -893,15 +893,21 @@ impl SoundApp {
         if self.player.is_none() {
             return false;
         }
-        let session = self.session_to_play();
-        self.player.as_ref().is_some_and(|p| {
+        // Removed plug-in editors still need cleanup when output is gone,
+        // but no playback-only copy of the document is needed in that case.
+        let session = if self.player.as_ref().is_some_and(|p| p.can_accept_session()) { self.session_to_play() } else { self.engine.session_arc() };
+        let accepted = self.player.as_ref().is_some_and(|p| {
             // A command during playback can put audio not read from disk yet under the playhead: a
             // new render, one Redo or unmuting brings back, or the copies Save As plays from.
-            if self.engine.transport.playing {
+            if self.engine.transport.playing && p.can_accept_session() {
                 soundcraft_mix::prime_streams(&session, self.engine.transport.position, self.play_loop.map(|l| l.start));
             }
             p.update_session_with(session, self.engine.state_generations(), auditions)
-        })
+        });
+        if accepted {
+            self.trim_dirty = false;
+        }
+        accepted
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,

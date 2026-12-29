@@ -150,6 +150,9 @@ impl SoundApp {
             stopped_volume_overrides: Default::default(),
             stopped_send_overrides: Default::default(),
             carried: std::collections::HashMap::new(),
+            volume_trim: HashMap::new(),
+            trim_dirty: false,
+            trim_entries: Default::default(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
@@ -287,6 +290,7 @@ impl SoundApp {
         // Loading a hosted plugin to read parameter text would stall the window: the app reads
         // text only through the running instance.
         app.engine.set_temporary_plugins(false);
+        app.reset_trim_pass();
         app.set_player(player);
         app
     }
@@ -336,6 +340,7 @@ impl SoundApp {
             player.set_auditions(self.engine.auditions());
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
+            self.trim_dirty |= !self.volume_trim.is_empty();
             // The new player's MIDI output starts with no ports.
             self.applied_midi_output = None;
         }
@@ -441,6 +446,7 @@ impl SoundApp {
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
         self.window_hidden = hidden;
         if hidden {
+            self.cancel_trim_audition();
             self.pointer_down = false;
             self.wants_keyboard = false;
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -500,6 +506,7 @@ impl SoundApp {
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
+            self.cancel_trim_audition();
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
@@ -523,7 +530,10 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        if self.engine.revision != self.last_rev
+            || self.engine.state_generation_count() != self.last_gen_count
+            || (self.trim_dirty && self.player.as_ref().is_some_and(Player::can_accept_session))
+        {
             self.update_player_session();
         }
         // After the player has the session as it is now: the plugin states a late output takes
@@ -973,5 +983,147 @@ pub(crate) fn status_live_region(ui: &egui::Ui, state: &mut crate::UiState, in_s
     let shown = !state.announcement.is_empty() && state.status == state.announcement;
     if shown && !state.kept_announcements.iter().any(|kept| kept.number == state.announcements) {
         publish(state.announcements, &state.announcement);
+    }
+}
+
+pub(crate) use soundcraft_engine::cmd::trim_param as volume_trim_param;
+
+fn pass_param(param: &str) -> Option<soundcraft_model::AutoParam> {
+    if param == "volume_trim" { Some(volume_trim_param()) } else { soundcraft_model::AutoParam::parse(param) }
+}
+
+pub(crate) use soundcraft_model::supports_volume_trim as supports_trim;
+
+impl SoundApp {
+    pub(crate) fn volume_trim_active(&self, track: &soundcraft_model::Track) -> bool {
+        self.volume_trim.contains_key(&track.id) && supports_trim(track)
+    }
+
+    pub(crate) fn trim_lit(&self, track: &soundcraft_model::Track) -> bool {
+        self.volume_trim_active(track) && track.mixer.automation_mode != soundcraft_model::AutomationMode::Off
+    }
+
+    pub(crate) fn trim_writing(&self, id: TrackId) -> bool {
+        self.is_playing() && self.write_pass.writing.contains_key(&(id, "volume_trim".to_owned()))
+    }
+
+    fn trim_returning(&self, id: TrackId) -> bool {
+        self.is_playing()
+            && self
+                .write_pass
+                .returning
+                .iter()
+                .any(|((track, param), _, back)| *track == id && param == "volume_trim" && self.heard(id, param, self.position()) < *back)
+    }
+
+    pub(crate) fn trim_lane_owned(&self, id: TrackId) -> bool {
+        self.trim_writing(id) || self.trim_returning(id)
+    }
+
+    pub(crate) fn trim_locked(&self, id: TrackId) -> bool {
+        self.is_playing() && (self.write_pass.writing.keys().any(|(track, _)| *track == id) || self.trim_returning(id))
+    }
+
+    pub(crate) fn cancel_trim_audition(&mut self) {
+        if matches!(self.gesture, Some(Gesture::Fader { track, .. }) if self.volume_trim.contains_key(&track)) {
+            self.trim_dirty = true;
+        }
+    }
+
+    /// The player renders ahead of the write cursor. While a fader owns the lane,
+    /// audition its current offset instead of interpolating toward the old future points.
+    fn live_trim(&self, track: &soundcraft_model::Track) -> bool {
+        use soundcraft_model::AutomationMode as M;
+        let id = track.id;
+        let held = matches!(self.gesture, Some(Gesture::Fader { track, .. }) if track == id);
+        let entry = self.trim_entries.contains(&id);
+        match track.mixer.automation_mode {
+            M::Write => !self.write_pass.restored_trim.contains(&id),
+            M::Read | M::Trim => held || entry || track.lane(&volume_trim_param()).is_none_or(|l| l.points.is_empty()),
+            M::Touch | M::TouchLatch | M::Latch => {
+                self.is_playing()
+                    // The player takes its snapshot before the next automation tick
+                    // writes the return glide. Hold the live level through that gap.
+                    && (entry || self.trim_writing(id) || (held && !self.write_pass.held_over_wrap) || (track.mixer.automation_mode == M::Latch && self.touched.contains(&id)))
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn trim_playback_session(&self) -> std::sync::Arc<soundcraft_model::Session> {
+        use soundcraft_model::AutomationMode as M;
+        let mut session = self.engine.session_arc();
+        for (&id, &db) in &self.volume_trim {
+            let Some(track) = self.engine.session().track(id).filter(|t| supports_trim(t)) else { continue };
+            if !self.live_trim(track) {
+                continue;
+            }
+            let param = volume_trim_param();
+            if matches!(track.mixer.automation_mode, M::Read | M::Trim) && db == 0.0 && track.lane(&param).is_none() {
+                continue;
+            }
+            if let Some(copy) = std::sync::Arc::make_mut(&mut session).track_mut(id) {
+                if copy.mixer.automation_mode == M::Write {
+                    copy.mixer.automation_mode = M::Read;
+                }
+                let lane = copy.lane_mut(&param);
+                lane.points.clear();
+                lane.set_point(0, db);
+            }
+        }
+        session
+    }
+
+    pub(crate) fn set_volume_trim(&mut self, id: TrackId, enabled: bool) {
+        if self.volume_trim.contains_key(&id) != enabled {
+            let _ = self.run("mix.volume_trim", serde_json::json!({"track":id.0,"enabled":enabled}));
+        }
+    }
+
+    /// Restore the saved switches, never an old document's transient fader values.
+    fn reset_trim_pass(&mut self) {
+        let s = self.engine.session();
+        // The legacy standalone Trim mode is a Read audition. Its switch can
+        // be turned off just like a saved relative ride, returning to Read.
+        let mut held = std::mem::take(&mut self.volume_trim);
+        for t in &s.tracks {
+            if soundcraft_model::volume_trim_enabled(s, t) {
+                self.volume_trim.insert(t.id, held.remove(&t.id).unwrap_or_default());
+            }
+        }
+        self.trim_entries.retain(|id| self.volume_trim.contains_key(id));
+    }
+
+    pub(crate) fn trim_display_db(&self, track: &soundcraft_model::Track) -> Option<f32> {
+        use soundcraft_model::AutomationMode as M;
+        if !self.volume_trim_active(track) {
+            return None;
+        }
+        if track.mixer.automation_mode == M::Off {
+            return Some(0.0);
+        }
+        if self.live_trim(track) {
+            return self.volume_trim.get(&track.id).copied();
+        }
+        Some(track.lane(&volume_trim_param()).map_or(0.0, |lane| lane.value_at(self.position(), 0.0)))
+    }
+
+    pub(crate) fn adjust_volume_trim(&mut self, id: TrackId, db: f32) -> bool {
+        use soundcraft_model::AutomationMode as M;
+        let Some(track) = self.engine.session().track(id).filter(|track| self.volume_trim_active(track)) else { return false };
+        let mode = track.mixer.automation_mode;
+        if mode == M::Off {
+            self.ui.say(crate::localization::text("Choose an automation mode before adjusting volume trim").into());
+            return true;
+        }
+        self.trim_dirty = true;
+        if !self.is_playing() && !matches!(mode, M::Read | M::Trim | M::Write) {
+            self.ui.status = crate::localization::text("Start playback to write volume trim").into();
+        } else if db.is_finite() {
+            self.write_pass.restored_trim.remove(&id);
+            self.trim_entries.remove(&id);
+            self.volume_trim.insert(id, db.clamp(-144.0, 12.0));
+        }
+        true
     }
 }

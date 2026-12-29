@@ -1122,7 +1122,11 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
+        let trim = soundcraft_model::volume_trim_enabled(s, &nt);
         nt.id = soundcraft_model::TrackId(s.alloc());
+        if trim {
+            s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, nt.id.0), true);
+        }
         nt.frozen = false;
         copies.push((t, nt.id));
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
@@ -1140,6 +1144,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         if !auto {
             nt.automation.clear();
         }
+        super::track_more::protect_copied_trim(&mut nt, trim);
         if !ins {
             (0..nt.mixer.inserts.len()).for_each(|slot| super::mix::empty_insert_slot(&mut nt, slot));
         }
@@ -1419,6 +1424,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
         if src.channels() < 2 || src.kind != TrackKind::Audio {
             continue;
         }
+        let trim = soundcraft_model::volume_trim_enabled(s, &src);
         plugins += src.mixer.inserts.iter().flatten().count();
         for ch in 0..src.channels() {
             let suffix = match (src.channels(), ch) {
@@ -1427,6 +1433,9 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                 _ => format!("{}", ch + 1),
             };
             let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(&format!("{}.{suffix}", src.name)));
+            if trim {
+                s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0), true);
+            }
             crate::no_input::assign_first_input(s, id);
             let mut clips = src.clips().to_vec();
             for c in &mut clips {
@@ -1472,6 +1481,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             if let Some(tr) = s.track_mut(id) {
                 keep_strip_of_channel(tr, &src, ch);
+                super::track_more::protect_copied_trim(tr, trim);
                 if let Some(pl) = tr.playlist_mut() {
                     pl.clips = clips;
                 }
@@ -1842,6 +1852,9 @@ fn reroute_deleted_bus(s: &mut Session, bus: soundcraft_model::BusId, replacemen
 fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.delete", p)?;
     let s = e.session_mut();
+    for id in &tracks {
+        s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0), false);
+    }
     let removed_busses: Vec<_> = tracks
         .iter()
         .filter_map(|folder| {

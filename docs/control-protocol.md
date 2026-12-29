@@ -169,6 +169,14 @@ The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4
 
 The `setup.current_timecode` command refuses a `timecode` the session's timecode rate doesn't have, and leaves the session start as it was: minutes or seconds past 59, a frame number past the rate's last, such as `01:00:00:30` at 30 fps, or a label drop-frame skips, such as `01:01:00;00` at 29.97 Drop. The fields are separated by `:`, `;` or `.`; bare digits, such as `100`, are refused too.
 
+## Volume Trim
+
+Use `mix.volume_trim` with `{"track":"Vocal","enabled":true}` to move an audio, aux or instrument fader relative to its volume ride. Use `mix.automation_mode` to select Read, Touch, Latch or Write. While relative Trim is enabled, Off bypasses both rides. With relative Trim disabled, previously range-written offsets continue to play as before, including in Off. Read auditions are temporary. For a scripted offset, use `automation.set_point` with `"param":"volume_trim"` or `track.trim_automation_write` over a range.
+
+`mix.trim_coalesce` accepts `{"policy":"exit"}` (the default), `{"policy":"pass"}` or `{"policy":"manual"}`. These combine the offset with volume on leaving Trim, after each pass or only on `track.coalesce_trim`. Use `track.clear_trim_automation` to discard the offset. The session saves both settings. Check `trim_coalesce` and each track's `volume_trim_enabled` in `session.inspect`.
+
+Leaving Write Trim switches to Latch so the next pass reads the existing ride until a fader grab. Values below the lane floor fold to silence. A fold above the maximum volume fails for the whole selection and keeps the separate offsets, even if VCA attenuation would bring the output in range. During a live pass, finish writing before scripting edits to its Trim lane or changing a linked automation mode.
+
 ## Positions and references
 
 - Tracks: id (number) or name (`"Kick"`).

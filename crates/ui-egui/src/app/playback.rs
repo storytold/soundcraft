@@ -290,6 +290,7 @@ impl SoundApp {
         // A manual value entered while stopped is the static fader level. Once playback starts,
         // Read automation takes control again.
         self.stopped_volume_overrides.clear();
+        self.reset_trim_pass();
         self.stopped_send_overrides.clear();
         // Started over while playing (Play Edit, Half-Speed): the pass leaves the playhead's place
         // as at a locate.
@@ -398,6 +399,7 @@ impl SoundApp {
         let recording = self.engine.transport.recording;
         let midi_pass = if recording { self.end_capture() } else { None };
         self.write_automation();
+        self.reset_trim_pass();
         if recording {
             self.finish_recording(midi_pass);
         } else if was_playing {
@@ -1563,7 +1565,7 @@ impl SoundApp {
     /// which the document keeps until the ride gets there. The curve before that point stays, for playback to read from
     /// the moment it comes round a loop.
     pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
-        let mut session = self.engine.session_arc();
+        let mut session = self.trim_playback_session();
         // Nothing is written yet since the start or a jump.
         if self.last_write_at == i64::MIN {
             return session;
@@ -1574,6 +1576,14 @@ impl SoundApp {
             let (Some(level), Some(&end)) = (self.level_now(*t, param), self.write_pass.newest.get(key)) else { continue };
             let track = std::sync::Arc::make_mut(&mut session).track_mut(*t);
             if let Some(lane) = track.and_then(|track| track.automation.iter_mut().find(|lane| lane.param == before.param)) {
+                if param == "volume_trim"
+                    && let Some(saved) = self.engine.session().track(*t).and_then(|tr| tr.lane(&before.param))
+                {
+                    // The live Trim projection supplies the held value even before
+                    // the first write tick. Once writing, keep the recorded history
+                    // before the latest point just as the ordinary fader does.
+                    lane.points.clone_from(&saved.points);
+                }
                 lane.points.retain(|point| point.at < end);
                 lane.set_point(end, level);
             }
@@ -1806,30 +1816,40 @@ impl SoundApp {
             _ => false,
         };
         let mut points = Vec::new();
-        let carried = &mut self.write_pass.carried;
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
-            let member = fader_group.contains(&t.id);
-            if writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
-                points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
+            let trim = self.volume_trim_active(t);
+            let member = !trim && fader_group.contains(&t.id);
+            let volume_mode = if trim && m == M::TouchLatch { M::Touch } else { m };
+            let entered = trim && !matches!(volume_mode, M::Read | M::Trim) && self.trim_entries.remove(&t.id);
+            if !(trim && self.write_pass.restored_trim.contains(&t.id))
+                && writes(volume_mode, entered || dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id))
+            {
+                let (param, value) = match self.volume_trim.get(&t.id) {
+                    Some(db) if trim => ("volume_trim", *db),
+                    _ => ("volume", t.mixer.volume_db),
+                };
+                points.push((t.id, param.to_string(), value, volume_mode));
                 self.touched.insert(t.id);
                 if member {
-                    carried.insert((t.id, "volume".to_string()));
+                    self.write_pass.carried.insert((t.id, "volume".to_string()));
                 } else if fader_track == Some(t.id) {
-                    carried.remove(&(t.id, "volume".to_string()));
+                    self.write_pass.carried.remove(&(t.id, "volume".to_string()));
                 }
             }
             for (slot, s) in t.mixer.sends.iter().enumerate() {
                 let Some(s) = s else { continue };
+                // Volume Trim must never start overwriting untouched absolute send lanes.
+                let send_mode = if trim && m == M::Write { M::Touch } else { m };
                 let member = send_fader.is_some_and(|(_, held)| held == slot) && send_group.contains(&t.id);
                 let lead = send_fader == Some((t.id, slot));
-                if writes(m, dragging && (lead || member), self.touched_sends.contains(&(t.id, slot))) {
-                    points.push((t.id, send_lane(slot), s.level_db, m));
+                if writes(send_mode, dragging && (lead || member), self.touched_sends.contains(&(t.id, slot))) {
+                    points.push((t.id, send_lane(slot), s.level_db, send_mode));
                     self.touched_sends.insert((t.id, slot));
                     if member {
-                        carried.insert((t.id, send_lane(slot)));
+                        self.write_pass.carried.insert((t.id, send_lane(slot)));
                     } else if lead {
-                        carried.remove(&(t.id, send_lane(slot)));
+                        self.write_pass.carried.remove(&(t.id, send_lane(slot)));
                     }
                 }
             }
@@ -1840,8 +1860,9 @@ impl SoundApp {
     /// Where on the timeline the sound is that a lane's control acts on while the playhead is at
     /// `at` (`soundcraft_mix::Late`). What is still on its way after a start or a jump was played
     /// before that, so nothing before it is written.
-    fn heard(&self, t: TrackId, param: &str, at: Samples) -> Samples {
+    pub(super) fn heard(&self, t: TrackId, param: &str, at: Samples) -> Samples {
         let late = match soundcraft_model::AutoParam::parse(param) {
+            _ if param == "volume_trim" => self.fader_late(t),
             Some(soundcraft_model::AutoParam::Volume) => self.fader_late(t),
             Some(soundcraft_model::AutoParam::SendLevel(slot)) => self.send_late(t, slot.into()),
             _ => 0,
@@ -1880,7 +1901,7 @@ impl SoundApp {
         if self.write_pass.writing.contains_key(&key) {
             return false;
         }
-        let Some(p) = soundcraft_model::AutoParam::parse(param) else { return false };
+        let Some(p) = super::pass_param(param) else { return false };
         let (lane, cut) = match self.write_pass.returning.iter().position(|r| r.0 == key) {
             Some(i) => {
                 let (_, lane, back) = self.write_pass.returning.remove(i);
@@ -1911,14 +1932,18 @@ impl SoundApp {
         // A send taken out during the pass has no level now, and nothing of this pass is written for it: its lane went
         // with it, and a point would make a curve for whatever send comes into the slot next.
         let now = self.level_now(t, param)?;
-        let level = self.write_pass.levels.get(&key).copied().unwrap_or(now);
+        // Even if Trim was enabled mid-pass, an empty lane began at unity, never at the first grab.
+        let level = self.write_pass.levels.get(&key).copied().unwrap_or(if param == "volume_trim" { 0.0 } else { now });
         Some(lane.value_at(at, level))
     }
 
     /// A track's fader or send level now.
     fn level_now(&self, t: TrackId, param: &str) -> Option<f32> {
         let mixer = &self.engine.session().track(t)?.mixer;
-        match soundcraft_model::AutoParam::parse(param)? {
+        if param == "volume_trim" {
+            return Some(self.volume_trim.get(&t).copied().unwrap_or_default());
+        }
+        match super::pass_param(param)? {
             soundcraft_model::AutoParam::Volume => Some(mixer.volume_db),
             soundcraft_model::AutoParam::SendLevel(i) => mixer.sends.get(usize::from(i))?.as_ref().map(|s| s.level_db),
             _ => None,
@@ -1977,10 +2002,10 @@ impl SoundApp {
     /// `back`, at `step`: see [`Self::cut_glides`]. Returns false if the glide had already ended.
     fn cut_glide(&mut self, t: TrackId, param: &str, lane: &soundcraft_model::AutomationLane, back: Samples, step: Samples) -> bool {
         let last = step.saturating_sub(1);
-        let Some(p) = soundcraft_model::AutoParam::parse(param).filter(|_| back >= step) else { return false };
+        let Some(p) = super::pass_param(param).filter(|_| back >= step) else { return false };
         // Nothing is written for a send that was taken out during the pass: see [`Self::curve_before`].
         let Some(now) = self.level_now(t, param) else { return false };
-        let level = self.write_pass.levels.get(&(t, param.to_string())).copied().unwrap_or(now);
+        let level = self.write_pass.levels.get(&(t, param.to_string())).copied().unwrap_or(if param == "volume_trim" { 0.0 } else { now });
         let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
         let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});
         self.write_in_pass("automation.clear", &clear);
@@ -2010,13 +2035,20 @@ impl SoundApp {
         }
     }
 
+    // Only ordinary Write continues through a discontinuity. Write Trim returns
+    // its offset to the old curve and any held send follows Touch.
+    fn writes_on(&self, id: TrackId) -> bool {
+        self.engine
+            .session()
+            .track(id)
+            .is_some_and(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Write && !self.volume_trim_active(t))
+    }
+
     /// The loop wrapped: every lane being written holds its value to the loop's end; Touch and
     /// Latch lanes then step back to the curve they had there, and stop being written until touched
     /// again. A fader still held writes nothing more until it is let go. A Write lane starts afresh
     /// in the next round, so what plays before the loop stays as it was.
     fn end_round(&mut self, round: Range, from: Samples) {
-        use soundcraft_model::AutomationMode as M;
-        let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         self.forget_replaced_sends();
         let keys: Vec<(TrackId, String, Samples)> =
             self.write_pass.writing.keys().map(|(t, param)| (*t, param.clone(), self.heard(*t, param, from))).collect();
@@ -2030,16 +2062,16 @@ impl SoundApp {
             if let Some(held) = self.level_now(t, &param) {
                 self.put_point(t, &param, end.saturating_sub(1).max(from), held, from);
             }
-            if mode(self.engine.session(), t) != Some(M::Write)
+            if !self.writes_on(t)
                 && let Some(curve) = self.curve_before(t, &param, end)
             {
                 self.put_point(t, &param, end, curve, i64::MIN);
             }
             self.write_pass.writing.remove(&(t, param));
         }
-        let s = self.engine.session();
-        self.touched.retain(|t| mode(s, *t) == Some(M::Write));
-        self.touched_sends.retain(|(t, _)| mode(s, *t) == Some(M::Write));
+        let continuing: super::HashSet<_> = self.write_pass.writing.keys().map(|(t, _)| *t).collect();
+        self.touched.retain(|t| continuing.contains(t));
+        self.touched_sends.retain(|(t, _)| continuing.contains(t));
         self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
 
@@ -2051,7 +2083,6 @@ impl SoundApp {
     /// that ride instead of over it, and a span the locate skipped keeps the curve it had. Write
     /// lanes start afresh there too, so what plays before the landing point stays as it was.
     fn leave_pass(&mut self, at: Samples) {
-        use soundcraft_model::AutomationMode as M;
         let mut from = std::mem::replace(&mut self.last_write_at, i64::MIN);
         // The loop wrapped since the last write: that round ends at the loop end first.
         if let Some(round) = self.play_loop.filter(|_| from != i64::MIN && at < from) {
@@ -2060,13 +2091,12 @@ impl SoundApp {
         }
         self.forget_replaced_sends();
         self.cut_glides(at);
-        let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
         for (t, param) in keys {
             let (at, from) = (self.heard(t, &param, at), self.heard(t, &param, from));
             if let Some(held) = self.level_now(t, &param) {
                 let last = at.saturating_sub(1);
-                let writes_on = mode(self.engine.session(), t) == Some(M::Write);
+                let writes_on = self.writes_on(t);
                 if writes_on || self.write_pass.began.get(&(t, param.clone())) == Some(&at) {
                     // A Write lane doesn't step back here; one that started on this very write has the
                     // sample before as its pin to the old curve.
@@ -2077,7 +2107,7 @@ impl SoundApp {
                     self.put_point(t, &param, last, held, if from < last { from } else { i64::MIN });
                 }
             }
-            if mode(self.engine.session(), t) != Some(M::Write)
+            if !self.writes_on(t)
                 && let Some(curve) = self.curve_before(t, &param, at)
             {
                 self.put_point(t, &param, at, curve, i64::MIN);
@@ -2101,16 +2131,40 @@ impl SoundApp {
         let mut written = Vec::new();
         for (t, param, _, m) in points {
             let after = self.heard(*t, param, pos).saturating_add(1);
-            if *m == M::Write {
-                if !written.contains(t) {
-                    written.push(*t);
-                }
-            } else if let Some(curve) = self.curve_before(*t, param, after) {
+            if *m == M::Write && !written.contains(t) {
+                written.push(*t);
+            }
+            if (*m != M::Write || param == "volume_trim")
+                && let Some(curve) = self.curve_before(*t, param, after)
+            {
                 self.put_point(*t, param, after, curve, i64::MIN);
+            }
+        }
+        // History suppressed the restored lanes for the rest of this pass, not
+        // the normal Write-to-Latch transition at Stop.
+        for &t in &self.write_pass.restored_trim {
+            if !written.contains(&t) && self.engine.session().track(t).is_some_and(|tr| tr.mixer.automation_mode == M::Write) {
+                written.push(t);
             }
         }
         for t in written {
             self.write_in_pass("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}));
+        }
+        let ids: Vec<_> = self
+            .write_pass
+            .began
+            .keys()
+            .filter(|(id, p)| p == "volume_trim" && self.engine.session().track(*id).is_some())
+            .map(|(id, _)| id.0)
+            .collect();
+        for id in &ids {
+            self.reset_trim_offset(TrackId(*id));
+        }
+        if !ids.is_empty()
+            && soundcraft_engine::cmd::trim_policy_name(self.engine.session()) == "pass"
+            && let Err(err) = self.engine.execute_merged("track.coalesce_trim", &serde_json::json!({"tracks":ids}), PASS)
+        {
+            self.ui.say(crate::localization::error_text(&err.to_string()));
         }
         self.touched.clear();
         self.touched_sends.clear();

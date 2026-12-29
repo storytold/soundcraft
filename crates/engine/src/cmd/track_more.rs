@@ -14,10 +14,17 @@ use soundcraft_model::{
 };
 use soundcraft_time::Samples;
 
-/// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
-/// until it is coalesced into the volume lane.
+/// The mixer adds this reserved offset lane to volume in dB until it is cleared or coalesced.
 pub fn trim_param() -> AutoParam {
     AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }
+}
+
+/// A copied track has no held Trim fader. Do not arm Write over an existing
+/// ride; the user can deliberately re-arm it after the copy.
+pub(crate) fn protect_copied_trim(track: &mut Track, trim: bool) {
+    if trim && track.mixer.automation_mode == AutomationMode::Write && track.lane(&trim_param()).is_some_and(|lane| !lane.points.is_empty()) {
+        track.mixer.automation_mode = AutomationMode::Read;
+    }
 }
 
 const PRESET_FORMAT: &str = "soundcraft-track-preset";
@@ -41,6 +48,24 @@ fn further_bypass_sections() -> impl Iterator<Item = CommandSpec> {
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut specs = vec![
+        cmd!(
+            "mix.volume_trim",
+            "Enable Volume Trim",
+            [],
+            None,
+            "{tracks?, enabled: bool} — use the volume offset fader; exiting folds the lane under the exit policy",
+            has_selection,
+            volume_trim
+        ),
+        cmd!(
+            "mix.trim_coalesce",
+            "Trim Coalescing Policy",
+            [],
+            None,
+            "{policy: exit|pass|manual} — when this session folds volume trim into the ride",
+            super::always,
+            trim_policy
+        ),
         cmd!(
             "track.object",
             "Object / Bed",
@@ -855,7 +880,7 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn trim_write(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "track.trim_automation_write";
+    let id = super::TRIM_RANGE_WRITE;
     let tracks = tracks_required(e, id, p)?;
     let r = range_param(e, id, p)?;
     if r.is_empty() {
@@ -981,6 +1006,102 @@ fn add_to_volume(tr: &mut Track, offset: &AutomationLane, standing: f32) {
     tr.lane_mut(&AutoParam::Volume).points = volume_points(&pts);
 }
 
+pub fn trim_policy_name(s: &Session) -> &'static str {
+    if s.edit.flag("mix.trim_coalesce=pass") {
+        "pass"
+    } else if s.edit.flag("mix.trim_coalesce=manual") {
+        "manual"
+    } else {
+        "exit"
+    }
+}
+
+fn trim_policy(e: &mut Engine, p: &Value) -> Result<Value> {
+    let Some(policy @ ("pass" | "manual" | "exit")) = str_param(p, "policy") else {
+        return Err(bad("mix.trim_coalesce", "expected exit, pass or manual"));
+    };
+    super::more_util::set_text(&mut e.session_mut().edit, "mix.trim_coalesce", Some(policy));
+    Ok(json!({"policy":policy}))
+}
+
+fn volume_trim(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "mix.volume_trim";
+    let tracks = tracks_required(e, cmd, p)?;
+    let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "enabled must be boolean"))?;
+    if enabled && tracks.iter().any(|id| !e.session().track(*id).is_some_and(soundcraft_model::supports_volume_trim)) {
+        return Err(bad(cmd, "volume trim requires an audio, aux or instrument track"));
+    }
+    let fold = !enabled && trim_policy_name(e.session()) == "exit";
+    if fold {
+        check_trim_fold(e, cmd, &tracks, true)?;
+    }
+    let s = e.session_mut();
+    for id in tracks {
+        let key = format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0);
+        let leaving = !enabled && s.track(id).is_some_and(|t| soundcraft_model::volume_trim_enabled(s, t));
+        if leaving && let Some(t) = s.track_mut(id) {
+            if fold {
+                fold_trim(t);
+            }
+            // As at Stop, leave the next pass reading the ride until a grab.
+            if t.mixer.automation_mode == soundcraft_model::AutomationMode::Write {
+                t.mixer.automation_mode = soundcraft_model::AutomationMode::Latch;
+            }
+        }
+        s.edit.set_flag(&key, enabled);
+        if let Some(t) = s.track_mut(id)
+            && t.mixer.automation_mode == soundcraft_model::AutomationMode::Trim
+        {
+            t.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+        }
+    }
+    Ok(json!({"enabled":enabled}))
+}
+
+// Linear lanes reach their extrema at the union of their breakpoints.
+// Check every selected track before removing any offsets, before VCA gain.
+fn check_trim_fold(e: &Engine, cmd: &str, ids: &[soundcraft_model::TrackId], enabled_only: bool) -> Result<()> {
+    let s = e.session();
+    let (_, max, _) = AutoParam::Volume.range();
+    for id in ids {
+        let Some(t) = s.track(*id) else { continue };
+        if enabled_only && !soundcraft_model::volume_trim_enabled(s, t) {
+            continue;
+        }
+        let Some(trim) = t.lane(&trim_param()).filter(|l| !l.points.is_empty()) else { continue };
+        let base = t.lane(&AutoParam::Volume);
+        let fader = t.mixer.volume_db;
+        for p in trim.points.iter().chain(base.into_iter().flat_map(|l| &l.points)) {
+            let value = base.map_or(fader, |l| l.value_at(p.at, fader)) + trim.value_at(p.at, 0.0);
+            // The lane floor already represents silence. Only the upper limit loses audible gain.
+            if !value.is_finite() || value > max {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "Cannot combine Trim on {} at sample {}: the result is outside the volume lane range. Offset kept separate.",
+                        t.name, p.at
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fold_trim(tr: &mut Track) -> bool {
+    let Some(trim) = tr.lane(&trim_param()).cloned() else { return false };
+    if !trim.points.is_empty() {
+        let mode = tr.mixer.automation_mode;
+        // Relative Trim combines the recorded curves, without changing
+        // the standing base fader if automation is later bypassed.
+        tr.mixer.automation_mode = AutomationMode::Read;
+        add_to_volume(tr, &trim, 0.0);
+        tr.mixer.automation_mode = mode;
+    }
+    tr.automation.retain(|l| l.param != trim_param());
+    !trim.points.is_empty()
+}
+
 fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.coalesce_trim";
     let tracks = tracks_required(e, id, p)?;
@@ -995,16 +1116,23 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Err(bad(id, format!("the mixer does not play the trim on `{}`, so it cannot go into the volume", t.name)));
     }
-    let stuck = |t: &Track| t.lane(&trim_param()).is_some_and(|trim| !can_take(t, trim));
+    let relative: Vec<_> = heard.iter().filter(|t| soundcraft_model::volume_trim_enabled(s, t)).map(|t| t.id).collect();
+    check_trim_fold(e, id, &relative, true)?;
+    let stuck = |t: &Track| {
+        !(relative.contains(&t.id) && t.mixer.automation_mode == AutomationMode::Write)
+            && t.lane(&trim_param()).is_some_and(|trim| !can_take(t, trim))
+    };
     if let Some(t) = heard.iter().find(|t| stuck(t)) {
         return Err(bad(
             id,
             format!("the volume automation of `{}` is not playing, so it cannot take in the trim: set the track to Read first", t.name),
         ));
     }
-    for t in &heard {
+    for t in heard.iter().filter(|t| !relative.contains(&t.id)) {
         let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
         let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
+        // The legacy range-written offset still plays when automation is Off.
+        // Preserve its sound in both the base curve and the standing fader.
         if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_level(trim), lowered)) {
             return Err(bad(id, no_room(t, "the trim")));
         }
@@ -1013,6 +1141,12 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t).filter(|t| plays_trim(t)) else { continue };
+        if relative.contains(t) {
+            if fold_trim(tr) {
+                n += 1;
+            }
+            continue;
+        }
         let Some(trim) = tr.lane(&trim_param()).cloned() else { continue };
         if !trim.points.is_empty() {
             add_to_volume(tr, &trim, flat_level(&trim));

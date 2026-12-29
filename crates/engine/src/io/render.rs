@@ -397,6 +397,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
+    let trim = soundcraft_model::volume_trim_enabled(s, tr);
     let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
@@ -415,6 +416,9 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     let s = e.session_mut();
     let src = add_rendered(s, folder.as_ref(), &name, buf);
     let nt = s.add_track(TrackKind::Audio, fmt, Some(&name));
+    if trim {
+        s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, nt.0), true);
+    }
     if let (Some(idx), Some(new_idx)) = (s.track_index(t), s.track_index(nt)) {
         let tr = s.tracks.remove(new_idx);
         s.tracks.insert((idx + 1).min(s.tracks.len()), tr);
@@ -426,6 +430,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         let Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, .. } = ntr.mixer.clone();
         ntr.mixer = Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, ..mixer };
         ntr.automation = automation;
+        crate::cmd::track_more::protect_copied_trim(ntr, trim);
         if let Some(pl) = ntr.playlist_mut() {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
         }

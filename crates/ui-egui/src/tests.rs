@@ -5545,6 +5545,495 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The volume ride is moving during both passes. Neither the static fader nor the original
+/// breakpoints should change when the trim fader is moved.
+#[test]
+fn latch_trim_rides_only_the_offset_until_stop() {
+    let mode = "latch";
+    let (mut app, kick, sec) = kick_ride(mode);
+    let base = |app: &SoundApp| {
+        let t = app.engine.session().track(kick).unwrap();
+        let lane = t.lane(&soundcraft_model::AutoParam::Volume).unwrap();
+        (t.mixer.volume_db, lane.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>())
+    };
+    let before = base(&app);
+    app.set_volume_trim(kick, true);
+    app.run("transport.locate", json!({"at": 9 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 4);
+    let start = app.engine.transport.position;
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, kick, 0.0, 3.0);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 15);
+    let stop = stop_pass(&mut app);
+    assert_eq!(base(&app), before);
+    let trim = app.engine.session().track(kick).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+    assert_eq!(trim.value_at(start, 0.0), 0.0);
+    assert_eq!(trim.value_at(stop, 0.0), 3.0);
+    assert_eq!(trim.value_at(stop + 1, 0.0), 0.0);
+    app.engine.undo();
+    assert!(app.engine.session().track(kick).unwrap().lane(&crate::app::volume_trim_param()).is_none());
+    assert_eq!(base(&app), before);
+}
+
+#[test]
+fn write_trim_reads_the_base_ride_and_writes_without_a_grab() {
+    let (mut app, kick, sec) = kick_ride("write");
+    app.set_volume_trim(kick, true);
+    assert!(app.adjust_volume_trim(kick, 1.5));
+    assert_eq!(app.trim_playback_session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Read);
+    app.run("transport.locate", json!({"at": 9 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 4);
+    assert!(app.trim_writing(kick));
+    let stop = stop_pass(&mut app);
+    assert!(!app.trim_writing(kick));
+    let track = app.engine.session().track(kick).unwrap();
+    assert_eq!(track.lane(&crate::app::volume_trim_param()).unwrap().value_at(stop, 0.0), 1.5);
+    assert_eq!(kick_volume(&app, 12 * sec), -5.0);
+}
+
+#[test]
+fn trim_coalesces_only_at_the_selected_boundary() {
+    use crate::preferences::TrimCoalesce as C;
+    for policy in [C::Manual, C::Pass, C::Exit] {
+        let (mut app, kick, sec) = kick_ride("latch");
+        app.run("mix.trim_coalesce", json!({"policy":policy.id()})).unwrap();
+        app.set_volume_trim(kick, true);
+        // The demo opens at the Verse marker, not at zero. The sample checked
+        // below must lie inside the written pass on the flat portion of the ride.
+        app.run("transport.locate", json!({"at": 0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 4);
+        let start = app.engine.transport.position;
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, kick, 0.0, 2.0);
+        play_frames(&mut app, 24);
+        let_go(&mut app);
+        let stop = stop_pass(&mut app);
+        assert!(start < sec && sec < stop, "the sample must be inside the written Trim pass");
+        assert_eq!(kick_volume(&app, sec), if policy == C::Pass { -8.0 } else { -10.0 });
+        app.set_volume_trim(kick, false);
+        assert_eq!(kick_volume(&app, sec), if policy == C::Manual { -10.0 } else { -8.0 });
+        assert_eq!(app.engine.session().track(kick).unwrap().lane(&crate::app::volume_trim_param()).is_some(), policy == C::Manual);
+    }
+}
+
+#[test]
+fn read_trim_auditions_only_in_the_player() {
+    let (mut app, kick, _) = kick_ride("read");
+    let param = crate::app::volume_trim_param();
+    app.set_volume_trim(kick, true);
+    assert!(app.adjust_volume_trim(kick, 2.0));
+    assert_eq!(app.trim_playback_session().track(kick).unwrap().lane(&param).unwrap().value_at(0, 0.0), 2.0);
+    assert!(app.engine.session().track(kick).unwrap().lane(&param).is_none());
+    app.set_volume_trim(kick, false);
+    assert!(app.trim_playback_session().track(kick).unwrap().lane(&param).is_none());
+}
+
+#[test]
+fn touch_trim_glides_back_to_the_existing_offset() {
+    for mode in ["touch", soundcraft_model::AutomationMode::TouchLatch.label()] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        // Seed the existing offset directly. This is a playback fixture, not a UI command.
+        app.engine.session_mut().track_mut(kick).unwrap().lane_mut(&crate::app::volume_trim_param()).write_range(sec, 8 * sec, -2.0, 0.0);
+        app.set_volume_trim(kick, true);
+        app.run("transport.locate", json!({"at": 2 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 4);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, kick, -2.0, 2.0);
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        let release = app.engine.transport.position;
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        let trim = app.engine.session().track(kick).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+        assert_eq!(trim.value_at(release, 0.0), 2.0);
+        let mid = trim.value_at(release + sec / 10, 0.0);
+        assert!(mid > -2.0 && mid < 2.0, "returning to the original trim curve ({mid})");
+        assert_eq!(trim.value_at(release + sec / 2, 0.0), -2.0);
+        assert_eq!(kick_volume(&app, release), -10.0);
+    }
+}
+
+#[test]
+fn trim_write_restores_the_ride_outside_stop_loop_and_locate() {
+    for boundary in ["stop", "loop", "locate"] {
+        let (mut app, id, sec) = kick_ride("write");
+        app.set_volume_trim(id, true);
+        app.adjust_volume_trim(id, 3.0);
+        if boundary == "loop" {
+            app.run("options.loop_playback", json!({"value":true})).unwrap();
+            app.run("edit.select", json!({"tracks":["Kick"],"start":2*sec,"end":3*sec})).unwrap();
+        } else {
+            app.run("transport.locate", json!({"at":2*sec})).unwrap();
+        }
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 16);
+        if boundary == "locate" {
+            app.run("transport.locate", json!({"at":6*sec})).unwrap();
+        }
+        play_frames(&mut app, 9);
+        stop_pass(&mut app);
+        let lane = app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+        assert_eq!(lane.value_at(5 * sec / 2, 0.0), 3.0);
+        for at in [sec, 4 * sec, 7 * sec, 15 * sec] {
+            assert_eq!(lane.value_at(at, 0.0), 0.0, "{boundary} at {at}");
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        if boundary == "locate" {
+            // Each side of a locate is its own undo step.
+            let lane = app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+            assert_eq!(lane.value_at(5 * sec / 2, 0.0), 3.0);
+            assert_eq!(lane.value_at(6 * sec + sec / 4, 0.0), 0.0);
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("mix.automation_mode", json!({"track":id.0,"mode":"read"})).unwrap();
+        assert!(app.trim_playback_session().track(id).unwrap().lane(&crate::app::volume_trim_param()).is_none());
+    }
+}
+
+#[test]
+fn trim_second_pass_renders_the_held_offset_over_the_base() {
+    use craft_audio::AudioBuffer;
+    use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackKind};
+    use std::sync::Arc;
+    let param = crate::app::volume_trim_param();
+    for mode in ["touch", "latch", "write"] {
+        let mut s = Session::default();
+        s.pool.insert(SourceId(910), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 48000]] })));
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
+        let clip = s.new_clip_id();
+        let t = s.track_mut(id).unwrap();
+        t.playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(910), 0, 0, 48000));
+        t.lane_mut(&soundcraft_model::AutoParam::Volume).set_point(0, -10.0);
+        t.lane_mut(&param).write_range(0, 45000, 3.0, 0.0);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
+        app.run("mix.automation_mode", json!({"track":id.0,"mode":mode})).unwrap();
+        app.set_volume_trim(id, true);
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 2);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, id, 3.0, -20.0);
+        play_frames(&mut app, 2);
+        let heard = app.trim_playback_session();
+        let at = app.engine.transport.position + 2400;
+        play_frames(&mut app, 4);
+        if mode == "touch" {
+            // Compare the frames immediately after release, before the 20 ms writer tick.
+            // The earlier block at "at" remains entirely inside the held ride.
+            let_go(&mut app);
+            let release = app.engine.transport.position;
+            for offset in [0, 800] {
+                app.handle_transport(1.0 / 60.0);
+                let released = app.trim_playback_session();
+                let start = release + offset;
+                let block = |s: &Session| soundcraft_mix::render_range(s, soundcraft_time::Range::new(start, start + 512), 512)[0].clone();
+                assert!(block(&heard).iter().zip(block(&released)).all(|(a, b)| (a - b).abs() < 1e-5), "old trim leaked on release at {offset}");
+                app.write_automation();
+            }
+        }
+        stop_pass(&mut app);
+        assert_eq!(app.engine.session().track(id).unwrap().lane(&param).unwrap().value_at(at, 0.0), -20.0);
+        let render = |s: &Session| soundcraft_mix::render_range(s, soundcraft_time::Range::new(at, at + 512), 512)[0].clone();
+        let printed = render(app.engine.session());
+        assert!(printed.iter().any(|v| v.abs() > 0.001));
+        assert!(render(&heard).iter().zip(printed).all(|(a, b)| (a - b).abs() < 1e-5), "{mode}");
+    }
+}
+
+#[test]
+fn trim_write_survives_session_reopen_without_flattening_volume() {
+    let (mut app, id, sec) = kick_ride("write");
+    app.set_volume_trim(id, true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Trim.scraft");
+    app.run("mix.trim_coalesce", json!({"policy":"manual"})).unwrap();
+    app.run("session.save_as", json!({"path":path})).unwrap();
+    app.run("session.open", json!({"path":path})).unwrap();
+    assert_eq!(soundcraft_engine::cmd::trim_policy_name(app.engine.session()), "manual");
+    app.run("transport.locate", json!({"at":10*sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 60);
+    stop_pass(&mut app);
+    assert_eq!(kick_volume(&app, 12 * sec), -5.0);
+    assert!(app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).is_some());
+}
+
+#[test]
+fn legacy_trim_mode_can_audition_and_exit_to_read() {
+    let (mut app, id, _) = kick_ride("trim");
+    assert!(app.adjust_volume_trim(id, 2.0));
+    assert_eq!(app.trim_playback_session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap().value_at(0, 0.0), 2.0);
+    app.set_volume_trim(id, false);
+    let t = app.engine.session().track(id).unwrap();
+    assert_eq!(t.mixer.automation_mode, soundcraft_model::AutomationMode::Read);
+    assert_eq!(crate::mix_window::mixer_display_volume_db(&app, t, id), kick_volume(&app, app.position()));
+}
+
+#[test]
+fn trim_clear_and_fold_preserve_unaffected_auditions() {
+    for command in ["track.clear_trim_automation", "track.coalesce_trim"] {
+        let (mut app, id, _) = kick_ride("read");
+        let other = app.engine.session().tracks.iter().find(|t| t.id != id && t.kind == soundcraft_model::TrackKind::Audio).unwrap().id;
+        let both = json!({"tracks":[id.0,other.0],"enabled":true});
+        app.run("mix.volume_trim", json!({"track":other.0,"enabled":true})).unwrap();
+        app.adjust_volume_trim(other, 2.0);
+        app.run("mix.volume_trim", both.clone()).unwrap();
+        app.adjust_volume_trim(id, 3.0);
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+        assert!(app.run(command, json!({"tracks":[id.0,99999999]})).is_err());
+        app.run(command, both).unwrap();
+        let s = app.trim_playback_session();
+        assert!(s.track(id).unwrap().lane(&crate::app::volume_trim_param()).is_none());
+        assert_eq!(s.track(other).unwrap().lane(&crate::app::volume_trim_param()).unwrap().value_at(0, 0.0), 2.0);
+        assert_eq!(kick_volume(&app, 0), if command == "track.coalesce_trim" { -7.0 } else { -10.0 });
+    }
+}
+
+#[test]
+fn trim_exit_and_manual_faders_target_the_heard_level() {
+    for manual in [false, true] {
+        let (mut app, id, sec) = kick_ride("latch");
+        if manual {
+            app.run("mix.trim_coalesce", json!({"policy":"manual"})).unwrap();
+        }
+        app.set_volume_trim(id, true);
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+        app.set_volume_trim(id, false);
+        app.run("transport.locate", json!({"at":sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 3);
+        let t = app.engine.session().track(id).unwrap();
+        assert_eq!(t.lane(&crate::app::volume_trim_param()).is_some(), manual);
+        assert_eq!(crate::mix_window::mixer_display_volume_db(&app, t, id), -7.0);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, id, -7.0, -6.0);
+        play_frames(&mut app, 8);
+        let_go(&mut app);
+        let at = stop_pass(&mut app);
+        let delta = app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).map_or(0.0, |l| l.value_at(at, 0.0));
+        assert_eq!(kick_volume(&app, at) + delta, -6.0);
+    }
+}
+
+#[test]
+fn trim_armed_mid_pass_starts_at_zero_and_cuts_a_touch_return_at_stop() {
+    let (mut app, id, sec) = kick_ride("touch");
+    app.run("transport.locate", json!({"at":sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 3);
+    app.set_volume_trim(id, true);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, id, 0.0, 3.0);
+    play_frames(&mut app, 3);
+    let_go(&mut app);
+    play_frames(&mut app, 1);
+    assert!(app.run("mix.volume_trim", json!({"track":id.0,"enabled":false})).is_err());
+    let stop = stop_pass(&mut app);
+    let lane = app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+    assert_eq!(lane.value_at(sec, 0.0), 0.0);
+    assert_eq!(lane.value_at(stop, 0.0), 3.0);
+    assert_eq!(lane.value_at(stop + 1, 0.0), 0.0);
+}
+#[test]
+fn trim_write_leaves_send_automation_outside_a_locate_intact() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let id = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let param = soundcraft_model::AutoParam::SendLevel(0);
+    let t = app.engine.session().track(id).unwrap();
+    let base = t.mixer.sends[0].as_ref().unwrap().level_db;
+    let original = t.lane(&param).map_or(base, |l| l.value_at(4 * sec, base));
+    app.run("mix.automation_mode", json!({"track":id.0,"mode":"write"})).unwrap();
+    app.set_volume_trim(id, true);
+    app.run("transport.locate", json!({"at":sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: id, slot: 0 });
+    app.engine.execute_merged("mix.send_level", &json!({"track":id.0,"slot":0,"db":-27.0}), &format!("send:{}:0", id.0)).unwrap();
+    play_frames(&mut app, 20);
+    app.run("transport.locate", json!({"at":6*sec})).unwrap();
+    let_go(&mut app);
+    play_frames(&mut app, 4);
+    stop_pass(&mut app);
+    let lane = app.engine.session().track(id).unwrap().lane(&param).unwrap();
+    assert_eq!(lane.value_at(2 * sec, base), -27.0);
+    assert_eq!(lane.value_at(4 * sec, base), original);
+}
+
+#[test]
+fn trim_cancelled_read_drag_restores_the_recorded_offset() {
+    let (mut app, id, _) = kick_ride("read");
+    app.set_volume_trim(id, true);
+    let p = crate::app::volume_trim_param();
+    app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, id, 3.0, -9.0);
+    let player = |app: &SoundApp| app.trim_playback_session().track(id).unwrap().lane(&p).unwrap().value_at(0, 0.0);
+    assert_eq!(player(&app), -9.0);
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
+    let raw = egui::RawInput { viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert_eq!(player(&app), 3.0);
+}
+
+#[test]
+fn trim_after_pass_folds_surviving_tracks_when_a_participant_is_deleted() {
+    let (mut app, id, sec) = kick_ride("write");
+    let other = app.engine.session().track_by_name("Lead").unwrap().id;
+    app.run("mix.trim_coalesce", json!({"policy":"pass"})).unwrap();
+    app.run("mix.automation_mode", json!({"track":other.0,"mode":"write"})).unwrap();
+    app.run("mix.volume_trim", json!({"tracks":[id.0,other.0],"enabled":true})).unwrap();
+    app.adjust_volume_trim(id, 3.0);
+    app.run("transport.locate", json!({"at":sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 8);
+    app.run("track.delete", json!({"track":other.0})).unwrap();
+    play_frames(&mut app, 5);
+    let stop = stop_pass(&mut app);
+    assert!(app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).is_none());
+    assert_eq!(kick_volume(&app, stop), -7.0);
+    assert_eq!(kick_volume(&app, stop + 1), -10.0);
+}
+
+#[test]
+fn trim_replacement_does_not_inherit_an_undone_pass() {
+    let (mut app, _, sec) = kick_ride("read");
+    app.run("mix.trim_coalesce", json!({"policy":"pass"})).unwrap();
+    app.run("track.new", json!({"name":"Original"})).unwrap();
+    let id = app.engine.session().track_by_name("Original").unwrap().id;
+    app.run("mix.automation_mode", json!({"track":id.0,"mode":"write"})).unwrap();
+    app.set_volume_trim(id, true);
+    app.adjust_volume_trim(id, 3.0);
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    for _ in 0..8 {
+        if app.engine.session().track(id).is_none() {
+            break;
+        }
+        app.run("edit.undo", json!({})).unwrap();
+    }
+    assert!(app.engine.session().track(id).is_none());
+    app.run("track.new", json!({"name":"Replacement"})).unwrap();
+    assert_eq!(app.engine.session().track_by_name("Replacement").unwrap().id, id);
+    app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":sec,"value":-2.0})).unwrap();
+    stop_pass(&mut app);
+    let t = app.engine.session().track(id).unwrap();
+    assert!(t.lane(&soundcraft_model::AutoParam::Volume).is_none());
+    let lane = t.lane(&crate::app::volume_trim_param()).unwrap();
+    assert_eq!(lane.points.len(), 1);
+    assert_eq!(lane.value_at(sec, 0.0), -2.0);
+}
+
+#[test]
+fn trim_owned_pass_blocks_script_writers_and_grouped_mode() {
+    let (mut app, id, sec) = kick_ride("write");
+    let other = app.engine.session().track_by_name("Lead").unwrap().id;
+    app.run("track.group", json!({"tracks":[id.0,other.0],"attributes":["automation_mode"]})).unwrap();
+    app.set_volume_trim(id, true);
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    for cmd in
+        ["automation.set_point", "automation.remove_point", soundcraft_engine::cmd::AUTOMATION_RANGE_WRITE, soundcraft_engine::cmd::TRIM_RANGE_WRITE]
+    {
+        assert!(app.run(cmd, json!({"track":id.0,"param":"volume_trim","at":sec,"start":0,"end":sec,"value":1.0,"db":1.0})).is_err(), "{cmd}");
+    }
+    assert!(app.run("mix.automation_mode", json!({"track":other.0,"mode":"read"})).is_err());
+    stop_pass(&mut app);
+}
+
+#[test]
+fn trim_unrepresentable_fold_keeps_both_tracks_intact() {
+    let (mut app, id, _) = kick_ride("write");
+    let other = app.engine.session().track_by_name("Lead").unwrap().id;
+    let ids = [other.0, id.0];
+    app.run("mix.volume_trim", json!({"tracks":ids,"enabled":true})).unwrap();
+    app.run("automation.set_point", json!({"tracks":ids,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    app.run("automation.set_point", json!({"track":id.0,"at":0,"value":soundcraft_model::AutoParam::Volume.range().1})).unwrap();
+    for cmd in ["mix.volume_trim", "track.coalesce_trim"] {
+        assert!(app.run(cmd, json!({"tracks":ids,"enabled":false})).is_err());
+        for t in [id, other] {
+            let track = app.engine.session().track(t).unwrap();
+            assert!(app.volume_trim_active(track));
+            assert_eq!(track.lane(&crate::app::volume_trim_param()).unwrap().value_at(0, 0.0), 3.0);
+        }
+    }
+}
+
+#[test]
+fn trim_write_exit_reopens_without_overwriting_the_ride() {
+    for policy in ["manual", "exit"] {
+        let (mut app, id, sec) = kick_ride("write");
+        app.run("mix.trim_coalesce", json!({"policy":policy})).unwrap();
+        app.set_volume_trim(id, true);
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+        app.set_volume_trim(id, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Exit.scraft");
+        app.run("session.save_as", json!({"path":path})).unwrap();
+        app.run("session.open", json!({"path":path})).unwrap();
+        app.run("transport.locate", json!({"at":10*sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 60);
+        stop_pass(&mut app);
+        assert_eq!(kick_volume(&app, 12 * sec), if policy == "manual" { -5.0 } else { -2.0 });
+    }
+}
+
+#[test]
+fn trim_duplicate_keeps_write_on_the_relative_lane() {
+    let (mut app, id, sec) = kick_ride("write");
+    app.set_volume_trim(id, true);
+    app.run("track.duplicate", json!({"track":id.0})).unwrap();
+    let copy = app.engine.session().edit.selected_tracks[0];
+    assert_ne!(copy, id);
+    assert!(app.volume_trim_active(app.engine.session().track(copy).unwrap()));
+    app.run("transport.locate", json!({"at":10*sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 60);
+    stop_pass(&mut app);
+    let t = app.engine.session().track(copy).unwrap();
+    assert_eq!(t.lane(&soundcraft_model::AutoParam::Volume).unwrap().value_at(12 * sec, 0.0), -5.0);
+    assert!(t.lane(&crate::app::volume_trim_param()).is_some());
+}
+
+#[test]
+fn trim_impossible_combined_level_reports_and_preserves_the_fader() {
+    let (mut app, id, _) = kick_ride("read");
+    app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":-6.0})).unwrap();
+    let before = app.engine.session().track(id).unwrap().mixer.volume_db;
+    crate::mix_window::move_track_fader(&mut app, id, before, 12.0);
+    assert!(app.gesture.is_none());
+    assert_eq!(app.engine.session().track(id).unwrap().mixer.volume_db, before);
+    assert!(app.ui.status.contains("outside the fader range"));
+}
+
+#[test]
+fn trim_after_pass_rejects_a_lossy_fold_but_keeps_the_recorded_offset() {
+    let (mut app, id, _) = kick_ride("write");
+    let max = soundcraft_model::AutoParam::Volume.range().1;
+    app.run("automation.set_point", json!({"track":id.0,"at":0,"value":max})).unwrap();
+    // Begin on the peak, not the demo's later Verse marker.
+    app.run("transport.locate", json!({"at":0})).unwrap();
+    app.run("mix.trim_coalesce", json!({"policy":"pass"})).unwrap();
+    app.set_volume_trim(id, true);
+    app.adjust_volume_trim(id, 3.0);
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    let at = stop_pass(&mut app);
+    let track = app.engine.session().track(id).unwrap();
+    assert_eq!(kick_volume(&app, 0), max);
+    assert_eq!(track.lane(&crate::app::volume_trim_param()).unwrap().value_at(at, 0.0), 3.0);
+    assert!(app.ui.status.contains("outside the volume lane range"), "{}", app.ui.status);
+}
+
 /// A plugin can give other settings each time it is asked, with nobody touching it.
 #[test]
 fn an_autosave_during_a_freeze_does_not_stop_it() {
@@ -5718,6 +6207,378 @@ fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
         soundcraft_engine::autosave::recover_with_status(&mut next, l).is_ok() && next.session().track_by_name("Mine").is_some()
     });
     assert!(mine, "{kept:?}");
+}
+
+#[test]
+fn trim_import_session_data_preserves_write_ride_on_next_play() {
+    let (mut donor, old, sec) = kick_ride("write");
+    donor.set_volume_trim(old, true);
+    donor.run("automation.set_point", json!({"track":old.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    donor.run("automation.set_point", json!({"track":old.0,"param":"volume_trim","at":16*sec,"value":-2.0})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Donor.scraft");
+    donor.run("session.save_as", json!({"path":path})).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count":12})).unwrap();
+    app.run("file.import_session_data", json!({"path":path,"tracks":["Kick"]})).unwrap();
+    let id = app.engine.session().track_by_name("Kick").unwrap().id;
+    assert_ne!(id, old);
+    let ride = kick_volume(&app, 12 * sec);
+    let param = crate::app::volume_trim_param();
+    let curve =
+        |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
+    let trim_before = curve(&app);
+    assert_eq!(app.engine.session().track(id).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Read);
+    app.run("transport.locate", json!({"at":10*sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 60);
+    stop_pass(&mut app);
+    assert_eq!(kick_volume(&app, 12 * sec), ride);
+    let track = app.engine.session().track(id).unwrap();
+    assert!(app.volume_trim_active(track));
+    assert_eq!(curve(&app), trim_before);
+}
+
+#[test]
+fn trim_bottom_of_fader_reports_the_actual_level_with_a_positive_offset() {
+    use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackKind};
+    let mut s = Session::default();
+    s.pool.insert(
+        SourceId(910),
+        std::sync::Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 48000]] })),
+    );
+    let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
+    let clip = s.new_clip_id();
+    s.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(910), 0, 0, 48000));
+    let mut app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
+    app.run("mix.automation_mode", json!({"track":id.0,"mode":"read"})).unwrap();
+    app.run("mix.volume", json!({"track":id.0,"db":-10.0})).unwrap();
+    app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    crate::mix_window::move_track_fader(&mut app, id, -7.0, -144.0);
+    let track = app.engine.session().track(id).unwrap();
+    assert_eq!(track.mixer.volume_db, -144.0);
+    // An existing separate offset is added before silence is decided. Do not
+    // silently erase or fold it; show the achievable level and explain why.
+    assert_eq!(crate::mix_window::mixer_display_volume_db(&app, track, id), -141.0);
+    let render = |app: &SoundApp| soundcraft_mix::render_range(app.engine.session(), soundcraft_time::Range::new(0, 512), 512);
+    assert!(render(&app).iter().flatten().any(|sample| *sample != 0.0));
+    app.run("track.clear_trim_automation", json!({"track":id.0})).unwrap();
+    assert_eq!(crate::mix_window::mixer_display_volume_db(&app, app.engine.session().track(id).unwrap(), id), -144.0);
+    assert!(render(&app).iter().flatten().all(|sample| *sample == 0.0));
+}
+
+#[test]
+fn trim_history_releases_latch_without_folding_the_restored_lane() {
+    for mode in ["latch", "write"] {
+        let (mut app, id, _) = kick_ride(mode);
+        app.run("mix.trim_coalesce", json!({"policy":"pass"})).unwrap();
+        app.set_volume_trim(id, true);
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 2);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, id, 3.0, -20.0);
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        app.run("edit.undo", json!({})).unwrap();
+        play_frames(&mut app, 5);
+        stop_pass(&mut app);
+        let lane = app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+        assert_eq!(lane.points.len(), 1);
+        assert_eq!(lane.points[0].value, 3.0);
+        assert_eq!(app.engine.session().track(id).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 5);
+        stop_pass(&mut app);
+        let lane = app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+        assert_eq!(lane.points.len(), 1);
+        assert_eq!(lane.points[0].value, 3.0);
+    }
+}
+
+#[test]
+fn trim_script_can_edit_an_unowned_offset_during_plain_write() {
+    let (mut app, id, sec) = kick_ride("write");
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 3);
+    app.run(soundcraft_engine::cmd::TRIM_RANGE_WRITE, json!({"track":id.0,"start":0,"end":sec,"db":-2.0})).unwrap();
+    stop_pass(&mut app);
+    assert_eq!(app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap().value_at(0, 0.0), -2.0);
+}
+
+#[test]
+fn trim_off_explains_why_the_base_fader_does_not_move() {
+    let (mut app, id, _) = kick_ride("off");
+    app.set_volume_trim(id, true);
+    let before = app.engine.session().track(id).unwrap().mixer.volume_db;
+    crate::mix_window::move_track_fader(&mut app, id, 0.0, 2.0);
+    assert!(app.ui.status.contains("automation mode"));
+    assert_eq!(app.engine.session().track(id).unwrap().mixer.volume_db, before);
+}
+
+#[test]
+fn trim_after_pass_folds_a_negative_offset_at_silence() {
+    let (mut app, id, sec) = kick_ride("write");
+    app.run("mix.trim_coalesce", json!({"policy":"pass"})).unwrap();
+    app.run("automation.set_point", json!({"track":id.0,"at":sec,"value":-144.0})).unwrap();
+    app.set_volume_trim(id, true);
+    app.adjust_volume_trim(id, -2.0);
+    app.run("transport.locate", json!({"at":0})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40);
+    stop_pass(&mut app);
+    assert!(app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).is_none());
+    assert_eq!(kick_volume(&app, sec), -144.0);
+}
+
+/// Turning off ordinary Write/Latch must remain possible from both automation controls.
+#[test]
+fn trim_ordinary_write_and_latch_can_change_mode_while_playing() {
+    use egui_kittest::kittest::Queryable;
+    use soundcraft_model::AutomationMode;
+    for mode in ["write", "latch"] {
+        for strip in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.run("track.new", json!({"kind":"audio","format":"mono","name":"Vox"})).unwrap();
+            let id = app.engine.session().track_by_name("Vox").unwrap().id;
+            app.run("mix.automation_mode", json!({"track":id.0,"mode":mode})).unwrap();
+            app.ui.window = crate::MainWindow::Mix;
+            app.ui.show_automation = !strip;
+            app.run("transport.play", json!({})).unwrap();
+            play_frames(&mut app, 4);
+            if mode == "latch" {
+                grab_fader(&mut app, id, -3.0);
+                play_frames(&mut app, 4);
+                let_go(&mut app);
+                play_frames(&mut app, 2);
+            }
+            assert!(!app.write_pass.writing.is_empty(), "{mode}: the pass writes");
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .with_size(egui::vec2(1400.0, 900.0))
+                .with_step_dt(1.0 / 60.0)
+                .build_ui_state(
+                    |ui, app: &mut SoundApp| {
+                        let ctx = ui.ctx().clone();
+                        app.logic(&ctx);
+                        app.ui(ui);
+                    },
+                    app,
+                );
+            h.run_steps(4);
+            if strip {
+                h.get_by_label("Automation mode for Vox").click();
+                h.run_steps(4);
+            }
+            assert!(!h.state().write_pass.writing.is_empty(), "{mode}: the pass is still writing");
+            h.get_by_label("read").click();
+            h.run_steps(4);
+            assert_eq!(h.state().engine.session().track(id).unwrap().mixer.automation_mode, AutomationMode::Read, "{mode}, strip: {strip}");
+        }
+    }
+}
+
+/// Copies of a Write Trim track preserve both the base ride and the recorded offset.
+#[test]
+fn trim_track_copies_preserve_both_recorded_rides_on_play() {
+    for cmd in ["track.duplicate", "track.split_into_mono", "track.commit", "track.bounce"] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"kind":"audio","format":"stereo","name":"Vox"})).unwrap();
+        let id = app.engine.session().track_by_name("Vox").unwrap().id;
+        let s = app.engine.session_mut();
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 96_000]; 2] };
+        s.pool.insert(soundcraft_model::SourceId(910), std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "tone", soundcraft_model::SourceId(910), 0, 0, 96_000);
+        s.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(clip);
+        app.run("automation.set_point", json!({"track":id.0,"at":0,"value":-10.0})).unwrap();
+        app.run("automation.set_point", json!({"track":id.0,"at":48_000,"value":-6.0})).unwrap();
+        app.run("mix.automation_mode", json!({"track":id.0,"mode":"write"})).unwrap();
+        app.set_volume_trim(id, true);
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":48_000,"value":-2.0})).unwrap();
+        let known: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        app.run(cmd, json!({"tracks":[id.0]})).unwrap();
+        let made: Vec<_> = app.engine.session().tracks.iter().filter(|t| !known.contains(&t.id)).map(|t| t.id).collect();
+        assert!(!made.is_empty(), "{cmd}");
+        for &id in &made {
+            let track = app.engine.session().track(id).unwrap();
+            assert!(app.volume_trim_active(track), "{cmd}");
+            assert_eq!(track.mixer.automation_mode, soundcraft_model::AutomationMode::Read, "{cmd}");
+        }
+        app.run("transport.locate", json!({"at":0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        for id in made {
+            let t = app.engine.session().track(id).unwrap();
+            let lane = t.lane(&soundcraft_model::AutoParam::Volume).unwrap();
+            assert_eq!(lane.value_at(0, 0.0), -10.0, "{cmd}: {}", t.name);
+            assert_eq!(lane.value_at(24_000, 0.0), -8.0, "{cmd}: {}", t.name);
+            assert_eq!(lane.value_at(48_000, 0.0), -6.0, "{cmd}: {}", t.name);
+            let trim = t.lane(&crate::app::volume_trim_param()).unwrap();
+            assert_eq!(trim.value_at(0, 0.0), 3.0, "{cmd}: {}", t.name);
+            assert_eq!(trim.value_at(24_000, 0.0), 0.5, "{cmd}: {}", t.name);
+            assert_eq!(trim.value_at(48_000, 0.0), -2.0, "{cmd}: {}", t.name);
+        }
+    }
+}
+
+#[test]
+fn trim_indirect_range_writers_respect_lane_ownership() {
+    for command in [
+        "automation.write_to_all",
+        "automation.write_to_current",
+        "edit.automation_trim_to_all",
+        "edit.automation_trim_to_current",
+        "edit.automation_glide_to_all",
+        "edit.automation_glide_to_current",
+    ] {
+        let (mut app, id, sec) = kick_ride("write");
+        let other = app.engine.session().track_by_name("Lead").unwrap().id;
+        app.set_volume_trim(id, true);
+        app.adjust_volume_trim(id, 3.0);
+        app.run("transport.locate", json!({"at":0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 8);
+        assert!(app.trim_lane_owned(id));
+        let param = crate::app::volume_trim_param();
+        let curve = |app: &SoundApp| {
+            app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().map(|pt| (pt.at, pt.value)).collect::<Vec<_>>()
+        };
+        let value = |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&param).unwrap().value_at(3 * sec / 20, 0.0);
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(sec / 10, sec / 5);
+        app.run("track.view", json!({"track":id.0,"view":"plugin:255:trim"})).unwrap();
+        let before = curve(&app);
+        assert_eq!(value(&app), 3.0);
+        let result = app.run(command, json!({"tracks":[id.0]}));
+        assert!(result.is_err_and(|e| e.contains("Finish the automation pass")), "{command}");
+        assert_eq!(curve(&app), before, "{command} must not edit the owned lane");
+        app.run(command, json!({"tracks":[other.0]})).unwrap();
+        if command.ends_with("_current") {
+            app.run("track.view", json!({"track":id.0,"view":"volume"})).unwrap();
+            app.run(command, json!({"tracks":[id.0]})).unwrap();
+            assert_eq!(curve(&app), before, "{command}: the unrelated displayed lane must remain editable");
+        }
+        stop_pass(&mut app);
+        assert_eq!(value(&app), 3.0, "{command}: the ride survives Stop");
+    }
+}
+
+#[test]
+fn trim_thin_respects_live_lane_ownership_even_outside_selection() {
+    for command in ["automation.thin", "automation.thin_all"] {
+        let (mut app, id, _) = kick_ride("write");
+        let other = app.engine.session().track_by_name("Lead").unwrap().id;
+        app.set_volume_trim(id, true);
+        app.adjust_volume_trim(id, 3.0);
+        app.run("transport.locate", json!({"at":0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 8);
+        assert!(app.trim_lane_owned(id));
+        let param = crate::app::volume_trim_param();
+        let curve =
+            |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
+        let before = curve(&app);
+        assert!(!before.is_empty());
+        // Thin All ignores the track selection, while Thin affects only its targets.
+        app.run("edit.select", json!({"tracks":[other.0],"start":0,"end":0})).unwrap();
+        app.run("automation.thin", json!({"tracks":[other.0]})).unwrap();
+        let params = if command == "automation.thin" { json!({"track":id.0}) } else { json!({}) };
+        assert!(app.run(command, params.clone()).is_err_and(|e| e.contains("Finish the automation pass")), "{command}");
+        assert_eq!(curve(&app), before, "{command} must not alter the owned curve");
+        stop_pass(&mut app);
+        app.run(command, params).unwrap();
+    }
+}
+
+#[test]
+fn trim_preset_cannot_change_the_mode_of_an_owned_pass() {
+    use soundcraft_model::AutomationMode as M;
+    let (mut app, id, sec) = kick_ride("touch");
+    let other = app.engine.session().track_by_name("Lead").unwrap().id;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Write.preset");
+    app.run("mix.automation_mode", json!({"track":other.0,"mode":"write"})).unwrap();
+    app.run("track.save_preset", json!({"track":other.0,"path":path})).unwrap();
+    app.set_volume_trim(id, true);
+    app.run("transport.locate", json!({"at":2*sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 4);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, id, 0.0, 3.0);
+    play_frames(&mut app, 4);
+    assert!(app.trim_lane_owned(id));
+    let param = crate::app::volume_trim_param();
+    let curve =
+        |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
+    let before = curve(&app);
+    assert!(app.run("track.load_preset", json!({"track":id.0,"path":path})).is_err_and(|e| e.contains("Finish the automation pass")));
+    assert_eq!(app.engine.session().track(id).unwrap().mixer.automation_mode, M::Touch);
+    assert_eq!(curve(&app), before);
+    app.run("track.load_preset", json!({"track":other.0,"path":path})).unwrap();
+    assert_eq!(curve(&app), before);
+    let_go(&mut app);
+    play_frames(&mut app, 20);
+    assert!(!app.trim_lane_owned(id));
+    stop_pass(&mut app);
+    app.run("track.load_preset", json!({"track":id.0,"path":path})).unwrap();
+    assert_eq!(app.engine.session().track(id).unwrap().mixer.automation_mode, M::Write);
+}
+
+#[test]
+fn trim_clear_alias_respects_active_pass_ownership() {
+    let (mut app, id, _) = kick_ride("write");
+    app.set_volume_trim(id, true);
+    app.run("transport.locate", json!({"at":0})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    assert!(app.trim_writing(id));
+    for param in ["volume_trim", "plugin:255:trim", "plugin:255:trim "] {
+        let before = app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap().points.clone();
+        assert!(!before.is_empty());
+        assert!(app.run("automation.clear", json!({"track":id.0,"param":param,"start":0,"end":0})).is_err(), "{param}");
+        assert_eq!(app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap().points.len(), before.len());
+    }
+    stop_pass(&mut app);
+}
+
+#[test]
+fn trim_touch_return_unlocks_after_glide_without_stopping() {
+    let (mut app, id, sec) = kick_ride("touch");
+    app.set_volume_trim(id, true);
+    app.run("transport.locate", json!({"at":2*sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 4);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, id, 0.0, 3.0);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 1);
+    assert!(app.trim_lane_owned(id) && app.trim_locked(id));
+    assert!(app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":3*sec,"value":1.0})).is_err());
+    play_frames(&mut app, 20);
+    assert!(app.is_playing());
+    assert!(!app.trim_lane_owned(id) && !app.trim_locked(id));
+    app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":4*sec,"value":1.0})).unwrap();
+    app.run("mix.automation_mode", json!({"track":id.0,"mode":"read"})).unwrap();
+    stop_pass(&mut app);
+    assert_eq!(app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap().value_at(4 * sec, 0.0), 1.0);
+}
+
+#[test]
+fn trim_removing_final_point_does_not_revive_dormant_audition() {
+    let (mut app, id, _) = kick_ride("read");
+    let other = app.engine.session().track_by_name("Lead").unwrap().id;
+    app.set_volume_trim(id, true);
+    app.set_volume_trim(other, true);
+    app.adjust_volume_trim(id, 6.0);
+    app.adjust_volume_trim(other, 2.0);
+    app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    app.run("automation.remove_point", json!({"tracks":[id.0,other.0],"param":"volume_trim","at":0})).unwrap();
+    let playing = app.trim_playback_session();
+    let p = crate::app::volume_trim_param();
+    assert_eq!(playing.track(id).unwrap().lane(&p).map_or(0.0, |lane| lane.value_at(0, 0.0)), 0.0);
+    assert_eq!(playing.track(other).unwrap().lane(&p).unwrap().value_at(0, 0.0), 2.0);
 }
 
 /// An instrument's knob turned away and back right after Undo, in a window that can't be shown a value (CLAP): what it
@@ -6319,6 +7180,191 @@ fn undo_of_a_stopped_group_move_gives_the_members_back_to_their_curves() {
     }
 }
 
+#[test]
+fn trim_combined_readout_matches_the_mixer_ceiling() {
+    let (mut app, id, _) = kick_ride("read");
+    app.run("automation.set_point", json!({"track":id.0,"at":0,"value":12.0})).unwrap();
+    app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    app.run("transport.locate", json!({"at":0})).unwrap();
+    assert_eq!(app.position(), 0);
+    let track = app.engine.session().track(id).unwrap();
+    assert_eq!(crate::mix_window::mixer_display_volume_db(&app, track, id), soundcraft_mix::FADER_MAX_DB);
+}
+
+#[test]
+fn trim_player_keeps_written_history_and_holds_current_relative_value() {
+    let (mut app, id, sec) = kick_ride("write");
+    app.set_volume_trim(id, true);
+    app.adjust_volume_trim(id, 2.0);
+    app.run("transport.locate", json!({"at":sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    let first = app.position();
+    app.adjust_volume_trim(id, 4.0);
+    play_frames(&mut app, 5);
+    let at = app.position();
+    let p = crate::app::volume_trim_param();
+    let saved = app.engine.session().track(id).unwrap().lane(&p).unwrap().value_at(first, 0.0);
+    assert_eq!(saved, 2.0);
+    let played = app.session_to_play();
+    let tr = played.track(id).unwrap();
+    let lane = tr.lane(&p).unwrap();
+    assert_eq!(lane.value_at(first, 0.0), saved);
+    assert_eq!(lane.value_at(at + sec, 0.0), 4.0);
+    assert_eq!(tr.lane(&soundcraft_model::AutoParam::Volume).unwrap().value_at(at, 0.0), -10.0);
+    stop_pass(&mut app);
+}
+
+#[test]
+fn trim_clear_special_refuses_live_write_and_touch_return() {
+    for cmd in ["edit.clear_all_automation", "edit.clear_plugin_automation"] {
+        for mode in ["write", "touch"] {
+            let (mut app, id, sec) = kick_ride(mode);
+            app.set_volume_trim(id, true);
+            app.run("transport.locate", json!({"at":0})).unwrap();
+            app.run("transport.play", json!({})).unwrap();
+            play_frames(&mut app, 3);
+            app.pointer_down = true;
+            crate::mix_window::move_track_fader(&mut app, id, 0.0, 3.0);
+            play_frames(&mut app, 3);
+            if mode == "touch" {
+                let_go(&mut app);
+                play_frames(&mut app, 1);
+            }
+            assert!(app.trim_lane_owned(id), "{cmd}: {mode}");
+            app.engine.session_mut().edit.selected_tracks = vec![id];
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, sec);
+            let curve = |app: &SoundApp| {
+                app.engine
+                    .session()
+                    .track(id)
+                    .unwrap()
+                    .lane(&crate::app::volume_trim_param())
+                    .unwrap()
+                    .points
+                    .iter()
+                    .map(|p| (p.at, p.value))
+                    .collect::<Vec<_>>()
+            };
+            let before = curve(&app);
+            assert!(!before.is_empty() && before.iter().any(|(at, _)| *at < sec));
+            let error = app.run(cmd, json!({"tracks":[id.0]})).unwrap_err();
+            assert!(error.contains("Finish the automation pass"), "{error}");
+            assert_eq!(curve(&app), before);
+            stop_pass(&mut app);
+            app.engine.session_mut().edit.selected_tracks = vec![id];
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, sec);
+            app.run(cmd, json!({"tracks":[id.0]})).unwrap();
+            assert!(!curve(&app).iter().any(|(at, _)| *at < sec), "{cmd}: after stopping");
+        }
+    }
+}
+
+#[test]
+fn trim_clear_special_refuses_a_range_with_only_pending_return_points() {
+    for cmd in ["edit.clear_all_automation", "edit.clear_plugin_automation", "automation.clear"] {
+        let (mut app, id, sec) = kick_ride("touch");
+        let param = crate::app::volume_trim_param();
+        app.set_volume_trim(id, true);
+        for i in 0..40 {
+            app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":i*sec/40,"value":2.0})).unwrap();
+        }
+        app.run("transport.locate", json!({"at":0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 3);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, id, 2.0, 3.0);
+        play_frames(&mut app, 3);
+        let_go(&mut app);
+        play_frames(&mut app, 1);
+        assert!(app.trim_lane_owned(id));
+        let current = app.engine.session().track(id).unwrap().lane(&param).unwrap();
+        let at = app
+            .write_pass
+            .returning
+            .iter()
+            .find_map(|((t, p), lane, back)| {
+                if *t != id || p != "volume_trim" {
+                    return None;
+                }
+                lane.points
+                    .iter()
+                    .find(|pt| pt.at > app.position() && pt.at < *back && !current.points.iter().any(|cur| cur.at == pt.at))
+                    .map(|pt| pt.at)
+            })
+            .expect("a pending point erased by the return glide");
+        app.engine.session_mut().edit.selected_tracks = vec![id];
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(at, at + 1);
+        let params =
+            if cmd == "automation.clear" { json!({"track":id.0,"param":"volume_trim","start":at,"end":at+1}) } else { json!({"tracks":[id.0]}) };
+        assert!(app.run(cmd, params.clone()).is_err_and(|e| e.contains("Finish the automation pass")), "{cmd}");
+        stop_pass(&mut app);
+        assert!(app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().any(|pt| pt.at == at), "{cmd}: pending point restored");
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(at, at + 1);
+        app.run(cmd, params).unwrap();
+        assert!(
+            !app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().any(|pt| pt.at == at),
+            "{cmd}: clearing after Stop succeeds"
+        );
+    }
+}
+
+#[test]
+fn trim_clear_special_leaves_other_tracks_editable() {
+    let (mut app, id, sec) = kick_ride("write");
+    let other = app.engine.session().track_by_name("Lead").unwrap().id;
+    app.run("automation.set_point", json!({"track":other.0,"param":"volume_trim","at":0,"value":2.0})).unwrap();
+    app.set_volume_trim(id, true);
+    app.run("transport.locate", json!({"at":0})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 4);
+    app.engine.session_mut().edit.selected_tracks = vec![other];
+    app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, sec);
+    assert!(app.trim_lane_owned(id));
+    app.run("edit.clear_plugin_automation", json!({"tracks":[other.0]})).unwrap();
+    assert!(app.engine.session().track(other).unwrap().lane(&crate::app::volume_trim_param()).unwrap().points.is_empty());
+    assert!(!app.engine.session().track(id).unwrap().lane(&crate::app::volume_trim_param()).unwrap().points.is_empty());
+    stop_pass(&mut app);
+}
+
+#[test]
+fn trim_live_write_track_creation_must_wait_for_stop() {
+    for cmd in ["track.commit", "track.bounce", "track.split_into_mono", "track.duplicate"] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"kind":"audio","format":"stereo","name":"Vox"})).unwrap();
+        let id = app.engine.session().track_by_name("Vox").unwrap().id;
+        let s = app.engine.session_mut();
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 96_000]; 2] };
+        s.pool.insert(soundcraft_model::SourceId(910), std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "tone", soundcraft_model::SourceId(910), 0, 0, 96_000);
+        s.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(clip);
+        app.run("automation.set_point", json!({"track":id.0,"at":0,"value":-10.0})).unwrap();
+        app.run("mix.automation_mode", json!({"track":id.0,"mode":"write"})).unwrap();
+        app.set_volume_trim(id, true);
+        app.adjust_volume_trim(id, 3.0);
+        app.run("transport.locate", json!({"at":0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 5);
+        let at = app.position();
+        let before: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        let param = crate::app::volume_trim_param();
+        assert_eq!(app.engine.session().track(id).unwrap().lane(&param).unwrap().value_at(at, 0.0), 3.0);
+        let error = app.run(cmd, json!({"tracks":[id.0]})).unwrap_err();
+        assert!(error.contains("Stop playback or leave Write mode"), "{cmd}: {error}");
+        assert_eq!(app.engine.session().tracks.iter().map(|t| t.id).collect::<Vec<_>>(), before);
+        assert!(!app.engine.session().track(id).unwrap().inactive);
+        stop_pass(&mut app);
+        app.run(cmd, json!({"tracks":[id.0]})).unwrap();
+        let made: Vec<_> = app.engine.session().tracks.iter().filter(|t| !before.contains(&t.id)).collect();
+        assert!(!made.is_empty(), "{cmd}");
+        for t in made {
+            assert!(app.volume_trim_active(t));
+            assert_eq!(t.lane(&param).unwrap().value_at(at, 0.0), 3.0, "{cmd}");
+            assert_eq!(t.mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+        }
+    }
+}
+
 /// Undo while a grouped fader or a linked send is still held gives the other members back to their curves, not to the
 /// level stored under them, and the next move takes them on from there.
 #[test]
@@ -6664,6 +7710,19 @@ fn undo_of_a_removed_send_takes_the_linked_sends_on_with_the_held_ride() {
             }
         }
     }
+}
+
+#[test]
+fn trim_projection_remains_pending_without_an_audio_player() {
+    let (mut app, id, _) = kick_ride("read");
+    assert!(app.player.is_none());
+    app.set_volume_trim(id, true);
+    app.adjust_volume_trim(id, 3.0);
+    assert!(app.trim_dirty);
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+    output.textures_delta.clear();
+    assert!(app.trim_dirty, "no player accepted the Trim projection");
 }
 
 /// A linked send removed during the ride stays with it until Undo brings it back, also when the held send was moved on

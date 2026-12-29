@@ -531,6 +531,8 @@ impl MeterDisplay {
 /// pass wrote it, to step or glide back to, and the levels the pass started with.
 #[derive(Default)]
 pub(crate) struct WritePass {
+    /// A restored Trim lane reads its saved curve until the next grab or pass.
+    pub(crate) restored_trim: std::collections::HashSet<TrackId>,
     /// Lanes being written now, by track and lane id, with the curve they had before.
     pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
     /// The curve each lane had before this pass first wrote it, in whichever round of a loop: what Undo of all of the
@@ -1016,6 +1018,11 @@ pub struct SoundApp {
     /// send itself is listed as well: with it removed or replaced, nobody is carried until the next move,
     /// or until Undo brings it back.
     pub(crate) carried: std::collections::HashMap<TrackId, u64>,
+    /// Tracks armed for relative rides, with the held offset in dB.
+    pub(crate) volume_trim: HashMap<TrackId, f32>,
+    trim_dirty: bool,
+    /// Numeric entries wait for a write tick even when no pointer is held.
+    pub(crate) trim_entries: HashSet<TrackId>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
