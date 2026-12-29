@@ -131,6 +131,11 @@ impl MidiPorts {
         u8::MAX
     }
 
+    /// The index `name` has, if [`Self::assign`] gave it one.
+    pub fn index(&self, name: &str) -> Option<u8> {
+        self.names.iter().position(|slot| slot.get().is_some_and(|n| n == name)).and_then(|i| u8::try_from(i).ok())
+    }
+
     pub fn name(&self, port: u8) -> Option<&str> {
         self.names.get(usize::from(port)).and_then(OnceLock::get).map(String::as_str)
     }

@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
             repeat_to_fill
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
-        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), add?: bool (keep the selected clips as they are; only `clips` follow their edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked), keep_clips?: bool (keep clips and tracks when setting the range)}", always, select),
+        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), add?: bool (keep the selected clips as they are; only `clips` follow their edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked), keep_clips?: bool (keep clips, files and tracks when setting the range)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -435,7 +435,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         .session()
         .markers
         .iter()
-        .filter(|m| m.kind == soundcraft_model::MarkerKind::Marker && range.contains(m.start))
+        .filter(|m| m.kind == soundcraft_model::MarkerKind::Marker && range.contains(m.start) && m.track.is_none_or(|t| tracks.contains(&t)))
         .map(|m| {
             let mut m = m.clone();
             m.end -= m.start;
@@ -891,7 +891,8 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     let clips = clips.filter(|_| !add_none);
     let mut ed = s.edit.clone();
     let timeline_only = bool_or(p, "timeline", false) && !ed.link_timeline_edit;
-    let list_changes = clips.is_some() || sources.is_some() || (st.is_some() && !timeline_only);
+    let keep_clips = bool_or(p, "keep_clips", false);
+    let list_changes = clips.is_some() || sources.is_some() || (st.is_some() && !timeline_only && !keep_clips);
     if let Some(mut t) = tracks {
         // Active edit groups select all their members together.
         if !exact {
@@ -905,7 +906,6 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         (Some(a), None) => *range = soundcraft_time::Range::point(a.max(0)),
         _ => {}
     }
-    let keep_clips = bool_or(p, "keep_clips", false);
     if let Some(c) = clips {
         let kept: Vec<ClipId> = if add { ed.selected_clips.iter().copied().filter(|id| s.find_clip(*id).is_some()).collect() } else { Vec::new() };
         if (exact || keep_clips) && st.is_some() {
@@ -1273,7 +1273,7 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
         let clips = ops::copy_range(s, *t, r);
         let mut fresh = Vec::new();
         for mut c in clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
+            c.id = crate::clip_effects::id_for_part(s, c.id, r.start);
             c.start += r.start;
             fresh.push(c);
         }
@@ -2348,6 +2348,17 @@ mod tests {
         }
     }
 
+    /// With `keep_clips`, `edit.select` moves the selected range alone: the clips and the Clip List files stay selected (#1925).
+    #[test]
+    fn select_with_keep_clips_moves_only_the_range() {
+        let (mut e, _, ids) = trim_session(&[(20_000, 10_000, 0)]);
+        let file = e.session().sources[0].id;
+        e.execute("edit.select", &json!({"clips": ids, "sources": [file.0]})).unwrap();
+        e.execute("edit.select", &json!({"start": 1_000, "keep_clips": true})).unwrap();
+        let edit = &e.session().edit;
+        assert_eq!((edit.selection, &edit.selected_clips, &edit.selected_sources), (soundcraft_time::Range::point(1_000), &ids, &vec![file]));
+    }
+
     #[test]
     fn trim_clip_leaves_the_unlinked_timeline_range_alone() {
         let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0)]);
@@ -2370,7 +2381,6 @@ mod tests {
             e.execute("edit.copy", &json!({})).unwrap();
             e.execute("options.link_timeline_edit", &json!({"value": linked})).unwrap();
             for (id, params) in [
-                ("transport.locate", json!({"at": 5_000})),
                 ("edit.paste", json!({"at": 60_000})),
                 ("edit.move_selection_right", json!({})),
                 ("edit.double_selection", json!({})),
@@ -2406,6 +2416,7 @@ mod tests {
             let mut e = Engine::default();
             e.replace_session(s);
             assert_eq!((e.session().edit.selection, e.session().edit.timeline_selection), (edit, expected), "linked: {linked}");
+            assert_eq!(e.transport.position, expected.start, "where Play starts, linked: {linked}");
         }
     }
 
