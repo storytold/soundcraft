@@ -25,7 +25,8 @@ fn audio_as_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "select audio on an audio track"));
     }
     let r = crate::io::bounded_to_track(s, t, r);
-    let audio = soundcraft_mix::render_clips(s, t, r);
+    let label = s.track(t).map_or("", |x| x.name.as_str());
+    let audio = crate::io::render_track_checked(s, t, r, label, soundcraft_mix::render_clips)?;
     let n = audio.first().map_or(0, Vec::len);
     let k = audio.len().max(1) as f32;
     let mono: Vec<f32> = (0..n).map(|i| audio.iter().map(|c| c.get(i).copied().unwrap_or(0.0)).sum::<f32>() / k).collect();
@@ -40,7 +41,9 @@ fn audio_as_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     seq.sort();
     let count = seq.notes.len();
     let clip = Clip::midi(ClipId(0), "Audio as MIDI", 0, r.len(), seq);
-    e.clipboard = Clipboard { tracks: vec![vec![clip]], automation: vec![Vec::new()], ..Clipboard::of_range(e.session(), r) };
+    let mut clipboard = Clipboard { automation: vec![Vec::new()], ..Clipboard::of_range(s, r) };
+    clipboard.push_clips(s, r.start, vec![clip]);
+    e.clipboard = clipboard;
     Ok(json!({"notes": count, "length": r.len()}))
 }
 

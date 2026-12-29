@@ -53,9 +53,9 @@ fn every_clickable_toolbar_control_has_a_role_and_a_name() {
 #[test]
 fn transport_buttons_report_play_and_record_as_toggles_and_the_rest_as_push_buttons() {
     let mut h = harness();
-    assert_eq!(toggled(&h, "Stop"), None);
+    assert_eq!(toggled(&h, "Stop (Space)"), None);
     assert_eq!(toggled(&h, "Play"), Some(Toggled::False));
-    assert_eq!(toggled(&h, "Record"), Some(Toggled::False));
+    assert_eq!(toggled(&h, "Record (F12 or Cmd+Space)"), Some(Toggled::False));
     for momentary in ["Return to Zero (Home)", "Rewind", "Fast Forward", "Go to End (End)", "Zoom in (Cmd+])", "Zoom out (Cmd+[)"] {
         assert_eq!(toggled(&h, momentary), None, "{momentary} runs an action and has no pressed state");
     }
