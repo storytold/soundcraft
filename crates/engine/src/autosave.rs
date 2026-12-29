@@ -5241,7 +5241,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path, channels: 1 }],
+                takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
             }
         };
