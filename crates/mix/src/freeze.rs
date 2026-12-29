@@ -25,7 +25,7 @@ const QUIET_SECS: f64 = 3.0;
 /// Below this (-120 dBFS) a tail counts as quiet.
 pub(crate) const QUIET: f32 = 1e-6;
 /// Below this (-180 dBFS) the end of a render is left out.
-const SILENT: f32 = 1e-9;
+pub(crate) const SILENT: f32 = 1e-9;
 /// What still sounds this long after the session's last clip (a signal generator, say) goes on for
 /// good: the render stops there.
 pub const MAX_TAIL_SECS: f64 = 30.0;

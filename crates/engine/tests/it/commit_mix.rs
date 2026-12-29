@@ -342,21 +342,26 @@ fn a_long_tail_is_whole_after_commit() {
     assert!(ends(&before) == end + 16_000 && ends(&after) > end + 40_000, "{} {}", ends(&before), ends(&after));
 }
 
-/// Commit ends where Freeze does: 30 seconds past the last clip.
+/// Commit ends where Freeze does, 30 seconds past the last clip, but only a tail makes it that long.
 #[test]
-fn a_sound_that_never_ends_is_cut_30_seconds_after_the_last_clip() {
-    let mut e = session(ChannelFormat::Mono);
-    run(&mut e, &[("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "signal_generator"})), ("track.commit", json!({"tracks": ["Vox"]}))]);
-    assert_eq!(e.session().track_by_name("Vox.cm").unwrap().clips()[0].end(), FRAMES as i64 + 30 * 8_000);
+fn a_tail_is_kept_for_30_seconds_and_a_steady_sound_for_two() {
+    for (plugin, params, seconds) in [("room_reverb", json!({"decay": 20.0, "mix": 100.0}), 30), ("signal_generator", json!({}), 2)] {
+        let mut e = session(ChannelFormat::Mono);
+        run(
+            &mut e,
+            &[("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": plugin, "params": params})), ("track.commit", json!({"tracks": ["Vox"]}))],
+        );
+        assert_eq!(e.session().track_by_name("Vox.cm").unwrap().clips()[0].end(), FRAMES as i64 + seconds * 8_000, "{plugin}");
+    }
 }
 
-/// Another track's reverb is not in the render, so nothing waits for it: three quiet seconds are enough.
+/// Another track's reverb is not in the render, so nothing waits for it. The two seconds after the clip count as quiet, too.
 #[test]
 fn a_track_has_rung_out_whatever_the_others_have_on_them() {
     let mut e = session(ChannelFormat::Mono);
     run(&mut e, &[("mix.insert", json!({"track": "Band", "slot": 0, "plugin": "room_reverb", "params": {"decay": 8.0}}))]);
     let vox = e.session().track_by_name("Vox").unwrap().id;
     let least = FRAMES as i64 + 16_000;
-    let render = soundcraft_mix::render_track_pre_fader(e.session(), vox, Range::new(0, least + 32_000), least);
+    let render = soundcraft_mix::render_track_pre_fader(e.session(), vox, Range::new(0, least + 16_000), least);
     assert!(render.rung_out);
 }

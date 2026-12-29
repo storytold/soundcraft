@@ -1,6 +1,6 @@
 use super::PreparedSendSession;
 use super::clips::{ClipFx, clip_fx_params, render_clip};
-use super::freeze::{QUIET, is_over};
+use super::freeze::{QUIET, SILENT, is_over};
 use super::pan::itu_stereo_fold;
 use super::send_automation::{MAX_VALIDITY_BYTES, SignalAge, TrackValidity, prepare_validity};
 use super::strip::strip_channels;
@@ -470,12 +470,40 @@ pub struct PreFader {
     pub late: Vec<(Samples, Samples)>,
     /// The plugins that dropped out of the render ([`MixEngine::failed_plugins`]).
     pub failed: Vec<(TrackId, usize)>,
-    /// The track had rung out before the end of the range.
+    /// The track had rung out before the end of the range, or only a steady sound was left of it.
     pub rung_out: bool,
 }
 
+/// How much more power a tail has than the steady sound it ends in.
+const LOUDER: f64 = 1.5;
+
+/// Where a tail that starts at `from` ends in a steady sound, such as the noise of a plugin, if it does so ten seconds before
+/// the end of `audio`. A tail gets quieter from one five seconds to the next, a steady sound doesn't.
+fn steady_from(audio: &[Vec<f32>], from: usize, second: usize) -> Option<usize> {
+    let len = audio.first().map_or(0, Vec::len);
+    let power = |start: usize, end: usize| {
+        let samples = audio.iter().filter_map(|c| c.get(start..end)).flatten();
+        samples.map(|x| f64::from(*x).powi(2)).sum::<f64>() / (end - start).max(1) as f64
+    };
+    let last = len.checked_sub(second.saturating_mul(5))?;
+    let before = last.checked_sub(second.saturating_mul(5)).filter(|before| *before >= from)?;
+    let steady = LOUDER * power(last, len);
+    if power(before, last) > steady {
+        return None;
+    }
+    // Back to the last second that is louder.
+    let mut at = before;
+    while at >= from + second {
+        if power(at - second, at) > steady {
+            return Some(at);
+        }
+        at -= second;
+    }
+    Some(from)
+}
+
 /// Render one track through its inserts (pre-fader) — Commit. It is as long as `least`, and longer while the track still
-/// rings (a reverb, a delay, a synth's release), up to the end of `range`.
+/// rings (a reverb, a delay, a synth's release), up to the end of `range`. A steady sound is no tail and makes it no longer.
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range, least: Samples) -> PreFader {
     let mut late: Vec<(Samples, Samples)> = Vec::new();
     let (solo, bus) = pre_fader_session(s, track);
@@ -492,7 +520,7 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range, least: 
             heard = new.iter().rposition(|x| x.abs() > QUIET).map_or(heard, |last| heard.max(looked_at + last + 1));
         }
         looked_at = audio.first().map_or(0, Vec::len);
-        rung_out = is_over(&solo, &render.eng, looked_at.saturating_sub(heard.max(least)));
+        rung_out = looked_at >= least && is_over(&solo, &render.eng, looked_at.saturating_sub(heard));
         let head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
         let age = match render.eng.strips.get(&track).map(|strip| strip.send_post_age) {
             Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
@@ -504,7 +532,13 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range, least: 
         }
         !rung_out
     });
-    audio.iter_mut().for_each(|c| c.truncate(heard.max(least)));
+    // As with Freeze, more is kept than what counts as heard.
+    let mut kept = audio.iter().filter_map(|c| c.iter().rposition(|x| x.abs() > SILENT)).max().map_or(0, |last| last + 1);
+    let second = usize::try_from(s.sample_rate.samples(1.0)).map_or(1, |second| second.max(1));
+    if !rung_out && let Some(steady) = steady_from(&audio, least, second) {
+        (kept, rung_out) = (steady, true);
+    }
+    audio.iter_mut().for_each(|c| c.truncate(kept.max(least)));
     // Mono strips: fold back to one channel (undo the centre pan law).
     if s.track(track).is_some_and(|t| strip_channels(t, 2) == 1)
         && let Some(l) = audio.first().cloned()
@@ -552,4 +586,26 @@ fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
         }
     }
     (solo, bus)
+}
+
+#[cfg(test)]
+mod steady_tests {
+    use super::steady_from;
+
+    /// Thirty seconds of 100 samples each: a tail that gets 60 dB quieter in `fall` seconds, and noise.
+    fn sound(fall: f32, noise: f32) -> Vec<Vec<f32>> {
+        let tail = |i: usize| 0.1 * 10f32.powf(-3.0 * i as f32 / 100.0 / fall);
+        vec![(0..3_000).map(|i| (tail(i) + noise * ((i * 7) % 11) as f32 / 10.0) * if i % 2 == 0 { 1.0 } else { -1.0 }).collect()]
+    }
+
+    #[test]
+    fn a_tail_ends_where_it_sinks_into_a_steady_sound() {
+        // What only gets quieter doesn't end in one.
+        assert_eq!(steady_from(&sound(20.0, 0.0), 200, 100), None);
+        // After ten seconds this tail is as quiet as the noise.
+        let end = steady_from(&sound(10.0, 1e-4), 200, 100).unwrap();
+        assert!((600..1_400).contains(&end), "{end}");
+        // A tail that is over by then leaves the shortest length.
+        assert_eq!(steady_from(&sound(0.1, 1e-4), 200, 100), Some(200));
+    }
 }

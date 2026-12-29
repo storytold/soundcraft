@@ -390,7 +390,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     let mut whole = true;
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
         let render = soundcraft_mix::render_track_pre_fader(s, t, range, least);
-        // What still sounds after the longest tail (a signal generator, say) goes on for good, and ends there.
+        // What still gets quieter after the longest tail ends there.
         whole = render.rung_out || longest <= limit;
         late = render.late;
         slots = render.failed;
