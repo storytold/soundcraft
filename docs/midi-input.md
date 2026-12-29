@@ -34,6 +34,13 @@ The switches are app preferences: they are kept on this computer, for every sess
 device that was switched off stays off the next time it is plugged in. They are not part of the
 session file.
 
+Devices are listed by the names the system gives them. On macOS, **Setup › MIDI › MIDI Studio…**
+opens Audio MIDI Setup: in its MIDI Studio window (**Window › Show MIDI Studio** if it is not
+showing) you can add the instruments connected to a MIDI interface and name them. SoundCraft
+lists each port by the name macOS reports for it (its display name, which reflects that setup).
+Windows and Linux have no such app, and SoundCraft has
+no MIDI Studio window of its own yet: there the menu item says so.
+
 ## 2. Choose what a track listens to
 
 A MIDI or instrument track listens to **all devices on all channels** until told otherwise; its
@@ -91,7 +98,9 @@ that received nothing gets no clip. The clip covers the pass, the punch range, o
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range.
+from the start of the range. Recording from an insertion point with pre-roll on starts at the
+insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
+pre-roll, the pass records nothing and leaves no take file.
 One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
 on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
 A finished part of a long take that the session uses (linked into it while the take went on)
@@ -254,6 +263,12 @@ far; each delivery of a SysEx message counts, so the number keeps moving during 
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+
+`setup.midi_studio` replies with the `devices` names kept in the session (a list it stores,
+nothing more). In the desktop app the reply also has `ports`, the MIDI input ports as the system
+names them, and `opened`; a headless query returns `devices` only. With `{"open": true}`, as the
+menu item does, it opens Audio MIDI Setup on macOS (`opened` names it); elsewhere, or without the
+desktop app, it fails with the reason. See [control-protocol.md](control-protocol.md).
 
 ## MIDI input verification
 
