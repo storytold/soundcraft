@@ -66,6 +66,26 @@ fn local_ui_state_command_remains_available() {
 }
 
 #[test]
+fn implicit_plugin_automation_commands_wait_for_plugin_tries() {
+    for (id, params) in [
+        ("automation.write_to_current", json!({})),
+        ("automation.write_to_current", json!({"track": 1})),
+        ("automation.write_to_all", json!({})),
+        ("automation.write_to_all", json!({"track": 1})),
+        ("mix.instrument_param", json!({"track": 1, "param": "cutoff", "value": 0.5})),
+        ("automation.set_point", json!({"track": 1, "param": "plugin:a:7", "at": 0, "value": 0.5})),
+        ("mix.insert_params", json!({"track": 1, "slot": 0, "params": {}})),
+    ] {
+        assert!(control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+    for (id, params) in
+        [("automation.set_point", json!({"track": 1, "param": "volume", "at": 0, "value": 0.0})), ("mix.volume", json!({"track": 1, "db": -3.0}))]
+    {
+        assert!(!control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+}
+
+#[test]
 fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
     let mut app = app();
     app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
@@ -193,6 +213,8 @@ fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
     warm(&mut a, &ctx);
     let dir = tempfile::tempdir().unwrap();
     let shot = dir.path().join("shot.png");
+    // Keep the screenshot deadline independent of the wait for bounce publication.
+    a.advance_test_clock(Duration::ZERO);
     let reply = request(&mut a, Some(&shot));
     let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
     let callback = take_callback(&out).expect("the request is issued from the UI pass");

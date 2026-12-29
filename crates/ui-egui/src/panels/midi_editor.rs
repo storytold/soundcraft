@@ -232,6 +232,8 @@ pub struct MidiView {
     pub roll: Vec2,
     /// The clip's length in ticks when last drawn.
     pub len_ticks: i64,
+    /// The same length, not rounded: a clip can end between two ticks. What is drawn and zoomed goes by this.
+    pub span_ticks: f64,
     /// Pitches `lo..=hi` to centre the rows on once the roll has a height: a clip opened before the
     /// editor was ever drawn is centred on its first draw.
     pub centre_on: Option<(i32, i32)>,
@@ -239,13 +241,13 @@ pub struct MidiView {
 
 impl Default for MidiView {
     fn default() -> Self {
-        Self { x_zoom: 1.0, left_tick: 0.0, row_h: DEFAULT_ROW_H, scroll: 0.0, roll: Vec2::ZERO, len_ticks: 1, centre_on: None }
+        Self { x_zoom: 1.0, left_tick: 0.0, row_h: DEFAULT_ROW_H, scroll: 0.0, roll: Vec2::ZERO, len_ticks: 1, span_ticks: 1.0, centre_on: None }
     }
 }
 
 impl MidiView {
     fn len(&self) -> f64 {
-        self.len_ticks.max(1) as f64
+        if self.span_ticks > 0.0 { self.span_ticks } else { 1.0 }
     }
 
     /// The closest horizontal zoom, where a quarter note is [`MAX_PX_PER_QUARTER`] wide; never below fitting the clip.
@@ -363,15 +365,24 @@ fn clip_len_ticks(app: &SoundApp, clip: &soundcraft_model::Clip) -> i64 {
     (s.tempo.samples_to_ticks(clip.end(), s.sample_rate) - base).max(1)
 }
 
-/// Point the view at clip `cid`, `len_ticks` long, in a roll of `size`: a clip the roll has not shown since
-/// another one starts whole, with the rows centred on its notes. The clip can already be the editor's by
+/// Where the clip starts and how long it is, in ticks on the session's tempo map, not rounded.
+fn clip_span_ticks(app: &SoundApp, clip: &soundcraft_model::Clip) -> (f64, f64) {
+    let s = app.engine.session();
+    let start = s.tempo.samples_to_ticks_f(clip.start, s.sample_rate);
+    let end = s.tempo.samples_to_ticks_f(clip.end(), s.sample_rate);
+    (start, if end > start { end - start } else { 1.0 })
+}
+
+/// Point the view at clip `cid`, `len_ticks` long (`span_ticks` when not rounded), in a roll of `size`: a clip
+/// the roll has not shown since another one starts whole, with the rows centred on its notes. The clip can already be the editor's by
 /// then ([`show`] switches before its toolbar reads the selection, and the other views open clips too), so
 /// `centred`, not `clip`, says whether its rows still have to be centred.
-fn sync_view(app: &mut SoundApp, cid: ClipId, sequence: &soundcraft_midi::Sequence, len_ticks: i64, size: Option<Vec2>) {
+fn sync_view(app: &mut SoundApp, cid: ClipId, sequence: &soundcraft_midi::Sequence, (len_ticks, span_ticks): (i64, f64), size: Option<Vec2>) {
     app.midi.switch_clip(cid);
     let first = app.midi.centred.replace(cid) != Some(cid);
     let v = &mut app.midi.view;
     v.len_ticks = len_ticks;
+    v.span_ticks = span_ticks;
     if let Some(size) = size {
         v.roll = size;
     }
@@ -948,8 +959,8 @@ fn view_command(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String
         "ui.midi_zoom_in_vertical" => ViewRequest::ZoomY(ROW_STEP),
         _ => ViewRequest::ZoomY(1.0 / ROW_STEP),
     };
-    let len_ticks = clip_len_ticks(app, &clip);
-    sync_view(app, cid, sequence, len_ticks, None);
+    let length = (clip_len_ticks(app, &clip), clip_span_ticks(app, &clip).1);
+    sync_view(app, cid, sequence, length, None);
     let v = &mut app.midi.view;
     let (centre_x, centre_y) = (v.roll.x / 2.0, v.roll.y / 2.0);
     match request {
@@ -1245,9 +1256,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
-    let start_tick = s.tempo.samples_to_ticks_f(clip.start, sr);
-    let end_tick = s.tempo.samples_to_ticks_f(clip.end(), sr);
-    let span_ticks = if end_tick > start_tick { end_tick - start_tick } else { 1.0 };
+    let (start_tick, span_ticks) = clip_span_ticks(app, &clip);
     // The clip's whole length as the engine counts it, from the rounded ends; `span_ticks` only maps x.
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = clip_len_ticks(app, &clip);
@@ -1257,7 +1266,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, foot.min.y - 2.0));
     let zoom_strip = Rect::from_min_max(pos2(roll.max.x + 2.0, roll.min.y), pos2(full.max.x - 2.0, roll.max.y));
     // The first time the roll shows a clip, it is whole and its rows are centred on the notes.
-    sync_view(app, cid, sequence, len_ticks, Some(roll.size()));
+    sync_view(app, cid, sequence, (len_ticks, span_ticks), Some(roll.size()));
     // Other tracks shown or hidden from the Tracks list, a command or automation change the roll
     // away from focus: say so once, through the live region.
     if app.midi.reference.as_ref().is_some_and(|seen| *seen != shown) {
@@ -1271,7 +1280,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     app.midi.reference = Some(shown);
     scroll_and_zoom(app, ui, full, [roll, keys, vel]);
     let preview = preview.filter(|p| p.len() == sequence.notes.len());
-    let g = roll_geometry(app, sequence, preview.as_deref(), [roll, keys, vel], (start_tick, span_ticks), grid_ticks);
+    let g = roll_geometry(app, sequence, preview.as_deref(), [roll, keys, vel], start_tick, grid_ticks);
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g, midi_editor_scale(&s).resolve(&s, clip.start));
     // The rest is drawn in the roll only: scrolled along the clip, a note or the range can start left of the keys' edge.
@@ -1333,7 +1342,7 @@ fn roll_geometry<'a>(
     sequence: &'a soundcraft_midi::Sequence,
     preview: Option<&'a [soundcraft_midi::Note]>,
     [roll, keys, vel]: [Rect; 3],
-    (start_tick, span_ticks): (f64, f64),
+    start_tick: f64,
     grid_ticks: i64,
 ) -> Roll<'a> {
     let v = app.midi.view;
@@ -1347,7 +1356,7 @@ fn roll_geometry<'a>(
         px_per_tick: v.px_per_tick(),
         left_tick: v.left_tick,
         start_tick,
-        span_ticks,
+        span_ticks: v.span_ticks,
         len_ticks: v.len_ticks,
         scroll: v.scroll,
         row_h: v.row_h,
@@ -3563,7 +3572,7 @@ mod tests {
 
     /// A 16-quarter clip in a 1000 x 300 pt roll.
     fn view() -> MidiView {
-        MidiView { roll: vec2(1000.0, 300.0), len_ticks: 16 * TICKS_PER_QUARTER, ..Default::default() }
+        MidiView { roll: vec2(1000.0, 300.0), len_ticks: 16 * TICKS_PER_QUARTER, span_ticks: 16.0 * TICKS_PER_QUARTER as f64, ..Default::default() }
     }
 
     #[test]
@@ -3577,6 +3586,18 @@ mod tests {
             assert!(v.x_zoom != zoom, "zoomed by {factor}");
             assert!((at(&v) - before).abs() < 1.0, "zoom {factor} at {anchor} moved the tick under it from {before} to {}", at(&v));
         }
+    }
+
+    /// The whole of a clip that ends between two ticks fills the roll, and zooming in keeps the tick under the
+    /// anchor in place to a fraction of one.
+    #[test]
+    fn a_clip_that_ends_between_two_ticks_is_drawn_and_zoomed_by_its_exact_length() {
+        let mut v = MidiView { span_ticks: 9600.4, ..view() };
+        assert!((f64::from(v.px_per_tick()) * 9600.4 - 1000.0).abs() < 0.01, "{v:?}");
+        let at = |v: &MidiView| v.left_tick + 750.0 / f64::from(v.px_per_tick());
+        let before = at(&v);
+        v.zoom_x(4.0, 750.0);
+        assert!((at(&v) - before).abs() < 0.001, "moved the tick under the anchor from {before} to {}", at(&v));
     }
 
     #[test]

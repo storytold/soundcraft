@@ -269,7 +269,7 @@ fn the_edit_cursor_is_visible_only_within_the_actual_clip_bounds() {
             }
             let body = panel(&ctx);
             let roll_left = body.left() + 48.0;
-            let roll_right = body.right() - 4.0;
+            let roll_right = roll_left + body.width() - BESIDE_ROLL;
             let cursor = drawn_midi_cursor(&ctx, &mut app, body);
             match expected_fraction {
                 Some(fraction) => {
@@ -306,6 +306,20 @@ fn drawn_midi_cursor(ctx: &egui::Context, app: &mut SoundApp, body: Rect) -> Opt
         .collect();
     assert!(cursors.len() <= 1, "the roll has at most one edit cursor");
     cursors.first().copied()
+}
+
+#[test]
+fn fractional_clip_ends_keep_the_trim_grips_at_the_edges_of_the_roll() {
+    let (mut h, _) = midi_history_harness();
+    let app = h.state_mut();
+    let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":49013, "end":49063})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips":[clip]})).unwrap();
+    app.run("event.tempo", json!({"at":49050, "bpm":60.0})).unwrap();
+    h.run_steps(4);
+    let roll = h.ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-roll"))).unwrap();
+    let start = h.get_by_label("Clip Start").rect().left();
+    let end = h.get_by_label("Clip End").rect().right();
+    assert!((start - roll.left()).abs() < 0.5 && (end - roll.right()).abs() < 0.5, "grips {start}..{end} in {roll:?}");
 }
 
 #[test]

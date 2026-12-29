@@ -91,6 +91,9 @@ pub struct SlotPanel {
     /// Aimed at a slot while docked behind another tab: the dock brings it to the front, in the window the click
     /// came from (`Some(Some(window))`), or the first that has the panel (`Some(None)`, a command with no pointer).
     pub(crate) reveal: Option<Option<egui::ViewportId>>,
+    /// Incremented whenever the panel closes, opens, forgets its target, or changes target, so a failed queued pick
+    /// does not restore an old target onto a newer panel state.
+    target_gen: u64,
 }
 
 impl SlotPanel {
@@ -107,9 +110,21 @@ impl SlotPanel {
         app.plugin_slot.focus_search.here(ctx);
     }
 
+    pub(crate) fn bump_target_gen(&mut self) {
+        self.target_gen = self.target_gen.wrapping_add(1);
+    }
+
+    /// Close the panel and clear its target so older queued picks cannot retarget a later opening.
+    pub(crate) fn close(app: &mut SoundApp) {
+        app.plugin_slot.slot = None;
+        app.plugin_slot.bump_target_gen();
+        app.ui.show_plugin_slot = false;
+    }
+
     /// The document was replaced: the slot aimed at belongs to the old session.
     pub fn forget_target(&mut self) {
         self.slot = None;
+        self.bump_target_gen();
         self.selected = None;
         self.selected_preset = None;
     }
@@ -125,6 +140,7 @@ impl SlotPanel {
     pub fn open(app: &mut SoundApp, slot: Option<(TrackId, usize)>) {
         let s = &mut app.plugin_slot;
         s.slot = slot;
+        s.bump_target_gen();
         s.reveal = Some(None);
         s.selected = None;
         s.selected_preset = None;
@@ -744,6 +760,36 @@ fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     });
 }
 
+/// Shows here what the insert just made said. With `plugin` tried first that is only that it waits: then the result
+/// follows once it is in, and the insert in `slot` opens. Returns whether it waits.
+fn take_note(app: &mut SoundApp, plugin: &str, slot: Option<(TrackId, usize)>) -> bool {
+    let target_gen = app.plugin_slot.target_gen;
+    app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+    let waits = app.plugin_slot.note == crate::app::trying_note();
+    if let Some(pick) = app.waiting_picks.last_mut().filter(|_| waits) {
+        let insert = std::mem::replace(&mut pick.run, Box::new(|_| {}));
+        let plugin = plugin.to_string();
+        pick.run = Box::new(move |app| {
+            insert(app);
+            app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+            let Some(at) = slot else { return };
+            match crate::plugin_windows::slot_plugin(app, at) {
+                Some(held) if held == plugin => app.defer_open(at, true, false),
+                // It didn't go in: the panel is aimed at the slot again, unless it was aimed elsewhere, closed, or reopened since.
+                None if app.ui.show_plugin_slot
+                    && app.plugin_slot.slot.is_none()
+                    && app.plugin_slot.target_gen == target_gen
+                    && app.engine.session().track(at.0).is_some() =>
+                {
+                    app.plugin_slot.slot = slot;
+                }
+                _ => {}
+            }
+        });
+    }
+    waits
+}
+
 fn act(app: &mut SoundApp, ask: Ask) {
     let plugins = Arc::clone(&app.plugin_browser.plugins);
     match ask {
@@ -756,7 +802,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
             let Some((track, slot)) = app.plugin_slot.slot else {
                 // No slot aimed at: the selected track's first free insert, as the browser does with no target.
                 crate::plugin_browser::insert_for(app, None, p, preset.as_deref());
-                app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
+                take_note(app, &p.id, None);
                 return;
             };
             // Filled meanwhile (the quick menu, an agent): `mix.insert` would replace it, so say so instead.
@@ -768,11 +814,14 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 return;
             }
             let done = crate::plugin_browser::insert_for(app, Some(Target::Insert(track, slot)), p, preset.as_deref());
-            app.plugin_slot.note = std::mem::take(&mut app.plugin_browser.note);
             if done {
                 // The slot is filled; the docked panel stays, aimed at none until another empty slot is clicked.
                 app.plugin_slot.slot = None;
-                // The new insert opens, as a pick from the quick menu does.
+                app.plugin_slot.bump_target_gen();
+            }
+            let waits = take_note(app, &p.id, Some((track, slot)));
+            if done && !waits {
+                // The new insert opens, as a pick from the quick menu does: now, or once it is in.
                 app.defer_open((track, slot), true, false);
             }
         }
@@ -798,7 +847,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::FullBrowser => {
             app.plugin_browser.search = std::mem::take(&mut app.plugin_slot.search);
-            if let Some((track, slot)) = app.plugin_slot.slot.take() {
+            let taken = app.plugin_slot.slot.take();
+            app.plugin_slot.bump_target_gen();
+            if let Some((track, slot)) = taken {
                 let filled = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).is_some_and(Option::is_some);
                 if filled {
                     // Filled meanwhile: aimed at it, a pick would replace that insert. Open on the selected track instead.
@@ -817,8 +868,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
             app.ui.show_plugin_browser = true;
         }
         Ask::Close => {
-            app.plugin_slot.slot = None;
-            app.ui.show_plugin_slot = false;
+            SlotPanel::close(app);
         }
     }
 }
@@ -866,6 +916,52 @@ mod tests {
         assert!(!crate::plugin_browser::insert(&mut app, &other, None), "the Browser still waits on A only while it is empty");
         let a = app.engine.session().track(track).unwrap().mixer.inserts[0].clone().map(|i| i.plugin);
         assert_eq!(a, Some(first), "A keeps what filled it meanwhile");
+    }
+
+    /// The panel says that a plugin tried first waits only while it does: then what came of it, however it ended.
+    #[test]
+    fn the_panel_says_what_came_of_a_plugin_that_was_tried_first() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        app.plugin_browser.stale = true;
+        crate::plugin_browser::refresh(&mut app);
+        let plugin = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
+        let pick = |app: &mut crate::SoundApp, slot: usize| {
+            let (p, at) = (plugin.clone(), crate::plugin_browser::Target::Insert(track, slot));
+            let insert = move |app: &mut crate::SoundApp| assert!(crate::plugin_browser::insert_for(app, Some(at), &p, None));
+            app.queue_pick("clap:tried", Some((track, slot)), Box::new(insert));
+            app.plugin_browser.note.clone_from(&app.ui.status);
+            assert!(super::take_note(app, &plugin.id, Some((track, slot))));
+            assert!(!app.plugin_slot.note.is_empty());
+            app.plugin_slot.note.clone()
+        };
+
+        let waiting = pick(&mut app, 0);
+        app.run_tried_picks(|_| true);
+        assert_eq!(app.plugin_slot.note, waiting, "still being tried");
+        app.run_tried_picks(|_| false);
+        assert!(app.plugin_slot.note.contains(&plugin.name) && app.plugin_slot.note != waiting, "{}", app.plugin_slot.note);
+        app.open_inserted();
+        assert!(app.ui.plugin_windows.contains(&(track, 0)), "it opens, as one that wasn't tried does");
+
+        pick(&mut app, 1);
+        app.run_chosen("edit.undo", serde_json::json!({}));
+        assert!(app.waiting_picks.is_empty());
+        assert_ne!(app.plugin_slot.note, waiting, "Undo took it back");
+
+        pick(&mut app, 1);
+        app.run("mix.insert", serde_json::json!({"track": t, "slot": 1, "plugin": "gain"})).unwrap();
+        app.run_tried_picks(|_| false);
+        assert_ne!(app.plugin_slot.note, waiting, "the slot was filled meanwhile");
+
+        pick(&mut app, 2);
+        app.drop_waiting_picks();
+        assert_ne!(app.plugin_slot.note, waiting, "a step in Undo History was chosen");
+
+        pick(&mut app, 2);
+        app.document_replaced();
+        assert_eq!((app.plugin_slot.note.as_str(), app.ui.status == waiting), ("", false), "another session is open");
     }
 
     #[test]
@@ -929,5 +1025,36 @@ mod tests {
         let b = super::preset_line(Some("Flanger"), "Vocal");
         assert_ne!(a, b);
         assert!(a.contains("Chorus") && b.contains("Flanger"));
+    }
+
+    /// A failed queued pick restores the panel's target when the panel stayed as it was, and leaves a closed and
+    /// reopened untargeted panel alone.
+    #[test]
+    fn a_failed_queued_pick_does_not_retarget_a_reopened_slot_panel() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        let queue_failed = |app: &mut crate::SoundApp| {
+            let fail = Box::new(|app: &mut crate::SoundApp| {
+                app.plugin_browser.note = "failed".into();
+            });
+            app.queue_pick("clap:tried", Some((track, 0)), fail);
+            app.plugin_browser.note.clone_from(&app.ui.status);
+            app.plugin_slot.slot = None;
+            app.plugin_slot.bump_target_gen();
+            assert!(super::take_note(app, "clap:tried", Some((track, 0))));
+        };
+
+        super::SlotPanel::open_for(&mut app, track, 0);
+        queue_failed(&mut app);
+        app.run_tried_picks(|_| false);
+        assert_eq!(app.plugin_slot.slot, Some((track, 0)), "unchanged panel gets its target back");
+
+        super::SlotPanel::open_for(&mut app, track, 0);
+        queue_failed(&mut app);
+        super::SlotPanel::close(&mut app);
+        super::SlotPanel::open(&mut app, None);
+        app.run_tried_picks(|_| false);
+        assert_eq!(app.plugin_slot.slot, None, "reopened untargeted panel stays untargeted");
     }
 }
