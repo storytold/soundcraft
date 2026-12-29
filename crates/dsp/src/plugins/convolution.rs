@@ -295,15 +295,22 @@ impl Cuts {
     /// The corners of the filters for the next `n` samples, as [`Svf`] takes them.
     fn advance(&mut self, n: usize) -> [f32; 2] {
         let sr = self.sr;
-        self.corners.each_mut().map(|corner| (std::f32::consts::PI * (corner.advance(n).exp() / sr).min(0.49)).tan())
+        self.corners.each_mut().map(|corner| Self::coef(corner.advance(n), sr))
     }
 
-    /// How many samples a cut goes on after the reverb has ended, until it is 80 dB down: the lower
-    /// its corner, the longer.
+    /// A corner, given as the logarithm of its frequency, as [`Svf`] takes it.
+    fn coef(corner: f32, sr: f32) -> f32 {
+        (std::f32::consts::PI * (corner.exp() / sr).min(0.49)).tan()
+    }
+
+    /// How many samples a cut goes on after the reverb has ended, until it is 80 dB down. It rings longest with its
+    /// corner near 0 Hz or near half the sample rate, so on the way from one corner to another at one of the two.
     fn tail(&self) -> usize {
-        let lowest = |s: &Smoother| s.value().min(s.target()).exp().max(1.0);
+        // The filter's poles are at `(1 + p) / (1 - p)`, where `p` is `g` at 135 degrees.
+        let ring = |g: f32| 10_000.0_f32.ln() / (SQRT_2 * g / (1.0 + g * g)).atanh();
+        let longest = |s: &Smoother| ring(Self::coef(s.value(), self.sr)).max(ring(Self::coef(s.target(), self.sr)));
         let rings = self.corners.iter().zip(&self.amounts).filter(|(_, amount)| amount.settling() || amount.value() > 0.0);
-        rings.map(|(corner, _)| (2.1 * self.sr / lowest(corner)) as usize).sum()
+        rings.map(|(corner, _)| longest(corner).ceil() as usize).sum()
     }
 }
 
@@ -1028,8 +1035,16 @@ mod tests {
 
     #[test]
     fn the_tail_covers_the_ring_of_the_cuts() {
-        for (low, high) in [(25.0, 20_000.0), (200.0, 1000.0), (20.0, 1000.0)] {
-            let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+        // Near half the sample rate a digital filter rings longer, and the last corner lies above it.
+        for (sr, low, high) in [
+            (48_000.0, 25.0, 20_000.0),
+            (48_000.0, 200.0, 1000.0),
+            (48_000.0, 20.0, 1000.0),
+            (48_000.0, 20.0, 19_000.0),
+            (44_100.0, 20.0, 19_900.0),
+            (22_050.0, 20.0, 19_000.0),
+        ] {
+            let mut r = reverb(vec![vec![1.0]], sr, 1);
             r.set_param("low_cut", low);
             r.set_param("high_cut", high);
             r.reset();
@@ -1037,7 +1052,7 @@ mod tests {
             let tail = r.tail_samples();
             let after = run(&mut r, &[vec![0.0; 24_000]], 512).remove(0);
             let left = after[tail..].iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-            assert!(left < 3e-4, "{low} to {high} Hz: {left} after a tail of {tail}");
+            assert!(left < 3e-4, "{low} to {high} Hz at {sr} Hz: {left} after a tail of {tail}");
         }
     }
 
