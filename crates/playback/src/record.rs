@@ -459,7 +459,6 @@ where
 
 /// The buffer size `device` runs its input at now, read from a stream that is built at cpal's
 /// default buffer and dropped without starting. `None` when it cannot be read.
-#[cfg(not(target_os = "freebsd"))]
 fn input_buffer_now(device: &cpal::Device, config: cpal::StreamConfig, format: cpal::SampleFormat) -> Option<u32> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let config = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config };
