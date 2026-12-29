@@ -32,7 +32,7 @@ pub(crate) fn along_with(app: &SoundApp, lead: TrackId) -> Vec<TrackId> {
 }
 
 /// A click on `track`'s strip with `mods` held.
-pub(super) fn click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
+pub(crate) fn click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
     // Shift adds only strips on screen, not ones Find or Spill left out between them.
     let shown = find::shown(app.engine.session(), &app.mix_find);
     crate::edit_window::click_track(app, track, mods, |_, t| shown.contains(&t.id));

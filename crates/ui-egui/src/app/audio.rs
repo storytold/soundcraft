@@ -587,7 +587,7 @@ impl SoundApp {
     }
 
     /// False when there is no player to take it, or its output is gone or failed.
-    fn give_player_session(&mut self) -> bool {
+    pub(crate) fn give_player_session(&mut self) -> bool {
         self.last_rev = self.engine.revision;
         self.last_gen_count = self.engine.state_generation_count();
         // Auditions that changed with the session (an insert moved while auditioned) go in the

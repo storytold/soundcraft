@@ -69,6 +69,7 @@ pub mod song_tempo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spectral;
 mod suite;
+pub mod surface;
 pub mod theme;
 pub mod toolbar;
 mod track_color;
@@ -255,6 +256,8 @@ pub struct UiState {
     /// The external recorders, and the one in use.
     pub machines: Vec<machine::Profile>,
     pub machine: usize,
+    /// The control surfaces, and the commands of their keys.
+    pub surfaces: surface::Settings,
     /// The Mix window's Delay Compensation view in milliseconds, not samples.
     pub delays_in_ms: bool,
     pub show_system_usage: bool,
@@ -461,6 +464,7 @@ impl Default for UiState {
             hidden_widths: Vec::new(),
             machines: Vec::new(),
             machine: 0,
+            surfaces: Default::default(),
             delays_in_ms: false,
             show_system_usage: false,
             show_frame_time: false,
@@ -1224,6 +1228,7 @@ pub struct SoundApp {
     pub(crate) fader_selection: mix_window::fader_select::FaderSelection,
     /// The external recorder in use.
     pub(crate) machine: machine::Machine,
+    pub(crate) surface: surface::Surface,
     /// Window › Transcript.
     pub(crate) transcript: transcript_window::TranscriptWindow,
     /// Export AAF/OMF.

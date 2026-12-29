@@ -371,6 +371,8 @@ const OPERATION: &[Section] = &[
         controls: &[
             Control::Pref("arm_buttons"),
             Control::Pref("arm_automation"),
+            Control::Pref("link_record_faders"),
+            Control::Pref("mute_armed_stopped"),
             Control::Pref("track_record_lock"),
             Control::Pref("transport_record_lock"),
             Control::Pref("disarm_input"),
@@ -432,6 +434,19 @@ const MIXING: &[Section] = &[
         title: "Delay Compensation",
         controls: &[Control::Session("options.delay_compensation", "delay_compensation", "Delay Compensation"), Control::DelaysInMs],
     },
+    Section {
+        title: "Routing Coefficients",
+        controls: &[
+            Control::Pref("fold_matrix"),
+            Control::Pref("fold_surround"),
+            Control::Pref("fold_height"),
+            Control::Pref("fold_center"),
+            Control::Pref("fold_lfe"),
+            Control::Pref("fold_51"),
+            Control::Pref("fold_71"),
+            Control::Act(Act::CurrentFold, "Current Session Fold Down…"),
+        ],
+    },
 ];
 
 const METERING: &[Section] = &[
@@ -453,6 +468,7 @@ const METERING: &[Section] = &[
 ];
 
 const PROCESSING: &[Section] = &[
+    Section { title: "Offline Processing", controls: &[Control::Pref("handles"), Control::Pref("handle_seconds")] },
     Section { title: "Import", controls: &[Control::Pref("import_copies")] },
     Section { title: "Elastic Audio", controls: &[Control::Pref("elastic_method")] },
 ];
@@ -606,7 +622,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = app.run("ui.language", json!({"language": draft.language.id()}));
             }
             app.ui.prefs = draft.prefs.clone();
-            app.engine.prefs = draft.prefs.clone();
             app.ui.dashboard_at_start = draft.dashboard_at_start;
             app.ui.delays_in_ms = draft.delays_in_ms;
             for (command, on) in &draft.session {

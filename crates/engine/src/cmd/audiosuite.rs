@@ -115,7 +115,8 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let channels = e.session().track(track).map_or(1, |t| t.channels()).max(1);
         crate::io::refuse_longer(e.session(), "audiosuite.process", &clip.name, "process", clip.length, most.min(crate::io::render_limit(channels)))?;
-        let frames = (clip.length.max(0) as f64 * grows).ceil() as usize;
+        let [before, after] = handles(e, clip, &name);
+        let frames = (clip.length.max(0) as f64 * grows).ceil() as usize + usize::try_from(before + after).unwrap_or(0);
         budget = budget
             .checked_sub(frames.saturating_mul(channels))
             .ok_or_else(|| bad("audiosuite.process", "too much audio to process in one command"))?;
@@ -131,8 +132,12 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         // Render a copy without the clip's fades so they stay editable, and not muted: a muted
         // clip stays muted, but its audio must not become silence.
+        let around = handles(e, &clip, &name);
         let mut tmp = e.session().clone();
+        let mut rendered = clip.range();
         if let Some(c) = tmp.find_clip_mut(id) {
+            lengthen(c, around);
+            rendered = c.range();
             c.muted = false;
             c.fade_in = Default::default();
             c.fade_out = Default::default();
@@ -149,11 +154,11 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             e.session()
         };
-        let mut audio = crate::io::render_track_checked(render_session, track, clip.range(), &clip.name, soundcraft_mix::render_clips)?;
+        let mut audio = crate::io::render_track_checked(render_session, track, rendered, &clip.name, soundcraft_mix::render_clips)?;
         let srf = sr.as_f64() as f32;
         let out: Vec<Vec<f32>> = match name.as_str() {
             "normalize" => {
-                soundcraft_dsp::offline::normalize(&mut audio, get("target_db", -0.1), false);
+                normalize_clip(&mut audio, get("target_db", -0.1), around);
                 audio
             }
             "reverse" => {
@@ -182,15 +187,71 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         if frames == 0 {
             continue;
         }
-        replace(e, (track, id), &clip, &short(&name), out, keeps_gain);
+        replace_with_handles(e, (track, id), &clip, &short(&name), out, keeps_gain, around);
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
 }
 
+/// How much of the audio past each edge of `clip` a process renders too, for the clip to be lengthened later (Preferences ›
+/// Default Handle Length): not where the process moves the sound in time, nor for a clip that is stretched.
+fn handles(e: &Engine, clip: &Clip, process: &str) -> [i64; 2] {
+    let ClipContent::Audio { source, offset } = clip.content else { return [0; 2] };
+    let moves = matches!(process, "reverse" | "time_stretch" | "varispeed" | "speed_ramp") || soundcraft_dsp::is_generator(process);
+    if moves || clip.stretch != 1.0 {
+        return [0; 2];
+    }
+    let most = match e.prefs.choice("handles") {
+        1 => e.session().sample_rate.samples(e.prefs.number("handle_seconds")),
+        2 => i64::MAX,
+        _ => return [0; 2],
+    };
+    let Some(audio) = e.session().pool.get(source) else { return [0; 2] };
+    let after = i64::try_from(soundcraft_mix::source_frames(audio)).unwrap_or(i64::MAX).saturating_sub(offset.saturating_add(clip.length));
+    // The clip can't start before the session does while it is rendered.
+    [most.min(offset).min(clip.start).max(0), most.min(after).max(0)]
+}
+
+/// Brings the clip's own peak to `target_db`; the handles at the ends of `audio` follow, whatever their peaks are.
+fn normalize_clip(audio: &mut [Vec<f32>], target_db: f32, [before, after]: [i64; 2]) {
+    if [before, after] == [0; 2] {
+        soundcraft_dsp::offline::normalize(audio, target_db, false);
+        return;
+    }
+    let [before, after] = [before, after].map(|n| usize::try_from(n).unwrap_or(0));
+    let own = audio.iter().flat_map(|c| c.get(before..c.len().saturating_sub(after)).unwrap_or_default());
+    let peak = own.fold(0.0f32, |p, v| p.max(v.abs()));
+    if peak > 0.0 {
+        soundcraft_dsp::offline::gain(audio, target_db - 20.0 * peak.log10());
+    }
+}
+
+/// Lengthens `clip` by its handles. What it has at times of its own stays where it was.
+fn lengthen(clip: &mut Clip, [before, after]: [i64; 2]) {
+    if let ClipContent::Audio { offset, .. } = &mut clip.content {
+        *offset -= before;
+    }
+    clip.start -= before;
+    clip.length += before + after;
+    clip.gain_env.iter_mut().for_each(|p| p.0 += before);
+}
+
 /// Puts `out` in the place of `clip` as a new source, its fades and its effects kept. `keeps_gain` keeps its gain too:
 /// it is not in `out` then.
-pub(super) fn replace(e: &mut Engine, (track, id): (TrackId, ClipId), clip: &Clip, by: &str, out: Vec<Vec<f32>>, keeps_gain: bool) {
+pub(super) fn replace(e: &mut Engine, at: (TrackId, ClipId), clip: &Clip, by: &str, out: Vec<Vec<f32>>, keeps_gain: bool) {
+    replace_with_handles(e, at, clip, by, out, keeps_gain, [0; 2]);
+}
+
+/// [`replace`] where `out` also has the audio of the clip's handles at its ends.
+fn replace_with_handles(
+    e: &mut Engine,
+    (track, id): (TrackId, ClipId),
+    clip: &Clip,
+    by: &str,
+    out: Vec<Vec<f32>>,
+    keeps_gain: bool,
+    [before, after]: [i64; 2],
+) {
     let frames = out.first().map_or(0, Vec::len);
     let suffix = format!("-{by}");
     // Once is enough, however often the clip is processed that way.
@@ -201,8 +262,8 @@ pub(super) fn replace(e: &mut Engine, (track, id): (TrackId, ClipId), clip: &Cli
     let src = crate::io::add_rendered(s, folder.as_ref(), &new_name, buf);
     let mut nc: Clip = clip.clone();
     nc.name = new_name;
-    nc.content = ClipContent::Audio { source: src, offset: 0 };
-    nc.length = i64::try_from(frames).unwrap_or(nc.length);
+    nc.content = ClipContent::Audio { source: src, offset: before };
+    nc.length = i64::try_from(frames).map_or(nc.length, |n| n - before - after);
     nc.clamp_fades();
     // The render already has the clip's stretch applied; keeping it would stretch the new file again.
     nc.stretch = 1.0;

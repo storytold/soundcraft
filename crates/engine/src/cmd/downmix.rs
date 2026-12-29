@@ -18,6 +18,28 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
+/// Gives a new session the trims of Preferences › Routing Coefficients, where they aren't the usual ones.
+pub(super) fn start_with(s: &mut Session, prefs: &crate::prefs::Prefs) {
+    let [stereo, height, _] = Downmix::Stereo.keys();
+    let trims = [
+        (stereo, "fold_surround"),
+        (height, "fold_height"),
+        (CENTER, "fold_center"),
+        (Downmix::Surround51.keys()[0], "fold_51"),
+        (Downmix::Surround71.keys()[0], "fold_71"),
+    ];
+    for (key, name) in trims {
+        let db = prefs.number(name);
+        if crate::prefs::pref(name).is_some_and(|p| p.default() != db) {
+            s.edit.values.insert(key.to_string(), db);
+        }
+    }
+    if prefs.on("fold_lfe") {
+        s.edit.values.insert(LFE.to_string(), 0.0);
+    }
+    s.edit.set_flag(MATRIX, prefs.choice("fold_matrix") == 1);
+}
+
 fn settings(s: &Session) -> Value {
     let monitor = s.edit.value(MONITOR, 0.0);
     let mut out = json!({

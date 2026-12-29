@@ -1822,6 +1822,46 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Moderate" => "Modéré",
         "Strong" => "Fort",
         "Maximum" => "Maximum",
+        "Select a track first." => "Sélectionnez d'abord une piste.",
+        "The selected track has no such plugin." => "La piste sélectionnée n'a pas de plug-in de ce type.",
+        "Key {n}" => "Touche {n}",
+        "Control Surfaces" => "Surfaces de contrôle",
+        "Control Surfaces..." => "Surfaces de contrôle...",
+        "Set Up Control Surfaces" => "Régler les surfaces de contrôle",
+        "Faders, knobs and keys that speak Mackie Control (MCU). Put the surface in this mode first." => {
+            "Faders, potards et touches au protocole Mackie Control (MCU). Mettez d'abord la surface dans ce mode."
+        }
+        "No surface yet. Detect finds the ones that are plugged in." => {
+            "Aucune surface pour l'instant. « Détecter » trouve celles qui sont branchées."
+        }
+        "MIDI input of surface {n}" => "Entrée MIDI de la surface {n}",
+        "MIDI output of surface {n}" => "Sortie MIDI de la surface {n}",
+        "Eight strips only, without master fader and transport" => "Huit tranches seulement, sans fader général ni transport",
+        "Extender" => "Extension",
+        "Connected" => "Connectée",
+        "Not connected" => "Non connectée",
+        "No other surface found. Add it by hand, and choose its MIDI ports." => {
+            "Aucune autre surface trouvée. Ajoutez-la à la main et choisissez ses ports MIDI."
+        }
+        "Keys" => "Touches",
+        "Any key can run a command of the menus instead of its own." => "Chaque touche peut lancer une commande des menus à la place de la sienne.",
+        "Remove {key}" => "Supprimer {key}",
+        "Press a key on the surface…" => "Appuyez sur une touche de la surface…",
+        "Learn a Key" => "Apprendre une touche",
+        "Command for {key}" => "Commande pour {key}",
+        "Knob" => "Potard",
+        "Flip" => "Flip",
+        "Send" => "Départ",
+        "Plugin" => "Plug-in",
+        "Bank Left" => "Banque à gauche",
+        "Bank Right" => "Banque à droite",
+        "Channel Left" => "Canal à gauche",
+        "Channel Right" => "Canal à droite",
+        "Current Session Fold Down…" => "Repli de la session en cours…",
+        "New Session Center to Stereo" => "Nouvelle session : centre vers stéréo",
+        "New Session Height to Stereo" => "Nouvelle session : hauteur vers stéréo",
+        "New Session Surround to 5.1" => "Nouvelle session : surround vers 5.1",
+        "New Session Surround to 7.1" => "Nouvelle session : surround vers 7.1",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
@@ -3514,9 +3554,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Name Dialog" => "Fenêtre de nommage",
         "New Session 5.x to 7.x/9.x" => "Nouvelle session 5.x vers 7.x/9.x",
         "New Session 7.x/9.x to 5.x" => "Nouvelle session 7.x/9.x vers 5.x",
-        "New Session Fold Down" => "Réduction de canaux des nouvelles sessions",
+        "New Session Fold Down" => "Nouvelle session : matrice de repli",
         "New Session Includes LFE in Fold Down" => "Les nouvelles sessions incluent le LFE dans la réduction",
-        "New Session Surround to Stereo" => "Nouvelle session surround vers stéréo",
+        "New Session Surround to Stereo" => "Nouvelle session : surround vers stéréo",
         "New Tracks Default to Tick Timebase" => "Nouvelles pistes en base de temps ticks par défaut",
         "no automation has been copied" => "aucune automation n'a été copiée",
         "No Change" => "Aucun changement",
@@ -5085,6 +5125,7 @@ macro_rules! error_templates {
 }
 
 error_templates! {
+    "this MIDI input isn't there" => "cette entrée MIDI est absente",
     "the score can't be engraved" => "la partition ne peut pas être gravée",
     "no clef `{name}`" => "pas de clé « {name} »",
     "no clip there" => "pas de clip à cet endroit",

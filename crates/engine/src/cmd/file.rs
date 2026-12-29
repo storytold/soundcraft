@@ -509,6 +509,7 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
         None | Some("" | "blank") => {
             let mut s = Session::new(name.clone(), sr);
             crate::new_session_view(&mut s);
+            super::downmix::start_with(&mut s, &e.prefs);
             if e.prefs.on("click_in_new_sessions") {
                 super::track::add_click(&mut s);
             }

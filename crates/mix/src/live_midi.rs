@@ -175,6 +175,15 @@ pub fn midi_thru(t: &Track) -> bool {
 /// pass with no punch range): never the take it replaces.
 pub const MONITOR_ARMED_INPUT: &str = "options.monitor_record_enabled_input";
 
+/// The [`EditState`](soundcraft_model::EditState) flag, which the app sets in the session it plays, that keeps armed audio
+/// tracks silent while the transport is stopped, whatever their input switch says (Preferences).
+pub const MUTE_ARMED_STOPPED: &str = "play.mute_armed_stopped";
+
+/// Whether `t` is kept silent because it is armed and nothing plays.
+pub(crate) fn armed_and_stopped(s: &soundcraft_model::Session, t: &soundcraft_model::Track, stopped: bool) -> bool {
+    stopped && t.mixer.record_arm && s.edit.flag(MUTE_ARMED_STOPPED)
+}
+
 /// Whether record-enabled audio tracks hear their input without the input-monitor switch.
 pub fn monitors_armed_input(s: &soundcraft_model::Session) -> bool {
     s.edit.flag(MONITOR_ARMED_INPUT)

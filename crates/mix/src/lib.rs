@@ -116,7 +116,7 @@ pub use key::{KeySource, can_listen, is_kept_param, is_key_param, key_source, ma
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
-    MONITOR_ARMED_INPUT, MPE_CHANNEL, MidiPorts, midi_channel_key, midi_port_bit, midi_thru, monitors_armed_input,
+    MONITOR_ARMED_INPUT, MPE_CHANNEL, MUTE_ARMED_STOPPED, MidiPorts, midi_channel_key, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{Delay, Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, midi_offset, rtp_delay, silenced_pitches};

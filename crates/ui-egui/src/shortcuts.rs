@@ -704,7 +704,7 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 }
 
 /// Run the registry command a shortcut stands for, or open its dialog.
-fn run_shortcut(app: &mut SoundApp, id: &str) {
+pub(crate) fn run_shortcut(app: &mut SoundApp, id: &str) {
     if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
         // A key bound to Revert to Saved reads the session on a worker, like its menu entry.
         let _ = crate::opening::run(app, id, json!({}));

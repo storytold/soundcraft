@@ -181,3 +181,25 @@ fn the_ara_window_says_when_there_is_none_and_about_names_only_the_app() {
     assert!(h.query_by_label_contains("Version ").is_some());
     assert!(h.query_by_label_contains("github").is_none() && h.query_by_label_contains("Contributors").is_none());
 }
+
+#[test]
+fn the_control_surfaces_window_gives_keys_other_commands() {
+    let mut h = harness(demo());
+    choose(&mut h, "Setup > Control Surfaces...");
+    h.get_by_label("Add").click();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.surfaces.units.len(), 1);
+    h.state_mut().run("ui.control_surfaces", json!({"keys": {"54": "options.click"}})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Options › Click").click();
+    h.run_steps(2);
+    h.get_by_label("Command for F1");
+    h.get_by_label("Clear All Solos").scroll_to_me();
+    h.run_steps(2);
+    h.get_by_label("Clear All Solos").click();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.surfaces.keys.get(&54).map(String::as_str), Some("mix.clear_solos"));
+    h.get_by_label("Remove F1").click();
+    h.run_steps(2);
+    assert!(h.state().ui.surfaces.keys.is_empty());
+}

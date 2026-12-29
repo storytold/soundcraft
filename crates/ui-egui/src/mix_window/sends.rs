@@ -481,7 +481,7 @@ fn picked_send_level(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> serde
 }
 
 /// Sets a send to a level that was typed or picked, not dragged.
-fn set_send_level(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
+pub(crate) fn set_send_level(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
     let before = app.engine.session_arc();
     if app.run("mix.send_level", picked_send_level(app, id, slot, db)).is_ok() {
         keep_stopped_send_levels(app, id, slot, &before);

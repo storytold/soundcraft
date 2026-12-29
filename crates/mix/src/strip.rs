@@ -1237,6 +1237,7 @@ pub(crate) fn gate_mute_automation(t: &Track, vca: Option<&Track>, clock: Clock,
 pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
     crate::plays_live_input(t)
         || t.kind == TrackKind::Audio
+            && !crate::live_midi::armed_and_stopped(s, t, live.monitor_only)
             && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
 }
 
@@ -1261,6 +1262,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
         TrackKind::Audio
             if !live.input.is_empty()
+                && !crate::live_midi::armed_and_stopped(s, t, live.monitor_only)
                 && (t.mixer.input_monitor
                     || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s))) =>
         {

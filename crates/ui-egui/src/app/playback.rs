@@ -1188,11 +1188,8 @@ impl SoundApp {
     /// was there, this pass's ride included (see [`Self::leave_pass`]). Before its first written
     /// point a lane keeps the curve, or for a lane with no points the level, it had before the pass.
     pub(crate) fn write_automation(&mut self) {
-        use soundcraft_model::AutomationMode as M;
         let playing = self.is_playing();
-        let may_write =
-            playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
-        self.engine.hold_merge(may_write.then_some(PASS));
+        let may_write = self.hold_merge();
         if !self.pointer_down {
             self.write_pass.held_over_wrap = false;
         }
@@ -1242,6 +1239,10 @@ impl SoundApp {
     /// the moment it comes round a loop.
     pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
         let mut session = live_midi(self.engine.session_arc());
+        let mute = self.engine.prefs.on("mute_armed_stopped");
+        if session.edit.flag(soundcraft_mix::MUTE_ARMED_STOPPED) != mute {
+            std::sync::Arc::make_mut(&mut session).edit.set_flag(soundcraft_mix::MUTE_ARMED_STOPPED, mute);
+        }
         // Nothing is written yet since the start or a jump.
         if self.last_write_at == i64::MIN {
             return session;
@@ -1370,6 +1371,16 @@ impl SoundApp {
         }
     }
 
+    /// What is ridden from now on is one undo step while a track may write automation, and with faders in hand on a
+    /// control surface, where several move at once. Whether a track may write.
+    pub(crate) fn hold_merge(&mut self) -> bool {
+        use soundcraft_model::AutomationMode as M;
+        let writes = |t: &soundcraft_model::Track| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch);
+        let may_write = self.is_playing() && self.engine.session().tracks.iter().any(writes);
+        self.engine.hold_merge(may_write.then_some(PASS).or(self.surface.holds().then_some("control_surface")));
+        may_write
+    }
+
     /// The lanes this pass writes now, each with its track's level and mode, by the rules of
     /// [`Self::write_automation`]. Marks them touched, so Latch keeps writing them.
     fn pass_points(&mut self) -> Vec<(TrackId, String, f32, soundcraft_model::AutomationMode)> {
@@ -1405,13 +1416,18 @@ impl SoundApp {
         let taking = self.engine.transport.recording && !self.engine.prefs.on("arm_automation");
         for t in self.engine.session().tracks.iter().filter(|t| !(taking && t.mixer.record_arm)) {
             let m = t.mixer.automation_mode;
-            if writes(m, dragging && (fader_track == Some(t.id) || fader_group.contains(&t.id)), self.touched.contains(&t.id)) {
+            if writes(
+                m,
+                dragging && (fader_track == Some(t.id) || fader_group.contains(&t.id) || self.surface.holds_volume(t.id)),
+                self.touched.contains(&t.id),
+            ) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
             }
             for (slot, s) in t.mixer.sends.iter().enumerate() {
                 let Some(s) = s else { continue };
-                let held = send_fader.is_some_and(|(track, held)| held == slot && (track == t.id || send_group.contains(&t.id)));
+                let held = send_fader.is_some_and(|(track, held)| held == slot && (track == t.id || send_group.contains(&t.id)))
+                    || self.surface.holds_send(t.id, slot);
                 if writes(m, dragging && held, self.touched_sends.contains(&(t.id, slot))) {
                     points.push((t.id, send_lane(slot), s.level_db, m));
                     self.touched_sends.insert((t.id, slot));

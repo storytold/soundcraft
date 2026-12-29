@@ -61,6 +61,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.disk_allocation", "Disk Allocation...", "Setup > Disk Allocation...", None),
     ("window.machine_profiles", "Machine Track Arming Profiles...", "Setup > Machine Track Arming Profiles...", None),
+    ("window.control_surfaces", "Control Surfaces...", "Setup > Control Surfaces...", None),
+    ("ui.control_surfaces", "Set Up Control Surfaces", "", None),
     ("window.machine_arming", "Machine Track Arming", "Window > Machine Track Arming", None),
     ("ui.machine_arm", "Arm Machine Track", "", None),
     ("window.downmix", "Trim and Downmix", "Window > Trim and Downmix", None),
@@ -364,6 +366,11 @@ pub fn tree() -> Vec<MenuNode> {
     }
     insert_path(&mut roots, "Track > Batch Rename Tracks");
     insert_path(&mut roots, "Track > Track Color...");
+    if let Some(setup) = roots.iter_mut().find(|n| n.path == "Setup") {
+        let path = "Setup > Control Surfaces...";
+        let at = setup.children.iter().position(|n| n.path == "Setup > Peripherals...").map_or(setup.children.len(), |i| i + 1);
+        setup.children.insert(at, MenuNode { label: display_menu_label(path, "Control Surfaces..."), path: path.into(), children: Vec::new() });
+    }
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     #[cfg(not(target_arch = "wasm32"))]
     for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Unmix to Tracks...", "Clip > Transcribe..."] {
@@ -1177,6 +1184,8 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         #[cfg(not(target_arch = "wasm32"))]
         "ui.transcribe" => crate::transcribe::command,
         "ui.machine_arm" => crate::machine::command,
+        "ui.control_surfaces" => crate::surface::run,
+        "window.control_surfaces" => |app, p| Ok(crate::surface::window::open(app, p.get("value").and_then(Value::as_bool))),
         #[cfg(not(target_arch = "wasm32"))]
         "window.transcribe" => |app, _| {
             app.open_transcribe(None);

@@ -36,10 +36,9 @@ pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{free_bus_name, input_name, output_available, output_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
-#[cfg(test)]
-pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
+pub(crate) use sends::{move_send_fader, set_send_level};
 pub(crate) use slots::{built_in_text, finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
@@ -1663,6 +1662,9 @@ pub(crate) fn follow_stopped_levels(app: &mut SoundApp, undone: bool) {
 }
 
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
+    if app.surface.holds_volume(id) && matches!(app.gesture, Some(crate::Gesture::Fader { .. })) {
+        return true;
+    }
     let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
     track == id || carried_members(app, track, None).any(|t| t.id == id)
 }
@@ -1763,6 +1765,11 @@ fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Ve
         app.stopped_volume_overrides.hold(id, step);
     }
     moved
+}
+
+/// The tracks the Mix window shows, in its order.
+pub(crate) fn shown_tracks(app: &SoundApp) -> Vec<TrackId> {
+    find::shown(app.engine.session(), &app.mix_find)
 }
 
 /// Volume readout, kind label and name plate.

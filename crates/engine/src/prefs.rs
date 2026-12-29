@@ -96,6 +96,8 @@ pub const PREFS: &[Pref] = &[
     check("wind_audio", "Audio During Fast Forward and Rewind", true),
     choice("arm_buttons", "Record Enable Buttons", &["Latch", "One Track at a Time"]),
     check("arm_automation", "Enable Automation in Record", true),
+    check("link_record_faders", "Link Record and Play Faders", true),
+    check("mute_armed_stopped", "Mute Record-Armed Tracks While Stopped", false),
     check("track_record_lock", "Audio Track Record Lock", true),
     check("transport_record_lock", "Transport Record Lock", false),
     check("disarm_input", "Disable Input Monitoring when Disarming a Track", false),
@@ -129,6 +131,13 @@ pub const PREFS: &[Pref] = &[
     Pref { key: "thin_degree", label: "Degree of Thinning", kind: Kind::Choice(&["Slight", "Moderate", "Strong", "Maximum"], 1) },
     choice("after_write", "After Write Pass, Switch To", &["Latch", "Touch", "Read", "No Change"]),
     number("match_ms", "Automation Match Time", [250.0, 0.0, 5000.0, 10.0], "ms"),
+    number("fold_surround", "New Session Surround to Stereo", [0.0, -60.0, 12.0, 0.5], "dB"),
+    number("fold_height", "New Session Height to Stereo", [0.0, -60.0, 12.0, 0.5], "dB"),
+    number("fold_center", "New Session Center to Stereo", [-3.0, -60.0, 12.0, 0.5], "dB"),
+    check("fold_lfe", "New Session Includes LFE in Fold Down", false),
+    choice("fold_matrix", "New Session Fold Down", &["Lo/Ro", "Lt/Rt"]),
+    number("fold_51", "New Session Surround to 5.1", [0.0, -60.0, 12.0, 0.5], "dB"),
+    number("fold_71", "New Session Surround to 7.1", [0.0, -60.0, 12.0, 0.5], "dB"),
     // Metering
     check("meters_linked", "Track and Master Meter Types Linked", true),
     choice("track_meters", "Track Meters", METERS),
@@ -139,6 +148,8 @@ pub const PREFS: &[Pref] = &[
     choice("peak_hold", "Peak Hold", HOLDS),
     Pref { key: "clip_hold", label: "Clip Indication", kind: Kind::Choice(HOLDS, 1) },
     // Processing
+    choice("handles", "Default Handle Length", &["None", "Length", "Whole File"]),
+    number("handle_seconds", "Handle Length", [2.0, 0.0, 60.0, 0.1], "s"),
     check("import_copies", "Automatically Copy Files on Import", true),
     choice("elastic_method", "Default Elastic Audio Method", &["Polyphonic", "Rhythmic", "Monophonic"]),
     // MIDI

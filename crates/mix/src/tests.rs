@@ -1916,6 +1916,31 @@ fn reset_clears_delay_compensation_history() {
     assert!(out.iter().flatten().all(|x| *x == 0.0), "old aligned audio after a reset");
 }
 
+#[test]
+fn an_armed_track_is_silent_while_stopped_where_the_preference_says_so() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let tr = s.track_mut(id).unwrap();
+    (tr.mixer.record_arm, tr.mixer.input_monitor) = (true, true);
+    tr.mixer.input = Route::Hardware("In 1".into());
+    let heard = |s: &Session, stopped: bool| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.monitor_only = stopped;
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for _ in 0..4 {
+            eng.input = vec![vec![0.25; 512]];
+            eng.render(s, 0, 512, &mut out);
+        }
+        out[0][500].abs() > 0.1
+    };
+    assert!(heard(&s, true) && heard(&s, false));
+    s.edit.set_flag(crate::MUTE_ARMED_STOPPED, true);
+    assert_eq!((heard(&s, true), heard(&s, false)), (false, true));
+    s.track_mut(id).unwrap().mixer.record_arm = false;
+    assert!(heard(&s, true), "only armed tracks");
+}
+
 /// Live input that delay compensation holds for an armed track is not played after the track
 /// stops hearing it: neither when the option turns off while the engine keeps rendering, nor when
 /// it turns on again after rendering paused ([`MixEngine::forget_live_input`]).

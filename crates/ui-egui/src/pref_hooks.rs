@@ -99,7 +99,7 @@ pub(crate) fn after(app: &mut SoundApp, id: &str, params: &Value) {
 /// Once a frame, before the windows are drawn.
 pub(crate) fn follow(app: &mut SoundApp, ctx: &egui::Context) {
     if app.engine.prefs != app.ui.prefs {
-        app.engine.prefs = app.ui.prefs.clone();
+        adopt(app);
     }
     crate::meter_look::follow(&app.engine.prefs);
     VELOCITY_COLORS.set(app.engine.prefs.on("note_velocity_colors"));
@@ -118,6 +118,12 @@ pub(crate) fn follow(app: &mut SoundApp, ctx: &egui::Context) {
     selection(app);
     wind(app, ctx);
     backup(app);
+}
+
+/// The engine and the player follow the preferences as they are now.
+fn adopt(app: &mut SoundApp) {
+    app.engine.prefs = app.ui.prefs.clone();
+    app.give_player_session();
 }
 
 fn tool_tips(app: &mut SoundApp, ctx: &egui::Context) {
@@ -239,7 +245,7 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         if !app.ui.prefs.set(name, value) {
             return Err("`value` must be a number".into());
         }
-        app.engine.prefs = app.ui.prefs.clone();
+        adopt(app);
     }
     Ok(json!({"name": name, "value": app.ui.prefs.number(name)}))
 }
@@ -250,6 +256,7 @@ pub(crate) enum Act {
     ResetHints,
     SaveLogs,
     ResetMeters,
+    CurrentFold,
 }
 
 pub(crate) fn act(app: &mut SoundApp, act: Act) {
@@ -257,6 +264,9 @@ pub(crate) fn act(app: &mut SoundApp, act: Act) {
         Act::ResetHints => {
             app.ui.asio_hint_off = false;
             app.ui.say(text("The messages that were put away show again.").to_string());
+        }
+        Act::CurrentFold => {
+            let _ = app.run("window.downmix", json!({"value": true}));
         }
         Act::SaveLogs => crate::services::save_logs(app),
         Act::ResetMeters => {

@@ -518,7 +518,10 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     let (kept_out, change): (Vec<_>, Vec<_>) = tracks.into_iter().partition(|t| v && safe::is_on(s, *t));
     let alone = v && e.prefs.choice("arm_buttons") == 1;
     let input_off = !v && e.prefs.on("disarm_input");
-    let s = e.runtime_session_mut();
+    // The tracks that switch, which then take the other of their two faders.
+    let linked = e.prefs.on("link_record_faders");
+    let was: Vec<_> = e.session().tracks.iter().map(|t| (t.id, t.mixer.record_arm)).collect();
+    let s = if linked { e.runtime_session_mut() } else { e.session_mut() };
     if alone {
         s.tracks.iter_mut().for_each(|t| t.mixer.record_arm = false);
     }
@@ -528,7 +531,23 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.input_monitor &= !input_off;
         }
     }
+    if !linked {
+        for (t, armed) in was {
+            swap_record_fader(s, t, armed);
+        }
+    }
     Ok(json!({"value": v, "record_safe": kept_out}))
+}
+
+/// Gives a track that was `armed` before and switched since its other fader: the one it records with, or the one it plays
+/// with. The level put away waits in the session.
+fn swap_record_fader(s: &mut Session, t: TrackId, armed: bool) {
+    let key = format!("record_fader.{}", t.0);
+    let Some(tr) = s.tracks.iter_mut().find(|tr| tr.id == t && tr.mixer.record_arm != armed) else { return };
+    let now = tr.mixer.volume_db;
+    if let Some(other) = s.edit.values.insert(key, f64::from(now)) {
+        tr.mixer.volume_db = other as f32;
+    }
 }
 
 /// Put tracks in Record Safe or release them. A take being recorded goes on: what a pass records

@@ -33,6 +33,7 @@ mod asked;
 pub mod devices;
 pub mod latency;
 mod load;
+pub mod mcu;
 pub mod midi;
 pub mod mmc;
 pub mod record;

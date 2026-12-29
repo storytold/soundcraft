@@ -636,6 +636,8 @@ pub struct MidiInputs {
     feed: Arc<MidiFeed>,
     /// Ports the user switched off, by name.
     disabled: Vec<String>,
+    /// Ports that a control surface has for itself: what they send is no music ([`MidiInputs::reserve`]).
+    reserved: Vec<String>,
     ports: Vec<MidiPort>,
     error: Option<String>,
     backend: backend::Backend,
@@ -657,6 +659,7 @@ impl MidiInputs {
         let mut m = MidiInputs {
             feed: Arc::new(MidiFeed::default()),
             disabled,
+            reserved: Vec::new(),
             ports: Vec::new(),
             error: None,
             backend: backend::Backend::default(),
@@ -677,6 +680,7 @@ impl MidiInputs {
         let mut m = MidiInputs {
             feed: Arc::new(MidiFeed::default()),
             disabled,
+            reserved: Vec::new(),
             ports: Vec::new(),
             error: None,
             backend: backend::Backend::default(),
@@ -725,21 +729,30 @@ impl MidiInputs {
         self.rescan();
     }
 
+    /// Leaves the ports `names` to control surfaces from now on, closed here, also when they are plugged in later.
+    pub fn reserve(&mut self, names: Vec<String>) {
+        if self.reserved != names {
+            self.reserved = names;
+            self.rescan();
+        }
+    }
+
     /// Look for ports again: open the new ones, close the ones that went away or were switched
     /// off. True when the list changed.
     pub fn rescan(&mut self) -> bool {
         let before = std::mem::take(&mut self.ports);
+        let off: Vec<String> = self.disabled.iter().chain(&self.reserved).cloned().collect();
         let found = match &self.stand_in {
             Some(names) => Ok(names
                 .iter()
                 .map(|name| {
-                    let enabled = !self.disabled.contains(name);
+                    let enabled = !off.contains(name);
                     // Give the port its index, as connecting to a device does.
                     self.feed.ports().assign(name);
                     MidiPort { name: name.clone(), enabled, open: enabled }
                 })
                 .collect()),
-            None => self.backend.sync(&self.disabled, &self.feed),
+            None => self.backend.sync(&off, &self.feed),
         };
         self.take_scan(before, found)
     }
@@ -820,6 +833,8 @@ impl MidiInputs {
         self.rescan();
     }
 }
+
+pub use backend::{MidiIn, input_ports};
 
 /// The names of the ports that were open in `before` and are not open in `after` (unplugged,
 /// switched off, or failed).
@@ -1051,6 +1066,53 @@ mod backend {
         }
     }
 
+    /// An input port of its own, for a control surface: what it sends goes to the one who opened it.
+    pub struct MidiIn {
+        port: String,
+        _connection: MidiInputConnection<()>,
+    }
+
+    fn scan() -> Result<(MidiInput, Vec<(String, MidiInputPort)>), String> {
+        let scanner = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
+        let found = scanner.ports();
+        let listed: Vec<_> = found
+            .iter()
+            .map(|p| {
+                let raw = scanner.port_name(p).unwrap_or_default();
+                (identity(p, &raw), raw)
+            })
+            .collect();
+        let names = assign_names(&mut Vec::new(), &listed);
+        Ok((scanner, names.into_iter().zip(found).collect()))
+    }
+
+    /// midir panics on a few failures of the MIDI system.
+    fn guarded<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err("the system's MIDI service failed".to_string()))
+    }
+
+    /// The names of the MIDI inputs, as [`super::MidiInputs::ports`] gives them.
+    pub fn input_ports() -> Result<Vec<String>, String> {
+        guarded(|| Ok(scan()?.1.into_iter().map(|(name, _)| name).collect()))
+    }
+
+    impl MidiIn {
+        /// Opens the input `port`; `heard` gets each message, on the thread of the device.
+        pub fn open(port: &str, mut heard: impl FnMut(&[u8]) + Send + 'static) -> Result<MidiIn, String> {
+            guarded(|| {
+                let (mut input, ports) = scan()?;
+                let (_, found) = ports.into_iter().find(|(name, _)| name == port).ok_or("this MIDI input isn't there")?;
+                input.ignore(Ignore::TimeAndActiveSense);
+                let connection = input.connect(&found, "surface", move |_, bytes, ()| heard(bytes), ()).map_err(|e| e.to_string())?;
+                Ok(MidiIn { port: port.into(), _connection: connection })
+            })
+        }
+
+        pub fn port(&self) -> &str {
+            &self.port
+        }
+    }
+
     fn connect(name: &str, port: &MidiInputPort, feed: &Arc<MidiFeed>) -> Result<(Gate, MidiInputConnection<()>), String> {
         let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
         // SysEx and active sensing are not used; do not wake up for them. Timecode is.
@@ -1069,6 +1131,22 @@ mod backend {
 mod backend {
     use super::{MidiFeed, MidiPort};
     use std::sync::Arc;
+
+    pub struct MidiIn;
+
+    impl MidiIn {
+        pub fn open(_port: &str, _heard: impl FnMut(&[u8]) + Send + 'static) -> Result<MidiIn, String> {
+            Err("MIDI devices are not supported on this system yet".to_string())
+        }
+
+        pub fn port(&self) -> &str {
+            ""
+        }
+    }
+
+    pub fn input_ports() -> Result<Vec<String>, String> {
+        Err("MIDI devices are not supported on this system yet".to_string())
+    }
 
     #[derive(Default)]
     pub(super) struct Backend;

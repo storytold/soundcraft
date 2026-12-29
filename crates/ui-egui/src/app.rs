@@ -252,6 +252,7 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             aaf_export: Default::default(),
             machine: Default::default(),
+            surface: Default::default(),
             fader_selection: Default::default(),
             transcript: Default::default(),
             held_solo: None,
@@ -465,6 +466,7 @@ impl SoundApp {
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
+        crate::surface::step(self, ctx);
         let keep_merge = std::mem::take(&mut self.keep_merge);
         if !self.pointer_down {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -512,6 +514,7 @@ impl SoundApp {
         }
         self.autosave_changes();
         self.write_automation();
+        crate::surface::show(self);
         self.autosave();
         self.service_midi(self.uptime);
         self.update_midi_preview();
@@ -637,7 +640,7 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()));
+        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()) || self.surface.holds());
         if self.pointer_down && !was_down {
             self.end_plugin_turn();
         }
@@ -724,6 +727,7 @@ impl SoundApp {
         crate::dashboard::show(self, &ctx);
         crate::track_widths::show(self, &ctx);
         crate::machine::show(self, &ctx);
+        crate::surface::window::show(self, &ctx);
         // From the Plugin Browser or the plug-ins docked at the right.
         crate::plugin_browser::drag_label(&ctx);
         crate::ara::window(self, &ctx);

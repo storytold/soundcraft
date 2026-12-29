@@ -103,3 +103,80 @@ fn backups_are_kept_beside_the_session_up_to_the_number_chosen() {
     app.run("session.open", json!({"path": folder.join("Chanson.backup-004.scraft").to_str().unwrap(), "replace": true})).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn a_track_records_with_a_fader_of_its_own_when_they_are_not_linked() {
+    for linked in [true, false] {
+        let mut app = app(&[("link_record_faders", f64::from(u8::from(linked)))]);
+        let id = track(&mut app, "audio").id;
+        let level = |app: &SoundApp| app.engine.session().track(id).unwrap().mixer.volume_db;
+        let arm = |app: &mut SoundApp, on: bool| app.run("mix.record_arm", json!({"tracks": [id.0], "value": on})).unwrap();
+        app.run("mix.volume", json!({"track": id.0, "db": -10.0})).unwrap();
+        arm(&mut app, true);
+        app.run("mix.volume", json!({"track": id.0, "db": -3.0})).unwrap();
+        arm(&mut app, false);
+        assert_eq!(level(&app), if linked { -3.0 } else { -10.0 });
+        arm(&mut app, true);
+        assert_eq!(level(&app), -3.0);
+    }
+}
+
+#[test]
+fn a_new_session_folds_down_as_the_preferences_say() {
+    let mut app = app(&[("fold_surround", -6.0), ("fold_center", -4.5), ("fold_lfe", 1.0), ("fold_matrix", 1.0)]);
+    app.run("session.new", json!({"name": "Film", "replace": true})).unwrap();
+    let now = app.run("setup.downmix", json!({})).unwrap();
+    let said = now.to_string();
+    assert!(said.contains("-6.0") && said.contains("-4.5"), "{said}");
+}
+
+#[test]
+fn a_processed_clip_can_be_drawn_out_over_its_handles() {
+    let handles = |choice: f64| {
+        let mut app = app(&[("handles", choice), ("handle_seconds", 0.5)]);
+        let rate = app.engine.session().sample_rate.samples(1.0);
+        let id = track(&mut app, "audio").id;
+        let sound: Vec<f32> = (0..rate * 4).map(|i| (i as f32 * 0.05).sin() * i as f32 / (rate * 4) as f32).collect();
+        let s = app.engine.session_mut();
+        let source = soundcraft_model::SourceId(77);
+        let buffer = craft_audio::AudioBuffer { sample_rate: rate as u32, channels: vec![sound.clone()] };
+        s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(buffer)));
+        let clip = 9_001;
+        s.track_mut(id).unwrap().playlists[0].clips.push(soundcraft_model::Clip::audio(
+            soundcraft_model::ClipId(clip),
+            "Take",
+            source,
+            rate,
+            rate * 2,
+            rate,
+        ));
+        if choice > 1.0 {
+            // The louder sound after the clip doesn't count for its peak.
+            app.run("audiosuite.process", json!({"process": "normalize", "params": {"target_db": 0.0}, "clips": [clip]})).unwrap();
+            let c = &app.engine.session().track(id).unwrap().playlists[0].clips[0];
+            let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { panic!() };
+            let made = app.engine.session().pool.get(source).unwrap();
+            let own = &made.channel(0).unwrap()[offset as usize..(offset + rate) as usize];
+            assert!((own.iter().fold(0.0f32, |p, v| p.max(v.abs())) - 1.0).abs() < 1e-3);
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("audiosuite.process", json!({"process": "invert", "clips": [clip]})).unwrap();
+        let s = app.engine.session();
+        let c = &s.track(id).unwrap().playlists[0].clips[0];
+        let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { panic!() };
+        assert_eq!((c.start, c.length), (rate * 2, rate), "the clip stays where it was");
+        let made = s.pool.get(source).unwrap();
+        let data = made.channel(0).unwrap();
+        // What is heard is the clip's own sound, turned over, and so are its handles.
+        for at in [0, offset / 2, offset, offset + rate / 2, data.len() as i64 - 1] {
+            let was = sound[(rate - offset + at) as usize];
+            assert!((data[at as usize] + was).abs() < 1e-3, "{at}: {} {was}", data[at as usize]);
+        }
+        (offset, data.len() as i64 - offset - rate, rate)
+    };
+    assert_eq!(handles(0.0), (0, 0, handles(0.0).2));
+    let (before, after, rate) = handles(1.0);
+    assert_eq!((before, after), (rate / 2, rate / 2));
+    let (before, after, rate) = handles(2.0);
+    assert_eq!((before, after), (rate, rate * 2));
+}
