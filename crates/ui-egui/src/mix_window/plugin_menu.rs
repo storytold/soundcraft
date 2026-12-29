@@ -328,6 +328,11 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
 /// (until something is typed) its instrument's editor and the built-in, CLAP, VST3 and Audio Units
 /// instruments.
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
+    let Some(track) = app.engine.session().track(id) else { return };
+    if track.inactive {
+        return;
+    }
+    let current = track.instrument.clone();
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let mut search = MenuSearch::show(ui, egui::Id::unique(("instrument-search", id.0)), crate::localization::text("Search instruments…"));
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
@@ -338,7 +343,6 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
         return;
     }
-    let current = app.engine.session().track(id).and_then(|t| t.instrument.clone());
     if let Some(info) = current.as_ref().and_then(|i| plugin_info(&i.plugin)) {
         ui.label(egui::RichText::new(info.name).strong());
         if current.as_ref().is_some_and(|i| !soundcraft_mix::is_third_party(&i.plugin))
@@ -389,7 +393,15 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 /// Loads the instrument picked in an insert's menu as the track's instrument, as the Instrument
 /// section does, and shows that section, where it now lives: in the Edit window, its Instruments column.
 fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
-    pick_instrument(app, id, plugin);
+    ui.close();
+    let picked = plugin.to_string();
+    app.pick_tried(plugin, Some((id, soundcraft_mix::INSTRUMENT_SLOT)), move |app| {
+        pick_insert_instrument_now(app, id, &picked);
+    });
+}
+
+fn pick_insert_instrument_now(app: &mut SoundApp, id: TrackId, plugin: &str) {
+    pick_instrument_now(app, id, plugin);
     let loaded = app.engine.session().track(id).and_then(|t| t.instrument.as_ref()).is_some_and(|i| i.plugin == plugin);
     if loaded && !app.ui.mix_views.iter().any(|v| v == "instruments") {
         app.ui.mix_views.push("instruments".into());
@@ -402,7 +414,6 @@ fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str
     {
         app.ui.status = crate::localization::error_text(&e);
     }
-    ui.close();
 }
 
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
@@ -411,30 +422,46 @@ fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str
 /// window, and the status line says how many tracks took it and why the others didn't. The plugin the
 /// slot already holds is only opened: inserting it again would reset its settings (#2563).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
+    // The tracks chosen now, whatever is selected once the plugin has been tried.
     let tracks = match track_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
-        Reach::All => Some(json!("all")),
+        Reach::All => Some(app.engine.session().tracks.iter().map(|t| t.id).collect()),
         Reach::Selected => {
-            let selected = app.engine.target_tracks();
-            Some(if selected.contains(&id) { json!("selected") } else { json!(std::iter::once(id).chain(selected).map(|t| t.0).collect::<Vec<_>>()) })
+            let mut selected = app.engine.target_tracks();
+            if !selected.contains(&id) {
+                selected.insert(0, id);
+            }
+            Some(selected)
         }
     };
+    ui.close();
+    let picked = plugin.to_string();
+    match tracks {
+        None => app.pick_tried(plugin, Some((id, slot)), move |app| insert_picked(app, id, slot, &picked, None)),
+        Some(tracks) => app.pick_tried_on(plugin, (id, slot), tracks, move |app, tracks| insert_picked(app, id, slot, &picked, Some(tracks))),
+    }
+}
+
+/// Carries out [`pick_insert`]: `tracks` when it goes on more than the slot's own.
+fn insert_picked(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str, tracks: Option<Vec<TrackId>>) {
     match tracks {
         None if pick_held(app, id, slot, plugin) => {}
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
             Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
-        Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
-            Ok(r) => {
-                app.ui.status = insert_summary(&r);
-                app.ui.announcement = app.ui.status.clone();
-                app.ui.announcements += 1;
+        Some(tracks) => {
+            let tracks: Vec<u64> = tracks.iter().map(|t| t.0).collect();
+            match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
+                Ok(r) => {
+                    app.ui.status = insert_summary(&r);
+                    app.ui.announcement = app.ui.status.clone();
+                    app.ui.announcements += 1;
+                }
+                Err(e) => app.ui.status = crate::localization::error_text(&e),
             }
-            Err(e) => app.ui.status = crate::localization::error_text(&e),
-        },
+        }
     }
-    ui.close();
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -473,6 +500,11 @@ pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
 }
 
 pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
+    let picked = plugin.to_string();
+    app.pick_tried(plugin, Some((id, soundcraft_mix::INSTRUMENT_SLOT)), move |app| pick_instrument_now(app, id, &picked));
+}
+
+fn pick_instrument_now(app: &mut SoundApp, id: TrackId, plugin: &str) {
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     if let Some(kept) = keep_held(app, id, slot, plugin) {
         let name = plugin_info(plugin).map_or(plugin, |p| p.name);
@@ -1020,10 +1052,16 @@ fn vendor_menus(ui: &mut Ui, mut list: Vec<&Hosted>, none: &str) -> Option<Strin
 /// A built-in plugin's description, else a hosted CLAP (`clap:<id>`), VST3 (`vst3:<class id>`) or
 /// Audio Unit (`au:<type>:<subtype>:<manufacturer>`) plugin's.
 pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     soundcraft_dsp::plugin_info(id)
         .or_else(|| soundcraft_clap_host::plugin_info(id))
         .or_else(|| soundcraft_vst3_host::plugin_info(id))
         .or_else(|| soundcraft_au_host::plugin_info(id))
+}
+
+/// Why [`plugin_info`] has nothing for an installed plugin that was tried and failed.
+pub fn plugin_failure(id: &str) -> Option<String> {
+    soundcraft_clap_host::failure_reason(id).or_else(|| soundcraft_vst3_host::failure_reason(id))
 }
 
 #[cfg(test)]

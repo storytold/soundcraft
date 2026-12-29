@@ -101,6 +101,178 @@ fn header_keys_freeze_silence_and_show_automation() {
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
+#[test]
+fn inactive_tracks_disable_mixer_buttons_and_slots_until_reactivated() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let mut run = |command, params| h.state_mut().run(command, params).unwrap();
+    run("view.edit_sends_ae", json!({}));
+    run("mix.send", json!({"track": id.0, "slot": 0, "bus": "Verb", "level_db": -12.0, "pre_fader": true}));
+    run("mix.mute", json!({"track": id.0, "value": true}));
+    let before = serde_json::to_value(kick(&h).mixer).unwrap();
+    let labels = [
+        "Mute for Kick",
+        "Solo for Kick",
+        "Record enable for Kick",
+        "Input monitoring for Kick",
+        "Insert A for Kick",
+        "Insert C for Kick",
+        "a, Send A for Kick",
+        "Verb, Send A level for Kick",
+        "b, Send B for Kick",
+    ];
+
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        h.state_mut().ui.window = window;
+        h.state_mut().ui.plugin_windows.push((id, 0));
+        h.state_mut().ui.send_window = Some((id, 0));
+        h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+        h.run_steps(4);
+        assert!(kick(&h).inactive);
+        assert!(h.state().ui.plugin_windows.is_empty());
+        assert!(h.state().ui.send_window.is_none());
+        for label in labels {
+            let node = h.get_by_label(label);
+            assert!(node.accesskit_node().is_disabled(), "{window:?}: {label}");
+            let at = node.rect().center();
+            click(&mut h, at);
+        }
+        assert!(h.query_by_label("DESTINATION").is_none());
+        assert!(h.state().ui.plugin_windows.is_empty());
+        assert!(h.state().ui.send_window.is_none());
+        assert_eq!(serde_json::to_value(kick(&h).mixer).unwrap(), before);
+        assert!(!h.get_by_label("Mute for Snare").accesskit_node().is_disabled());
+
+        h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+        h.run_steps(4);
+        for label in labels {
+            assert!(!h.get_by_label(label).accesskit_node().is_disabled(), "{window:?}: {label}");
+        }
+        assert!(!kick(&h).inactive);
+        assert_eq!(serde_json::to_value(kick(&h).mixer).unwrap(), before);
+    }
+    let mute = h.get_by_label("Mute for Kick").rect().center();
+    click(&mut h, mute);
+    assert!(!kick(&h).mixer.mute);
+}
+
+/// The colours painted inside the control named `label`: its faces, marks and text.
+fn painted(h: &Harness<'_, SoundApp>, label: &str) -> Vec<egui::Color32> {
+    let area = h.get_by_label(label).rect().expand(2.0);
+    let mut colors = Vec::new();
+    for clipped in &h.output().shapes {
+        if !area.contains_rect(clipped.shape.visual_bounding_rect()) {
+            continue;
+        }
+        match &clipped.shape {
+            egui::Shape::Mesh(mesh) => colors.extend(mesh.vertices.iter().map(|v| v.color)),
+            egui::Shape::Text(text) => colors.extend(text.galley.job.sections.iter().map(|s| s.format.color)),
+            egui::Shape::Circle(circle) => colors.push(circle.fill),
+            _ => {}
+        }
+    }
+    assert!(!colors.is_empty(), "{label} painted nothing");
+    colors
+}
+
+#[test]
+fn inactive_tracks_still_show_bypassed_inserts_and_muted_sends() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let mut run = |command, params| h.state_mut().run(command, params).unwrap();
+    run("view.edit_sends_ae", json!({}));
+    run("mix.send", json!({"track": id.0, "slot": 0, "bus": "Verb"}));
+    run("track.make_inactive", json!({"tracks": [id.0], "inactive": true}));
+
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        h.state_mut().ui.window = window;
+        h.run_steps(4);
+        let (insert, send) = (painted(&h, "Insert A for Kick"), painted(&h, "a, Send A for Kick"));
+        h.state_mut().run("mix.insert_bypass", json!({"track": id.0, "slot": 0, "value": true})).unwrap();
+        h.state_mut().run("mix.send_level", json!({"track": id.0, "slot": 0, "mute": true})).unwrap();
+        h.run_steps(4);
+        assert_ne!(painted(&h, "Insert A for Kick"), insert, "{window:?}: the bypassed insert looks active");
+        assert_ne!(painted(&h, "a, Send A for Kick"), send, "{window:?}: the muted send looks unmuted");
+        h.state_mut().run("mix.insert_bypass", json!({"track": id.0, "slot": 0, "value": false})).unwrap();
+        h.state_mut().run("mix.send_level", json!({"track": id.0, "slot": 0, "mute": false})).unwrap();
+        h.run_steps(4);
+        assert_eq!(painted(&h, "Insert A for Kick"), insert, "{window:?}");
+        assert_eq!(painted(&h, "a, Send A for Kick"), send, "{window:?}");
+    }
+}
+
+#[test]
+fn inactive_edit_instrument_field_closes_and_cannot_reopen_the_picker() {
+    let (mut h, id, _) = harness("Keys", "large", "view.edit_io");
+    let field = "Instrument for Keys";
+    let before = track(&h, "Keys").instrument.unwrap().plugin;
+    let active = h.get_by_label(field);
+    assert!(!active.accesskit_node().is_disabled());
+    let at = active.rect().center();
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_some());
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+    h.run_steps(4);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(h.get_by_label(field).accesskit_node().is_disabled());
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_none());
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, before);
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+    h.run_steps(4);
+    assert!(!h.get_by_label(field).accesskit_node().is_disabled());
+    click(&mut h, at);
+    assert!(h.query_by_label("Built-in").is_some());
+}
+
+#[test]
+fn track_menu_offers_instrument_actions_only_for_active_tracks() {
+    let (mut h, id, _) = harness("Keys", "large", "view.edit_io");
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![id];
+    let before = track(&h, "Keys").instrument.unwrap().plugin;
+    // Track > Instrument, in the in-window menu bar.
+    let open_picker = |h: &mut Harness<'_, SoundApp>| {
+        let track_menu = h.get_by_label("Track").rect().center();
+        click(h, track_menu);
+        let instrument_menu = h.get_by_label("Instrument").rect().center();
+        click(h, instrument_menu);
+    };
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
+    h.run_steps(4);
+    open_picker(&mut h);
+    assert!(h.get_by_label("Instrument").accesskit_node().is_disabled(), "the Track menu stays open with Instrument disabled");
+    assert!(h.query_by_label("Search instruments…").is_none());
+    assert!(h.query_by_label("Edit Parameters…").is_none());
+    assert!(h.state().ui.plugin_windows.is_empty());
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, before);
+    click(&mut h, pos2(800.0, 990.0));
+
+    h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": false})).unwrap();
+    h.run_steps(4);
+    open_picker(&mut h);
+    let plugin = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument && p.id != before).unwrap();
+    let pick = h.get_by_label_contains(plugin.name).rect().center();
+    // A picked row reaches the app in the host's `before_input` of the next frame, as the menu bar's tests drive it.
+    let host_step = |h: &mut Harness<'_, SoundApp>, event: Option<Event>| {
+        h.input_mut().events.extend(event);
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
+        *h.input_mut() = raw;
+        h.step();
+    };
+    let button = |pressed| Event::PointerButton { pos: pick, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for event in [Event::PointerMoved(pick), button(true), button(false)] {
+        host_step(&mut h, Some(event));
+    }
+    for _ in 0..4 {
+        host_step(&mut h, None);
+    }
+    assert_eq!(track(&h, "Keys").instrument.unwrap().plugin, plugin.id);
+}
+
 /// A stereo track pans each channel, and each panner has an automation lane of its own to pick (#2850).
 #[test]
 fn the_track_view_menu_offers_a_lane_for_each_panner() {

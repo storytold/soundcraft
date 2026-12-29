@@ -279,6 +279,12 @@ pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
 }
 
+/// Lay out a track name with an italic face when its signal path is inactive.
+pub(crate) fn track_name_galley(painter: &egui::Painter, name: &str, size: f32, color: Color32, inactive: bool) -> std::sync::Arc<egui::Galley> {
+    let format = egui::TextFormat { font_id: bold(size), color, italics: inactive, ..Default::default() };
+    painter.layout_job(egui::text::LayoutJob::single_section(name.to_owned(), format))
+}
+
 /// Square text toggle used for S / M / I / record etc.
 pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color: Color32, tip: &str) -> Response {
     let t = Tokens::current();

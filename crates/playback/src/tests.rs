@@ -68,6 +68,14 @@ fn range(channels: u16, min: u32, max: u32, format: cpal::SampleFormat) -> cpal:
     cpal::SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Range { min: 64, max: 1024 }, format)
 }
 
+#[test]
+fn output_config_accepts_packed_pcm() {
+    let configs = [range(2, 44_100, 48_000, cpal::SampleFormat::I24), range(10, 44_100, 48_000, cpal::SampleFormat::I24)];
+    let (config, _, format) = pick_output_config(&configs, &[48_000], 2).unwrap();
+    assert_eq!(config.channels, 2);
+    assert_eq!(format, cpal::SampleFormat::I24);
+}
+
 /// Rates are tried in order, so a stale configured rate falls through to the session rate; when no requested rate
 /// is offered the caller uses the device default and resamples.
 #[test]
@@ -763,13 +771,109 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
     guarded_block(&fault, &shared, &mut out, |o| o.fill(0.25));
-    assert_eq!((out, fault.trouble(false)), ([0.25; 8], None));
+    assert_eq!((out, fault.trouble(None)), ([0.25; 8], None));
     guarded_block(&fault, &shared, &mut out, |_| std::panic::panic_any("a bug in the mix"));
     guarded_block(&fault, &shared, &mut out, |o| o.fill(0.25));
     assert_eq!(out, [0.0; 8]);
     assert!(!shared.playing.load(Ordering::Relaxed));
-    assert_eq!((fault.trouble(false), fault.trouble(false)), (Some(OutputTrouble::Bug), None));
+    assert_eq!((fault.trouble(None), fault.trouble(None)), (Some(OutputTrouble::Bug), None));
     assert_eq!(fault.beats.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn sustained_slow_asio_callbacks_request_idle_recovery() {
+    // Gaps between successive 256-frame callbacks at 48 kHz, measured after the interface was
+    // switched to its USB storage mode.
+    let gaps_us = [251415, 250779, 251056, 251436, 250864, 251117, 250825, 250922];
+    let mut now = std::time::Instant::now();
+    let mut cadence = asio_recovery::Cadence::default();
+    cadence.observe(now, 256, 48000);
+    let mut requested = false;
+    for gap in gaps_us {
+        now += std::time::Duration::from_micros(gap);
+        requested |= asio_recovery::recovery_due(cadence.observe(now, 256, 48000), false, false, false, None, now);
+    }
+    assert!(requested, "continuing quarter-second callbacks must request a rebuild when stopped");
+}
+
+/// The idle ASIO reopen, like the first open, falls back to the driver's default buffer when the
+/// driver back from a mode change refuses the stored fixed size; a default stays the one attempt.
+#[test]
+fn a_reopen_falls_back_to_the_default_buffer_size() {
+    let fixed = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+    let sizes: Vec<_> = asio_recovery::buffer_attempts(fixed).into_iter().map(|c| (c.buffer_size, c.sample_rate, c.channels)).collect();
+    assert_eq!(sizes, [(cpal::BufferSize::Fixed(256), 48_000, 2), (cpal::BufferSize::Default, 48_000, 2)]);
+    let default = cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..fixed };
+    assert_eq!(asio_recovery::buffer_attempts(default).len(), 1);
+}
+
+#[test]
+fn recovery_waits_for_transport_recording_and_retry_deadline() {
+    use asio_recovery::recovery_due;
+    let now = std::time::Instant::now();
+    for (playing, recording, pending) in [(true, false, false), (false, true, false), (true, true, false), (false, false, true)] {
+        assert!(!recovery_due(true, playing, recording, pending, None, now));
+    }
+    assert!(!recovery_due(true, false, false, false, Some(now + std::time::Duration::from_secs(1)), now));
+    assert!(recovery_due(true, false, false, false, Some(now), now));
+}
+
+/// A zero sample rate (cpal should never report one) is ignored instead of panicking in the
+/// callback, outside `guarded_block`.
+#[test]
+fn a_zero_sample_rate_does_not_panic_the_cadence() {
+    use asio_recovery::Cadence;
+    let mut now = std::time::Instant::now();
+    let mut watch = Cadence::default();
+    for _ in 0..6 {
+        now += std::time::Duration::from_millis(251);
+        assert!(!watch.observe(now, 256, 0));
+    }
+}
+
+/// A reopened stream that runs slow again is reopened at most `SLOW_REOPEN_LIMIT` times in a row;
+/// then the recovery stops once, leaving the device to Reconnect, instead of closing and
+/// reopening it every few seconds while idle.
+#[test]
+fn an_idle_reopen_that_stays_slow_is_left_to_the_user() {
+    use asio_recovery::{SLOW_REOPEN_LIMIT, SLOW_REOPEN_WINDOW, SlowReopens, SlowStream};
+    use std::time::Duration;
+    let mut now = std::time::Instant::now();
+    let mut reopens = SlowReopens::default();
+    for _ in 0..SLOW_REOPEN_LIMIT {
+        assert_eq!(reopens.on_slow(now), SlowStream::Reopen);
+        reopens.reopened(now);
+        now += Duration::from_secs(4);
+    }
+    assert_eq!(reopens.on_slow(now), SlowStream::GiveUp, "said once");
+    assert_eq!(reopens.on_slow(now), SlowStream::LeftToUser);
+    now += SLOW_REOPEN_WINDOW * 10;
+    assert_eq!(reopens.on_slow(now), SlowStream::LeftToUser, "until the user reconnects");
+
+    // Reopens far apart are not in a row: the device ran at its rate in between.
+    let mut reopens = SlowReopens::default();
+    for _ in 0..(SLOW_REOPEN_LIMIT * 3) {
+        assert_eq!(reopens.on_slow(now), SlowStream::Reopen);
+        reopens.reopened(now);
+        now += SLOW_REOPEN_WINDOW;
+    }
+}
+
+#[test]
+fn cadence_ignores_isolated_gaps_and_slow_devices_with_large_buffers() {
+    use asio_recovery::Cadence;
+    use std::time::{Duration, Instant};
+    let mut now = Instant::now();
+    let mut watch = Cadence::default();
+    for gap in [5, 251, 251, 251, 5, 251, 5, 5] {
+        now += Duration::from_millis(gap);
+        assert!(!watch.observe(now, 256, 48000));
+    }
+    let mut watch = Cadence::default();
+    for _ in 0..10 {
+        now += Duration::from_millis(251);
+        assert!(!watch.observe(now, 12000, 48000));
+    }
 }
 
 #[test]
@@ -786,15 +890,87 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert!(!stalled(&mut seen, 6, true), "it asked again");
     ago(&mut seen);
     assert!(!stalled(&mut seen, 6, false), "stopped, so nothing to ask for");
+    let stalled = Some(OutputTrouble::Stalled);
     let fault = Fault::default();
     assert!(fault.works());
-    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
-    assert!(!fault.works() && fault.trouble(true).is_none(), "told once, and still stalled");
+    assert_eq!(fault.trouble(stalled), stalled);
+    assert!(!fault.works() && fault.trouble(stalled).is_none(), "told once, and still stalled");
     fault.beats.fetch_add(1, Ordering::Relaxed);
     assert!(!fault.works(), "stays lost until a reconnect");
     let fault = Fault::default();
     fault.gone.store(true, Ordering::Relaxed);
-    assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));
+    assert_eq!((fault.trouble(None), fault.trouble(stalled)), (Some(OutputTrouble::Gone), None));
+}
+
+#[test]
+fn sporadic_asio_callbacks_after_usb_loss_report_clock_failure_once() {
+    let mut seen = None;
+    let start = std::time::Instant::now();
+    let slow = |seen: &mut _, frames, elapsed, playing| callback::asio_clock_slow(seen, frames, start + elapsed, 48_000, playing);
+    assert!(!slow(&mut seen, 0, std::time::Duration::ZERO, true));
+    assert!(!slow(&mut seen, 92_160, STALL, true), "normal callback jitter");
+    assert!(!slow(&mut seen, 92_416, STALL + std::time::Duration::from_millis(500), true), "wait for a full window");
+    assert!(slow(&mut seen, 94_208, STALL * 2, true), "frames keep arriving, but too slowly");
+    let fault = Fault::default();
+    let failure = Some(OutputTrouble::ClockTooSlow);
+    assert_eq!((fault.trouble(failure), fault.trouble(failure)), (failure, None));
+    assert!(!slow(&mut seen, 94_208, STALL * 3, false), "reset while transport is idle");
+    assert!(!slow(&mut seen, 94_464, STALL * 5, true), "allow the next start a full window");
+}
+
+/// The first lost-stream error decides whether the loss is a reset, as on the input.
+#[test]
+fn the_first_lost_stream_error_decides_whether_it_was_a_reset() {
+    let away_then_invalidated = Fault::default();
+    away_then_invalidated.note_lost(false);
+    away_then_invalidated.note_lost(true);
+    assert_eq!(away_then_invalidated.trouble(None), Some(OutputTrouble::Gone));
+    assert_eq!(away_then_invalidated.trouble(None), None);
+
+    let invalidated_then_away = Fault::default();
+    invalidated_then_away.note_lost(true);
+    invalidated_then_away.note_lost(false);
+    assert_eq!(invalidated_then_away.trouble(None), Some(OutputTrouble::Reset));
+}
+
+/// After the idle recovery gave up, the slow stream stays open: each Play on it is stopped again,
+/// and a device lost later is still told.
+#[test]
+fn a_stall_or_slow_clock_is_reported_again_for_each_play() {
+    for clock in [OutputTrouble::Stalled, OutputTrouble::ClockTooSlow] {
+        let fault = Fault::default();
+        assert_eq!((fault.trouble(Some(clock)), fault.trouble(Some(clock))), (Some(clock), None), "{clock:?} once");
+        fault.playing_again();
+        assert_eq!(fault.trouble(Some(clock)), Some(clock), "a second Play on the same stream");
+        assert_eq!(fault.trouble(Some(clock)), None);
+        fault.gone.store(true, Ordering::Release);
+        assert_eq!(fault.trouble(None), Some(OutputTrouble::Gone), "after {clock:?}");
+        fault.playing_again();
+        assert_eq!(fault.trouble(Some(clock)), None, "a lost device is told once, not as {clock:?}");
+    }
+}
+
+#[test]
+fn an_invalidated_stream_on_a_present_device_is_reported_once_as_a_reset() {
+    let fault = Fault::default();
+    fault.reset.store(true, Ordering::Relaxed);
+    assert_eq!(fault.trouble(None), None, "a reset flag alone does not stop the output");
+    fault.gone.store(true, Ordering::Release);
+    assert_eq!((fault.trouble(None), fault.trouble(Some(OutputTrouble::Stalled))), (Some(OutputTrouble::Reset), None));
+}
+
+/// On ASIO a driver can stop calling back (reported as a stall) and then ask for a reset: the
+/// reset is still reported once, so the UI reopens the device instead of waiting for Reconnect.
+#[test]
+fn a_reset_after_a_reported_stall_is_still_reported_once() {
+    for earlier in [OutputTrouble::Stalled, OutputTrouble::ClockTooSlow] {
+        let fault = Fault::default();
+        assert_eq!(fault.trouble(Some(earlier)), Some(earlier));
+        fault.reset.store(true, Ordering::Relaxed);
+        fault.gone.store(true, Ordering::Release);
+        assert_eq!(fault.trouble(None), Some(OutputTrouble::Reset), "after {earlier:?}");
+        assert_eq!(fault.trouble(Some(earlier)), None, "once");
+    }
 }
 
 /// A player on the silent clock, which needs no audio device.
@@ -826,9 +1002,9 @@ fn a_lost_output_refuses_play_even_after_the_loss_was_reported() {
 fn a_stalled_output_stays_lost_after_the_stall_was_reported() {
     let fault = Fault::default();
     assert!(!fault.lost());
-    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
+    assert_eq!(fault.trouble(Some(OutputTrouble::Stalled)), Some(OutputTrouble::Stalled));
     assert!(fault.lost(), "a stalled output cannot play");
-    assert_eq!(fault.trouble(false), None, "reported once");
+    assert_eq!(fault.trouble(None), None, "reported once");
     assert!(fault.lost(), "still lost once the transport stopped and the stall is no longer measured");
 }
 
@@ -1876,15 +2052,18 @@ fn a_live_answer_is_for_the_plugin_the_caller_expects_even_after_the_slot_change
     assert_eq!(live.value_text(after, "gain", 0.5).as_deref(), Some("AFTER"));
 }
 
-struct Window;
+struct Window(bool);
 
 impl PluginEditor for Window {
     fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
         Ok(())
     }
-    fn close(&mut self) {}
+    fn close(&mut self) {
+        self.0 = false;
+    }
     fn is_open(&self) -> bool {
-        false
+        self.0
     }
     fn idle(&mut self) -> Vec<(String, f32)> {
         Vec::new()
@@ -2225,7 +2404,7 @@ fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     let state = Arc::new(Mutex::new(b"defaults".to_vec()));
     let live = Arc::clone(&state);
     side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
-    side.editors.insert(k, Box::new(Window));
+    side.editors.insert(k, Box::new(Window(false)));
     side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     assert!(side.capture_states().is_empty());
     for _ in 0..2 {
@@ -2590,12 +2769,36 @@ fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
     let state = Arc::new(Mutex::new(None));
     let live = Arc::clone(&state);
     side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
-    side.editors.insert(k, Box::new(Window));
+    side.editors.insert(k, Box::new(Window(false)));
     side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     side.open_editor(k).unwrap();
     assert_eq!(side.capture_states_checked(), (Vec::new(), vec![k]), "a save says that it could not be read");
     *state.lock().unwrap() = Some(b"the user's".to_vec());
     assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
+}
+
+#[test]
+fn preparing_an_inactive_track_closes_only_its_hosted_editors() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut session = Session::default();
+    let target = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let neighbor = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let keys = [(target, 0), (target, soundcraft_mix::INSTRUMENT_SLOT), (neighbor, 0)];
+    let mut side = Side::new(session.sample_rate.as_f64() as f32, channel().1);
+    for key in keys {
+        side.add_editor(key, Box::new(Window(false)));
+        side.open_editor(key).unwrap();
+    }
+    session.track_mut(target).unwrap().inactive = true;
+    side.prepare(&session, &StateGenerations::new());
+    assert!(!side.editors[&keys[0]].is_open());
+    assert!(!side.editors[&keys[1]].is_open());
+    assert!(side.editors[&keys[2]].is_open());
+
+    session.track_mut(target).unwrap().inactive = false;
+    side.prepare(&session, &StateGenerations::new());
+    side.open_editor(keys[0]).unwrap();
+    assert!(side.editors[&keys[0]].is_open());
 }
 
 /// An editor whose plugin said its state changed (CLAP `state.mark_dirty`).
@@ -2833,7 +3036,7 @@ fn a_refused_state_is_kept_when_playing_gives_the_plugin_its_stored_parameters()
     s.tracks[0].mixer.inserts[0] = Some(ins);
     let mut side = Side::new(48_000.0, channel().1);
     let made = side.prepare(&s, &StateGenerations::new());
-    side.editors.insert((t, 0), Box::new(Window));
+    side.editors.insert((t, 0), Box::new(Window(false)));
     side.open_editor((t, 0)).unwrap();
     tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
     audio.fill(&mut [0.0; 1_024], 2);
@@ -2945,6 +3148,62 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
     assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
 }
 
+/// A plugin that was still being tried in a helper process when the session was sent is made the next time it is.
+#[test]
+fn a_plugin_that_was_being_tried_is_made_the_next_time() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    // As the player leaves the slot when the plugin isn't there yet.
+    side.shadow.insert((t, 0), ("clap:org.soundcraft.test.gain".into(), 2, false));
+    side.waiting.insert((t, 0));
+    let gens = StateGenerations::new();
+    assert_eq!(side.generation((t, 0)), None);
+    assert_eq!(side.prepare(&s, &gens).len(), 1, "made though nothing in the session changed");
+    assert!(side.generation((t, 0)).is_some());
+    assert!(side.prepare(&s, &gens).is_empty(), "and then kept");
+}
+
+/// Opening a session full of plugins makes one of them per turn of the window's thread. What the user puts in or
+/// changes meanwhile isn't put off.
+#[test]
+fn a_session_full_of_plugins_is_loaded_one_plugin_per_turn() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    (side.by_turns, side.replaced) = (true, true);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for slot in 0..3 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    let gens = StateGenerations::new();
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        soundcraft_dsp::load_turn::begin();
+        made.push(side.prepare(&s, &gens).len());
+        assert!(side.prepare(&s, &gens).is_empty(), "not another one in the same turn");
+    }
+    assert_eq!((made, side.waiting.len()), (vec![1, 1, 1], 0));
+    for slot in 3..5 {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    }
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 2, "new ones are made at once");
+    s.track_mut(t).unwrap().format = ChannelFormat::Stereo;
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 5, "live ones are replaced at once");
+    // Another session with the same plugins in the same slots.
+    side.replaced = true;
+    let gens = (0..5).map(|slot| ((t, slot), 1)).collect();
+    soundcraft_dsp::load_turn::begin();
+    assert_eq!(side.prepare(&s, &gens).len(), 1);
+    assert_eq!(side.waiting.len(), 4);
+}
+
 /// A slot given a new state whose new instance can't be made: the audio thread, which still runs
 /// an instance of the same plugin there, is told to stop playing it.
 #[test]
@@ -3006,7 +3265,7 @@ fn a_width_change_keeps_what_was_changed_in_a_plugin_that_refused_its_state() {
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         let gens = StateGenerations::new();
         let mut live = side.prepare(&s, &gens).pop().unwrap().plugin;
-        side.editors.insert((t, 0), Box::new(Window));
+        side.editors.insert((t, 0), Box::new(Window(false)));
         side.open_editor((t, 0)).unwrap();
         if edited {
             assert!(live.set_param("7", 1.5));
@@ -4104,6 +4363,67 @@ fn heard(st: &mut AudioState, callbacks: usize) -> bool {
     let mut out = vec![0.0f32; 2048];
     (0..callbacks).for_each(|_| st.fill(&mut out, 2));
     out.iter().any(|x| x.abs() > 0.003)
+}
+
+#[test]
+fn the_midi_keyboard_window_plays_a_stopped_instrument_with_no_device_connected() {
+    // Issue #1752: a user without a hardware keyboard plays through the MIDI Keyboard window.
+    let (mut st, _tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_connected(0);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(!heard(&mut st, 4), "no device and no window: nothing plays live");
+    feed.set_keyboard_open(true);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "stopped, the window's key plays the record-enabled instrument");
+    feed.receive(0, &[0x80, 60, 0]);
+    assert!(!heard(&mut st, 60), "and ends with its release");
+    // The window closes with a key held: the note does not sound again when it reopens.
+    feed.receive(0, &[0x90, 62, 100]);
+    assert!(heard(&mut st, 4));
+    feed.set_keyboard_open(false);
+    heard(&mut st, 4);
+    feed.receive(0, &[0x90, 64, 100]);
+    assert!(!heard(&mut st, 4), "closed and no device: nothing comes in live");
+    feed.set_keyboard_open(true);
+    assert!(!heard(&mut st, 60), "the key held at the close is let go, and the later one was not kept");
+}
+
+/// Closing the MIDI Keyboard window lets go of what it holds also while a device is connected,
+/// when live MIDI stays on: a note sent through the window's port (a key, or
+/// `midi.keyboard_send`) does not keep sounding after the close.
+#[test]
+fn closing_the_midi_keyboard_window_lets_go_of_its_notes_with_a_device_connected() {
+    let (mut st, _tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_keyboard_open(true);
+    let port = feed.ports().assign(midi::KEYBOARD_PORT);
+    feed.receive(port, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "a device is connected and the window plays");
+    feed.set_keyboard_open(false);
+    assert!(!heard(&mut st, 200), "the window is closed: its note does not keep sounding");
+    feed.set_keyboard_open(false);
+    feed.receive(0, &[0x90, 62, 100]);
+    assert!(heard(&mut st, 4), "the device still plays");
+}
+
+/// While recording with no device connected, the window's notes are heard and written down.
+#[test]
+fn the_midi_keyboard_window_is_heard_while_recording_with_no_device_connected() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    feed.set_connected(0);
+    feed.set_keyboard_open(true);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    heard(&mut st, 1);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "the armed instrument plays the window's key during the pass");
+    feed.receive(0, &[0x80, 60, 0]);
+    heard(&mut st, 1);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 60), (0x80, 60)]);
 }
 
 #[test]
@@ -5596,6 +5916,26 @@ fn what_is_played_after_record_and_before_the_transport_starts_is_at_the_start_o
         assert_eq!((last.0, last.1), (0x80, 62));
         assert!(last.2 > at, "played once the transport ran: {last:?}");
     }
+}
+
+/// The audio thread still plays a selection to its end when Stop is pressed and a pass is begun further on.
+#[test]
+fn what_is_played_before_the_transport_starts_is_kept_while_an_earlier_playback_with_an_end_still_runs() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 0, from: 0, end: Some(24_000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    feed.begin_pass_from(48_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    // It takes in what was played before it reads the Stop.
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.data1, e.at)).collect::<Vec<_>>(), [(60, 48_000)]);
 }
 
 /// Play and Stop read by one callback and the end of the pass by the next: it never ran either.
@@ -7508,11 +7848,16 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         fault: Arc::default(),
         load: Arc::default(),
         name: "Slow Interface".into(),
+        audio_system: None,
         id: "slow".into(),
         extras: Default::default(),
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
         buffer_range: None,
         running: Some(512),
+        #[cfg(all(windows, feature = "asio"))]
+        asio_device: None,
+        #[cfg(all(windows, feature = "asio"))]
+        recovery: None,
     };
     (Tried::Opened(Box::new(output)), rx, gtx)
 }
@@ -7789,7 +8134,7 @@ fn rejected_publication_preserves_live_editor_and_shadow() {
     assert!(closed.lock().unwrap().is_none());
 }
 
-fn test_shared() -> Arc<Shared> {
+pub(super) fn test_shared() -> Arc<Shared> {
     Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -9082,4 +9427,37 @@ fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
     assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None));
     st.fill(&mut [0.0; 2048], 2);
     assert!(st.session.is_prepared());
+}
+
+/// The machine slept while playing (or the app ran no frames): the first look after it must not
+/// divide the few frames since the wake by the whole time asleep. A look further apart than
+/// `ASIO_LOOK_GAP` starts a new window; a regularly watched slow clock is still told.
+#[test]
+fn a_look_after_a_long_gap_starts_the_asio_clock_window_afresh() {
+    let mut seen = None;
+    let start = std::time::Instant::now();
+    let slow = |seen: &mut _, frames, elapsed, playing| callback::asio_clock_slow(seen, frames, start + elapsed, 48_000, playing);
+    let s = std::time::Duration::from_secs;
+    assert!(!slow(&mut seen, 0, s(0), true));
+    assert!(!slow(&mut seen, 2_048, s(60), true), "a minute asleep: a new window, not a slow clock");
+    assert!(!slow(&mut seen, 2_048 + 96_000, s(62), true), "a full window at the rate");
+    let slept = seen;
+    assert!(slow(&mut seen, 2_048 + 96_000 + 1_000, s(64), true), "watched every look: a slow clock is told");
+    let mut seen = slept;
+    assert!(!slow(&mut seen, 2_048 + 96_000 + 1_000, s(65) + s(1) / 2, true), "a look 3.5 s after the last starts afresh");
+}
+
+#[test]
+fn a_reset_reopened_player_does_not_ask_the_input_for_the_chosen_rate() {
+    let cfg = AudioConfig { sample_rate: Some(96_000), buffer_size: Some(256), ..AudioConfig::default() };
+    let session = Arc::new(Session::default());
+    let reopened = Player::reopened_after_reset(Arc::clone(&session), &cfg);
+    let input = reopened.input_config(&cfg);
+    assert_eq!((input.sample_rate, input.buffer_size), (None, cfg.buffer_size), "only the rate is left out");
+    reopened.stop();
+    drop(reopened);
+    // A user's Apply or Reconnect asks for the chosen rate again.
+    let opened = Player::with_config(session, &cfg);
+    assert_eq!(opened.input_config(&cfg).sample_rate, cfg.sample_rate);
+    opened.stop();
 }

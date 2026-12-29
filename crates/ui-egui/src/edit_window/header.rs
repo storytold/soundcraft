@@ -268,13 +268,21 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     } else {
         t.text.lerp_to_gamma(t.text_dim, 0.2)
     };
+    // An inactive track's name is dimmed.
+    let name_color = match (selected, track.inactive) {
+        (true, true) => t.text_dark.lerp_to_gamma(t.name_field_sel, 0.35),
+        (false, true) => t.text_dim,
+        _ => name_color,
+    };
+    // Measures the number and fits the name to the plate; the italic galley below is laid out at this size.
     let font = bold(12.5);
     let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
     let reserved = 3.0 + number_w;
     let text_r = paint_folder_overflow(ui, name_r, head, omitted_rows, reserved);
     let fitted = crate::name_fit::fit_to(ui.painter(), &track.name, &font, text_r.width() - reserved);
     let shown_name = format!("{number}{fitted}");
-    ui.painter().with_clip_rect(text_r).text(text_r.center(), Align2::CENTER_CENTER, &shown_name, font, name_color);
+    let galley = crate::widgets::track_name_galley(ui.painter(), &shown_name, 12.5, name_color, track.inactive);
+    ui.painter().with_clip_rect(text_r).galley(Align2::CENTER_CENTER.anchor_size(text_r.center(), galley.size()).min, galley, name_color);
     let mut nresp = ui.interact(name_r, ui.scope_id().with(("name", id.0)), Sense::click_and_drag());
     nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} track name", track.name)));
     show_focus(ui.painter(), name_r, &nresp);
@@ -356,7 +364,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 (.., true) => KeyLook::Implied,
                 _ => KeyLook::Off,
             };
-            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, look);
+            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), track, key, look);
             let video = track.kind == TrackKind::Video;
             let resp = match key {
                 HeaderKey::Rec => resp.on_hover_text(crate::solo_mute::record_hint(video, safe)),
@@ -527,21 +535,33 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
         }
         let field = at(30.0 + inset, 75.0, 92.0 - inset, 17.0);
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
-            let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
-            ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
+            let disabled = track.kind == TrackKind::Instrument && (track.inactive || !ui.is_enabled());
+            let sense = if disabled { Sense::hover() } else { Sense::click() };
+            let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), sense);
+            ui.painter().rect_filled(field, 2.0, shade(head_bg, if !disabled && resp.hovered() { -0.02 } else { -0.1 }));
             show_focus(ui.painter(), field, &resp);
             // The field takes the pointer from the header beneath it, so it takes a dropped plugin too: on an instrument
-            // track's Instrument field as its instrument, elsewhere as a drop on the track.
+            // track's Instrument field as its instrument, elsewhere as a drop on the track. An inactive track takes none.
             let target = if track.kind == TrackKind::Instrument {
                 crate::plugin_browser::DropTarget::Instrument(id)
             } else {
                 crate::plugin_browser::DropTarget::Track(id)
             };
-            crate::plugin_browser::drop_target(app, ui, &resp, target);
+            if !track.inactive {
+                crate::plugin_browser::drop_target(app, ui, &resp, target);
+            }
             if track.kind == TrackKind::Instrument {
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, !disabled, crate::localized_format!("Instrument for {}", track.name))
+                });
                 let instrument = track.instrument.as_ref();
                 let name = instrument.map_or_else(|| crate::localization::text("no instrument"), crate::mix_window::shown_name);
-                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
+                let color = if disabled { t.text_dim } else { t.text };
+                ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), color);
+                if disabled {
+                    egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+                    return;
+                }
                 let tip = crate::localization::text("Instrument");
                 let tip = instrument.map_or_else(|| tip.into(), |plugin| format!("{tip}: {}", crate::mix_window::full_name(plugin)));
                 egui::Popup::menu(&resp.on_hover_text(tip))
@@ -738,8 +758,9 @@ enum KeyLook {
     Safe,
 }
 
-/// Record, input, solo or mute. Record keys stay dark red when off, as in Pro Tools.
-fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: HeaderKey, look: KeyLook) -> egui::Response {
+/// Record, input, solo or mute. Record keys stay dark red when off, as in Pro Tools. A key of an inactive track
+/// cannot be used: it keeps its lit or implied state, dimmed.
+fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, look: KeyLook) -> egui::Response {
     let t = Tokens::current();
     let (source_label, color) = match key {
         HeaderKey::Rec => ("Record enable", t.rec),
@@ -756,9 +777,11 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
         HeaderKey::Solo => "S",
         HeaderKey::Mute => "M",
     };
-    let name = crate::localized_format!("{} for {}", label, track_name);
-    let resp = ui.interact(r, ui.scope_id().with((source_label, track.0)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), look == KeyLook::Lit, &name));
+    let name = crate::localized_format!("{} for {}", label, track.name);
+    let enabled = ui.is_enabled() && !track.inactive;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(r, ui.scope_id().with((source_label, track.id.0)), sense);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, look == KeyLook::Lit, &name));
     let rec = key == HeaderKey::Rec;
     let (tint, k) = match look {
         KeyLook::Lit => (color, 0.85),
@@ -766,8 +789,11 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
         KeyLook::Off if rec => (shade(color, -0.5), 0.35),
         KeyLook::Off | KeyLook::Safe => (color, 0.0),
     };
+    // A key that cannot be used keeps its lit or implied state, dimmed toward the flat empty face.
+    let dim = |c: Color32, to: Color32| if enabled { c } else { c.lerp_to_gamma(to, 0.55) };
     let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
-    raised_key(ui.painter(), r, [shade(top, 0.08), shade(bottom, -0.12)], resp.hovered());
+    let faces = [shade(top, 0.08), shade(bottom, -0.12)].map(|f| dim(f, t.slot_empty));
+    raised_key(ui.painter(), r, faces, enabled && resp.hovered());
     show_focus(ui.painter(), r, &resp);
     let ink = match look {
         KeyLook::Lit => t.text_on(top.lerp_to_gamma(bottom, 0.5)),
@@ -778,11 +804,12 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
         crate::solo_mute::paint_record_safe(ui.painter(), r.center(), 4.5);
         crate::solo_mute::describe_record_safe(&resp);
     } else if rec {
-        ui.painter().circle_filled(r.center(), 4.0, if look == KeyLook::Lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
+        let dot = if look == KeyLook::Lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) };
+        ui.painter().circle_filled(r.center(), 4.0, dim(dot, t.text_dim));
     } else {
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), dim(ink, t.text_dim));
     }
-    resp.on_hover_text(label)
+    resp.on_hover_text(label).on_disabled_hover_text(label)
 }
 
 /// The header's level meter: one black-rimmed bar per channel (a mono meter fills the width with

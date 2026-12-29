@@ -18,13 +18,13 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{InputWidth, LowLatency, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn};
+pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn, trying_in, trying_note};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -57,6 +57,7 @@ impl SoundApp {
             engine,
             player: None,
             recorder: None,
+            bus_recorders: Vec::new(),
             tuner: Default::default(),
             tuner_opened_input: false,
             tuner_only_input: false,
@@ -73,11 +74,16 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            auto_reopened: None,
+            reopen_pending: None,
+            clock_stop: None,
             input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
             lost_refusal: None,
             stall: None,
+            lost_output: false,
+            loss_said: None,
             output_wait_said: false,
             audio_problem: None,
             presses_after_panels: Vec::new(),
@@ -121,7 +127,7 @@ impl SoundApp {
             fallback_take_dir: None,
             autosaver: None,
             autosaved_rev: 0,
-            recovered_by_command: false,
+            recovery_retention: crate::RecoveryRetention::Normal,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
             open_after_crash_notice: Vec::new(),
@@ -201,6 +207,12 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            waiting_picks: Vec::new(),
+            tries_ended: 0,
+            picks_due: false,
+            typing: false,
+            player_due: false,
+            loading_plugins: None,
             reopening: Vec::new(),
             pending_editors: Vec::new(),
             drag_origin: None,
@@ -404,6 +416,8 @@ impl SoundApp {
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
         let _language = crate::localization::enter(self.ui.language);
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
+        soundcraft_dsp::load_turn::begin();
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
         self.engine.set_link_record_play_faders(self.ui.link_record_play_faders);
@@ -443,6 +457,8 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
+            // Nor hold a MIDI Keyboard window note: its release would only be seen by a UI pass.
+            crate::panels::windows::release_midi_keyboard(self, ctx);
         }
         // UI input time is stale on logic-only ticks and identical across passes of one frame.
         // Frame pacing and the transport simulation use a monotonic host clock instead.
@@ -456,6 +472,9 @@ impl SoundApp {
         // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
         edit_window::scroll::undo_pinched_press(self, ctx);
         edit_window::scroll::drain(self, ctx);
+        crate::control::drain(self, ctx);
+        #[cfg(target_os = "macos")]
+        crate::os_dialog::follow_control(self, ctx);
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.
@@ -476,6 +495,7 @@ impl SoundApp {
         }
         crate::menus::dynamic::follow_scans(self, ctx);
         crate::plugin_browser::follow_scan(self, ctx);
+        self.follow_tries(ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         self.watch_plugin_windows();
@@ -515,9 +535,13 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        if std::mem::take(&mut self.player_due)
+            || self.engine.revision != self.last_rev
+            || self.engine.state_generation_count() != self.last_gen_count
+        {
             self.update_player_session();
         }
+        self.note_loading_plugins(ctx);
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.
@@ -594,6 +618,7 @@ impl SoundApp {
     /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let roots = self.agent_input_roots.clone();
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
             // After every insert slot is drawn: the mouse bypass gesture's path and release. A
@@ -605,6 +630,10 @@ impl SoundApp {
             }
         });
         self.release_agent_input();
+        // Drawing may have asked for a plugin that now waits for its turn.
+        if soundcraft_dsp::load_turn::next().is_some() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
@@ -673,10 +702,16 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()));
+        // A press held in a dialog's own window (Clip Effects on macOS) is a gesture too: each window has its own input.
+        // Only while that window has the focus: a window that lost it mid-press may never see the release.
+        let windows = ctx.input(|i| i.raw.viewports.keys().copied().collect::<Vec<_>>());
+        let was_down = self.pointer_down;
+        self.pointer_down =
+            ctx.input(|i| i.pointer.any_down()) || windows.into_iter().any(|window| ctx.input_for(window, |i| i.focused && i.pointer.any_down()));
         if self.pointer_down && !was_down {
             self.end_plugin_turn();
         }
+        self.typing = ctx.memory(|m| m.focused()).is_some() && ctx.text_edit_focused();
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         if self.end_step_at_new_gesture(&ctx) {
             self.wants_keyboard = false;
@@ -696,8 +731,12 @@ impl SoundApp {
         // `DragValue` and text completion), so checking afterwards would see them missing, leave
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
+        let held = shortcuts::keys_from_tool_windows(self, &ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
+        if let Some(keys) = held {
+            ctx.input_mut(|i| i.keys_down = keys);
+        }
         self.sample_drop_targets.clear();
         self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
@@ -878,8 +917,8 @@ impl SoundApp {
         }
     }
 
-    /// Ends the open undo step when this pass of a window (the main one or the separate Mix window, each with a pointer
-    /// of its own) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
+    /// Ends the open undo step when this pass of a window (the main window, Mix or a tool, each with its own
+    /// pointer) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
     /// typed after it.
     pub(crate) fn end_step_at_new_gesture(&mut self, ctx: &egui::Context) -> bool {
         // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
