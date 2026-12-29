@@ -341,3 +341,22 @@ fn a_long_tail_is_whole_after_commit() {
     let ends = |e: &Engine| e.session().track_by_name("Vox.cm").unwrap().clips()[0].end();
     assert!(ends(&before) == end + 16_000 && ends(&after) > end + 40_000, "{} {}", ends(&before), ends(&after));
 }
+
+/// Commit ends where Freeze does: 30 seconds past the last clip.
+#[test]
+fn a_sound_that_never_ends_is_cut_30_seconds_after_the_last_clip() {
+    let mut e = session(ChannelFormat::Mono);
+    run(&mut e, &[("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "signal_generator"})), ("track.commit", json!({"tracks": ["Vox"]}))]);
+    assert_eq!(e.session().track_by_name("Vox.cm").unwrap().clips()[0].end(), FRAMES as i64 + 30 * 8_000);
+}
+
+/// Another track's reverb is not in the render, so nothing waits for it.
+#[test]
+fn a_track_has_rung_out_whatever_the_others_have_on_them() {
+    let mut e = session(ChannelFormat::Mono);
+    run(&mut e, &[("mix.insert", json!({"track": "Band", "slot": 0, "plugin": "room_reverb", "params": {"decay": 8.0}}))]);
+    let vox = e.session().track_by_name("Vox").unwrap().id;
+    let least = FRAMES as i64 + 16_000;
+    let render = soundcraft_mix::render_track_pre_fader(e.session(), vox, Range::new(0, least + 16_000), least);
+    assert!(render.rung_out);
+}

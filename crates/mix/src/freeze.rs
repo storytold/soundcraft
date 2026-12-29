@@ -266,7 +266,9 @@ pub(crate) fn is_over(s: &Session, eng: &MixEngine, quiet: usize) -> bool {
     if quiet < least {
         return false;
     }
-    let played = s.tracks.iter().filter_map(|t| Some((t, eng.strips.get(&t.id).filter(|strip| !strip.plays_frozen)?)));
+    // An inactive track has its plugins too, but none of them is run.
+    let active = s.tracks.iter().filter(|t| !t.inactive);
+    let played = active.filter_map(|t| Some((t, eng.strips.get(&t.id).filter(|strip| !strip.plays_frozen)?)));
     let plugins = played.flat_map(|(t, strip)| {
         // A bypassed or inactive insert is not run, so nothing of it rings.
         let inserts = t.mixer.inserts.iter().zip(&strip.plugins).filter(|(i, _)| i.as_ref().is_some_and(|i| i.active && !i.bypass));
