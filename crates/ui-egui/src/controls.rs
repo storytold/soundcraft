@@ -48,7 +48,10 @@ impl EditorUi for Ui {
         craft_ui::display::Spinner::new().show(self)
     }
     fn progress(&mut self, fraction: f32) -> Response {
-        craft_ui::display::Progress::new(fraction).show(self)
+        // Use the full row in Bounce, Open and Task Manager so long jobs have room to show progress.
+        let size = egui::vec2(self.available_size_before_wrap().x.max(96.), self.spacing().interact_size.y);
+        let (id, rect) = self.allocate_space(size);
+        craft_ui::display::Progress::new(fraction).id(id).show_at(self, rect)
     }
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -569,6 +572,20 @@ impl Picker {
             node.set_expanded(inner.is_some());
         });
         egui::InnerResponse { response, inner }
+    }
+}
+
+#[test]
+fn progress_spans_the_dialog_and_follows_the_task_window_width() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    for width in [320., 480.] {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(width);
+            let row = egui::vec2(width, ui.spacing().interact_size.y);
+            assert_eq!(ui.progress(0.5).rect.size(), row);
+        });
+        output.textures_delta.clear();
     }
 }
 
