@@ -414,6 +414,47 @@ mod tests {
         assert!(!solos(&e).iter().any(|s| *s), "PFL came in: the solos are cleared");
     }
 
+    /// A stored PFL whose path name is "Out 1-6", which no path has, and solos made in SIP: the main
+    /// path widened to 5.1 takes that name, PFL comes into effect and the solos are cleared, as when a
+    /// path is made under the stored name.
+    #[test]
+    fn the_main_path_widened_to_the_stored_name_brings_pfl_in_and_clears_the_solos() {
+        let mut e = engine();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        mode(&mut e, json!({"mode": "pfl"})).unwrap();
+        crate::cmd::more_util::set_text(&mut e.session_mut().edit, soundcraft_mix::AFL_PFL_PATH_KEY, Some("Out 1-6"));
+        assert_eq!(effective(&e), "sip");
+        solo_all(&mut e);
+        let r = e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        assert_eq!(r["output"], "Out 1-6", "{r}");
+        assert_eq!(r["cleared"].as_array().map(Vec::len), Some(2), "{r}");
+        assert_eq!(effective(&e), "pfl");
+        assert!(!solos(&e).iter().any(|s| *s), "PFL came in: the solos are cleared");
+        // Undo brings the solos and SIP back together.
+        assert!(e.undo());
+        assert_eq!((effective(&e), solos(&e)), ("sip", vec![true, true]));
+    }
+
+    /// A separate output named "Out 1-6", the AFL path, while the main path is "Out 1-2": widening the
+    /// main path to 5.1 keeps its name, so the AFL path stays the separate output and the main mix
+    /// plays on.
+    #[test]
+    fn widening_the_main_path_keeps_its_name_where_another_output_has_the_new_one() {
+        let mut e = engine();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Out 1-6", "first_channel": 6})).unwrap();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Out 1-6"})).unwrap();
+        mode(&mut e, json!({"mode": "afl"})).unwrap();
+        let r = e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        assert_eq!(r["output"], "Out 1-2", "{r}");
+        assert_eq!(e.session().outputs[0].format, soundcraft_model::ChannelFormat::Surround51);
+        assert_eq!(soundcraft_mix::afl_pfl_path_index(e.session()), Some(e.session().outputs.len() - 1), "still the separate output");
+        // A bus of the new name keeps it too.
+        let mut e = engine();
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Out 1-6"})).unwrap();
+        let r = e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        assert_eq!(r["output"], "Out 1-2", "{r}");
+    }
+
     #[test]
     fn the_path_says_whether_it_fits_the_device_and_the_modes_say_why_they_are_off() {
         let mut e = engine();

@@ -2015,16 +2015,20 @@ fn bus_input_session(mode: &str, path: &str, legacy: bool) -> (Session, TrackId)
 /// AFL and PFL of an audio track monitoring a bus, with and without the path plan, on the main path
 /// and on a path of its own: the track is already lined up with the aux returns, as an aux is, so
 /// the bus hears it once, on the main mix's frame (not later by the aux returns' wait), after its
-/// fader in AFL and before it in PFL. Its first solo takes no memory. (Without the plan a track
+/// fader in AFL and before it in PFL, with a latent insert of its own too. Its first solo takes no
+/// memory. (Without the plan a track
 /// taken as one before its bus would wait twice; under the plan each strip waits on its own lines,
 /// which were right already.)
 #[test]
 fn an_audio_track_monitoring_a_bus_is_heard_on_the_main_mix_frame() {
-    for legacy in [true, false] {
+    for (legacy, latent) in [(true, false), (false, false), (true, true), (false, true)] {
         for path in ["out 1-2", "Phones"] {
             for mode in ["afl", "pfl"] {
-                let case = format!("{mode} on {path}, legacy: {legacy}");
+                let case = format!("{mode} on {path}, legacy: {legacy}, latent: {latent}");
                 let (mut s, rec) = bus_input_session("sip", path, legacy);
+                if latent {
+                    s.track_mut(rec).unwrap().mixer.inserts[0] = Some(lookahead());
+                }
                 let mut eng = device(4);
                 let (main, _) = render(&mut eng, &s, 0, 16);
                 let on_main = peak_at(&main[0]);
@@ -2125,4 +2129,93 @@ fn a_bus_track_recording_again_replays_nothing_of_the_first_pass() {
         assert!(!eng.path_pdc_active);
     }
     assert!(impulses_at(&heard[10 * BLOCK..]).is_empty(), "{:?}", impulses_at(&heard));
+}
+
+/// PFL soloed in the block right after the switch from SIP, behind a wait longer than a fade
+/// (another track's, or another aux's, four look-aheads): the strip kept its pre-fader history in
+/// SIP, so the solo fades in from the audio just before, with no silence and no step. A track and
+/// an aux, with and without the path plan.
+#[test]
+fn a_pfl_solo_right_after_the_switch_from_sip_fades_in_without_a_step() {
+    for (planned, aux) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut s = phones_session("sip");
+        let mut src = dc_track(&mut s, 0.25, 0.0);
+        let slow = if aux {
+            let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+            s.track_mut(src).unwrap().mixer.output = Route::Bus(bus);
+            let fx = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+            s.track_mut(fx).unwrap().mixer.input = Route::Bus(bus);
+            src = fx;
+            s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None)
+        } else {
+            impulse_track(&mut s, 0)
+        };
+        s.track_mut(slow).unwrap().mixer.inserts[..4].fill(Some(lookahead()));
+        let mut eng = device(4);
+        eng.set_path_pdc_controlled();
+        if planned {
+            eng.replace_path_pdc(PreparedPathPdc::prepare(&s, BLOCK));
+        }
+        render(&mut eng, &s, 0, 8);
+        s.edit.solo_mode = "pfl".into();
+        let (_, before) = render(&mut eng, &s, 8 * BLOCK, 1);
+        s.track_mut(src).unwrap().mixer.solo = true;
+        let (_, p) = render(&mut eng, &s, 9 * BLOCK, 6);
+        assert_eq!(eng.path_pdc_active, planned, "aux {aux}");
+        let path: Vec<f32> = before[2].iter().chain(&p[2]).copied().collect();
+        let step = path.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 0.01, "planned {planned}, aux {aux}: a step of {step}");
+        assert!(settled(&p[2]) > 0.1, "planned {planned}, aux {aux}: heard");
+    }
+}
+
+/// A track of impulses soloed beside a latent aux on the main mix, the path plan giving way to the
+/// strip delay lines while it plays: the listen bus waits for the aux as long after as before, and
+/// hears each impulse once, none again and none left out, in AFL and PFL. Beside a latent track as
+/// well, whose wait the strip delay lines add to the soloed track's at the switch (the main mix
+/// then replays those frames, as its own lines do): the bus hears what the main mix does, frame
+/// for frame.
+#[test]
+fn the_path_plan_giving_way_replays_nothing_on_the_listen_bus() {
+    for (mode, latent) in [("afl", false), ("pfl", false), ("afl", true), ("pfl", true)] {
+        let mut s = phones_session(mode);
+        if latent {
+            let late = dc_track(&mut s, 0.0, 0.0);
+            s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead());
+        }
+        let src = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let id = SourceId(4000);
+        let mut audio = vec![0.0; 16_384];
+        for k in 0..20 {
+            audio[100 + k * 700] = 1.0;
+        }
+        s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![audio] })));
+        let clip = s.new_clip_id();
+        s.track_mut(src).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "imp", id, 0, 0, 16_384));
+        // An aux with a look-ahead on the main mix, fed by another track.
+        let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+        let feed = dc_track(&mut s, 0.0, 0.0);
+        s.track_mut(feed).unwrap().mixer.output = Route::Bus(bus);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let a = s.track_mut(aux).unwrap();
+        (a.mixer.input, a.mixer.inserts[0]) = (Route::Bus(bus), Some(lookahead()));
+        s.track_mut(src).unwrap().mixer.solo = true;
+        let mut eng = device(4);
+        eng.set_path_pdc_controlled();
+        eng.replace_path_pdc(PreparedPathPdc::prepare(&s, BLOCK));
+        let (m1, p1) = render(&mut eng, &s, 0, 12);
+        assert!(eng.path_pdc_active, "{mode}");
+        let _ = eng.replace_path_pdc(None);
+        let (m2, p2) = render(&mut eng, &s, 12 * BLOCK, 12);
+        assert!(!eng.path_pdc_active, "{mode}");
+        let path: Vec<f32> = p1[2].iter().chain(&p2[2]).copied().collect();
+        let main: Vec<f32> = m1[0].iter().chain(&m2[0]).copied().collect();
+        let heard = impulses_at(&path);
+        assert_eq!(heard, impulses_at(&main), "{mode}, latent {latent}: as the main mix");
+        if !latent {
+            let first = *heard.first().expect("heard");
+            let want: Vec<usize> = (0..20).map(|k| first + k * 700).filter(|&i| i < path.len()).collect();
+            assert_eq!(heard, want, "{mode}: each once, 700 apart");
+        }
+    }
 }

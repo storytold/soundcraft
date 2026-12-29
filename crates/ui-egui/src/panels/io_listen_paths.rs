@@ -342,7 +342,7 @@ pub(crate) fn device_outputs(channels: Option<u16>) -> Option<usize> {
 
 /// The commands whose `cleared` lists the solos a switch into PFL cleared.
 fn clears_for_pfl(id: &str) -> bool {
-    matches!(id, "options.solo_mode" | "options.solo_mode_pfl" | "setup.afl_pfl_path" | "setup.io" | "file.import_session_data")
+    matches!(id, "options.solo_mode" | "options.solo_mode_pfl" | "setup.afl_pfl_path" | "setup.io" | "setup.main_format" | "file.import_session_data")
 }
 
 impl SoundApp {
@@ -354,8 +354,9 @@ impl SoundApp {
             self.solos_cleared = true;
         }
         let after_open = std::mem::take(&mut self.solo_after_open);
-        // An I/O Setup edit that leaves the path where it was has renamed it: no news.
-        self.follow_solo_mode(after_open, id == "setup.io");
+        // An I/O Setup edit, a main format change, or Undo or Redo of one, that leaves the path where
+        // it was has renamed it: no news.
+        self.follow_solo_mode(after_open, matches!(id, "setup.io" | "setup.main_format" | "edit.undo" | "edit.redo"));
     }
 
     /// Once a frame: what no command changed, such as a device with more or fewer outputs, or a
@@ -417,7 +418,8 @@ impl SoundApp {
             return;
         }
         // A device gone: what the line said last stays the news, until a device the path fits or not.
-        if same_place && device.is_none() {
+        // (Another name at the same place is another path, as in another session: news.)
+        if same_place && device.is_none() && seen.name == name {
             return;
         }
         if same_place && seen.lacking == lacking && rename {
@@ -616,6 +618,12 @@ mod tests {
         assert_eq!(app.ui.status, "Opened A. Solo Mode: AFL (to Phones)");
         app.run("session.open", json!({"path": b})).unwrap();
         assert_eq!(app.ui.status, "Opened B. Solo Mode: AFL (to Cue)");
+        // With no device open the same: another session's path is news, not a device gone.
+        app.player = None;
+        app.run("session.open", json!({"path": a})).unwrap();
+        assert_eq!(app.ui.status, "Opened A. Solo Mode: AFL (to Phones)", "no device");
+        app.run("session.open", json!({"path": b})).unwrap();
+        assert_eq!(app.ui.status, "Opened B. Solo Mode: AFL (to Cue)", "no device");
     }
 
     /// A rename of the path keeps the mode and where it is heard: nothing is said over a newer line.
@@ -629,6 +637,41 @@ mod tests {
         app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
         app.run("setup.afl_pfl_path", json!({"path": "Cans"})).unwrap();
         assert_eq!(app.ui.status, "Solo Mode: AFL (to Cans)");
+    }
+
+    /// Undo and Redo of a rename of the path, and the main path renamed by a wider main format while
+    /// it is the path, keep the mode and where it is heard: nothing is said over a newer line.
+    #[test]
+    fn undo_redo_and_a_main_format_rename_of_the_path_say_nothing() {
+        let mut app = on_device(8);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.run("setup.io", json!({"action": "rename_output", "name": "Phones", "new_name": "Cans"})).unwrap();
+        app.ui.say("a newer line".into());
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.ui.status, "a newer line", "undo");
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(app.ui.status, "a newer line", "redo");
+        app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
+        app.ui.say("a newer line".into());
+        app.run("setup.main_format", json!({"format": "5.1"})).unwrap();
+        assert_eq!(app.engine.session().outputs[0].name, "Out 1-6");
+        assert_eq!(app.ui.status, "a newer line", "the main path renamed");
+    }
+
+    /// The main path widened to the name a stored PFL holds: PFL comes in and the line says the solos
+    /// were cleared.
+    #[test]
+    fn a_main_format_that_brings_pfl_in_says_the_solos_were_cleared() {
+        let mut app = on_device(8);
+        app.run("options.solo_mode", json!({"mode": "pfl"})).unwrap();
+        // Hand-edited: a stored name no path has yet.
+        let flags = &mut app.engine.session_mut().edit.flags;
+        flags.retain(|f| !f.starts_with(soundcraft_mix::AFL_PFL_PATH_KEY));
+        flags.insert(format!("{}=Out 1-6", soundcraft_mix::AFL_PFL_PATH_KEY));
+        let t = app.engine.session().tracks[0].id;
+        app.run("mix.solo", json!({"track": t.0, "value": true})).unwrap();
+        app.run("setup.main_format", json!({"format": "5.1"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: PFL (to Out 1-6), solos cleared");
     }
 
     /// The solo mode in effect when the app starts is no change: the first command that changes it
@@ -815,6 +858,67 @@ mod tests {
                 assert!(h.get_by_role_and_label(Role::ComboBox, "AFL/PFL Path").is_focused(), "the row has the focus");
             }
         }
+    }
+
+    /// As above, with a control of the window focused when the prompt opens: OK still leaves the
+    /// focus on the AFL/PFL Path row, not back on that control; Cancel gives it back to the control.
+    #[test]
+    fn the_prompts_ok_keeps_the_focus_on_the_row_over_the_control_focused_before() {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        for (button, opens) in [("OK", true), ("Cancel", false)] {
+            let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app(),
+            );
+            h.run_steps(4);
+            let label = "Play";
+            h.get_by_role_and_label(Role::Button, label).focus();
+            h.run_steps(2);
+            assert!(h.get_by_role_and_label(Role::Button, label).is_focused(), "{button}: focused first");
+            crate::menus::invoke_menu(h.state_mut(), "options.solo_mode_afl", "Options > Solo Mode > AFL (After Fader Listen)");
+            h.run_steps(4);
+            h.get_by_role_and_label(Role::Button, button).click();
+            h.run_steps(6);
+            if opens {
+                assert!(h.get_by_role_and_label(Role::ComboBox, "AFL/PFL Path").is_focused(), "the row keeps the focus");
+            } else {
+                assert!(h.get_by_role_and_label(Role::Button, label).is_focused(), "Cancel: back on {label}");
+            }
+        }
+    }
+
+    /// A session with many busses: the prompt's OK brings the AFL/PFL Path row, below the bus list,
+    /// into view in I/O Setup.
+    #[test]
+    fn the_prompts_ok_brings_the_row_into_view_below_a_long_bus_list() {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = app();
+        for i in 0..80 {
+            app.run("mix.new_bus", json!({"name": format!("Bus {i}")})).unwrap();
+        }
+        crate::menus::invoke_menu(&mut app, "options.solo_mode_afl", "Options > Solo Mode > AFL (After Fader Listen)");
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Button, "OK").click();
+        h.run_steps(8);
+        let row = h.get_by_role_and_label(Role::ComboBox, "AFL/PFL Path");
+        assert!(row.is_focused());
+        let bounds = row.accesskit_node().bounding_box().expect("drawn");
+        let window = h.get_by_role_and_label(Role::Window, "I/O Setup").accesskit_node().bounding_box().expect("drawn");
+        assert!(bounds.y0 >= window.y0 && bounds.y1 <= window.y1, "in the window: {bounds:?} in {window:?}");
     }
 
     /// Solo Safe means nothing in AFL and PFL, so its mark isn't shown there; the flag stays.

@@ -1965,6 +1965,7 @@ impl MixEngine {
         // the main mix: the bus waits as long, so it is not ahead of it.
         let master = if s.edit.delay_compensation { self.master_latency } else { self.master_insert_latency(s) };
         let waits = (self.aux_latency, master);
+        self.listen.planned = self.path_pdc_active;
         self.listen.finish(s, frames, waits, main, out, &mut self.physical);
         // Metronome: summed after the master fader, so it reaches the speakers without passing
         // through any track, send or insert, and after the AFL/PFL bus mutes the main mix: it is no

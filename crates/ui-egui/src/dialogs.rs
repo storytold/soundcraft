@@ -2413,6 +2413,9 @@ fn afl_pfl_path_prompt(app: &mut SoundApp, ui: &mut egui::Ui, enter: bool) -> bo
     ui.label(crate::localization::text("AFL and PFL need an AFL/PFL path. Open I/O Setup to choose one?"));
     let ok = buttons(ui, "OK", enter);
     if ok {
+        // The focus goes to the AFL/PFL Path row, not back to what had it when the prompt opened.
+        app.dialogs.focused_at_open = None;
+        app.dialogs.return_focus = None;
         app.ui.show_io_setup = true;
         app.focus_afl_pfl_path = true;
     }
