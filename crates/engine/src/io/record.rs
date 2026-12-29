@@ -29,7 +29,8 @@ pub struct Recording {
     /// offset set wrong must not cost the recording. Older plans have none.
     #[serde(default)]
     pub record_offset: Samples,
-    /// The input's sample rate, which the take files are written at.
+    /// The sample rate the take files are written at: the input's, or twice that for takes recorded
+    /// at half speed.
     pub rate: u32,
     pub takes: Vec<Take>,
     /// Loop recording also copies each take but the last to a new playlist of its track
