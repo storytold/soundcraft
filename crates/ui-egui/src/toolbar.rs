@@ -1057,7 +1057,13 @@ mod tests {
     #[test]
     fn mono_listen_key_toggles_the_monitor_without_an_extra_announcement() {
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let mut h = Harness::new_ui_state(|ui, app: &mut SoundApp| output_meter(app, ui), app);
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                output_meter(app, ui);
+            },
+            app,
+        );
         let before = h.state().ui.announcements;
         for enabled in [true, false] {
             h.get_by_label("Mono Listen").click();
