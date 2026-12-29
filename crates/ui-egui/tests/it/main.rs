@@ -138,6 +138,7 @@ mod send_fine_adjustment;
 mod send_views;
 mod send_window;
 mod session_comments;
+mod session_copy;
 mod session_plugin_states;
 mod session_view_focus;
 mod setup_forms;

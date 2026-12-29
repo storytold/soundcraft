@@ -100,6 +100,8 @@ craft-control = { version = "0.1.0", git = "https://github.com/storytold/craft-l
 
 # ui
 craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
+# Reads the manifests of the optional craft-fonts checkout (CRAFT_FONTS_DIR) in soundcraft-ui-egui's build.rs.
+craft-fonts-build = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 craft-behavior = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 # The framework runtime's host: the app's identity, its window services, its key overrides and the theme mode
 # the framework's components draw in (craft-libs).
