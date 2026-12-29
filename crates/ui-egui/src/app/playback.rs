@@ -999,8 +999,12 @@ impl SoundApp {
         // the recovery plan until Stop can open it for streaming instead.
         let defer = post_roll
             && self.take_plan.as_ref().is_some_and(|plan| {
-                let captured =
-                    self.recorder.as_ref().map_or_else(|| self.engine.transport.position.saturating_sub(plan.start).max(0) as u64, |r| r.taken());
+                // An input open for monitoring can still report the length of its previous take.
+                let captured = self
+                    .recorder
+                    .as_ref()
+                    .filter(|_| audio_punch)
+                    .map_or_else(|| self.engine.transport.position.saturating_sub(plan.start).max(0) as u64, |r| r.taken());
                 let bus = self.bus_recorders.iter().map(|r| r.taken()).max().unwrap_or_default();
                 plan.large_capture(captured.max(bus).max(frames.unwrap_or_default()), self.engine.session().sample_rate.hz())
             });
@@ -2541,9 +2545,17 @@ impl SoundApp {
             let speed = self.player.as_ref().map_or(1.0, |p| p.speed());
             let elapsed = std::time::Duration::try_from_secs_f64(lag as f64 / (self.engine.session().sample_rate.as_f64() * f64::from(speed)))
                 .unwrap_or_default();
-            let midi_pass = self.end_capture_after(elapsed, true);
-            self.finish_recording(midi_pass);
+            self.punch_out_while_playing(elapsed, true);
         }
+    }
+
+    /// Start keeping MIDI for Retrospective Record before placing the take, so
+    /// notes played while it is being placed are kept too, as on a manual punch.
+    fn punch_out_while_playing(&mut self, elapsed: std::time::Duration, post_roll: bool) {
+        self.collect_retro();
+        self.restart_retro_at_playhead();
+        let midi_pass = self.end_capture_after(elapsed, post_roll);
+        self.finish_recording(midi_pass);
     }
 
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
@@ -2645,13 +2657,7 @@ impl SoundApp {
                         // running, like QuickPunch. `finish_recording` places the take (once a
                         // punch's tail is in) without touching playback.
                         if self.is_playing() {
-                            // What is played from here on is kept for Retrospective Record, also
-                            // what arrives while the take is being placed: the buffer is begun
-                            // first (the audio engine keeps for it only what comes after the pass).
-                            self.collect_retro();
-                            self.restart_retro_at_playhead();
-                            let midi_pass = self.end_capture();
-                            self.finish_recording(midi_pass);
+                            self.punch_out_while_playing(std::time::Duration::ZERO, false);
                         } else {
                             self.stop_play();
                         }
@@ -6207,6 +6213,46 @@ mod tests {
         assert_eq!(clips.len(), 1);
         assert_eq!((clips[0].start, clips[0].end()), (48_000, 96_000));
         assert_eq!(session.pool.get(clips[0].source().unwrap()).unwrap().buffer.channels[0].last(), Some(&0.5));
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn copying_a_short_bus_punch_after_a_long_input_take_keeps_playing() {
+        use soundcraft_model::{BusId, ChannelFormat};
+        use soundcraft_playback::record::{Recorder, TakeFiles};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, track, path) = app_punched_to_60_000("short-bus-after-input");
+        std::fs::remove_file(&path).unwrap();
+        let files =
+            TakeFiles { create_parent: false, samples: u64::MAX, part: soundcraft_engine::io::take_part, header: soundcraft_engine::io::take_header };
+
+        // The monitoring input still reports the previous take's length after finish.
+        let mut input = Recorder::without_device(48_000, 1);
+        input.arm(vec![(track, vec![0], dir.path().join("Previous.wav"))], files).unwrap();
+        let second = vec![0.1; 48_000];
+        for _ in 0..192 {
+            input.feed(&second);
+        }
+        input.finish();
+        assert!(app.take_plan.as_ref().unwrap().large_capture(input.taken(), 48_000));
+        app.recorder = Some(input);
+
+        let mut bus = Recorder::of_bus(BusId(1), ChannelFormat::Mono, 48_000);
+        bus.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        for _ in 0..96 {
+            bus.feed(&[0.25; 1000]);
+        }
+        app.bus_recorders.push(bus);
+        app.take_plan.as_mut().unwrap().takes[0].bus = true;
+        app.play_end = Some(102_000);
+        app.sim = Some((96_000, app.play_end, None));
+        app.handle_transport(0.0);
+        assert!(app.is_playing() && !app.engine.transport.recording);
+        let placed = app.engine.session().track(track).unwrap().clips().len();
+        app.run("edit.select", json!({"start": 48_000, "end": 60_000, "tracks": [track]})).unwrap();
+        app.run("edit.copy", json!({"tracks": [track]})).unwrap();
+        assert_eq!((placed, app.is_playing()), (1, true), "place at punch-out and keep playing through Copy");
         drop(app);
         let _ = std::fs::remove_file(path);
     }
