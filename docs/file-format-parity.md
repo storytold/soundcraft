@@ -63,9 +63,9 @@ SMF `F0` and `F7` SysEx packets retain their payload, packet type and tick when 
 saved/reopened in a session and exported to MIDI, including setup tracks containing only
 SysEx. Split, trim, merge and consolidate preserve their clip-relative timing. Payload is
 limited to 16 MiB across one MIDI file; an oversized import is refused before changing the
-session. SysEx is retained for interchange, **not yet forwarded to instruments on playback**;
-the import command reports that limitation when such packets are present. This does not
-complete MIDI or XG playback parity.
+session. On playback and in a bounce, a clip's SysEx goes to the track's CLAP, VST3 or Audio Unit
+instrument. **Built-in instruments and external MIDI outputs do not get it**; the import command
+says so when such packets are present. This does not complete MIDI or XG playback parity.
 
 ## Video
 

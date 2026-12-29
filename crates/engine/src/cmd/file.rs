@@ -145,7 +145,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut result = json!({"tracks": tracks, "tempo_map_changed": e.session().tempo != before});
                 if sysex_packets > 0 {
                     result["sysex_packets"] = json!(sysex_packets);
-                    result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+                    result["warnings"] = json!([
+                        "SysEx packets play through a plug-in instrument only. Built-in instruments and external MIDI outputs do not get them."
+                    ]);
                 }
                 Ok(result)
             }

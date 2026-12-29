@@ -482,6 +482,7 @@ unsafe extern "C" {
     ) -> OSStatus;
     fn AudioUnitReset(unit: AudioUnit, scope: u32, element: u32) -> OSStatus;
     fn MusicDeviceMIDIEvent(unit: AudioUnit, status: u32, data1: u32, data2: u32, offset: u32) -> OSStatus;
+    fn MusicDeviceSysEx(unit: AudioUnit, data: *const u8, length: u32) -> OSStatus;
     fn AUListenerCreate(
         proc_: ParamListenerProc,
         user: *mut c_void,
@@ -1023,6 +1024,13 @@ impl Instance {
     pub fn midi(&self, status: u8, data1: u8, data2: u8, offset: u32) -> bool {
         // SAFETY: the unit is live; the call only takes integers.
         unsafe { MusicDeviceMIDIEvent(self.unit, u32::from(status), u32::from(data1), u32::from(data2), offset) == 0 }
+    }
+
+    /// A SysEx message, from F0 to F7, at the start of the next render: the call takes no offset.
+    pub fn sysex(&self, message: &[u8]) -> bool {
+        let Ok(length) = u32::try_from(message.len()) else { return false };
+        // SAFETY: the unit is live, and `message` is `length` readable bytes for the duration of the call.
+        unsafe { MusicDeviceSysEx(self.unit, message.as_ptr(), length) == 0 }
     }
 
     pub fn get_param(&self, id: u32) -> Option<f32> {
@@ -1973,6 +1981,9 @@ mod window {
         pub fn leak(self) {}
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_unit;
 
 #[cfg(test)]
 mod tests {

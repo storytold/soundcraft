@@ -197,6 +197,10 @@ pub(crate) fn schedule_notes(
     // pedal down that falls on the end tick of a note struck and released on one sample.
     for pass in 0..4 {
         let part = if pass % 2 == 0 { Part::Notes } else { Part::Controllers };
+        if pass == 1 {
+            // Before the controllers on its sample: one can reset them.
+            schedule_sysex(s, t, pos, end, inst);
+        }
         walk_clips(s, t, pos, end, part, |event, channel| {
             if channel >= 16 {
                 return;
@@ -241,6 +245,45 @@ pub(crate) fn schedule_notes(
                 }
             }
         });
+    }
+}
+
+/// Send the SysEx messages of the clips in the clip-time window `[from, to)`, by the rules of the controllers. A message
+/// that its file split into packets is sent as one, where the last packet is. Only a hosted instrument takes any. One
+/// from before the place playback starts at is not sent again.
+fn schedule_sysex(s: &Session, t: &Track, from: Samples, to: Samples, inst: &mut PluginSlot) {
+    if !is_third_party(&inst.id) {
+        return;
+    }
+    for clip in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&Range { start: from, end: to })) {
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        if sequence.sysex.is_empty() {
+            continue;
+        }
+        let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+        let delay = rtp_delay(s, t.id);
+        // The window in clip ticks, one tick wider on each side so rounding never drops a message.
+        let near = s.tempo.samples_to_ticks(from, s.sample_rate).saturating_sub(base).saturating_sub(1)
+            ..=s.tempo.samples_to_ticks(to, s.sample_rate).saturating_sub(base).saturating_add(1);
+        let mut rest = sequence.sysex.as_slice();
+        while let Some((first, after)) = rest.split_first() {
+            // F0 starts a message, and F7 packets go on with it until one ends in F7. An F7 packet on its own is no SysEx.
+            let more = after.iter().take_while(|p| p.status == 0xF7).count();
+            let packets = rest.get(..=more).unwrap_or(rest);
+            rest = after.get(more..).unwrap_or(&[]);
+            // A start trim hid what is before tick 0.
+            if first.status != 0xF0 || first.tick < 0 {
+                continue;
+            }
+            let Some(last) = packets.iter().position(|p| p.data.last() == Some(&0xF7)) else { continue };
+            let Some(packets) = packets.get(..=last) else { continue };
+            let Some(tick) = packets.last().map(|p| delayed_tick(p.tick, delay)).filter(|tick| near.contains(tick)) else { continue };
+            let at = event_sample(s, clip, base.saturating_add(tick));
+            if at >= from && at < to && at < clip.end() {
+                let mut parts = std::iter::once(&[0xF0][..]).chain(packets.iter().map(|p| p.data.as_slice()));
+                inst.plugin.sysex(usize::try_from(at - from).unwrap_or(0), &mut parts);
+            }
+        }
     }
 }
 

@@ -23,6 +23,7 @@ pub mod pitch_detect;
 pub mod plugin_activity;
 pub mod plugins;
 pub mod spectrum;
+mod sysex;
 mod util;
 pub mod view;
 
@@ -30,6 +31,7 @@ pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
 pub use plugins::eq::{eq1_response, eq7_response};
+pub use sysex::{SysExQueue, SysExSpan};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
@@ -405,6 +407,10 @@ pub trait Plugin: Send {
     }
     /// The transport for the next block, given before `process`.
     fn set_transport(&mut self, _transport: &Transport) {}
+    /// Instruments: a SysEx message at a sample offset within the next block, in order with the notes and controllers
+    /// given at that offset. `message` gives its bytes in one or more parts, F0 and F7 included. The built-in
+    /// instruments know none.
+    fn sysex(&mut self, _offset: usize, _message: &mut dyn Iterator<Item = &[u8]>) {}
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}

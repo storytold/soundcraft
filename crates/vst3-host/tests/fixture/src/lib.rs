@@ -995,6 +995,13 @@ impl IAudioProcessorTrait for Synth {
                     }
                 } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
                     level = unsafe { e.__field0.polyPressure.pressure };
+                } else if e.r#type == Event_::EventTypes_::kDataEvent as u16 {
+                    // The level that the test's own message gives.
+                    let data = unsafe { e.__field0.data };
+                    assert_eq!(data.r#type, DataEvent_::DataTypes_::kMidiSysEx as u32);
+                    if let [0xF0, 0x7D, value, 0xF7] = unsafe { std::slice::from_raw_parts(data.bytes, data.size as usize) } {
+                        level = f32::from(*value) / 127.0;
+                    }
                 }
             }
             for &(_, v) in volume.iter().filter(|(at, _)| *at == i) {

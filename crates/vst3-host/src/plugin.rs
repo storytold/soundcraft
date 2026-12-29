@@ -5,7 +5,7 @@ use crate::ffi::{
     AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Hosted, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput,
 };
 use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, SysExQueue, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -246,6 +246,8 @@ pub struct Vst3Plugin {
     written: Vec<u64>,
     /// Pending notes, sorted once before processing. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
+    /// The bytes of the SysEx messages in `notes`.
+    sysex: SysExQueue,
     note_order: Vec<(u32, usize)>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
@@ -319,6 +321,7 @@ impl Vst3Plugin {
             driven_waiting: false,
             written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
+            sysex: SysExQueue::default(),
             note_order: vec![(0, 0); EVENT_CAP],
             midi_map: Vec::new(),
             controls: Vec::with_capacity(EVENT_CAP),
@@ -585,6 +588,13 @@ impl Vst3Plugin {
     /// Queues an event if space is available. Processing sorts the queue by sample offset.
     fn push_note(&mut self, e: NoteEvent) {
         queue_note(&mut self.notes, e);
+    }
+
+    /// Makes room for new SysEx messages once none waits.
+    fn clear_sysex(&mut self) {
+        if !self.notes.iter().any(|e| matches!(e, NoteEvent::SysEx { .. })) {
+            self.sysex.clear();
+        }
     }
 }
 
@@ -866,6 +876,7 @@ impl Plugin for Vst3Plugin {
                 params: &self.pending,
                 controls: &self.controls,
                 notes,
+                sysex: &self.sysex,
                 offset,
                 project_time: self.position,
                 transport: self.transport.as_ref(),
@@ -899,6 +910,7 @@ impl Plugin for Vst3Plugin {
             start += n;
         }
         self.controls.clear();
+        self.clear_sysex();
     }
 
     fn flush_edits(&mut self) -> bool {
@@ -920,6 +932,7 @@ impl Plugin for Vst3Plugin {
             params: &self.pending,
             controls: &[],
             notes: &[],
+            sysex: &self.sysex,
             offset: 0,
             project_time: self.position,
             transport: self.transport.as_ref(),
@@ -1007,8 +1020,17 @@ impl Plugin for Vst3Plugin {
         }
     }
 
+    fn sysex(&mut self, offset: usize, message: &mut dyn Iterator<Item = &[u8]>) {
+        if self.event_input
+            && let Some(message) = self.sysex.push(message)
+        {
+            self.push_note(NoteEvent::SysEx { time: u32::try_from(offset).unwrap_or(u32::MAX), message });
+        }
+    }
+
     fn all_notes_off(&mut self) {
         release_held(&mut self.notes, &self.held);
+        self.clear_sysex();
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
