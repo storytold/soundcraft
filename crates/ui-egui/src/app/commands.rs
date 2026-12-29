@@ -77,7 +77,10 @@ impl SoundApp {
         // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
         // edit that took its track away would otherwise lose the take, and its file.
         let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
-        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
+        // Mixing doesn't need the take: while a long one waits for the end of the post-roll, it plays on, as it did
+        // while recording.
+        let mixes = id.starts_with("mix.") && self.take_tail.as_ref().is_some_and(|tail| tail.defer);
+        if replacing || (edits && !mixes) || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
         }
     }

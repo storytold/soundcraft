@@ -6026,6 +6026,39 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Mute, Solo, the fader and Pan in the post-roll of a long take leave it waiting, as they do while it records:
+    /// playback goes on, and Stop places the take, streamed, with the mix as it was set.
+    #[test]
+    fn mixing_in_post_roll_plays_on_and_stop_places_the_long_take() {
+        let (mut app, track, path, end) = pending_large_take("mix-post-roll");
+        assert!(app.take_tail.as_ref().is_some_and(|tail| tail.defer), "the long take waits for Stop");
+        for (id, params) in [
+            ("mix.mute", json!({"tracks": [track], "value": true})),
+            ("mix.solo", json!({"tracks": [track], "value": true, "exclusive": false})),
+            ("mix.volume", json!({"tracks": [track], "db": -6.0})),
+            ("mix.pan", json!({"tracks": [track], "pan": -0.5})),
+        ] {
+            app.run(id, params).unwrap();
+            assert!(app.is_playing(), "{id} plays on");
+            assert!(app.take_tail.is_some(), "{id} leaves the take waiting");
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "{id} places nothing");
+        }
+        // The end of the post-roll stops the transport and places the take.
+        app.handle_transport(0.125);
+        assert!(!app.is_playing() && app.take_tail.is_none());
+        let session = app.engine.session();
+        let t = session.track(track).unwrap();
+        assert_eq!(t.clips().len(), 1);
+        assert_eq!((t.clips()[0].start, t.clips()[0].end()), (48_000, end));
+        let source = session.sources.last().unwrap();
+        assert!(soundcraft_mix::streamed(session.pool.get(source.id).unwrap()).is_some(), "the take streams from disk");
+        assert!(t.mixer.mute && t.mixer.solo);
+        assert!((t.mixer.volume_db + 6.0).abs() < 1e-6, "{}", t.mixer.volume_db);
+        assert!((t.mixer.pan[0] + 0.5).abs() < 1e-6, "{:?}", t.mixer.pan);
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
     fn check_large_take(name: &str, save: bool) {
         let (mut app, track, path, end) = pending_large_take(name);
         let dir = tempfile::tempdir().unwrap();
