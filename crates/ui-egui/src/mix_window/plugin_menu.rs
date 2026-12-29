@@ -106,6 +106,8 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
 pub(super) struct MenuMarks {
     marks: soundcraft_engine::plugin_catalog::SavedMarks,
     hosts: std::sync::Arc<HostLists>,
+    /// How Preferences has the menus organized.
+    by: usize,
 }
 
 /// A hosted plugin as the menus list it.
@@ -204,7 +206,7 @@ impl MenuMarks {
                 h
             }
         };
-        Self { marks: app.engine.plugin_marks(), hosts }
+        Self { marks: app.engine.plugin_marks(), hosts, by: app.engine.prefs.choice("plugin_menus") }
     }
 
     fn favorite(&self, id: &str) -> bool {
@@ -885,7 +887,7 @@ fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<Str
                 return;
             };
             let shown: Vec<&Hosted> = list.iter().filter(|d| d.instrument == instruments && !marks.hidden(&d.id)).collect();
-            if let Some(p) = vendor_menus(ui, shown, none) {
+            if let Some(p) = vendor_menus(ui, shown, none, marks.by) {
                 picked = Some(p);
             }
         });
@@ -993,27 +995,42 @@ pub(crate) fn scanning_text(done: usize, total: usize) -> String {
 
 /// One submenu per vendor (as Pro Tools lists plug-ins by manufacturer), each list scrolling
 /// within the screen so that every plugin stays reachable however many are installed.
-fn vendor_menus(ui: &mut Ui, mut list: Vec<&Hosted>, none: &str) -> Option<String> {
+fn vendor_menus(ui: &mut Ui, mut list: Vec<&Hosted>, none: &str, by: usize) -> Option<String> {
     if list.is_empty() {
         ui.label(crate::localization::text(none));
         return None;
     }
-    list.sort_by_cached_key(|p| (p.vendor.to_lowercase(), p.name.to_lowercase()));
-    let mut vendors: Vec<&str> = list.iter().map(|p| p.vendor.as_str()).collect();
-    vendors.dedup();
+    let maker = |p: &Hosted| if p.vendor.is_empty() { crate::localization::text("Unknown vendor").to_string() } else { p.vendor.clone() };
+    let category = |p: &Hosted| {
+        let id = plugin_info(&p.id).map_or("other", |info| soundcraft_engine::plugin_catalog::category_id(info.category));
+        crate::localization::text(crate::plugin_manager::category_label(id)).to_string()
+    };
+    // Preferences › Organize Plugin Menus By.
+    let under = |p: &Hosted| match by {
+        1 => vec![category(p)],
+        2 => vec![category(p), maker(p)],
+        3 => Vec::new(),
+        _ => vec![maker(p)],
+    };
+    list.sort_by_cached_key(|p| (under(p).join("\u{1}").to_lowercase(), p.name.to_lowercase()));
+    let paths: Vec<(Vec<String>, &Hosted)> = list.into_iter().map(|p| (under(p), p)).collect();
+    plugin_level(ui, &paths, 0)
+}
+
+/// The submenus of `list` from step `depth` of their paths on, and the plugins at their ends.
+fn plugin_level(ui: &mut Ui, list: &[(Vec<String>, &Hosted)], depth: usize) -> Option<String> {
     let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
     let mut picked = None;
-    egui::ScrollArea::vertical().id_salt("vendors").max_height(max_h).show(ui, |ui| {
-        for v in vendors {
-            ui.menu_button(if v.is_empty() { crate::localization::text("Unknown vendor") } else { v }, |ui| {
-                egui::ScrollArea::vertical().id_salt("plugins").max_height(max_h).show(ui, |ui| {
-                    for p in list.iter().filter(|p| p.vendor == v) {
-                        if ui.button(&p.name).clicked() {
-                            picked = Some(p.id.clone());
-                        }
-                    }
-                });
-            });
+    egui::ScrollArea::vertical().id_salt(("plugins", depth)).max_height(max_h).show(ui, |ui| {
+        for group in list.chunk_by(|a, b| a.0.get(depth).is_some() && a.0.get(depth) == b.0.get(depth)) {
+            let Some((path, p)) = group.first() else { continue };
+            match path.get(depth) {
+                Some(name) => {
+                    ui.menu_button(name, |ui| picked = plugin_level(ui, group, depth + 1).or(picked.take()));
+                }
+                None if ui.button(&p.name).clicked() => picked = Some(p.id.clone()),
+                None => {}
+            }
         }
     });
     picked

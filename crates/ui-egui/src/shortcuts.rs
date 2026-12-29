@@ -936,6 +936,17 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
     }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
+        // Preferences › Number Keys 1–5 Control.
+        Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 if plain && edit_has_keys(app) && app.engine.prefs.choice("number_keys") > 0 => {
+            let n = digit(key);
+            if app.engine.prefs.choice("number_keys") == 1 {
+                let _ = app.run("view.zoom_preset", json!({"preset": n}));
+            } else {
+                let tool = ["trim", "selector", "grabber", "smart", "pencil"].get((n as usize).wrapping_sub(1)).copied().unwrap_or("smart");
+                let _ = app.run("edit.tool", json!({"tool": tool}));
+            }
+            true
+        }
         Key::S if search_chord(m, mac) && keeps_default("window.search") => {
             let _ = app.run("window.search", json!({}));
             true

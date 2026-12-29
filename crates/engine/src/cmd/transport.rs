@@ -50,7 +50,8 @@ fn cancel_take(e: &mut Engine) -> Result<Value> {
 
 fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
-    let counter = params.get("seconds").is_none().then_some(session.edit.main_counter);
+    let amount = Some(e.prefs.number("step_seconds")).filter(|s| *s > 0.0);
+    let counter = (params.get("seconds").is_none() && amount.is_none()).then_some(session.edit.main_counter);
     let stopped_step = counter.is_some() && !e.transport.playing;
     // An explicit duration still starts at the stopped insertion.
     let position = if counter.is_none() && !e.transport.playing { session.edit.selection.start } else { e.counter_position() };
@@ -78,7 +79,7 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
             if at > MAX_POSITION { position } else { at.max(0) }
         }
         _ => {
-            let distance = sr.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
+            let distance = sr.samples(f64_or(params, "seconds", amount.unwrap_or(1.0)).clamp(0.0, 86_400.0));
             if forward { position + distance } else { (position - distance).max(0) }
         }
     };

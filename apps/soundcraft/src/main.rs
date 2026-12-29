@@ -300,6 +300,7 @@ fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'
 
 fn services() -> Services {
     Services {
+        log_dir: None,
         pick_open: Some(Box::new(|purpose: &str, exts: &[&str]| {
             let (name, extensions) = open_filter(purpose, exts);
             open_dialog(name, extensions).pick_file()
@@ -612,6 +613,7 @@ fn main() -> eframe::Result {
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
         app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+        app.services.log_dir = env.config_dir.as_ref().map(|d| d.join(logging::LOG_DIR));
         app.engine.recovery.folder.clone_from(&app.autosave_dir);
         if app.autosave_dir.is_some() {
             app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;

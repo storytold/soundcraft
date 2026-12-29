@@ -1,9 +1,17 @@
 const PITCH_CLASSES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
-/// Note name using the Pro Tools convention where middle C (60) is "C3" (so 0 is "C-2").
+/// The octave middle C is said to be in.
+static MIDDLE_C: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(3);
+
+/// Says which octave middle C (60) is in from now on: 3, 4 or 5, as instruments differ.
+pub fn set_middle_c(octave: i32) {
+    MIDDLE_C.store(octave.clamp(3, 5), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Note name; middle C (60) is "C3" (so 0 is "C-2") unless [`set_middle_c`] said another octave.
 pub fn note_name(pitch: u8) -> String {
     let class = PITCH_CLASSES.get(usize::from(pitch % 12)).copied().unwrap_or("?");
-    let octave = i32::from(pitch / 12) - 2;
+    let octave = i32::from(pitch / 12) - 5 + MIDDLE_C.load(std::sync::atomic::Ordering::Relaxed);
     format!("{class}{octave}")
 }
 

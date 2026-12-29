@@ -1179,7 +1179,7 @@ impl SoundApp {
     /// timeline, not where the playhead is (see [`Self::heard`]).
     ///
     /// How writing ends: a lane let go of in Touch returns to the curve it had before the pass over
-    /// [`TOUCH_RETURN`]; at Stop a Touch or Latch lane steps straight back to that curve just after
+    /// Preferences › Automation Match Time; at Stop a Touch or Latch lane steps straight back to that curve just after
     /// the stop point (a glide back still running is cut there too); a Write track switches to
     /// Latch. At a loop wrap each Touch or Latch lane ends with that step at the loop end and the
     /// next round writes only where it is touched again (a fader still held over the wrap counts
@@ -1402,7 +1402,8 @@ impl SoundApp {
             _ => false,
         };
         let mut points = Vec::new();
-        for t in &self.engine.session().tracks {
+        let taking = self.engine.transport.recording && !self.engine.prefs.on("arm_automation");
+        for t in self.engine.session().tracks.iter().filter(|t| !(taking && t.mixer.record_arm)) {
             let m = t.mixer.automation_mode;
             if writes(m, dragging && (fader_track == Some(t.id) || fader_group.contains(&t.id)), self.touched.contains(&t.id)) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
@@ -1517,11 +1518,11 @@ impl SoundApp {
     }
 
     /// Lanes no longer written while playing (a Touch fader let go): back to the curve they had
-    /// before the pass, over [`TOUCH_RETURN`], and nothing after.
+    /// before the pass, over Preferences › Automation Match Time, and nothing after.
     fn release_lanes(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
         let released: Vec<(TrackId, String)> =
             self.write_pass.writing.keys().filter(|(t, param)| !points.iter().any(|p| p.0 == *t && p.1 == *param)).cloned().collect();
-        let glide = self.engine.session().sample_rate.samples(TOUCH_RETURN);
+        let glide = self.engine.session().sample_rate.samples(self.engine.prefs.number("match_ms") / 1000.0);
         for (t, param) in released {
             let at = self.heard(t, &param, pos);
             let back = at.saturating_add(glide);
@@ -1683,7 +1684,14 @@ impl SoundApp {
             }
         }
         for t in written {
-            let _ = self.engine.execute_merged("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}), PASS);
+            if let Some(mode) = ["latch", "touch", "read"].get(self.engine.prefs.choice("after_write")) {
+                let _ = self.engine.execute_merged("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": mode}), PASS);
+            }
+        }
+        if self.engine.prefs.on("thin_after_pass") {
+            let rode: std::collections::BTreeSet<_> = self.write_pass.newest.keys().map(|(t, _)| t.0).collect();
+            let tolerance = [0.05, 0.1, 0.3, 1.0].get(self.engine.prefs.choice("thin_degree")).copied().unwrap_or(0.1);
+            let _ = self.engine.execute_merged("automation.thin", &serde_json::json!({"tracks": rode, "tolerance": tolerance}), PASS);
         }
         self.touched.clear();
         self.touched_sends.clear();
@@ -2190,7 +2198,8 @@ impl SoundApp {
             let snap = &self.meter_snapshot;
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
-                feed_meter(d, m.peak, &m.peaks, m.gain_reduction_db, dt);
+                let master = self.engine.session().track(*id).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Master);
+                feed_meter(d, Some(m), dt, crate::meter_look::of(master));
                 if m.plugin_failures.count != d.plugin_failures {
                     d.plugin_failures = m.plugin_failures.count;
                     if let Some(msg) = failed_plugin_status(self.engine.session(), *id, m.plugin_failures.last) {
@@ -2198,7 +2207,7 @@ impl SoundApp {
                     }
                 }
             }
-            feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
+            feed_meter(&mut self.main_meter, Some(&snap.main), dt, crate::meter_look::of(true));
             if ended {
                 self.pass_ended |= self.engine.transport.recording;
                 self.stop_play_unasked();
@@ -2221,9 +2230,9 @@ impl SoundApp {
         }
         if !self.meters_live() {
             for d in self.meters.values_mut() {
-                feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
+                feed_meter(d, None, dt, crate::meter_look::of(false));
             }
-            feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
+            feed_meter(&mut self.main_meter, None, dt, crate::meter_look::of(true));
         }
     }
 }
@@ -2290,9 +2299,6 @@ fn punch_tail(
 
 /// The merge key that makes an automation pass, and what is dragged during it, one undo step.
 pub(super) const PASS: &str = "automation_pass";
-
-/// Seconds a lane let go of in Touch takes to glide back to the curve it had before the pass.
-const TOUCH_RETURN: f64 = 0.25;
 
 /// The id of the automation lane of send `slot`'s level.
 fn send_lane(slot: usize) -> String {

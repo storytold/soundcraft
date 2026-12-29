@@ -160,6 +160,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.preference", "Preference", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -1558,6 +1559,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             json!({"levels": app.ui.undo_levels})
         }
+        "ui.preference" => return Some(crate::pref_hooks::command(app, p)),
         "ui.sends_default" => {
             // No `level` reads the value back; a `level` that is not a string is an error, so
             // `{"level": 0}` cannot look like it set 0 dB while changing nothing.

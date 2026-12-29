@@ -57,7 +57,13 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
     let fitted: Vec<_> = s.tracks.iter().filter(|t| !t.hidden && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id).collect();
     // Rows sit 1 point apart.
     let each = f64_or(p, "height_px", 600.0) / fitted.len().max(1) as f64 - 1.0;
-    let fit = TrackHeight::Fit(each.clamp(16.0, f64::from(u16::MAX)) as u16);
+    let fit = match e.prefs.choice("zoom_toggle_height") {
+        1 => TrackHeight::Large,
+        2 => TrackHeight::Extreme,
+        _ => TrackHeight::Fit(each.clamp(16.0, f64::from(u16::MAX)) as u16),
+    };
+    let fitted = if e.prefs.choice("zoom_toggle_height") == 3 { Vec::new() } else { fitted };
+    let (sideways, clear) = (e.prefs.on("zoom_toggle_horizontal"), e.prefs.on("zoom_toggle_clears"));
     let zf = &mut e.zoom_fit;
     zf.before.clone_from(&zf.shown);
     zf.shown.extend(fitted.iter().map(|id| (*id, fit)));
@@ -65,9 +71,12 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let (r, z) = (s.edit.selection, &mut s.edit.zoom);
     s.edit.zoom_toggle = Some(ZoomToggle { samples_per_px: z.samples_per_px, scroll: z.scroll, heights: Vec::new() });
-    if !r.is_empty() {
+    if !r.is_empty() && sideways {
         z.samples_per_px = (r.len() as f64 / f64_or(p, "width_px", 1200.0).max(100.0)).clamp(MIN_SPP, MAX_SPP);
         z.scroll = r.start;
+    }
+    if clear {
+        s.edit.selection = soundcraft_time::Range::point(r.start);
     }
     Ok(json!({"on": true}))
 }

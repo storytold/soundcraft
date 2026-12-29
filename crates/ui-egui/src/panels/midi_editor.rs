@@ -1665,7 +1665,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         let sel = app.midi.selected.contains(&i);
-        let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
+        let k = 0.45 + 0.55 * f32::from(crate::pref_hooks::note_shade(n.velocity)) / 127.0;
         let fill = if sel {
             Color32::WHITE
         } else {

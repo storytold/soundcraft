@@ -10,6 +10,9 @@ pub struct StripMeter {
     pub peak: [f32; 2],
     /// Every channel of the strip (or of the main mix).
     pub peaks: Vec<f32>,
+    /// The mean power of each of those channels, summed over [`Self::blocks`] blocks ([`Self::power`]).
+    pub squares: Vec<f32>,
+    pub blocks: u32,
     /// Gain reduction of the first dynamics insert, dB.
     pub gain_reduction_db: f32,
     pub plugin_failures: PluginFailures,
@@ -40,13 +43,17 @@ impl StripMeter {
     pub fn with_channels(channels: usize) -> Self {
         let mut peaks = Vec::with_capacity(crate::MAX_CHANNELS.max(channels));
         peaks.resize(channels, 0.0);
-        StripMeter { peaks, ..Default::default() }
+        let mut squares = Vec::with_capacity(peaks.capacity());
+        squares.resize(channels, 0.0);
+        StripMeter { peaks, squares, ..Default::default() }
     }
 
     /// Copy another meter without reallocating once the channel count is stable.
     pub fn copy_from(&mut self, o: &StripMeter) {
         self.peak = o.peak;
         self.peaks.clone_from(&o.peaks);
+        self.squares.clone_from(&o.squares);
+        self.blocks = o.blocks;
         self.gain_reduction_db = o.gain_reduction_db;
         self.plugin_failures = o.plugin_failures;
         self.late = o.late;
@@ -61,7 +68,13 @@ impl StripMeter {
             // The strip's format changed (a document edit): earlier channels no longer line up.
             self.peaks.clone_from(&o.peaks);
             self.peak = o.peak;
+            self.squares.clone_from(&o.squares);
+            self.blocks = o.blocks;
         } else {
+            for (p, q) in self.squares.iter_mut().zip(&o.squares) {
+                *p += q;
+            }
+            self.blocks = self.blocks.saturating_add(o.blocks);
             for (p, q) in self.peaks.iter_mut().zip(&o.peaks) {
                 *p = max_level(*p, *q);
             }
@@ -80,13 +93,27 @@ impl StripMeter {
     pub fn reset_levels(&mut self) {
         self.peak = [0.0; 2];
         self.peaks.iter_mut().for_each(|p| *p = 0.0);
+        self.squares.iter_mut().for_each(|p| *p = 0.0);
+        self.blocks = 0;
         self.gain_reduction_db = 0.0;
+    }
+
+    /// The mean level of channel `c` since the last reader took the levels, on which a sine reads as high as its peaks.
+    pub fn power(&self, c: usize) -> f32 {
+        let mean = self.squares.get(c).copied().unwrap_or(0.0) / self.blocks.max(1) as f32;
+        if mean.is_finite() { (2.0 * mean).sqrt() } else { 0.0 }
     }
 
     pub(crate) fn measure(&mut self, bufs: &[Vec<f32>], frames: usize, gr: f32) {
         if self.peaks.len() != bufs.len() {
             self.peaks.resize(bufs.len(), 0.0);
         }
+        self.squares.resize(bufs.len(), 0.0);
+        for (p, b) in self.squares.iter_mut().zip(bufs) {
+            let b = b.get(..frames).unwrap_or(&[]);
+            *p = b.iter().map(|x| x * x).sum::<f32>() / b.len().max(1) as f32;
+        }
+        self.blocks = 1;
         for (p, b) in self.peaks.iter_mut().zip(bufs.iter()) {
             *p = peak(b.get(..frames).unwrap_or(&[]));
         }

@@ -22,6 +22,8 @@ pub(crate) struct Sync {
     held: bool,
     /// Corrected since it started.
     settled: bool,
+    /// When the timecode that runs now was first seen.
+    seen: Option<f64>,
     drift: Drift,
     clock: Option<BeatClock>,
     /// The output that couldn't be opened, why, and when that was.
@@ -79,6 +81,7 @@ impl SoundApp {
         }
         ctx.request_repaint_after(LOOK);
         let Some(code) = self.incoming_timecode() else {
+            self.sync.seen = None;
             if std::mem::take(&mut self.sync.following) && self.is_playing() {
                 self.stop_play_unasked();
             }
@@ -90,6 +93,10 @@ impl SoundApp {
             return;
         }
         let lag = self.heard_lag();
+        let wait = self.engine.prefs.number("sync_delay_frames") / f64::from(self.engine.session().frame_rate.nominal() as i32);
+        if self.uptime - *self.sync.seen.get_or_insert(self.uptime) < wait && !self.is_playing() {
+            return;
+        }
         if !self.is_playing() {
             if std::mem::take(&mut self.sync.following) {
                 self.sync.held = true;

@@ -251,6 +251,9 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
         Some(Gesture::Scrub { last }) => {
             *last = at;
             let _ = app.engine.execute("transport.locate", &json!({"at": at}));
+            if app.engine.prefs.on("scrub_moves_insertion") {
+                let _ = app.engine.execute("edit.select", &json!({"start": at, "end": at}));
+            }
         }
         Some(Gesture::Breakpoint { track, param, at: from, start, anchor, slid }) => {
             if let Some(t) = s.track(*track)

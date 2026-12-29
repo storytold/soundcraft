@@ -121,6 +121,7 @@ mod plugin_slot;
 mod plugin_typed_values;
 mod plugin_window;
 mod plugin_window_reuse;
+mod prefs;
 mod pro_tools_keys;
 mod rebind_shortcuts;
 mod record_hint;

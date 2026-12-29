@@ -46,6 +46,7 @@ pub mod machine;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
+mod meter_look;
 pub mod mix_window;
 mod monitors;
 mod name_fit;
@@ -59,6 +60,7 @@ pub mod plugin_manager;
 pub mod plugin_pictures;
 pub mod plugin_slot;
 pub mod plugin_windows;
+pub mod pref_hooks;
 pub mod preferences;
 pub mod relay;
 pub mod shortcuts;
@@ -277,13 +279,13 @@ pub struct UiState {
     /// live in [`preferences::PreferencesState`] and are discarded when the window closes.
     pub show_preferences: bool,
     pub preferences_page: preferences::PreferencesPage,
-    /// Includes disabled controls in Preferences when explicitly enabled.
-    pub show_unavailable_preferences: bool,
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Setup › Preferences, those of [`soundcraft_engine::prefs`].
+    pub prefs: soundcraft_engine::prefs::Prefs,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -473,11 +475,11 @@ impl Default for UiState {
             show_playback_engine: false,
             show_preferences: false,
             preferences_page: preferences::PreferencesPage::default(),
-            show_unavailable_preferences: false,
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            prefs: soundcraft_engine::prefs::Prefs::default(),
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
@@ -548,6 +550,8 @@ pub struct MeterDisplay {
     /// Seconds since each channel's peak hold was last set.
     pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
     pub clip: bool,
+    /// Seconds since the last clipped sample.
+    pub clip_age: f32,
     /// The highest peak of any channel since the clip lights were cleared.
     pub max: f32,
     pub gr: f32,
@@ -793,6 +797,7 @@ pub struct SoundApp {
     /// The Plugin Browser's filters, cards and keyboard place.
     pub plugin_browser: plugin_browser::PluginBrowser,
     pub(crate) plugin_pictures: plugin_pictures::PluginPictures,
+    pub(crate) followed: pref_hooks::Followed,
     pub plugin_slot: plugin_slot::SlotPanel,
     /// The Workspace window's chosen file and the one being listened to.
     pub workspace: panels::workspace::WorkspacePanel,

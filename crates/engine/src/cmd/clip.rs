@@ -595,6 +595,7 @@ fn gain_point_remove(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn nudge_gain(e: &mut Engine, p: &Value, db: f64) -> Result<Value> {
     let clips = clip_ids_param(e, p);
+    let db = db * e.prefs.number("gain_nudge_db");
     gain(e, &json!({"clips": clips, "delta_db": db}))
 }
 

@@ -489,7 +489,14 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let range = super::tracks::shown_selection(app, s, track);
     let selected = s.edit.selected_clips.contains(&clip.id) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
     let greyed = clip.muted || dim;
-    let color = clip.color.unwrap_or(track.color);
+    let color = clip.color.unwrap_or_else(|| {
+        match app.engine.prefs.choice("clip_colors") {
+            1 => usize::try_from(clip.id.0).ok().and_then(|n| soundcraft_model::TRACK_COLORS.get(n % soundcraft_model::TRACK_COLORS.len())).copied(),
+            2 => Some([128, 128, 128]),
+            _ => None,
+        }
+        .unwrap_or(track.color)
+    });
     let paint = |selected: bool| {
         let (mut body, _, mut wave) = clip_colors(color, selected);
         if greyed {
@@ -664,9 +671,9 @@ fn draw_midi_notes(
         let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
         let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
         let vcol = if crate::theme::is_light() {
-            Color32::from_rgb(20, 20 + n.velocity, 40)
+            Color32::from_rgb(20, 20 + crate::pref_hooks::note_shade(n.velocity), 40)
         } else {
-            wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0)
+            wave.gamma_multiply(0.5 + f32::from(crate::pref_hooks::note_shade(n.velocity)) / 254.0)
         };
         p.rect_filled(
             Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)),

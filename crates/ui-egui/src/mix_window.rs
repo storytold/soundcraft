@@ -1501,6 +1501,10 @@ const METER_SCALE_W: f32 = 16.0;
 
 /// The fader and its meter.
 fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
+    crate::meter_look::drawing(cx.track.kind == TrackKind::Master, || fader_and_its_meter(app, ui, cx, y));
+}
+
+fn fader_and_its_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     let t = Tokens::current();
     // Fader + meter.

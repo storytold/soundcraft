@@ -190,7 +190,20 @@ pub fn specs() -> Vec<CommandSpec> {
             |t, v| t.hidden = v,
             |t| t.hidden
         )),
-        cmd!("track.pin", "Pin Track", [], None, "{tracks?}", has_selection, |e, p| flag(e, p, "track.pin", |t, v| t.pinned = v, |t| t.pinned)),
+        cmd!("track.pin", "Pin Track", [], None, "{tracks?}", has_selection, |e, p| {
+            let done = flag(e, p, "track.pin", |t, v| t.pinned = v, |t| t.pinned)?;
+            let height = ["micro", "mini", "small", "medium", "large"].get(e.prefs.choice("pinned_height").wrapping_sub(1));
+            if let Some(height) = height.and_then(|h| TrackHeight::from_id(h)).filter(|_| done["value"] == true) {
+                let tracks = tracks_required(e, "track.pin", p)?;
+                let s = e.session_mut();
+                for t in &tracks {
+                    if let Some(tr) = s.track_mut(*t) {
+                        tr.height = height;
+                    }
+                }
+            }
+            Ok(done)
+        }),
         cmd!(
             "track.move",
             "Move Track",
@@ -440,7 +453,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
         None => default_fmt,
     };
     let name = str_param(p, "name").map(str::to_string);
-    let ticks = str_param(p, "timebase").map(|t| t == "ticks");
+    let ticks = str_param(p, "timebase").map(|t| t == "ticks").or_else(|| e.prefs.on("tick_tracks").then_some(true));
     // A missing instrument asks for the default; an explicit value must be a string plugin id,
     // even before a non-instrument row ignores it, so a number is not silently treated as absent.
     let instrument = match p.get("instrument") {
@@ -458,6 +471,11 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             }
         }
     };
+    let (colors, elastic) = (e.prefs.choice("track_colors"), e.prefs.choice("elastic_method"));
+    // Of those that are there: a plugin of the pack may not be installed.
+    let known = |id: &str| super::clap::plugin_info(id).is_some();
+    let sounds = matches!(kind, TrackKind::Audio | TrackKind::Aux | TrackKind::Instrument);
+    let first_inserts: Vec<_> = e.prefs.first_inserts().filter(|(_, id)| sounds && known(id)).collect();
     let s = e.session_mut();
     let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count)).into_iter().flatten();
     let mut ids = Vec::new();
@@ -477,6 +495,15 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             }
             // A new Aux is usually an effect return or a submix: a solo elsewhere keeps it audible.
             t.mixer.solo_safe = kind == TrackKind::Aux;
+            t.color = coded_color(colors, kind).unwrap_or(t.color);
+            if kind == TrackKind::Audio {
+                t.elastic = [None, Some("rhythmic"), Some("monophonic")].get(elastic).copied().flatten().map(str::to_string);
+            }
+            for (slot, id) in &first_inserts {
+                if let Some(at @ None) = t.mixer.inserts.get_mut(*slot) {
+                    *at = Some(soundcraft_model::Insert::new((*id).to_string()));
+                }
+            }
         }
         if kind == TrackKind::Folder {
             let folder_name = s.track(id).map(|track| track.name.clone()).unwrap_or_else(|| "Folder".into());
@@ -1810,6 +1837,22 @@ fn color(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"color": c}))
 }
 
+/// The colour a new track of `kind` gets by Preferences › Default Track Color Coding: `None` where it goes by the track's
+/// number.
+fn coded_color(coding: usize, kind: TrackKind) -> Option<[u8; 3]> {
+    let nth = |n: usize| soundcraft_model::TRACK_COLORS.get(n % soundcraft_model::TRACK_COLORS.len()).copied();
+    match (coding, kind) {
+        (0, _) | (_, TrackKind::Master) => None,
+        (1, TrackKind::Audio) => nth(0),
+        (1, TrackKind::Instrument) => nth(1),
+        (1, TrackKind::Midi) => nth(2),
+        (1, TrackKind::Aux) => nth(3),
+        (1, TrackKind::Vca) => nth(4),
+        (1, _) => nth(5),
+        _ => Some([128, 128, 128]),
+    }
+}
+
 /// The automatic colour of `track`: the one a new track gets when it is added where `track` stands, counting the
 /// tracks before it other than Master. Master's is the grey `Session::add_track` gives it.
 fn default_track_color(s: &Session, track: TrackId) -> [u8; 3] {
@@ -2022,18 +2065,23 @@ fn bypass_inserts(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn create_click(e: &mut Engine, _: &Value) -> Result<Value> {
-    let s = e.session_mut();
+    Ok(json!({"track": add_click(e.session_mut())}))
+}
+
+/// Adds a click track and turns the click on.
+pub(super) fn add_click(s: &mut Session) -> TrackId {
     let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
     if let Some(t) = s.track_mut(id) {
         t.comments = "click".into();
     }
     s.edit.click = true;
-    Ok(json!({"track": id}))
+    id
 }
 
 fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
     let tracks = tracks_required(e, "track.playlist_new", p)?;
     let name = str_param(p, "name").map(str::to_string);
+    let at_top = e.prefs.choice("playlists_at") == 1;
     let s = e.session_mut();
     for t in &tracks {
         let mut clips = Vec::new();
@@ -2045,9 +2093,16 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
         }
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
-            tr.playlists.push(Playlist { name: n, clips });
-            let last = tr.playlists.len() - 1;
-            activate_playlist(s, *t, last);
+            if at_top {
+                // The one in use, and the one before it, move down by one.
+                tr.playlists.insert(0, Playlist { name: n, clips });
+                tr.active_playlist += 1;
+                activate_playlist(s, *t, 0);
+            } else {
+                tr.playlists.push(Playlist { name: n, clips });
+                let last = tr.playlists.len() - 1;
+                activate_playlist(s, *t, last);
+            }
         }
     }
     Ok(json!({"tracks": tracks}))

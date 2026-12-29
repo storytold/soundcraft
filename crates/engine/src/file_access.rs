@@ -1471,7 +1471,8 @@ mod tests {
                 });
             let code = lines[..test_module.unwrap_or(lines.len())].join("\n");
             for (n, line) in code.lines().enumerate() {
-                let line = line.trim_start();
+                // `prefs` and its `Prefs` are of this crate.
+                let line = line.trim_start().replace("prefs::", "").replace("Prefs::", "");
                 let touches =
                     ["std::fs", "fs::", "File::open", "File::create", "OpenOptions", ".is_file()", ".exists()", ".is_dir()", "canonicalize"]
                         .iter()

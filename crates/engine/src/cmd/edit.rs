@@ -997,6 +997,26 @@ fn insert_silence(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"inserted": range.len()}))
 }
 
+/// How long the fades are that a cut gets (Preferences › Clip Auto Fade In/Out Length).
+fn auto_fade(e: &Engine) -> i64 {
+    e.session().sample_rate.samples(e.prefs.number("auto_fade_ms") / 1000.0)
+}
+
+/// Fades the two audio clips that meet at the cut `at`, where they have no fade there yet.
+fn fade_cut(s: &mut Session, t: TrackId, at: i64, len: i64) {
+    let Some(tr) = s.track_mut(t).filter(|_| len > 0) else { return };
+    let active = tr.active_playlist;
+    let Some(playlist) = tr.playlists.get_mut(active) else { return };
+    for c in playlist.clips.iter_mut().filter(|c| c.is_audio()) {
+        let fade = Fade { len: len.min(c.length / 2), shape: FadeShape::Linear, curvature: 0.0 };
+        if c.start == at && c.fade_in.len == 0 {
+            c.fade_in = fade;
+        } else if c.end() == at && c.fade_out.len == 0 {
+            c.fade_out = fade;
+        }
+    }
+}
+
 fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.separate", p)?;
     let points: Vec<i64> = if let Some(at) = position_param(e, "edit.separate", p, "at")? {
@@ -1005,11 +1025,16 @@ fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
         let r = range_param(e, "edit.separate", p)?;
         if r.is_empty() { vec![r.start] } else { vec![r.start, r.end] }
     };
+    let fade = auto_fade(e);
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
         for at in &points {
-            n += ops::separate_at(s, *t, *at);
+            let cut = ops::separate_at(s, *t, *at);
+            if cut > 0 {
+                fade_cut(s, *t, *at, fade);
+            }
+            n += cut;
         }
     }
     Ok(json!({"separated": n}))
@@ -1270,7 +1295,10 @@ pub(super) fn strip_names(cmd: &str, p: &Value) -> Result<Option<crate::io::Stri
 
 fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
     let shape = match p.get("shape") {
-        None => FadeShape::EqualPower,
+        None => {
+            let side = str_param(p, "side").map_or("crossfade_shape", |side| if side == "in" { "fade_in_shape" } else { "fade_out_shape" });
+            e.prefs.fade(side)
+        }
         Some(v) => v
             .as_str()
             .and_then(FadeShape::from_id)

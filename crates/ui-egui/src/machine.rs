@@ -93,6 +93,24 @@ impl SoundApp {
         self.tell_machine(&messages);
     }
 
+    /// Sends the machine to `at` in the session.
+    pub(crate) fn locate_machine(&mut self, at: soundcraft_time::Samples) {
+        let Some(device) = self.machine_profile().map(|p| p.device) else { return };
+        let message = self.locate_order(device, at);
+        self.tell_machine(&[message]);
+    }
+
+    fn locate_order(&self, device: u8, at: soundcraft_time::Samples) -> Vec<u8> {
+        let s = self.engine.session();
+        let rate = match s.frame_rate {
+            FrameRate::Fps23_976 | FrameRate::Fps24 => CodeRate::Fps24,
+            FrameRate::Fps25 => CodeRate::Fps25,
+            FrameRate::Fps29_97Drop => CodeRate::Fps30Drop,
+            _ => CodeRate::Fps30,
+        };
+        mmc::locate(device, Timecode::from_samples(at.saturating_add(s.timecode_start), s.frame_rate, s.sample_rate), rate)
+    }
+
     /// Runs the machine with the session, once a frame.
     pub(crate) fn follow_machine(&mut self) {
         let now = (self.is_playing(), self.engine.transport.recording);
@@ -106,15 +124,7 @@ impl SoundApp {
         }
         let mut messages = Vec::new();
         if now.0 && !before.0 {
-            let s = self.engine.session();
-            let rate = match s.frame_rate {
-                FrameRate::Fps23_976 | FrameRate::Fps24 => CodeRate::Fps24,
-                FrameRate::Fps25 => CodeRate::Fps25,
-                FrameRate::Fps29_97Drop => CodeRate::Fps30Drop,
-                _ => CodeRate::Fps30,
-            };
-            let at = self.engine.transport.position.saturating_add(s.timecode_start);
-            messages.push(mmc::locate(device, Timecode::from_samples(at, s.frame_rate, s.sample_rate), rate));
+            messages.push(self.locate_order(device, self.engine.transport.position));
             messages.push(mmc::order(device, Order::Play));
         }
         if now.1 != before.1 && !self.machine.armed.is_empty() {

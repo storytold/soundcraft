@@ -30,6 +30,7 @@ pub mod no_input;
 pub mod pack;
 pub mod plugin_catalog;
 pub mod plugin_scan;
+pub mod prefs;
 pub mod record_safe;
 pub mod recovery;
 pub mod scene_take;
@@ -832,6 +833,8 @@ pub struct Engine {
     pub(crate) plugin_scan: plugin_scan::PluginScan,
     /// The app's settings folder ([`Engine::set_settings_dir`]).
     settings_dir: Option<std::path::PathBuf>,
+    /// The user's preferences, as the app last handed them over.
+    pub prefs: prefs::Prefs,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
     /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
@@ -1048,6 +1051,7 @@ impl Engine {
             plugin_marks: plugin_catalog::PluginMarks::default(),
             plugin_scan: plugin_scan::PluginScan::default(),
             settings_dir: None,
+            prefs: prefs::Prefs::default(),
             zoom_fit: ZoomFit::default(),
             file_audio: Default::default(),
             streamed_audio: Default::default(),

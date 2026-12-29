@@ -55,7 +55,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     // header widened by (`track_header_width`).
     let x = head.min.x + HEADER_W - METER_W;
     let meter = Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5));
-    header_meter(ui, meter, &md, channels);
+    crate::meter_look::drawing(track.kind == TrackKind::Master, || header_meter(ui, meter, &md, channels));
     if crate::widgets::clip_light(ui, meter, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
@@ -246,7 +246,11 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
         ui.painter().rect_filled(name_r, 2.0, t.name_field_sel);
     }
     let number = if app.engine.session().edit.flag("edit_view.track_number") {
-        let n = app.engine.session().track_index(id).map_or(0, |i| i + 1);
+        let n = {
+            let s = app.engine.session();
+            let all = app.engine.prefs.on("track_numbers_with_hidden");
+            s.tracks.iter().take_while(|t| t.id != id).filter(|t| all || !t.hidden).count() + 1
+        };
         format!("{n}  ")
     } else {
         String::new()
@@ -790,7 +794,8 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, channels: usize) {
     let body = inner.with_min_y(clip.max.y + 1.0);
     let n = channels.clamp(1, md.level.len());
     let w = ((body.width() - (n - 1) as f32) / n as f32).max(1.0);
-    let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
+    let look = crate::meter_look::now();
+    let (amber, red) = (meter_pos(look.low), meter_pos(look.high));
     for ch in 0..n {
         let bar = Rect::from_min_size(pos2(body.min.x + ch as f32 * (w + 1.0), body.min.y), vec2(w, body.height()));
         let y = |f: f32| bar.max.y - bar.height() * f;

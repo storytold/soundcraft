@@ -393,6 +393,11 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        let mut renamed = id.to_string();
+        if let Some(done) = crate::pref_hooks::before(self, &mut renamed, &mut params) {
+            return done;
+        }
+        let id = renamed.as_str();
         self.add_timeline_width(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
         self.settle_spectral_to_save(id);
@@ -590,6 +595,7 @@ impl SoundApp {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| (m.clip, m.max) = (false, 0.0));
                 }
                 self.mix_find.follow(self.engine.session());
+                crate::pref_hooks::after(self, id, &params);
                 Ok(v)
             }
             Err(e) => {

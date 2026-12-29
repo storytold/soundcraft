@@ -269,7 +269,8 @@ pub(super) fn pinned_rows(e: &Engine, shown: &[&Track], view_h: f32) -> Vec<Trac
     if !e.session().edit.flag("edit_view.pinned_tracks") {
         return Vec::new();
     }
-    let mut left = view_h * 0.5;
+    // As much as they need, or at most half of the window.
+    let mut left = view_h * if e.prefs.on("pinned_auto") { 0.85 } else { 0.5 };
     let fits = |t: &&&Track| {
         left -= track_height(e, t) + GUTTER;
         left >= 0.0

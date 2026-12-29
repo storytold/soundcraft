@@ -196,8 +196,8 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     resp
 }
 
-/// Hit-test the press point against breakpoints, fade handles and clip bodies.
-fn hit_test<'a>(inp: &LaneInput<'a>, command: bool) -> LaneHits<'a> {
+/// Hit-test the press point against breakpoints, fade handles (with `corners`) and clip bodies.
+fn hit_test<'a>(inp: &LaneInput<'a>, command: bool, corners: bool) -> LaneHits<'a> {
     let (track, lane, tl, s, tool, origin, at_origin) = (inp.track, inp.lane, inp.tl, inp.s, inp.tool, inp.origin, inp.at_origin);
     let auto_view = &inp.auto_view;
     let point_hit = if command || matches!(tool, Tool::Smart | Tool::Grabber | Tool::Pencil) {
@@ -208,7 +208,7 @@ fn hit_test<'a>(inp: &LaneInput<'a>, command: bool) -> LaneHits<'a> {
     let body_hit = clip_at(track, at_origin);
     // Check fade endpoints before clip bodies: a full-length fade can end exactly
     // at the next clip's start, where `clip_at` would otherwise choose that neighbour.
-    let fade_handle = if tool == Tool::Smart && auto_view.is_none() {
+    let fade_handle = if tool == Tool::Smart && auto_view.is_none() && corners {
         track
             .clips()
             .iter()
@@ -218,7 +218,7 @@ fn hit_test<'a>(inp: &LaneInput<'a>, command: bool) -> LaneHits<'a> {
     } else {
         None
     };
-    let curve_handle = if tool == Tool::Smart && auto_view.is_none() && fade_handle.is_none() {
+    let curve_handle = if tool == Tool::Smart && auto_view.is_none() && corners && fade_handle.is_none() {
         body_hit.and_then(|c| fade_curve_handle_at(s, tl, lane, c, origin).map(|side| (c, side)))
     } else {
         None
@@ -476,13 +476,26 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         && let Some(c) = &hit
     {
         let _ = app.run("edit.select", json!({"clips": [c.id.0]}));
-        if matches!(c.content, ClipContent::Midi { .. }) {
-            crate::panels::midi_editor::window::open_clip(app, c.id);
-        }
+        open_clicked(app, c);
+    }
+}
+/// What a double-click on a clip opens (Preferences › Editing and MIDI).
+fn open_clicked(app: &mut SoundApp, c: &Clip) {
+    let midi = matches!(c.content, ClipContent::Midi { .. });
+    match (midi, app.engine.prefs.choice(if midi { "midi_double_click" } else { "audio_double_click" })) {
+        (true, 0) => crate::panels::midi_editor::window::open_clip(app, c.id),
+        (true, 1) => app.ui.show_score = true,
+        (_, 2) if midi => app.dialogs.open_rename_clip(c.id, &c.name),
+        (false, 1) => app.dialogs.open_rename_clip(c.id, &c.name),
         #[cfg(not(target_arch = "wasm32"))]
-        if c.is_audio() {
+        (false, 0) if c.is_audio() => {
             let _ = app.open_audio_editor(Some(c.id));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        (false, 2) if c.is_audio() => {
+            let _ = app.run("window.spectral", json!({"value": true}));
+        }
+        _ => {}
     }
 }
 
@@ -564,7 +577,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let inp = LaneInput { track, lane, tl, s: &then, tool, origin, at_origin, auto_view };
     // Command changes a click's target, while a drag retains the active tool's normal hits.
     let command_click = mods.command && !resp.drag_started() && !resp.dragged();
-    let hits = hit_test(&inp, command_click);
+    let hits = hit_test(&inp, command_click, app.engine.prefs.on("fade_corners"));
     let fade_corner = fade_corner_at(&inp, &hits);
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());

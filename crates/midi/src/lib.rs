@@ -23,5 +23,5 @@ pub use craft_midi::{
     read_smf_lenient, write_smf,
 };
 pub use mute::{is_muted, release_velocity, set_muted};
-pub use names::{gm_drum_name, gm_program_name, note_name};
+pub use names::{gm_drum_name, gm_program_name, note_name, set_middle_c};
 pub use rng::XorShift;

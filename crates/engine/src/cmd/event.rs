@@ -661,7 +661,12 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let en = position_param(e, "markers.add", p, "end")?;
     let kind = kind_param(p, "markers.add")?.unwrap_or(MarkerKind::Marker);
     let number = number_param(e, p, "number", "markers.add", None)?;
-    let color = color_param(p, "markers.add")?;
+    let mut color = color_param(p, "markers.add")?;
+    if color.is_none() && e.prefs.on("marker_random_colors") {
+        // Any of the palette's, by what changes from one marker to the next.
+        let n = e.revision.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+        color = Some(soundcraft_model::palette_index_color(n as usize % 69));
+    }
     let comments = comments_param("markers.add", p)?;
     let (a, b) = match (at, st, en) {
         (Some(a), _, _) => (a, a),

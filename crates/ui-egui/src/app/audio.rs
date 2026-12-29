@@ -1019,36 +1019,48 @@ pub(crate) fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> 
     cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
-/// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
-/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`.
-pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
-    // Instant attack, ~26 dB/s release, 2 s peak hold.
-    let fall = 10f32.powf(-26.0 * dt / 20.0);
+/// Fold one reading into a strip's meter: `m`, or silence, as `look` shows it.
+pub(super) fn feed_meter(d: &mut MeterDisplay, m: Option<&soundcraft_mix::StripMeter>, dt: f32, look: crate::meter_look::Look) {
+    let fall = 10f32.powf(-look.fall * dt / 20.0);
+    let rise = if look.rise > 0.0 { 1.0 - (-dt / look.rise).exp() } else { 1.0 };
+    d.clip_age += dt;
+    d.clip &= d.clip_age <= look.clip_hold;
     // Each channel times its own hold, so activity on one channel cannot keep another's hold up.
     let channels = d.level.iter_mut().zip(&mut d.hold).zip(&mut d.hold_age).enumerate();
     for (c, ((lvl, hold), age)) in channels {
-        let v = if c < 2 { peak.get(c) } else { peaks.get(c) }.copied().filter(|v| v.is_finite()).unwrap_or(0.0);
-        let nv = if v >= *lvl { v } else { (*lvl * fall).max(v) };
+        // The stereo pair is there for a mono strip too.
+        let peak = m.and_then(|m| if c < 2 { m.peak.get(c) } else { m.peaks.get(c) }).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let power = |m: &soundcraft_mix::StripMeter| m.power(if m.squares.len() == 1 && c == 1 { 0 } else { c });
+        let v = if look.power { m.map_or(0.0, power) } else { peak };
+        let nv = if v >= *lvl { *lvl + (v - *lvl) * rise } else { (*lvl * fall).max(v) };
         *lvl = if nv < 1e-5 { 0.0 } else { nv };
-        if v >= *hold {
-            *hold = v;
+        // At once where it rises at once.
+        let top = if look.rise > 0.0 { *lvl } else { v };
+        if top >= *hold {
+            *hold = top;
             *age = 0.0;
         }
         *age += dt;
-        if *age > 2.0 {
+        if *age > look.hold {
             *hold = *lvl;
         }
-        if v >= 1.0 {
-            d.clip = true;
+        if peak >= 1.0 && look.clip_hold > 0.0 {
+            (d.clip, d.clip_age) = (true, 0.0);
         }
-        d.max = d.max.max(v);
+        d.max = d.max.max(peak);
     }
+    let gr = m.map_or(0.0, |m| m.gain_reduction_db);
     d.gr = if gr > d.gr { gr } else { d.gr * fall };
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MeterDisplay, feed_meter};
+    use super::MeterDisplay;
+
+    fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
+        let m = soundcraft_mix::StripMeter { peak, peaks: peaks.to_vec(), gain_reduction_db: gr, ..Default::default() };
+        super::feed_meter(d, Some(&m), dt, crate::meter_look::of(false));
+    }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]
@@ -1082,11 +1094,11 @@ mod tests {
     }
 
     #[test]
-    fn peak_holds_expire_after_two_seconds_of_silence_on_a_strip_with_unused_channels() {
+    fn peak_holds_expire_after_three_seconds_of_silence_on_a_strip_with_unused_channels() {
         let mut d = MeterDisplay::default();
         // A stereo strip: every channel past the pair is unused and reads 0.
         feed_meter(&mut d, [0.5, 0.4], &[0.5, 0.4], 0.0, 0.05);
-        for _ in 0..50 {
+        for _ in 0..70 {
             feed_meter(&mut d, [0.0, 0.0], &[], 0.0, 0.05);
         }
         let l = d.hold.first().copied().unwrap_or_default();
@@ -1099,7 +1111,7 @@ mod tests {
         let mut d = MeterDisplay::default();
         // A 5.1 strip: L peaks once, then only C carries a steady signal.
         feed_meter(&mut d, [0.5, 0.0], &[0.5, 0.0, 0.3], 0.0, 0.05);
-        for _ in 0..50 {
+        for _ in 0..70 {
             feed_meter(&mut d, [0.0, 0.0], &[0.0, 0.0, 0.3], 0.0, 0.05);
         }
         let l = d.hold.first().copied().unwrap_or_default();
@@ -1367,7 +1379,7 @@ mod audio_input_tests {
 
 #[cfg(test)]
 mod meter_tests {
-    use super::{METER_STALE_SECS, MeterDisplay, age_meters, feed_meter};
+    use super::{METER_STALE_SECS, MeterDisplay, age_meters};
     use soundcraft_mix::StripMeter;
     use soundcraft_model::TrackId;
     use soundcraft_playback::MeterSnapshot;
@@ -1394,7 +1406,8 @@ mod meter_tests {
                 last_poll = now;
             }
             let (peak, peaks) = snap.tracks.get(&t).map_or(([0.0; 2], Vec::new()), |m| (m.peak, m.peaks.clone()));
-            feed_meter(&mut d, peak, &peaks, 0.0, dt as f32);
+            let m = soundcraft_mix::StripMeter { peak, peaks, ..Default::default() };
+            super::feed_meter(&mut d, Some(&m), dt as f32, crate::meter_look::of(false));
             if now > 0.0 {
                 lowest = lowest.min(d.level[0]);
             }

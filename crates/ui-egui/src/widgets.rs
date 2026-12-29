@@ -444,8 +444,11 @@ fn meter_bar(r: Rect) -> Rect {
 /// The marks that fit on `bar`, at least 9 pt apart from the top down, with their heights.
 fn meter_marks(bar: Rect) -> impl Iterator<Item = (f32, f32)> {
     let mut last = f32::NEG_INFINITY;
-    METER_MARKS.into_iter().filter_map(move |db| {
-        let y = bar.max.y - bar.height() * meter_pos(db);
+    // On a scale with a zero of its own, the marks go up to full scale above it.
+    let zero = crate::meter_look::now().zero;
+    let above = [20.0, 14.0, 12.0, 9.0, 6.0, 3.0].into_iter().filter(move |db| zero < 0.0 && zero + db <= 0.0);
+    above.chain(METER_MARKS).filter_map(move |db| {
+        let y = bar.max.y - bar.height() * meter_pos(zero + db);
         (y - last >= 9.0).then(|| {
             last = y;
             (db, y)
@@ -462,7 +465,8 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     p.rect_filled(Rect::from_min_max(pos2(r.min.x, r.min.y + 4.0), r.max), 0.0, t.meter_bg);
     let bar = meter_bar(r);
     let y = |pos: f32| bar.max.y - bar.height() * pos;
-    let (amber, red) = (meter_pos(-12.0), meter_pos(-3.0));
+    let look = crate::meter_look::now();
+    let (amber, red) = (meter_pos(look.low), meter_pos(look.high));
     let zones = [(0.0, amber, t.meter_green), (amber, red, t.meter_yellow), (red, 1.0, t.meter_red)];
     let lit = level_pos(level);
     let unlit = if t.meter_bg.intensity() > 0.5 { 0.08 } else { 0.18 };
@@ -531,7 +535,7 @@ pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
 /// The dB scale of a [`meter`] drawn in `r`, in `color`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32, color: Color32) {
     for (db, y) in meter_marks(meter_bar(r)) {
-        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), color);
+        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, if db > 0.0 { format!("+{db}") } else { db.abs().to_string() }, regular(8.0), color);
         p.hline(x - 2.0..=x, y, Stroke::new(1.0, color.gamma_multiply(0.7)));
     }
 }
@@ -548,6 +552,9 @@ pub fn meter_pos(db: f32) -> f32 {
     }
     if db >= 0.0 {
         return 1.0;
+    }
+    if crate::meter_look::now().linear {
+        return 10f32.powf(db / 20.0);
     }
     // -80..-40: bottom 10 %, -40..-20: 20 %, -20..0: 70 %.
     if db < -40.0 {

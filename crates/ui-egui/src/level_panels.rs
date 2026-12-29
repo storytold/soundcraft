@@ -317,6 +317,10 @@ pub(crate) fn track_meter(app: &mut SoundApp, ui: &mut Ui) {
 
 /// The Main Meter tab: the fader and the level of the main mix, and its loudness beside them, their bars level.
 pub(crate) fn main_meter(app: &mut SoundApp, ui: &mut Ui) {
+    crate::meter_look::drawing(true, || main_meters(app, ui));
+}
+
+fn main_meters(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let room = ui.available_rect_before_wrap().shrink(8.0);
     ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, t.panel_bg);

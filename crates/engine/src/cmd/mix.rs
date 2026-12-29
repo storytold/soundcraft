@@ -516,10 +516,16 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut seen = std::collections::HashSet::new();
     tracks.retain(|t| seen.insert(*t) && s.track(*t).is_some_and(|tr| tr.kind.has_playlist()));
     let (kept_out, change): (Vec<_>, Vec<_>) = tracks.into_iter().partition(|t| v && safe::is_on(s, *t));
+    let alone = v && e.prefs.choice("arm_buttons") == 1;
+    let input_off = !v && e.prefs.on("disarm_input");
     let s = e.runtime_session_mut();
+    if alone {
+        s.tracks.iter_mut().for_each(|t| t.mixer.record_arm = false);
+    }
     for t in change {
         if let Some(tr) = s.track_mut(t) {
             tr.mixer.record_arm = v;
+            tr.mixer.input_monitor &= !input_off;
         }
     }
     Ok(json!({"value": v, "record_safe": kept_out}))

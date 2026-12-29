@@ -1,13 +1,16 @@
-//! SoundCraft / Setup › Preferences: working settings with optional disabled placeholders.
+//! Orion-Studio / Setup › Preferences.
 
 use crate::SoundApp;
+use crate::pref_hooks::{Act, act};
 use crate::theme::{ThemeMode, Tokens};
 use egui::{Key, Modifiers, RichText, Stroke, vec2};
 use serde_json::json;
+use soundcraft_engine::prefs::{Kind, Prefs, pref};
+use std::collections::BTreeMap;
 
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
-const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
-const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
+const PREFERENCES_WINDOW_HEIGHT: f32 = 760.0;
+const PREFERENCES_BODY_HEIGHT: f32 = 640.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
 
@@ -149,24 +152,21 @@ impl PreferencesPage {
             Self::Synchronization => SYNCHRONIZATION,
         }
     }
-
-    fn visible(self, show_unavailable: bool) -> bool {
-        match self {
-            // The working Media Catalog settings are drawn there, outside `sections`.
-            #[cfg(any(unix, windows))]
-            Self::Operation => true,
-            _ => self.sections().iter().any(|section| section.visible(show_unavailable)),
-        }
-    }
 }
 
 /// Values edited in the window before the user applies or cancels them.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PreferencesDraft {
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    prefs: Prefs,
+    language: crate::localization::Language,
+    dashboard_at_start: bool,
+    delays_in_ms: bool,
+    /// The session's own settings that were switched here, by command.
+    session: BTreeMap<&'static str, bool>,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
@@ -181,6 +181,11 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            prefs: app.ui.prefs.clone(),
+            language: app.ui.language,
+            dashboard_at_start: app.ui.dashboard_at_start,
+            delays_in_ms: app.ui.delays_in_ms,
+            session: BTreeMap::new(),
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
@@ -230,39 +235,40 @@ impl PreferencesState {
     }
 }
 
-/// A declarative preference control, including disabled placeholders without a backend yet.
+/// A control of the window.
 #[derive(Clone, Copy)]
 enum Control {
-    Check(&'static str),
-    Choice(&'static str, &'static str),
-    ChoiceOptions(&'static str, &'static str, &'static [&'static str]),
-    Value(&'static str, &'static str),
-    Button(&'static str),
-    Radios(&'static str, &'static [&'static str]),
+    /// One of [`soundcraft_engine::prefs`], by its key.
+    Pref(&'static str),
+    /// A setting of the session, that a command and a menu also switch: the command, its flag and its name.
+    Session(&'static str, &'static str, &'static str),
+    /// A button that acts at once.
+    Act(Act, &'static str),
     Theme,
+    Language,
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    DashboardAtStart,
+    DelaysInMs,
 }
 
 impl Control {
     /// Returns the user-facing name used by the control and search index.
-    const fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Check(label)
-            | Self::Button(label)
-            | Self::Choice(label, _)
-            | Self::ChoiceOptions(label, _, _)
-            | Self::Value(label, _)
-            | Self::Radios(label, _) => label,
+            Self::Pref(key) => pref(key).map_or("", |p| p.label),
+            Self::Session(_, _, label) | Self::Act(_, label) => label,
             Self::Theme => "UI Theme",
+            Self::Language => "Language",
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::DashboardAtStart => "Show Dashboard Window at Startup",
+            Self::DelaysInMs => "Delays in Milliseconds",
         }
     }
 
-    /// Only settings with working behaviour have a description.
     const fn description(self) -> Option<&'static str> {
         match self {
             Self::Theme => Some("Choose the app's light or dark appearance, or follow the system setting."),
@@ -273,32 +279,23 @@ impl Control {
         }
     }
 
-    const fn visible(self, show_unavailable: bool) -> bool {
-        show_unavailable || self.description().is_some()
-    }
-
     /// Builds the searchable text from a control's label, value and available choices.
     fn search_text(self) -> String {
         let both = bilingual;
-        let mut text = match self {
-            Self::Choice(label, value) | Self::Value(label, value) => format!("{} {}", both(label), both(value)),
-            Self::ChoiceOptions(label, value, values) => {
-                format!("{} {} {}", both(label), both(value), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" "))
-            }
-            Self::Radios(label, values) => format!("{} {}", both(label), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" ")),
-            Self::ReduceVisualEffects => {
-                let modes = ReduceVisualEffects::ALL.map(|mode| both(mode.label())).join(" ");
-                format!("{} {modes}", both(self.label()))
-            }
-            Self::SendsDefault => {
-                let levels = SendsDefault::ALL.map(|level| both(level.label())).join(" ");
-                format!("{} {levels}", both(self.label()))
-            }
-            _ => both(self.label()),
+        let options = |labels: Vec<&'static str>| labels.into_iter().map(both).collect::<Vec<_>>().join(" ");
+        let mut text = both(self.label());
+        let more = match self {
+            Self::Pref(key) => match pref(key).map(|p| p.kind) {
+                Some(Kind::Choice(labels, _)) => options(labels.to_vec()),
+                _ => String::new(),
+            },
+            Self::ReduceVisualEffects => options(ReduceVisualEffects::ALL.map(ReduceVisualEffects::label).to_vec()),
+            Self::SendsDefault => options(SendsDefault::ALL.map(SendsDefault::label).to_vec()),
+            _ => String::new(),
         };
-        if let Some(description) = self.description() {
+        for part in [more, self.description().map(both).unwrap_or_default()].iter().filter(|part| !part.is_empty()) {
             text.push(' ');
-            text.push_str(&both(description));
+            text.push_str(part);
         }
         text
     }
@@ -311,59 +308,46 @@ struct Section {
     controls: &'static [Control],
 }
 
-impl Section {
-    fn visible(&self, show_unavailable: bool) -> bool {
-        self.controls.iter().any(|control| control.visible(show_unavailable))
-    }
-}
-
 const DISPLAY: &[Section] = &[
     Section {
         title: "Basics",
         controls: &[
-            Control::Check("Track Position Numbers Stay with Hidden Tracks"),
-            Control::Check("Function Tool Tips"),
-            Control::Check("Detailed Tool Tips"),
-            Control::Value("Edit Window Default Length", "00:00:00:00"),
-            Control::Choice("Organize Plugin Menus By", "Category & Manufacturer"),
-            Control::Choice("Organize Track I/O Menus By", "Type"),
-            Control::Check("Auto-Switch Input Language"),
-            Control::Choice("Language", "English"),
-            Control::Check("Default Automatic Naming to English"),
+            Control::Pref("track_numbers_with_hidden"),
+            Control::Pref("tool_tips"),
+            Control::Pref("tool_tip_delay"),
+            Control::Pref("edit_length"),
+            Control::Pref("plugin_menus"),
+            Control::Language,
             Control::Theme,
             Control::ReduceVisualEffects,
         ],
     },
     Section {
         title: "General Color",
-        controls: &[
-            Control::Check("MIDI Note Color Shows Velocity"),
-            Control::Choice("Default Track Color Coding", "Track Type"),
-            Control::Choice("Default Clip Color Coding", "Track Color"),
-        ],
+        controls: &[Control::Pref("note_velocity_colors"), Control::Pref("track_colors"), Control::Pref("clip_colors")],
     },
     Section {
         title: "Warnings & Dialogs",
         controls: &[
-            Control::Button("Reset “Don’t Show This Again” Settings"),
-            Control::Check("Show Dashboard Window at Startup"),
-            Control::Check("Show Dashboard After Closing a Session"),
+            Control::Act(Act::ResetHints, "Reset “Don’t Show This Again” Settings"),
+            Control::DashboardAtStart,
+            Control::Pref("dashboard_after_close"),
         ],
     },
     Section {
         title: "Marker Colors",
         controls: &[
-            Control::Check("Randomize Marker Color Upon Creation"),
-            Control::Check("Show Marker Lane Colors in Timeline Rulers"),
-            Control::Check("Show Marker Lane Colors in Tracks"),
+            Control::Pref("marker_random_colors"),
+            Control::Session("view.marker_ruler_lane_color", "view.marker.ruler_lane_color", "Show Marker Lane Colors in Timeline Rulers"),
+            Control::Session("view.marker_track_lane_color", "view.marker.track_lane_color", "Show Marker Lane Colors in Tracks"),
         ],
     },
     Section {
         title: "Pinned Tracks",
         controls: &[
-            Control::Check("Auto-Adjust Pinned Area for Tracks"),
-            Control::Check("Adjusting Pinned Area Resizes Tracks"),
-            Control::Choice("Original Track Height While Pinned", "Small"),
+            Control::Session("view.edit_pinned_tracks", "edit_view.pinned_tracks", "Pinned Tracks"),
+            Control::Pref("pinned_auto"),
+            Control::Pref("pinned_height"),
         ],
     },
 ];
@@ -372,138 +356,51 @@ const OPERATION: &[Section] = &[
     Section {
         title: "Transport",
         controls: &[
-            Control::Check("Timeline Insertion and Play Start Follow Playback"),
-            Control::Check("Edit Insertion Follows Scrub and Shuttle"),
-            Control::Check("Audio During Fast Forward and Rewind"),
-            Control::Check("Latch Fast Forward and Rewind"),
-            Control::Check("Play Start Follows Timeline Selection"),
-            Control::Check("Dynamic Transport Follows Selection During Playback"),
-            Control::Check("Reserve Voices for Preview in Context"),
-            Control::Value("Custom Shuttle Lock Speed", "800 %"),
-            Control::Value("Custom Fast Forward/Rewind Speed", "300 %"),
-            Control::Value("Back/Forward Amount", "2|0|000"),
-            Control::Choice("Back/Forward Time Scale", "Bars|Beats"),
-            Control::Radios("Numeric Keypad", &["Classic", "Transport", "Shuttle"]),
-            Control::Check("Use Separate Play and Stop Keys"),
+            Control::Session("options.insertion_follows_playback", "insertion_follows_playback", "Timeline Insertion and Play Start Follow Playback"),
+            Control::Pref("scrub_moves_insertion"),
+            Control::Pref("wind_audio"),
+            Control::Pref("wind_latch"),
+            Control::Pref("wind_speed"),
+            Control::Pref("step_seconds"),
+            Control::Session("options.dynamic_transport", "options.dynamic_transport", "Dynamic Transport"),
+            Control::Session("options.link_timeline_edit", "link_timeline_edit", "Link Timeline and Edit Selection"),
         ],
     },
     Section {
         title: "Record",
         controls: &[
-            Control::Choice("Record Enable Buttons", "Latch Audio Tracks"),
-            Control::Check("Enable Automation in Record"),
-            Control::Check("Link Record and Play Faders"),
-            Control::Check("Audio Track Record Lock"),
-            Control::Check("Transport Record Lock"),
-            Control::Check("Disable Input Monitoring when Disarming a Stopped Track"),
-            Control::Check("Mute Record-Armed Tracks While Stopped"),
-            Control::Check("Enable DSP Mode for Record-Armed or Input-Monitored Tracks"),
-            Control::Check("Disable DSP Mode when Disabling Record and Input"),
-            Control::Check("Console-Style Input Monitoring Indicators"),
-            Control::Check("Create New Playlists when Loop Recording"),
-            Control::Radios("Online Recording Starts", &["At Timecode Lock", "At Insertion or Selection"]),
-            Control::Value("Destructive Punch File Length", "25 minutes"),
+            Control::Pref("arm_buttons"),
+            Control::Pref("arm_automation"),
+            Control::Pref("track_record_lock"),
+            Control::Pref("transport_record_lock"),
+            Control::Pref("disarm_input"),
         ],
     },
-    Section {
-        title: "Auto Backup",
-        controls: &[
-            Control::Check("Enable Session File Auto Backup"),
-            Control::Value("Keep Most Recent Session Backups", "10"),
-            Control::Value("Backup Every", "5 minutes"),
-        ],
-    },
-    Section {
-        title: "Miscellaneous",
-        controls: &[
-            Control::Check("Mouse Wheel Scrolling Snaps to Track"),
-            Control::Value("Clip Auto Fade In/Out Length", "0 ms"),
-            Control::Value("Local Waveform Cache Versions", "0"),
-        ],
-    },
-    Section {
-        title: "User Media and Settings Location",
-        controls: &[
-            Control::Button("Change Documentation and Settings Location"),
-            Control::Button("Change Project Media Cache Location"),
-            Control::Button("Change Sound Libraries Location"),
-            Control::Check("Show Sound Libraries in Workspace Locations"),
-        ],
-    },
-    Section {
-        title: "Video",
-        controls: &[
-            Control::Check("Enable GPU Processing"),
-            Control::Check("Prevent Tearing"),
-            Control::Choice("Play Start Latency", "1 — Shortest"),
-            Control::Choice("Slewing", "Disabled While Looping"),
-        ],
-    },
-    Section {
-        title: "Logging",
-        controls: &[Control::Button("Save Logs"), Control::Button("Reset Logging"), Control::Check("Advanced Video Logging")],
-    },
+    Section { title: "Auto Backup", controls: &[Control::Pref("backups"), Control::Pref("backups_kept"), Control::Pref("backup_minutes")] },
+    Section { title: "Miscellaneous", controls: &[Control::Pref("wheel_snaps"), Control::Pref("auto_fade_ms")] },
+    Section { title: "Logging", controls: &[Control::Act(Act::SaveLogs, "Save Logs")] },
 ];
 
 const EDITING: &[Section] = &[
-    Section {
-        title: "Clips",
-        controls: &[
-            Control::Check("Clip List Selection Follows Edit Selection"),
-            Control::Check("Edit Selection Follows Clip List Selection"),
-            Control::Check("Auto-Name Separated Clips"),
-            Control::Check("Separate Clip Operates on All Related Takes"),
-            Control::Check("Send Fully Overlapped Clips to a Playlist While Editing"),
-            Control::Check("Send Fully Overlapped Clips to a Playlist While Recording"),
-            Control::Check("Tab Respects Breakpoints in Automation Lanes"),
-            Control::Check("Double-Click Selects Automation Breakpoints"),
-            Control::Value("Clip Gain Nudge Value", "0.5 dB"),
-            Control::Choice("Number Keys 1–5 Control", "Zoom Presets"),
-            Control::Choice("Double-Clicking an Audio Clip Opens", "Name Dialog"),
-        ],
-    },
+    Section { title: "Clips", controls: &[Control::Pref("gain_nudge_db"), Control::Pref("number_keys"), Control::Pref("audio_double_click")] },
     Section {
         title: "Fades",
-        controls: &[
-            Control::Value("Fades Dialog Preview Pre-Roll", "3000 ms"),
-            Control::Value("Fades Dialog Preview Post-Roll", "3000 ms"),
-            Control::Value("Punch Recording Crossfade Length", "0 ms"),
-            Control::Check("Preserve Fades when Editing"),
-            Control::Check("Auto Accept Adjust Bounds"),
-            Control::Choice("Smart Tool Fade Adjustment", "Always On"),
-            Control::Button("Default Fade In"),
-            Control::Button("Default Fade Out"),
-            Control::Button("Default Crossfade"),
-            Control::Button("Default Sliced-Loop Fade"),
-        ],
+        controls: &[Control::Pref("fade_corners"), Control::Pref("fade_in_shape"), Control::Pref("fade_out_shape"), Control::Pref("crossfade_shape")],
     },
-    Section {
-        title: "Tracks",
-        controls: &[
-            Control::Check("New Tracks Default to Tick Timebase"),
-            Control::Check("Suppress Name Dialog when Creating New Playlists"),
-            Control::Check("Show Target Playlists after Sending a Clip Selection"),
-            Control::Choice("Add New Playlists", "At Bottom"),
-        ],
-    },
+    Section { title: "Tracks", controls: &[Control::Pref("tick_tracks"), Control::Pref("playlists_at")] },
     Section {
         title: "Zoom Toggle",
-        controls: &[
-            Control::Choice("Vertical MIDI Zoom", "Selection"),
-            Control::Choice("Horizontal Zoom", "Selection"),
-            Control::Check("Remove Range Selection after Zooming In"),
-            Control::Choice("Track Height", "Fit to Window"),
-            Control::Choice("Track View", "No Change"),
-            Control::Check("Separate Grid Settings when Zoomed In"),
-            Control::Check("Zoom Toggle Follows Edit Selection"),
-        ],
+        controls: &[Control::Pref("zoom_toggle_horizontal"), Control::Pref("zoom_toggle_height"), Control::Pref("zoom_toggle_clears")],
     },
     Section {
         title: "Memory Locations",
         controls: &[
-            Control::Check("Auto-Name Memory Locations when Playing"),
-            Control::Check("Recall Memory Location at Original Track"),
-            Control::Check("Marker Target Follows First Selected Track"),
+            Control::Pref("recall_marker_track"),
+            Control::Session(
+                "options.marker_target_follows_selection",
+                "options.marker_target_follows_first_selected_track",
+                "Marker Target Follows First Selected Track",
+            ),
         ],
     },
     Section { title: "Undo", controls: &[Control::UndoLevels] },
@@ -514,232 +411,72 @@ const MIXING: &[Section] = &[
         title: "Setup",
         controls: &[
             Control::SendsDefault,
-            Control::Check("Send Pans Default to Follow Main Pan"),
-            Control::Check("Use Absolute Pan Linking"),
-            Control::Check("Allow Sends to Persist During Low-Latency Monitoring"),
-            Control::Choice("Default EQ", "None"),
-            Control::Choice("Default EQ Insert Slot", "None"),
-            Control::Choice("Default Dynamics", "None"),
-            Control::Choice("Default Dynamics Insert Slot", "None"),
-            Control::Check("Auto Insert Default Plugins from Control Surfaces"),
+            Control::Pref("default_eq"),
+            Control::Pref("default_eq_slot"),
+            Control::Pref("default_dynamics"),
+            Control::Pref("default_dynamics_slot"),
         ],
     },
-    Section {
-        title: "Controllers",
-        controls: &[
-            Control::Check("Edit Window Follows Banking"),
-            Control::Check("Edit Window Follows Selection"),
-            Control::Check("Mix Window Follows Banking"),
-            Control::Check("Mix Window Follows Selection"),
-            Control::Check("Scroll to Track Banks Controllers"),
-            Control::Check("Always Fill Channel Strips when Banking"),
-            Control::Check("Always Show Assignable Knob Highlight"),
-            Control::Value("Touch Timeout", "1000 ms"),
-            Control::Choice("EQ and Dynamics Cycling Starts at Insert", "None"),
-        ],
-    },
+    Section { title: "Windows", controls: &[Control::Pref("edit_follows_selection"), Control::Pref("mix_follows_selection")] },
     Section {
         title: "Automation",
         controls: &[
-            Control::Check("Smooth and Thin Data after Pass"),
-            Control::Choice("Degree of Thinning", "Some"),
-            Control::Check("Plugin Controls Default to Auto-Enabled"),
-            Control::Check("Suppress Automation Write-To Warnings"),
-            Control::Check("Latch Switch Controls in Touch Mode"),
-            Control::Check("Allow Latch Prime in Stop"),
-            Control::Check("Coalesce when Removing Members from a VCA Group"),
-            Control::Check("Standard VCA Logic for Group Attributes"),
-            Control::Check("Include Sends in Trim Mode"),
-            Control::Check("Include Control Changes in Undo Queue"),
-            Control::Check("Link Object and Audio Recording"),
-            Control::Radios("After Write Pass, Switch To", &["Touch", "Latch", "No Change"]),
-            Control::Radios("Coalesce Trim Automation", &["After Every Pass", "On Exiting Trim Mode", "Manually"]),
-            Control::Value("Steep Breakpoint Smoothing Time", "0 ms"),
-            Control::Value("Automation Match Time", "250 ms"),
-            Control::Value("Automation Glide Time", "1000 ms"),
+            Control::Pref("thin_after_pass"),
+            Control::Pref("thin_degree"),
+            Control::Pref("after_write"),
+            Control::Pref("match_ms"),
+            Control::Session("options.automation_follows_edit", "automation_follows_edit", "Automation Follows Edit"),
         ],
     },
     Section {
         title: "Delay Compensation",
-        controls: &[Control::Choice("Time Mode", "Samples"), Control::Check("Compensate Side Chains"), Control::Check("Compensate Hardware Inputs")],
+        controls: &[Control::Session("options.delay_compensation", "delay_compensation", "Delay Compensation"), Control::DelaysInMs],
     },
-    Section {
-        title: "Routing Coefficients",
-        controls: &[
-            Control::Choice("New Session Fold Down", "Modern"),
-            Control::Choice("New Session 5.x to 7.x/9.x", "Direct to Rear Surrounds"),
-            Control::Choice("New Session 7.x/9.x to 5.x", "Downmix to Surrounds"),
-            Control::Value("New Session Surround to Stereo", "−3.0 dB"),
-            Control::Check("New Session Includes LFE in Fold Down"),
-            Control::Choice("Current Session Fold Down", "Modern"),
-            Control::Choice("Current Session 5.x to 7.x/9.x", "Direct to Rear Surrounds"),
-            Control::Choice("Current Session 7.x/9.x to 5.x", "Downmix to Surrounds"),
-            Control::Value("Current Session Surround to Stereo", "−3.0 dB"),
-            Control::Check("Current Session Includes LFE in Fold Down"),
-        ],
-    },
-];
-
-const METER_TYPES: &[&str] = &[
-    "Sample Peak",
-    "Classic",
-    "Linear",
-    "Linear Extended",
-    "RMS",
-    "VU",
-    "Digital VU",
-    "PPM Digital",
-    "PPM BBC",
-    "PPM Nordic",
-    "PPM EBU",
-    "PPM DIN",
-    "K-12",
-    "K-14",
-    "K-20",
-    "Live Peak",
-    "Live RMS",
 ];
 
 const METERING: &[Section] = &[
     Section {
         title: "Track and Master Meter Types",
-        controls: &[
-            Control::Check("Track and Master Meter Types Linked"),
-            Control::ChoiceOptions("Track Meters", "Digital VU", METER_TYPES),
-            Control::ChoiceOptions("Master Meters", "Linear", METER_TYPES),
-        ],
+        controls: &[Control::Pref("meters_linked"), Control::Pref("track_meters"), Control::Pref("master_meters")],
     },
     Section {
         title: "Advanced Meter Type Settings",
         controls: &[
-            Control::Choice("Meter Type", "Digital VU"),
-            Control::Value("Decay", "100 dB in 1.00 s"),
-            Control::Value("0 dB Reference", "0 dBFS"),
-            Control::Value("Integration Time", "— ms"),
-            Control::Value("Color Break High", "−6 dB"),
-            Control::Value("Color Break Low", "−20 dB"),
-            Control::Button("Reset Advanced Meter Settings"),
+            Control::Pref("meter_decay"),
+            Control::Pref("meter_high"),
+            Control::Pref("meter_low"),
+            Control::Act(Act::ResetMeters, "Reset Advanced Meter Settings"),
         ],
     },
-    Section {
-        title: "Peak / Clip",
-        controls: &[
-            Control::Radios("Peak Hold", &["3 Seconds", "Infinite", "None"]),
-            Control::Radios("Clip Indication", &["3 Seconds", "Infinite", "None"]),
-            Control::Value("Calibration Reference Level", "−18 dB"),
-        ],
-    },
-    Section {
-        title: "Display",
-        controls: &[
-            Control::Check("Show Send Assignment Level Meter"),
-            Control::Check("Show Insert Assignment Gain Reduction Meter"),
-            Control::Check("Show Track Gain Reduction Meter"),
-            Control::Radios(
-                "Gain Reduction Meter Type",
-                &["Compressor/Limiter Only", "Expander/Gate Only", "Priority Compressor/Limiter", "Priority Expander/Gate", "All — Summed"],
-            ),
-        ],
-    },
+    Section { title: "Peak / Clip", controls: &[Control::Pref("peak_hold"), Control::Pref("clip_hold")] },
+    Section { title: "Display", controls: &[Control::Session("options.pre_fader_metering", "pre_fader_metering", "Pre-Fader Metering")] },
 ];
 
 const PROCESSING: &[Section] = &[
-    Section {
-        title: "Offline Processing",
-        controls: &[Control::Radios("Default Handle Length", &["Whole File", "Length"]), Control::Value("Handle Length", "2.00 seconds")],
-    },
-    Section {
-        title: "Time Compression / Expansion",
-        controls: &[Control::Choice("Processor", "Time Stretch"), Control::Choice("Default Settings", "Factory Default")],
-    },
-    Section {
-        title: "Import",
-        controls: &[
-            Control::Check("Convert Imported WAV Files to Broadcast Wave"),
-            Control::Check("Automatically Copy Files on Import"),
-            Control::Check("Convert Copied Files to Session Format"),
-            Control::Check("Do Not Convert Sample Rate on Import"),
-            Control::Check("Import Sliced Loops as Clip Groups"),
-            Control::Check("Automatically Create Fades"),
-            Control::Radios("Desktop Drag-and-Drop Conforms to Session Tempo", &["No Files", "Tagged Loop Files Only", "All Files"]),
-            Control::Choice("Sample Rate Conversion Quality", "Highest"),
-        ],
-    },
-    Section {
-        title: "Elastic Audio",
-        controls: &[
-            Control::Choice("Default Plugin", "Polyphonic"),
-            Control::Value("Default Input Gain", "0.0 dB"),
-            Control::Check("Enable Elastic Audio on New Tracks"),
-        ],
-    },
-    Section { title: "Commit", controls: &[Control::Radios("Rendered File Bit Depth", &["Always Use 32-bit", "Follow Session Settings"])] },
-    Section { title: "ARA", controls: &[Control::Check("Automatic Analysis on Tick-Based Tracks")] },
-    Section {
-        title: "Miscellaneous",
-        controls: &[
-            Control::Choice("Parallel Task Optimization", "High"),
-            Control::Check("Display Waveforms in Low Resolution While Loading"),
-            Control::Check("Noise Burst Peak Protection"),
-        ],
-    },
+    Section { title: "Import", controls: &[Control::Pref("import_copies")] },
+    Section { title: "Elastic Audio", controls: &[Control::Pref("elastic_method")] },
 ];
 
 const MIDI: &[Section] = &[
     Section {
         title: "Basics",
         controls: &[
-            Control::Check("Remove Range Selection after Opening a MIDI or Score Editor"),
-            Control::Check("Use MIDI to Tap Tempo"),
-            Control::Check("Display Events as Modified by Real-Time Properties"),
-            Control::Check("Use F11 for Wait for Note"),
-            Control::Check("Automatically Create Click Track in New Sessions"),
-            Control::Check("MIDI Input Monitoring Follows Selected Track"),
-            Control::Value("Pencil Resolution for Controller Data", "30 ms"),
-            Control::Value("Global MIDI Playback Offset", "0 samples"),
-            Control::Choice("Double-Clicking a MIDI Clip Opens", "Docked MIDI Editor"),
-            Control::Choice("MIDI Merge Release Mode", "Latch Until Next Event"),
+            Control::Pref("close_range_on_open"),
+            Control::Pref("click_in_new_sessions"),
+            Control::Pref("midi_double_click"),
+            Control::Session("options.midi_thru", "options.midi_thru", "MIDI Thru"),
+            Control::Session("options.midi_live_mode", "options.midi_live_mode", "MIDI Input Monitoring Follows Selected Track"),
+            Control::Session("options.mirrored_midi", "mirrored_midi", "Mirrored MIDI Editing"),
         ],
     },
-    Section { title: "Note Display", controls: &[Control::Radios("Middle C", &["C3", "C4", "MIDI Note 60"])] },
-    Section {
-        title: "Delay Compensation for External Devices",
-        controls: &[Control::Check("MIDI Beat Clock"), Control::Check("MIDI Timecode"), Control::Check("MIDI Notes and Controllers")],
-    },
-    Section { title: "MIDI / Score Editor Display", controls: &[Control::Value("Additional Empty Bars in the Score Editor", "8")] },
+    Section { title: "Note Display", controls: &[Control::Pref("middle_c")] },
 ];
 
 const SYNCHRONIZATION: &[Section] = &[
-    Section {
-        title: "Machine Control",
-        controls: &[
-            Control::Check("Machine Chases Memory Location"),
-            Control::Check("Machine Follows Edit Insertion and Scrub"),
-            Control::Choice("Controlled Device Type", "Non-Linear Device"),
-            Control::Check("Machine Cues Intelligently"),
-            Control::Check("Stop at Shuttle Speed Zero"),
-            Control::Check("Non-Linear Transport Error Suppression"),
-        ],
-    },
-    Section {
-        title: "Remote Mode",
-        controls: &[
-            Control::Check("Ignore Track Arming"),
-            Control::Check("Set Servo Lock at Play"),
-            Control::Check("Allow External Track-Arm Commands in Local Mode"),
-            Control::Check("Allow External Transport Commands in Local Mode"),
-            Control::Value("Punch In Frame Offset", "0 frames"),
-            Control::Value("Punch Out Frame Offset", "0 frames"),
-            Control::Value("Delay after Play Command", "0 frames"),
-        ],
-    },
+    Section { title: "Machine Control", controls: &[Control::Pref("machine_chases"), Control::Pref("machine_follows_edit")] },
     Section {
         title: "Synchronization",
-        controls: &[
-            Control::Value("Minimum Sync Delay", "30 frames"),
-            Control::Value("Delay before Locking to Longitudinal Timecode", "0 frames"),
-            Control::Value("Delay before Locking to Serial Timecode", "0 frames"),
-        ],
+        controls: &[Control::Session("options.transport_online", "options.transport_online", "Transport Online"), Control::Pref("sync_delay_frames")],
     },
 ];
 
@@ -756,14 +493,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
 
-    let mut draft = app.preferences.draft.unwrap_or_else(|| PreferencesDraft::from_live(app));
+    let mut draft = app.preferences.draft.take().unwrap_or_else(|| PreferencesDraft::from_live(app));
     draft.sync_unedited_from_live(app);
-    let draft_before_ui = draft;
+    let draft_before_ui = draft.clone();
     let mut search = std::mem::take(&mut app.preferences.search);
     let mut requested_page = app.ui.preferences_page;
-    let mut show_unavailable = app.ui.show_unavailable_preferences;
     let mut action = None;
-    select_page_from_keyboard(ctx, &mut requested_page, show_unavailable);
+    select_page_from_keyboard(ctx, &mut requested_page);
     // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
     // ownership before drawing so Enter in Search cannot also apply and close the window.
     let typing = crate::framework::widget_has_keyboard(ctx);
@@ -805,8 +541,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 search.clear();
             }
         });
-        ui.checkbox(&mut show_unavailable, crate::localization::text("Show unavailable settings"));
-        let page = tabs(ui, &mut requested_page, &search, show_unavailable);
+        let page = tabs(ui, &mut requested_page, &search);
         ui.separator();
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
@@ -819,9 +554,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 .max_height(body_height)
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
-                .show(ui, |ui| page_body(app, ui, page, &search, show_unavailable, &mut draft));
+                .show(ui, |ui| page_body(app, ui, page, &search, &mut draft));
         } else {
-            page_body(app, ui, page, &search, show_unavailable, &mut draft);
+            page_body(app, ui, page, &search, &mut draft);
         }
         let used_height = ui.cursor().top() - body_top;
         ui.add_space((body_height - used_height).max(0.0));
@@ -867,6 +602,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            if draft.language != app.ui.language {
+                let _ = app.run("ui.language", json!({"language": draft.language.id()}));
+            }
+            app.ui.prefs = draft.prefs.clone();
+            app.engine.prefs = draft.prefs.clone();
+            app.ui.dashboard_at_start = draft.dashboard_at_start;
+            app.ui.delays_in_ms = draft.delays_in_ms;
+            for (command, on) in &draft.session {
+                let _ = app.run(command, json!({"value": on}));
+            }
             open = false;
             discard_drafts(app);
         }
@@ -880,7 +625,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     app.ui.preferences_page = requested_page;
-    app.ui.show_unavailable_preferences = show_unavailable;
     app.ui.show_preferences = open;
 }
 
@@ -898,16 +642,13 @@ fn preferences_window_height(screen_height: f32) -> f32 {
 
 /// Draws the fixed-order page tabs and highlights pages containing a search match. Returns the page to render, keeping a hidden request
 /// until the user explicitly picks a tab or the requested page is visible again.
-fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, show_unavailable: bool) -> PreferencesPage {
-    let mut shown_page = if requested_page.visible(show_unavailable) { *requested_page } else { PreferencesPage::Display };
+fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str) -> PreferencesPage {
+    let mut shown_page = *requested_page;
     let t = Tokens::current();
     egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
         ui.horizontal(|ui| {
             for candidate in PreferencesPage::ALL {
-                if !candidate.visible(show_unavailable) {
-                    continue;
-                }
-                let hit = page_matches(candidate, search, show_unavailable);
+                let hit = page_matches(candidate, search);
                 let text = if !search.is_empty() && hit {
                     RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
                 } else {
@@ -924,19 +665,12 @@ fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, s
 }
 
 /// Draws one page using its standard two-column section layout.
-fn page_body(app: &mut SoundApp, ui: &mut egui::Ui, page: PreferencesPage, search: &str, show_unavailable: bool, draft: &mut PreferencesDraft) {
-    #[cfg(not(any(unix, windows)))]
-    let _ = app;
-    if page == PreferencesPage::Mixing && show_unavailable {
-        mixing_page_body(ui, search, draft);
-        return;
-    }
-
+fn page_body(app: &mut SoundApp, ui: &mut egui::Ui, page: PreferencesPage, search: &str, draft: &mut PreferencesDraft) {
     let sections = page.sections();
     ui.columns(2, |columns| {
-        for (index, section) in sections.iter().copied().filter(|section| section.visible(show_unavailable)).enumerate() {
+        for (index, section) in sections.iter().copied().enumerate() {
             let column = index % 2;
-            section_ui(&mut columns[column], page, section, search, show_unavailable, draft);
+            section_ui(app, &mut columns[column], page, section, search, draft);
             columns[column].add_space(6.0);
         }
         #[cfg(any(unix, windows))]
@@ -949,27 +683,11 @@ fn page_body(app: &mut SoundApp, ui: &mut egui::Ui, page: PreferencesPage, searc
     });
 }
 
-/// Draws the Mixing page whose larger sections use explicit column splits.
-fn mixing_page_body(ui: &mut egui::Ui, search: &str, draft: &mut PreferencesDraft) {
-    ui.columns(2, |columns| {
-        section_ui(&mut columns[0], PreferencesPage::Mixing, MIXING[0], search, true, draft);
-        section_ui(&mut columns[1], PreferencesPage::Mixing, MIXING[1], search, true, draft);
-    });
-    ui.add_space(6.0);
-    section_ui_columns(ui, PreferencesPage::Mixing, MIXING[2], 11, search, draft);
-    ui.add_space(6.0);
-    section_ui_columns(ui, PreferencesPage::Mixing, MIXING[3], 1, search, draft);
-    ui.add_space(6.0);
-    section_ui_columns(ui, PreferencesPage::Mixing, MIXING[4], 5, search, draft);
-}
-
 /// Draws every control in one section inside its shared frame.
-fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search: &str, show_unavailable: bool, draft: &mut PreferencesDraft) {
+fn section_ui(app: &mut SoundApp, ui: &mut egui::Ui, page: PreferencesPage, section: Section, search: &str, draft: &mut PreferencesDraft) {
     section_frame(ui, section, search, |ui| {
         for (index, control) in section.controls.iter().copied().enumerate() {
-            if control.visible(show_unavailable) {
-                control_ui(ui, page, section.title, index, control, search, draft);
-            }
+            control_ui(app, ui, (page, section.title, index), control, search, draft);
         }
     });
 }
@@ -994,30 +712,22 @@ fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents
     });
 }
 
-/// Draws one long section in two columns at a stable catalog index.
-fn section_ui_columns(ui: &mut egui::Ui, page: PreferencesPage, section: Section, split_at: usize, search: &str, draft: &mut PreferencesDraft) {
-    section_frame(ui, section, search, |ui| {
-        let split_at = split_at.min(section.controls.len());
-        ui.columns(2, |columns| {
-            for (index, control) in section.controls[..split_at].iter().copied().enumerate() {
-                control_ui(&mut columns[0], page, section.title, index, control, search, draft);
-            }
-            for (offset, control) in section.controls[split_at..].iter().copied().enumerate() {
-                control_ui(&mut columns[1], page, section.title, split_at + offset, control, search, draft);
-            }
-        });
-    });
-}
-
-/// Draws an implemented control or a disabled placeholder for unavailable behavior.
-fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: usize, control: Control, search: &str, draft: &mut PreferencesDraft) {
+/// Draws one control, which edits the draft; a button acts at once.
+fn control_ui(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    at: (PreferencesPage, &str, usize),
+    control: Control,
+    search: &str,
+    draft: &mut PreferencesDraft,
+) {
     let t = Tokens::current();
     let hit = text_matches(&control.search_text(), search);
     let label = |text: &'static str| {
         let text = crate::localization::text(text);
         if !search.is_empty() && hit { RichText::new(text).color(t.meter_yellow) } else { RichText::new(text) }
     };
-    let id = ("preference", page, section, index);
+    let id = ("preference", at.0, at.1, at.2);
     match control {
         Control::Theme => {
             egui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
@@ -1051,55 +761,87 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 },
             );
         }
-        Control::Check(text) => {
-            let mut value = false;
-            ui.add_enabled(false, egui::Checkbox::new(&mut value, label(text)))
-                .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        Control::Language => {
+            egui::ComboBox::new(id, label("Language")).selected_text(crate::localization::text(draft.language.native_name())).show_ui(ui, |ui| {
+                for language in crate::localization::Language::ALL {
+                    ui.selectable_value(&mut draft.language, language, crate::localization::text(language.native_name()));
+                }
+            });
         }
-        Control::Choice(text, value) | Control::ChoiceOptions(text, value, _) => {
-            ui.add_enabled_ui(false, |ui| {
-                egui::ComboBox::new(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
-            })
-            .response
-            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        Control::DashboardAtStart => {
+            ui.checkbox(&mut draft.dashboard_at_start, label(control.label()));
         }
-        Control::Value(text, value) => {
-            ui.add_enabled_ui(false, |ui| {
-                ui.horizontal(|ui| {
-                    let caption = ui.label(label(text));
-                    let mut shown = crate::localization::text(value).to_string();
-                    // The value can't be scrolled while it is off, so the field grows to show all of it.
-                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(96.0).clip_text(false)).labelled_by(caption.id);
-                });
-            })
-            .response
-            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        Control::DelaysInMs => {
+            ui.checkbox(&mut draft.delays_in_ms, label(control.label()));
         }
-        Control::Button(text) => {
-            ui.add_enabled(false, egui::Button::new(label(text)))
-                .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        Control::Session(command, flag, name) => {
+            let now = session_switch(&app.engine.session().edit, flag);
+            let mut on = draft.session.get(command).copied().unwrap_or(now);
+            if ui.checkbox(&mut on, label(name)).changed() {
+                draft.session.insert(command, on);
+            }
         }
-        Control::Radios(text, values) => {
-            ui.add_enabled_ui(false, |ui| {
-                ui.label(label(text));
-                let mut selected = 0usize;
-                ui.indent(id, |ui| {
-                    for (value_index, value) in values.iter().enumerate() {
-                        crate::widgets::radio_value(ui, &mut selected, value_index, crate::localization::text(value));
-                    }
-                });
-            })
-            .response
-            .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        Control::Act(what, name) => {
+            if ui.button(label(name)).clicked() {
+                act(app, what);
+                draft.prefs = app.ui.prefs.clone();
+            }
         }
+        Control::Pref(key) => pref_ui(ui, id, key, label, &mut draft.prefs),
     }
     if let Some(description) = control.description() {
         ui.label(crate::localization::text(description));
     }
 }
 
+/// The control of one of the preferences.
+fn pref_ui(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, key: &str, label: impl Fn(&'static str) -> RichText, prefs: &mut Prefs) {
+    let Some(p) = pref(key) else { return };
+    let mut value = prefs.number(key);
+    match p.kind {
+        Kind::Check(_) => {
+            let mut on = value != 0.0;
+            ui.checkbox(&mut on, label(p.label));
+            value = f64::from(u8::from(on));
+        }
+        Kind::Choice(options, _) => {
+            let mut at = prefs.choice(key);
+            let shown = crate::localization::text(options.get(at).copied().unwrap_or_default());
+            egui::ComboBox::new(id, label(p.label)).selected_text(shown).show_ui(ui, |ui| {
+                for (n, option) in options.iter().enumerate() {
+                    ui.selectable_value(&mut at, n, crate::localization::text(option));
+                }
+            });
+            value = at as f64;
+        }
+        Kind::Number { min, max, step, unit, .. } => {
+            ui.horizontal(|ui| {
+                let caption = ui.label(label(p.label));
+                let decimals = usize::from(step.fract() != 0.0);
+                let suffix = if unit.is_empty() { String::new() } else { format!(" {}", crate::localization::text(unit)) };
+                let field = egui::DragValue::new(&mut value).range(min..=max).speed(step).max_decimals(decimals).suffix(suffix);
+                ui.add(field).labelled_by(caption.id);
+            });
+        }
+    }
+    prefs.set(key, value);
+}
+
+/// Whether a setting of the session is on.
+fn session_switch(edit: &soundcraft_model::EditState, name: &str) -> bool {
+    match name {
+        "insertion_follows_playback" => edit.insertion_follows_playback,
+        "link_timeline_edit" => edit.link_timeline_edit,
+        "automation_follows_edit" => edit.automation_follows_edit,
+        "delay_compensation" => edit.delay_compensation,
+        "pre_fader_metering" => edit.pre_fader_metering,
+        "mirrored_midi" => edit.mirrored_midi,
+        flag => edit.flag(flag),
+    }
+}
+
 /// Selects a page from the platform's primary-modifier plus number shortcuts.
-fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage, show_unavailable: bool) {
+fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let selected = ctx.input(|input| {
         input.events.iter().find_map(|event| match event {
@@ -1109,10 +851,7 @@ fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage, sh
             _ => None,
         })
     });
-    // Hidden tabs keep their original digit slots.
-    if let Some(candidate) = selected.and_then(|index| PreferencesPage::ALL.get(index).copied())
-        && candidate.visible(show_unavailable)
-    {
+    if let Some(candidate) = selected.and_then(|index| PreferencesPage::ALL.get(index).copied()) {
         *page = candidate;
     }
 }
@@ -1133,20 +872,15 @@ fn page_modifiers(modifiers: Modifiers, mac: bool) -> bool {
 }
 
 /// Reports whether a page title, section or control matches the search terms.
-fn page_matches(page: PreferencesPage, search: &str, show_unavailable: bool) -> bool {
+fn page_matches(page: PreferencesPage, search: &str) -> bool {
     #[cfg(any(unix, windows))]
     if page == PreferencesPage::Operation && crate::media_catalog::matches(search, |label, search| text_matches(&bilingual(label), search)) {
         return true;
     }
     text_matches(&bilingual(page.label()), search)
-        || page.sections().iter().filter(|section| section.visible(show_unavailable)).any(|section| {
+        || page.sections().iter().any(|section| {
             text_matches(&bilingual(section.title), search)
-                || section
-                    .controls
-                    .iter()
-                    .copied()
-                    .filter(|control| control.visible(show_unavailable))
-                    .any(|control| text_matches(&control.search_text(), search))
+                || section.controls.iter().copied().any(|control| text_matches(&control.search_text(), search))
         })
 }
 
@@ -1173,11 +907,6 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
     use soundcraft_engine::Engine;
 
-    /// Whether a preference value is a plain number or unit amount that needs no translation.
-    fn is_numeric(value: &str) -> bool {
-        value.chars().next().is_none_or(|c| c.is_ascii_digit() || matches!(c, '−' | '-' | '—' | '.' | ' ' | '|'))
-    }
-
     /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
     /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
     /// pt-BR catalog lacks is reported here, not a failure.
@@ -1190,51 +919,6 @@ mod tests {
     }
 
     #[test]
-    fn preference_texts_without_a_portuguese_translation_are_reported() {
-        let (mut total, mut missing) = (0usize, Vec::new());
-        let mut check = |text: &str| {
-            if is_numeric(text) {
-                return;
-            }
-            total += 1;
-            if !crate::localization::has_pt_br_entry(text) {
-                missing.push(text.to_owned());
-            }
-        };
-        for page in PreferencesPage::ALL {
-            check(page.label());
-            for section in page.sections() {
-                check(section.title);
-                for control in section.controls {
-                    check(control.label());
-                    match *control {
-                        Control::Choice(_, value) | Control::Value(_, value) => check(value),
-                        Control::ChoiceOptions(_, value, values) => {
-                            check(value);
-                            values.iter().for_each(|v| check(v));
-                        }
-                        Control::Radios(_, values) => values.iter().for_each(|v| check(v)),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        assert!(missing.len() < total, "the pt-BR catalog translates none of the {total} preference texts");
-        if !missing.is_empty() {
-            eprintln!("pt-BR: {} of {total} preference texts have no entry and show in English: {missing:?}", missing.len());
-        }
-    }
-
-    #[test]
-    fn preference_search_matches_both_languages() {
-        let _scope = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        let control = Control::Check("Auto Backup");
-        assert!(text_matches(&control.search_text(), crate::localization::Language::PortugueseBrazil.text("Auto Backup")));
-        assert!(text_matches(&control.search_text(), "auto backup"));
-        assert!(!text_matches(&control.search_text(), "mixagem"));
-    }
-
-    #[test]
     fn sends_default_is_found_by_its_label_and_levels_in_both_languages() {
         let _scope = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
         let text = Control::SendsDefault.search_text();
@@ -1242,6 +926,58 @@ mod tests {
         assert!(text_matches(&text, crate::localization::Language::PortugueseBrazil.text("Sends Default to")), "pt-BR label");
         assert!(text_matches(&text, "0 dB"), "a level");
         assert!(!text_matches(&text, "mixagem"));
+    }
+
+    /// Every preference there is has one place in the window, and nothing in it is out of reach.
+    #[test]
+    fn every_preference_is_offered_once_and_can_be_changed() {
+        let mut keys: Vec<_> = PreferencesPage::ALL
+            .iter()
+            .flat_map(|page| page.sections())
+            .flat_map(|section| section.controls)
+            .filter_map(|control| if let Control::Pref(key) = control { Some(*key) } else { None })
+            .collect();
+        let mut all: Vec<_> = soundcraft_engine::prefs::PREFS.iter().map(|p| p.key).collect();
+        keys.sort_unstable();
+        all.sort_unstable();
+        assert_eq!(keys, all);
+        for page in PreferencesPage::ALL {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = page;
+            harness.run_steps(4);
+            for control in page.sections().iter().flat_map(|section| section.controls) {
+                let shown: Vec<_> = harness.query_all_by_label(control.label()).collect();
+                assert!(!shown.is_empty(), "{page:?}: {}", control.label());
+                assert!(shown.iter().all(|node| !node.accesskit_node().is_disabled()), "{page:?}: {}", control.label());
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_of_the_session_are_those_their_commands_switch() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        for control in PreferencesPage::ALL.iter().flat_map(|page| page.sections()).flat_map(|section| section.controls) {
+            let Control::Session(command, flag, _) = *control else { continue };
+            for on in [true, false] {
+                app.run(command, json!({"value": on})).unwrap();
+                assert_eq!(session_switch(&app.engine.session().edit, flag), on, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_preference_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Editing;
+            harness.run_steps(4);
+            harness.get_by_label("New Tracks Default to Tick Timebase").click();
+            harness.run_steps(2);
+            assert!(!harness.state().engine.prefs.on("tick_tracks"), "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().engine.prefs.on("tick_tracks"), expected, "after {button}");
+        }
     }
 
     /// Creates a complete application harness with Preferences already open.
@@ -1255,109 +991,6 @@ mod tests {
             },
             app,
         )
-    }
-
-    /// Search includes page, section, control, choice and value text.
-    #[test]
-    fn search_matches_pages_sections_labels_and_values() {
-        assert!(page_matches(PreferencesPage::Display, "theme", false));
-        assert!(!page_matches(PreferencesPage::Display, "function tool tips", false));
-        assert!(!page_matches(PreferencesPage::Display, "general color", false));
-        assert!(page_matches(PreferencesPage::Display, "function tool tips", true));
-        assert!(page_matches(PreferencesPage::Editing, "zoom selection", true));
-        assert!(page_matches(PreferencesPage::Metering, "K-20", true));
-        assert!(!page_matches(PreferencesPage::Midi, "waveform cache", true));
-    }
-
-    /// Media Catalog works, so its page stays reachable while the placeholders are hidden.
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn the_media_catalog_shows_with_placeholders_hidden() {
-        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
-        harness.run_steps(4);
-        harness.get_by_label("Operation").click();
-        harness.run_steps(2);
-        assert!(harness.query_all_by_label_contains("Media Catalog").next().is_some());
-    }
-
-    #[test]
-    fn placeholder_visibility_is_shared_between_the_window_and_ui_set() {
-        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
-        harness.run_steps(4);
-        assert!(harness.query_by_label("UI Theme").is_some());
-        assert!(harness.query_by_label("Function Tool Tips").is_none());
-        assert!(harness.query_by_label("General Color").is_none());
-        assert!(harness.query_by_label("Metering").is_none());
-
-        harness.get_by_label("Show unavailable settings").click();
-        harness.run_steps(2);
-        assert!(harness.state().ui.show_unavailable_preferences);
-        assert!(harness.get_by_label("Function Tool Tips").accesskit_node().is_disabled());
-        harness.get_by_label("Metering").click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
-
-        harness.state_mut().run("ui.set", json!({"show_unavailable_preferences": false})).unwrap();
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
-        assert!(harness.query_by_label("Metering").is_none());
-        assert!(harness.query_by_label("UI Theme").is_some());
-
-        harness.get_by_label("Show unavailable settings").click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
-        assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
-
-        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display").click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
-
-        harness.state_mut().run("ui.set", json!({"show_unavailable_preferences": false, "preferences_page": "metering"})).unwrap();
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
-        assert!(harness.query_by_label("Metering").is_none());
-        assert!(harness.query_by_label("UI Theme").is_some());
-
-        // Explicitly choosing the already highlighted fallback replaces the hidden request.
-        let display = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display");
-        assert_eq!(display.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-        display.click();
-        harness.run_steps(2);
-        harness.get_by_label("Show unavailable settings").click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
-        assert!(harness.query_by_label("UI Theme").is_some());
-        assert!(!harness.state().engine.is_dirty());
-    }
-
-    #[test]
-    fn page_shortcuts_keep_their_digits_when_tabs_are_hidden() {
-        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
-        harness.ctx.set_os(egui::os::OperatingSystem::Windows);
-        harness.run_steps(4);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
-        assert!(harness.query_by_label("Metering").is_none());
-
-        let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
-        harness.key_press_modifiers(modifiers, Key::Num5);
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
-        assert!(harness.query_by_label("UI Theme").is_some());
-
-        harness.key_press_modifiers(modifiers, Key::Num4);
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Mixing);
-        assert!(!harness.get_by_value("−∞ dB").accesskit_node().is_disabled());
-
-        harness.get_by_label("Show unavailable settings").click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Mixing);
-        assert!(harness.query_by_label("Metering").is_some());
-
-        harness.key_press_modifiers(modifiers, Key::Num5);
-        harness.run_steps(2);
-        assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
-        assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
     }
 
     /// Implemented preferences use commands without becoming document edits.
@@ -1405,7 +1038,7 @@ mod tests {
     fn draft_sync_preserves_only_user_edited_fields() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         let mut draft = PreferencesDraft::from_live(&app);
-        let before = draft;
+        let before = draft.clone();
         draft.theme = ThemeMode::Light;
         draft.remember_user_edits(before);
 
@@ -1449,7 +1082,7 @@ mod tests {
         draft.theme = ThemeMode::Light;
         draft.reduce_visual_effects = ReduceVisualEffects::Always;
         draft.undo_levels = 1;
-        app.preferences.draft = Some(draft);
+        app.preferences.draft = Some(draft.clone());
 
         assert_eq!(app.run("setup.preferences", json!({})), Ok(json!({"value": false})));
         assert!(app.preferences.draft.is_none());
@@ -1546,7 +1179,7 @@ mod tests {
                 assert_eq!(app.preferences.popup_open, open);
                 assert_eq!(app.preferences.search, if open { "current draft" } else { "" });
                 if open {
-                    let draft = app.preferences.draft.unwrap();
+                    let draft = app.preferences.draft.as_ref().unwrap();
                     assert_eq!(draft.theme, ThemeMode::Dark);
                     assert!(draft.theme_edited);
                     assert_eq!(draft.reduce_visual_effects, ReduceVisualEffects::Always);
@@ -1714,14 +1347,14 @@ mod tests {
     #[test]
     fn short_screens_keep_the_preferences_footer_reachable() {
         assert_eq!(preferences_window_height(1000.0), PREFERENCES_WINDOW_HEIGHT);
-        assert_eq!(preferences_window_height(800.0), 776.0);
+        assert_eq!(preferences_window_height(700.0), 676.0);
 
-        let mut harness = preferences_harness(egui::vec2(1280.0, 800.0));
+        let mut harness = preferences_harness(egui::vec2(1280.0, 700.0));
         harness.run_steps(4);
         let ok = harness.get_by_label("OK").rect();
         let cancel = harness.get_by_label("Cancel").rect();
-        assert!(ok.max.y <= 800.0, "OK button is outside the screen: {ok:?}");
-        assert!(cancel.max.y <= 800.0, "Cancel button is outside the screen: {cancel:?}");
+        assert!(ok.max.y <= 700.0, "OK button is outside the screen: {ok:?}");
+        assert!(cancel.max.y <= 700.0, "Cancel button is outside the screen: {cancel:?}");
     }
 
     /// The application menu invokes the same Preferences command as Setup.

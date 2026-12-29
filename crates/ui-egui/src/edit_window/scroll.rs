@@ -215,7 +215,16 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     if swipe.max_elem() < 6.0 {
         swipe += delta.abs();
     }
+    let let_go = app.edit_layout.swipe.y > 0.0 && !scrolling;
     app.edit_layout.swipe = swipe;
+    if let_go && app.engine.prefs.on("wheel_snaps") {
+        // The track nearest to the top gets there.
+        let top = tl.min.y.max(app.edit_layout.pinned_bottom);
+        let off = app.edit_layout.rows.iter().filter(|(id, _)| !app.edit_layout.pinned.contains(id)).map(|(_, r)| r[1] - top);
+        if let Some(off) = off.min_by(|a, b| a.abs().total_cmp(&b.abs())) {
+            app.edit_layout.scroll_by(off, tl.height());
+        }
+    }
     // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
     let still = ui.input(|i| i.pointer.any_pressed());
     let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
