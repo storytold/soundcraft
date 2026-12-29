@@ -739,7 +739,10 @@ impl AudioState {
                     self.input = Some(r);
                     self.one_interface = direct;
                 }
-                Cmd::MonoListen(enabled) => self.mono_listen = enabled,
+                Cmd::MonoListen(enabled) => {
+                    self.mono_listen = enabled;
+                    self.preview.mono_listen = enabled;
+                }
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
