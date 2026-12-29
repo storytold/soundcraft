@@ -221,7 +221,7 @@ const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE
 fn click_roll_at(h: &mut Harness<'_, SoundApp>, tick: f32, pitch: u8) {
     let rect = panel(&h.ctx);
     let point = pos2(
-        rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0),
+        rect.left() + 48.0 + tick / 1920.0 * (rect.width() - BESIDE_ROLL),
         rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.view.scroll + 4.5,
     );
     h.event(Event::PointerMoved(point));
@@ -321,7 +321,7 @@ fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
     }
     let body = panel(&ctx);
     let left = body.left() + 48.0;
-    let width = body.width() - 52.0;
+    let width = body.width() - BESIDE_ROLL;
     let point = pos2(left + width * 0.25, body.top() + 60.0);
     frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
     frame(&ctx, &mut app, vec![button(point, true)]);
@@ -362,7 +362,7 @@ fn a_snapped_roll_click_can_reach_the_clip_end() {
     }
     let body = panel(&ctx);
     let left = body.left() + 48.0;
-    let width = body.width() - 52.0;
+    let width = body.width() - BESIDE_ROLL;
     for (mode, snap) in [("grid", false), ("slip", true)] {
         app.run("edit.mode", json!({"mode":mode, "snap_to_grid":snap})).unwrap();
         for (tick, expected_sample, expected_fraction) in [(970.0, 24000, 0.5), (1900.0, 48000, 1.0)] {
