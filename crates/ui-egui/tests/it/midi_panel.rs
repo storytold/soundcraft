@@ -309,6 +309,20 @@ fn drawn_midi_cursor(ctx: &egui::Context, app: &mut SoundApp, body: Rect) -> Opt
 }
 
 #[test]
+fn fractional_clip_ends_keep_the_trim_grips_at_the_edges_of_the_roll() {
+    let (mut h, _) = midi_history_harness();
+    let app = h.state_mut();
+    let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":49013, "end":49063})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips":[clip]})).unwrap();
+    app.run("event.tempo", json!({"at":49050, "bpm":60.0})).unwrap();
+    h.run_steps(4);
+    let roll = h.ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-roll"))).unwrap();
+    let start = h.get_by_label("Clip Start").rect().left();
+    let end = h.get_by_label("Clip End").rect().right();
+    assert!((start - roll.left()).abs() < 0.5 && (end - roll.right()).abs() < 0.5, "grips {start}..{end} in {roll:?}");
+}
+
+#[test]
 fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.ui.show_midi_editor = true;
