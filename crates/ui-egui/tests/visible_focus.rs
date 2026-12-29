@@ -150,7 +150,7 @@ fn every_control_tab_reaches_in_the_edit_window_shows_the_focus() {
     h.state_mut().run("edit.mode", json!({"mode": "slip", "snap_to_grid": true})).unwrap();
     h.state_mut().run("edit.select", json!({"tracks": all, "exact": true})).unwrap();
     h.run_steps(3);
-    assert_shown(&mut h, &[("File", 40, 100), ("Track options for Kick", 40, 60), ("Show Kick", 20, 40), ("Kick (1)", 8, 16)]);
+    assert_shown(&mut h, &[("File", 40, 100), ("Track options for Kick", 40, 60), ("Show Kick", 20, 40), ("Kick (subset) (1)", 8, 16)]);
     // The key of an open Output window has an outline too. The window itself covers other headers.
     h.state_mut().ui.output_window = h.state().engine.session().tracks.first().map(|t| t.id);
     h.run_steps(3);

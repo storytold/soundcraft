@@ -101,6 +101,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         monitor_only: false,
         recording: false,
         armed_input: ArmedInput::Clips,
+        bus_pos: 0,
     };
     let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
     process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);
@@ -131,6 +132,43 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     assert_eq!(aux_strip.send_post_age, SignalAge::Mixed);
     assert_eq!(aux_strip.send_post_age.clock(300).at(0), 300);
     assert_eq!(aux_strip.buf, vec![vec![0.25; 16]], "overflow preserves the output instead of silencing it");
+}
+
+/// An aux that nothing goes into rests, and has little say in how late its bus is. Not so an audio track that plays its
+/// clips around a punch, also when the bus it records is silent.
+#[test]
+fn clips_around_a_punch_do_not_rest_while_the_bus_is_silent() {
+    let mut s = Session::default();
+    s.edit.set_flag(MONITOR_ARMED_INPUT, true);
+    let bus = s.add_bus("Silent", ChannelFormat::Mono);
+    let silent = BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.0; 16]], age: SignalAge::Empty, resting_age: SignalAge::Empty, fed: false };
+    let busses = HashMap::from([(bus, silent)]);
+    let live = LiveInput {
+        direct_monitor_available: false,
+        input: &[],
+        midi: &[],
+        ports: None,
+        midi_lost: 0,
+        audition: &[],
+        audition_lost: false,
+        monitor_only: false,
+        recording: true,
+        armed_input: ArmedInput::Punch { from: 4, to: 8 },
+        bus_pos: 0,
+    };
+    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
+    let mut rests = |kind: TrackKind| {
+        let id = s.add_track(kind, ChannelFormat::Mono, None);
+        let t = s.track_mut(id).unwrap();
+        t.mixer.input = Route::Bus(bus);
+        t.mixer.record_arm = kind == TrackKind::Audio;
+        let mut strip = Strip::new();
+        strip.buf = vec![vec![0.0; 16]];
+        process_strip(&s, s.track(id).unwrap(), &mut strip, &busses, &live, blk);
+        strip.resting
+    };
+    assert!(rests(TrackKind::Aux));
+    assert!(!rests(TrackKind::Audio));
 }
 
 /// After a jump the clock stands still until the sound from there arrives. Those frames share one pan, also when the jump
