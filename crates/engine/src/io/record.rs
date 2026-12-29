@@ -116,8 +116,9 @@ pub fn refused_takes(s: &Session) -> Vec<String> {
 impl Recording {
     /// Whether decoding all armed tracks together would reach the disk streaming threshold.
     pub fn large_capture(&self, frames: u64, session_rate: u32) -> bool {
-        // Either the input or its resampled copy can be the larger buffer.
-        let frames = if self.rate != 0 && self.rate < session_rate {
+        // Allow for upsampling a device take. Busses already record at the session
+        // rate, even if an input is open for monitoring at a lower rate.
+        let frames = if self.rate != 0 && self.rate < session_rate && self.takes.iter().any(|t| !t.bus) {
             frames.saturating_mul(u64::from(session_rate)).div_ceil(u64::from(self.rate))
         } else {
             frames

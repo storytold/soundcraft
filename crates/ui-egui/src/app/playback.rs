@@ -999,14 +999,16 @@ impl SoundApp {
         // the recovery plan until Stop can open it for streaming instead.
         let defer = post_roll
             && self.take_plan.as_ref().is_some_and(|plan| {
-                // An input open for monitoring can still report the length of its previous take.
+                // Count only recorders on this pass. A monitoring input can still report its
+                // previous take, and the playhead can be in post-roll while MIDI catches up.
                 let captured = self
-                    .recorder
-                    .as_ref()
-                    .filter(|_| audio_punch)
-                    .map_or_else(|| self.engine.transport.position.saturating_sub(plan.start).max(0) as u64, |r| r.taken());
-                let bus = self.bus_recorders.iter().map(|r| r.taken()).max().unwrap_or_default();
-                plan.large_capture(captured.max(bus).max(frames.unwrap_or_default()), self.engine.session().sample_rate.hz())
+                    .bus_recorders
+                    .iter()
+                    .chain(self.recorder.iter().filter(|_| audio_punch))
+                    .map(Recorder::taken)
+                    .max()
+                    .unwrap_or_else(|| self.engine.transport.position.saturating_sub(plan.start).max(0) as u64);
+                plan.large_capture(captured.max(frames.unwrap_or_default()), self.engine.session().sample_rate.hz())
             });
         if wait.is_some() || short || defer {
             if defer
@@ -6258,6 +6260,61 @@ mod tests {
     }
 
     #[test]
+    fn post_roll_heard_by_midi_does_not_make_a_bus_take_large() {
+        use soundcraft_model::{ChannelFormat, Route};
+        use soundcraft_playback::midi::MidiInputs;
+        use soundcraft_playback::record::{Recorder, TakeFiles};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name":"Print","format":"mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let bus = app.engine.session_mut().add_bus("Feed", ChannelFormat::Mono);
+        app.engine.session_mut().tracks[0].mixer.input = Route::Bus(bus);
+        app.run("track.new", json!({"name":"Keys","kind":"instrument","format":"mono"})).unwrap();
+        let keys = app.engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+        app.run("mix.record_arm", json!({"tracks":[track,keys],"value":true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.recorder = Some(Recorder::without_device(48_000, 1));
+
+        // The bus ends below the streaming threshold. By the time MIDI hears
+        // punch-out the playhead has gone beyond it, with no further bus audio.
+        let end = 8_388_000;
+        let lag = 1_024;
+        app.run("edit.select", json!({"start":0,"end":end})).unwrap();
+        let edit = &mut app.engine.session_mut().edit;
+        edit.pre_post_roll = true;
+        edit.pre_roll = 0;
+        edit.post_roll = 6_000;
+        let path = dir.path().join("Print.wav");
+        let files =
+            TakeFiles { create_parent: false, samples: u64::MAX, part: soundcraft_engine::io::take_part, header: soundcraft_engine::io::take_header };
+        let mut writer = Recorder::of_bus(bus, ChannelFormat::Mono, 48_000);
+        writer.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        app.bus_recorders.push(writer);
+        app.arm_in_test = Some(Box::new(move || Ok(vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: true }])));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording && !app.midi_take_inputs.is_empty(), "{}", app.ui.status);
+        for _ in 0..end / 1_000 {
+            app.bus_recorders[0].feed(&[0.25; 1_000]);
+        }
+        let plan = app.take_plan.as_ref().unwrap();
+        assert!(!plan.large_capture(app.bus_recorders[0].taken(), 48_000));
+        assert!(plan.large_capture((end + lag) as u64, 48_000));
+        app.engine.transport.position = end + lag - 1;
+        app.punch_out_for_post_roll(lag);
+        assert!(app.engine.transport.recording);
+        app.engine.transport.position += 1;
+        app.punch_out_for_post_roll(lag);
+        assert!(!app.engine.transport.recording && app.is_playing());
+        let placed = app.engine.session().track(track).unwrap().clips().len();
+        app.run("edit.select", json!({"start":0,"end":1_000,"tracks":[track]})).unwrap();
+        app.run("edit.copy", json!({"tracks":[track]})).unwrap();
+        assert_eq!((placed, app.is_playing()), (1, true), "Copy must not stop a bus take that fits in memory");
+    }
+
+    #[test]
     fn a_long_bus_take_waits_for_stop_and_streams_after_post_roll() {
         let (mut app, track, path, end) = pending_large_capture("bus-post-roll", true);
         assert!(app.take_tail.as_ref().is_some_and(|tail| tail.defer));
@@ -6288,6 +6345,9 @@ mod tests {
         plan.rate = 24_000;
         assert!(!plan.large_capture(5_000_000, 24_000));
         assert!(plan.large_capture(5_000_000, 48_000));
+        // A monitoring input may run at 24 kHz, but the bus already records at 48 kHz.
+        plan.takes[0].bus = true;
+        assert!(!plan.large_capture(5_000_000, 48_000));
         let _ = std::fs::remove_file(path);
     }
 
