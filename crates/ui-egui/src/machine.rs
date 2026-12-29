@@ -155,13 +155,18 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"armed": app.machine.armed.iter().map(|t| t + 1).collect::<Vec<_>>()}))
 }
 
-/// Opens one of the windows. A first machine is there to begin with.
-pub(crate) fn open(app: &mut SoundApp, profiles: bool, value: Option<bool>) -> Value {
+/// A first machine is there to begin with.
+pub(crate) fn prepare(app: &mut SoundApp) {
     if app.ui.machines.is_empty() {
         app.ui.machines.push(Profile { name: crate::localized_format!("Machine {n}", n = 1), ..Profile::default() });
         app.ui.machine = 0;
     }
     app.machine.ports = soundcraft_playback::sync::output_ports().unwrap_or_default();
+}
+
+/// Opens one of the windows.
+pub(crate) fn open(app: &mut SoundApp, profiles: bool, value: Option<bool>) -> Value {
+    prepare(app);
     let shown = if profiles { &mut app.machine.profiles } else { &mut app.machine.arming };
     *shown = value.unwrap_or(!*shown);
     json!({"value": *shown})
@@ -257,34 +262,37 @@ fn profiles(app: &mut SoundApp, ctx: &egui::Context) {
     let window = crate::window_style::window(text("Machine Track Arming Profiles"))
         .id(egui::Id::unique("Machine Track Arming Profiles"))
         .default_pos(ctx.content_rect().center() - egui::vec2(220.0, 280.0));
-    let shown = window.open(&mut open_now).default_width(420.0).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            choose(app, ui);
-            if ui.button(text("New")).clicked() {
-                let name = crate::localized_format!("Machine {n}", n = app.ui.machines.len() + 1);
-                app.machine.armed.clear();
-                app.send_arming();
-                app.ui.machines.push(Profile { name, ..Profile::default() });
-                app.ui.machine = app.ui.machines.len() - 1;
-            }
-            if ui.add_enabled(app.ui.machines.len() > 1, Button::new(text("Delete"))).clicked() {
-                app.machine.armed.clear();
-                app.send_arming();
-                app.ui.machines.remove(app.ui.machine);
-                app.ui.machine = 0;
-            }
-        });
-        ui.separator();
-        let ports = app.machine.ports.clone();
-        let Some(p) = app.ui.machines.get_mut(app.ui.machine) else { return };
-        fields(p, &ports, ui);
-        app.machine.armed.retain(|t| *t < p.tracks.len());
-        if ui.button(text("Look for MIDI outputs again")).clicked() {
-            app.machine.ports = soundcraft_playback::sync::output_ports().unwrap_or_default();
-        }
-    });
+    let shown = window.open(&mut open_now).default_width(420.0).show(ctx, |ui| profile(app, ui));
     crate::panels::escape_window(ctx, &shown, &mut open_now);
     app.machine.profiles = open_now;
+}
+
+/// The machine in use, to choose and to set.
+pub(crate) fn profile(app: &mut SoundApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        choose(app, ui);
+        if ui.button(text("New")).clicked() {
+            let name = crate::localized_format!("Machine {n}", n = app.ui.machines.len() + 1);
+            app.machine.armed.clear();
+            app.send_arming();
+            app.ui.machines.push(Profile { name, ..Profile::default() });
+            app.ui.machine = app.ui.machines.len() - 1;
+        }
+        if ui.add_enabled(app.ui.machines.len() > 1, Button::new(text("Delete"))).clicked() {
+            app.machine.armed.clear();
+            app.send_arming();
+            app.ui.machines.remove(app.ui.machine);
+            app.ui.machine = 0;
+        }
+    });
+    ui.separator();
+    let ports = app.machine.ports.clone();
+    let Some(p) = app.ui.machines.get_mut(app.ui.machine) else { return };
+    fields(p, &ports, ui);
+    app.machine.armed.retain(|t| *t < p.tracks.len());
+    if ui.button(text("Look for MIDI outputs again")).clicked() {
+        app.machine.ports = soundcraft_playback::sync::output_ports().unwrap_or_default();
+    }
 }
 
 fn fields(p: &mut Profile, ports: &[String], ui: &mut egui::Ui) {

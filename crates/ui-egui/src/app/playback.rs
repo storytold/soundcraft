@@ -321,6 +321,10 @@ impl SoundApp {
             self.ui.status = format!("{why} {how}");
             return;
         }
+        if self.is_playing() && self.engine.session().edit.flag(soundcraft_engine::cmd::NO_QUICK_PUNCH) {
+            self.ui.say(crate::localization::text("Stop first: with Options › Punch Recording off, Record doesn't punch in during playback.").into());
+            return;
+        }
         let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm);
         if !armed {
             let why = if self.engine.session().tracks.is_empty() {
@@ -1008,6 +1012,9 @@ impl SoundApp {
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
+        if !ids.is_empty() && plan.pass.is_none() && self.engine.session().edit.flag("options.destructive_punch") {
+            self.join_punched(&ids);
+        }
         // Some tracks placed clips, others only lost theirs to the offset.
         if let Some(kept) = offset_kept.filter(|_| !(ids.is_empty() && midi_clips == 0)) {
             self.ui.status = format!("{} {kept}", self.ui.status);
@@ -1050,6 +1057,21 @@ impl SoundApp {
         }
     }
 
+    /// Options › DestructivePunch: a punch becomes part of the one clip its track has, in a new file. Undo goes back to the
+    /// clips it was made of, whose files stay.
+    fn join_punched(&mut self, ids: &[soundcraft_model::ClipId]) {
+        let s = self.engine.session();
+        let tracks: std::collections::BTreeSet<u64> = ids.iter().filter_map(|c| s.find_clip(*c)).map(|(t, _)| t.0).collect();
+        let several = |t: &u64| s.track(soundcraft_model::TrackId(*t)).is_some_and(|t| t.clips().len() > 1);
+        let tracks: Vec<u64> = tracks.into_iter().filter(several).collect();
+        if tracks.is_empty() {
+            return;
+        }
+        if let Err(why) = self.engine.execute("options.prepare_dpe_tracks", &serde_json::json!({"tracks": tracks})) {
+            self.ui.say(crate::localization::error_text(&why.to_string()));
+        }
+    }
+
     /// The status for the takes that kept nothing only because of the record offset (`offset`
     /// samples), by the first file of each (`files`): where they are, so they can be found and
     /// imported. A take in the temporary folder a session with no autosave folder records into is
@@ -1082,16 +1104,12 @@ impl SoundApp {
 
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
     /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
-    /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
+    /// every pass of it goes. Otherwise it is Stop.
     fn cancel_take(&mut self) {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
             }
-            return;
-        }
-        if self.engine.session().edit.record_mode == "destructive" {
-            self.ui.status = crate::localization::text("Cannot cancel the take while Destructive Record is on").into();
             return;
         }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
@@ -4979,17 +4997,29 @@ mod tests {
         }
     }
 
-    /// Right behind Cancel Record Take, what starts playback over plays, as right behind Stop. Destructive Record refuses to
-    /// cancel, so there the take goes on and they still wait.
+    /// Right behind Cancel Record Take, what starts playback over plays, as right behind Stop.
     #[test]
     fn play_edit_right_behind_a_cancelled_take_plays() {
-        for destructive in [false, true] {
+        let mut app = midi_pass();
+        app.run("transport.cancel_take", json!({})).unwrap();
+        app.run("transport.play_selection", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!((app.engine.transport.recording, app.is_playing()), (false, true));
+    }
+
+    /// Options › Punch Recording off: Record during playback says so and leaves it running.
+    #[test]
+    fn record_punches_in_during_playback_only_with_the_option_on() {
+        for on in [true, false] {
             let mut app = midi_pass();
-            app.run("options.destructive_record", json!({"value": destructive})).unwrap();
-            app.run("transport.cancel_take", json!({})).unwrap();
-            assert_eq!(app.run("transport.play_selection", json!({})).is_err(), destructive);
-            app.handle_transport(1.0 / 60.0);
-            assert_eq!((app.engine.transport.recording, app.is_playing()), (destructive, true));
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.run("options.quickpunch", json!({"value": on})).unwrap();
+            app.run("transport.play", json!({})).unwrap();
+            app.handle_transport(0.1);
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.1);
+            assert_eq!((app.is_playing(), app.engine.transport.recording), (true, on), "{}", app.ui.status);
         }
     }
 
@@ -5591,20 +5621,6 @@ mod tests {
             press_cmd_period(&mut app, os);
             assert!(!app.is_playing(), "{os:?}");
         }
-    }
-
-    /// Canceling is not allowed in Destructive Record mode. The take goes on, and
-    /// the status line says why.
-    #[test]
-    fn cmd_period_in_destructive_record_keeps_recording_and_says_why() {
-        let take = take_file("cancel-destructive", 48_000);
-        let (mut app, _) = recording_into(&take, None);
-        app.run("options.destructive_record", json!({"value": true})).unwrap();
-        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
-        assert!(app.engine.transport.recording && app.is_playing(), "the take goes on");
-        assert!(take.exists());
-        assert!(app.ui.status.contains("Destructive Record"), "{}", app.ui.status);
-        let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
     /// The finished first file of a long take can be linked into the session while the take goes on.

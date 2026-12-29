@@ -20,6 +20,7 @@ pub mod edit;
 pub mod feature_names;
 pub mod file_access;
 pub mod folders;
+mod follow;
 pub mod inspect;
 pub mod io;
 #[cfg(test)]
@@ -1990,8 +1991,7 @@ impl Engine {
         self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
             R::Record | R::RecordInto(_) => !recording,
             R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
-            // Destructive Record refuses to cancel, so that take goes on.
-            R::CancelTake => recording && self.session().edit.record_mode == "destructive",
+            R::CancelTake => false,
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
             _ => recording,
@@ -2082,6 +2082,9 @@ impl Engine {
                 // A command that adds or reorders tracks may leave a folder apart from its members
                 // (a new track inserted after a member, say): put the folder order back, in the same
                 // step.
+                if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
+                    follow::along(&before, &mut self.doc);
+                }
                 if !Arc::ptr_eq(&before, &self.doc) && folders::tracks_changed(&before, &self.doc) && !folders::in_folder_order(&self.doc) {
                     folders::normalize_folder_order(Arc::make_mut(&mut self.doc));
                 }

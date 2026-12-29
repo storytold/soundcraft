@@ -16,6 +16,21 @@ macro_rules! toggle {
     };
 }
 
+/// A switch that is on until its flag says off, for what sessions did before they had it.
+macro_rules! inverse {
+    ($id:literal, $label:literal, $sc:expr, $flag:expr) => {
+        cmd!(noundo $id, $label, ["Options"], $sc, "{value?: bool}: on in a new session", always, |e, p| {
+            let s = e.session_mut();
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(s.edit.flag($flag));
+            s.edit.set_flag($flag, !on);
+            Ok(json!({"value": on}))
+        })
+    };
+}
+
+/// The flag that takes QuickPunch away: Record during playback then does not punch in.
+pub const NO_QUICK_PUNCH: &str = "options.no_quick_punch";
+
 /// What the `flags` and `values` keys of settings that `setup.reset_edit_state` resets start with. A
 /// key not listed is kept: losing content has no undo, a setting left as it was can be changed.
 const EDIT_SETTINGS: &[&str] = &[
@@ -35,7 +50,8 @@ const EDIT_SETTINGS: &[&str] = &[
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         toggle!("options.loop_record", "Loop Record", ["Options"], Some("Alt+L"), loop_record),
-        toggle!("options.quickpunch", "Punch Recording", ["Options"], Some("Cmd+Shift+P"), quickpunch),
+        inverse!("options.quickpunch", "Punch Recording", Some("Cmd+Shift+P"), NO_QUICK_PUNCH),
+        inverse!("options.midi_thru", "MIDI Thru", None, soundcraft_mix::NO_MIDI_THRU),
         toggle!("options.pre_post_roll", "Pre/Post-Roll", ["Options"], Some("Cmd+K"), pre_post_roll),
         toggle!("options.loop_playback", "Loop Playback", ["Options"], Some("Cmd+Shift+L"), loop_playback),
         toggle!("options.link_timeline_edit", "Link Timeline and Edit Selection", ["Options"], Some("Shift+/"), link_timeline_edit),
@@ -51,8 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
         toggle!("options.midi_merge", "MIDI Merge", [], None, midi_merge),
         toggle!("options.pre_fader_metering", "Pre-Fader Metering", ["Options"], None, pre_fader_metering),
         toggle!("options.delay_compensation", "Delay Compensation", ["Options"], None, delay_compensation),
-        cmd!(noundo "options.destructive_record", "Destructive Record", ["Options"], None, "{value?: bool}", always, |e, p| record_mode(e, p, "destructive")),
-        cmd!(noundo "options.trackpunch", "TrackPunch", ["Options"], Some("Cmd+Shift+T"), "{value?: bool}", always, |e, p| record_mode(e, p, "trackpunch")),
+        cmd!(noundo "options.trackpunch", "TrackPunch", ["Options"], None, "{value?: bool}", always, |e, p| record_mode(e, p, "trackpunch")),
         cmd!(noundo "options.scrolling", "Edit Window Scrolling", ["Options", "Edit Window Scrolling"], None, "{mode: none|after_playback|page|continuous|center}", always, |e, p| {
             let m = str_param(p, "mode").filter(|m| ["none", "after_playback", "page", "continuous", "center"].contains(m)).ok_or_else(|| bad("options.scrolling", "unknown mode"))?.to_string();
             e.session_mut().edit.scrolling = m.clone();

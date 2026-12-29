@@ -221,6 +221,11 @@ impl HostWindow {
     /// question asked there.
     pub fn set_aside(&self, _aside: bool) {}
 
+    /// Whether a picture was asked for in the window itself: no button for it here.
+    pub fn picture_asked(&self) -> bool {
+        false
+    }
+
     /// What the window shows, the plugin's own window in it included. `None` when it is partly off the screen.
     pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
         use x11rb::protocol::xproto::ImageFormat;

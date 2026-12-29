@@ -965,9 +965,7 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
         if !cx.shows(key) {
             continue;
         }
-        // On every strip, so that the sections and the faders under them stay level.
-        let open: Vec<bool> = (0..rows::SLOTS).map(|k| is_send && sends::expanded(app.engine.session(), k)).collect();
-        let heights: Vec<f32> = open.iter().map(|o| if *o { 17.0 + sends::EXPANDED_H } else { 17.0 }).collect();
+        let heights = [17.0; rows::SLOTS];
         let has_sends = soundcraft_mix::has_pan_and_sends(track.kind);
         let rows = rows::shown(app, key);
         let sec = rows::section(app, ui, cx, key, y, &heights, |k| {
@@ -984,16 +982,11 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
         }
         section_label(ui, sec, title, narrow);
         let mut top = sec.min.y + 15.0;
-        for (k, open) in open.into_iter().enumerate().take(rows) {
+        for k in 0..rows {
             let sr = Rect::from_min_size(pos2(x0 + 2.0, top), vec2(inner_w - 4.0, 15.0));
             top += 17.0;
             if is_send {
                 send_slot(app, ui, track, k, sr);
-                if open {
-                    let controls = Rect::from_min_size(pos2(x0 + 4.0, top), vec2(inner_w - 8.0, sends::EXPANDED_H));
-                    sends::send_controls(app, ui, track, k, controls);
-                    top += sends::EXPANDED_H;
-                }
             } else {
                 insert_slot(app, ui, track, k, sr);
             }

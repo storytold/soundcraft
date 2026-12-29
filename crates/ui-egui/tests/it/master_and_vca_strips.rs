@@ -14,9 +14,7 @@ fn harness(window: MainWindow) -> Harness<'static, SoundApp> {
         app.run("track.new", json!({"name": name, "kind": kind, "format": "stereo"})).unwrap();
         app.run("track.height", json!({"tracks": [name], "height": "large"})).unwrap();
     }
-    for column in ["view.edit_io", "view.edit_sends_ae", "view.edit_sends_fj"] {
-        app.run(column, json!({})).unwrap();
-    }
+    app.run("view.edit_io", json!({})).unwrap();
     app.ui.mix_views = ["sends_ae", "sends_fj", "io"].map(String::from).to_vec();
     app.ui.window = window;
     let mut h =
@@ -97,11 +95,10 @@ fn a_master_switches_the_metronome_and_mono_and_mutes_the_mix() {
 }
 
 #[test]
-fn edit_rows_of_masters_and_vcas_have_no_pan_and_no_sends() {
+fn edit_rows_of_masters_and_vcas_have_no_pan() {
     let h = harness(MainWindow::Edit);
-    for (track, pan, sends) in [("Vox", true, 10), ("Main", false, 0), ("Lead", false, 0)] {
+    for (track, pan) in [("Vox", true), ("Main", false), ("Lead", false)] {
         assert_eq!(h.query_by_label_contains(&format!("{track} pan")).is_some(), pan, "{track}");
-        assert_eq!(send_slots(&h, track), sends, "{track}");
         assert!(h.query_by_label_contains(&format!("{track} volume")).is_some(), "{track} has a volume");
     }
 }

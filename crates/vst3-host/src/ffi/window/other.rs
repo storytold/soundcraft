@@ -28,6 +28,11 @@ impl HostWindow {
 
     pub fn set_aside(&self, _aside: bool) {}
 
+    /// Whether a picture was asked for in the window itself: no button for it here.
+    pub fn picture_asked(&self) -> bool {
+        false
+    }
+
     pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
         None
     }

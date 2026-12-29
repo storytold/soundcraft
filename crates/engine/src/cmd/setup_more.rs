@@ -2,7 +2,7 @@
 //! shortcuts, MIDI setup) and File › Import › Session Data.
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
-use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, values_with_prefix};
+use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
@@ -28,7 +28,6 @@ pub fn specs() -> Vec<CommandSpec> {
             "Marker Target Follows First Selected Track",
             "options.marker_target_follows_first_selected_track"
         ),
-        option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
         option!("options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
         option!("options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
@@ -75,7 +74,6 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
         cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default, which goes by how much memory the computer has} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
-        cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
         cmd!(
             "setup.io",
             "I/O...",
@@ -296,31 +294,6 @@ fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
         .map(|t| json!({"track": t.id, "name": t.name, "path": text(&s.edit, &format!("disk.track.{}", t.id.0)).unwrap_or_else(|| root.clone())}))
         .collect();
     Ok(json!({"root": root, "tracks": rows}))
-}
-
-fn peripherals(e: &mut Engine, p: &Value) -> Result<Value> {
-    let s = e.session_mut();
-    if let Some(m) = p.get("settings").and_then(Value::as_object) {
-        for (k, v) in m.iter().take(256) {
-            let key: String = k.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')).take(64).collect();
-            if key.is_empty() {
-                continue;
-            }
-            let key = format!("peripherals.{key}");
-            match v {
-                Value::Bool(b) => s.edit.set_flag(&key, *b),
-                Value::Number(n) => {
-                    if let Some(x) = n.as_f64().filter(|x| x.is_finite()) {
-                        s.edit.values.insert(key, x);
-                    }
-                }
-                Value::String(t) => set_text(&mut s.edit, &key, Some(t)),
-                _ => {}
-            }
-        }
-    }
-    let flags: Vec<&String> = s.edit.flags.iter().filter(|f| f.starts_with("peripherals.")).collect();
-    Ok(json!({"values": values_with_prefix(&s.edit, "peripherals."), "flags": flags}))
 }
 
 fn io_state(s: &Session) -> Value {
@@ -1092,10 +1065,10 @@ mod tests {
     #[test]
     fn option_flags_toggle() {
         let mut e = Engine::default();
-        assert_eq!(e.execute("options.midi_thru", &json!({})).unwrap()["value"], true);
-        assert!(e.session().edit.flag("options.midi_thru"));
-        e.execute("options.midi_thru", &json!({"value": false})).unwrap();
-        assert!(!e.session().edit.flag("options.midi_thru"));
+        assert_eq!(e.execute("options.transport_online", &json!({})).unwrap()["value"], true);
+        assert!(e.session().edit.flag("options.transport_online"));
+        e.execute("options.transport_online", &json!({"value": false})).unwrap();
+        assert!(!e.session().edit.flag("options.transport_online"));
     }
 
     /// Renaming a bus or an output to the name it already has changes nothing, so it adds no

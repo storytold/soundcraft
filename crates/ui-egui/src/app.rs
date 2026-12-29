@@ -20,7 +20,6 @@ pub(crate) mod plugin_watch;
 mod plugins;
 
 pub(crate) use audio::{Reopening, SignalWatch, Stall, one_driver_per_process};
-pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
@@ -90,7 +89,6 @@ impl SoundApp {
             document_command_status: None,
             copy_to_send_status: None,
             save_note: None,
-            audio_health_report: None,
             services,
             native_menu_bar: false,
             autosave_dir: None,
@@ -253,6 +251,8 @@ impl SoundApp {
             aaf_export: Default::default(),
             machine: Default::default(),
             surface: Default::default(),
+            peripherals: Default::default(),
+            click_window: false,
             fader_selection: Default::default(),
             transcript: Default::default(),
             held_solo: None,
@@ -728,6 +728,8 @@ impl SoundApp {
         crate::track_widths::show(self, &ctx);
         crate::machine::show(self, &ctx);
         crate::surface::window::show(self, &ctx);
+        crate::peripherals::show(self, &ctx);
+        crate::click_window::show(self, &ctx);
         // From the Plugin Browser or the plug-ins docked at the right.
         crate::plugin_browser::drag_label(&ctx);
         crate::ara::window(self, &ctx);

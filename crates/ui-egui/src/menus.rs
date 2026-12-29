@@ -38,8 +38,6 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("file.import_audio.cancel", "Cancel Import", "", None),
     ("session.open.cancel", "Cancel Opening Session", "", None),
-    ("window.session_info", "Session Info", "", None),
-    ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About Orion-Studio", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
@@ -61,6 +59,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.disk_allocation", "Disk Allocation...", "Setup > Disk Allocation...", None),
     ("window.machine_profiles", "Machine Track Arming Profiles...", "Setup > Machine Track Arming Profiles...", None),
+    ("window.click_countoff", "Click/Countoff", "Setup > Click/Countoff...", None),
+    ("window.peripherals", "Peripherals", "Setup > Peripherals...", None),
     ("window.control_surfaces", "Control Surfaces...", "Setup > Control Surfaces...", None),
     ("ui.control_surfaces", "Set Up Control Surfaces", "", None),
     ("window.machine_arming", "Machine Track Arming", "Window > Machine Track Arming", None),
@@ -225,10 +225,6 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
     ("AudioSuite > Dynamics > Dyn3 De-Esser", "de_esser"),
     ("AudioSuite > Dynamics > Dyn3 Expander/Gate", "expander_gate"),
     ("AudioSuite > Dynamics > Maxim", "maximizer"),
-    ("AudioSuite > Pitch Shift > Pitch II", "pitch_shift"),
-    ("AudioSuite > Pitch Shift > Pitch Shift Legacy", "pitch_shift"),
-    ("AudioSuite > Pitch Shift > Time Shift", "time_stretch"),
-    ("AudioSuite > Pitch Shift > Vari-Fi", "speed_ramp"),
     ("AudioSuite > Reverb > D-Verb", "room_reverb"),
     ("AudioSuite > Delay > Mod Delay III", "mod_delay"),
     ("AudioSuite > Modulation > Sci-Fi", "ring_mod"),
@@ -312,7 +308,7 @@ fn insert_path(roots: &mut Vec<MenuNode>, line: &str) {
 
 /// Offline leaves whose name waits on RFC-0029. They keep the catalog's own text and are listed
 /// beside the processor that implements them, so no menu item disappears.
-const DEFERRED_LABELS: &[&str] = &["AudioSuite > Pitch Shift > Pitch Shift Legacy", "AudioSuite > Other > Time Compression Expansion"];
+const DEFERRED_LABELS: &[&str] = &["AudioSuite > Other > Time Compression Expansion"];
 
 /// Display names come from our processor registry; paths remain legacy automation keys.
 fn display_menu_label(path: &str, fallback: &str) -> String {
@@ -450,7 +446,7 @@ pub fn tree() -> Vec<MenuNode> {
 /// The observed catalog ends at Inserts F-J: the sections for the slots after it follow that item, in each menu that
 /// lists the sections.
 fn add_insert_sections(roots: &mut [MenuNode]) {
-    for (menu, submenu) in [("View", "View > Edit Window Views"), ("Track", "Track > Bypass Inserts")] {
+    for (menu, submenu) in [("Track", "Track > Bypass Inserts")] {
         let Some(node) = roots.iter_mut().find(|n| n.path == menu).and_then(|n| n.children.iter_mut().find(|n| n.path == submenu)) else { continue };
         let mut at = node.children.len();
         for section in INSERT_SECTIONS {
@@ -485,12 +481,6 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                         // Nightly has no in-app updater: ArtCraft Launcher installs and updates it.
                         if app.update_services_allowed() && ui.button(crate::localization::text("Check for Updates…")).clicked() {
                             let _ = app.run("app.checkForUpdates", json!({}));
-                        }
-                        if ui.button(crate::localization::text("Session Info")).clicked() {
-                            app.ui.show_session_info = true;
-                        }
-                        if ui.button(crate::localization::text("Session Audio Health")).clicked() {
-                            let _ = app.run("window.audio_health", json!({"value": true}));
                         }
                         ui.separator();
                         if ui.button(crate::localization::text("Quit")).clicked() {
@@ -565,7 +555,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 /// The parts of the AudioSuite menu no plugin does: they turn, level or stretch the clip itself.
-const CLIP_PROCESSES: [&str; 2] = ["AudioSuite > Other", "AudioSuite > Pitch Shift"];
+const CLIP_PROCESSES: [&str; 1] = ["AudioSuite > Other"];
 
 /// The AudioSuite menu: the person's own plugins first, then what changes the clip itself, and the built-in effects in a
 /// submenu of their own.
@@ -578,6 +568,11 @@ fn audiosuite_menu(app: &mut SoundApp, ui: &mut egui::Ui, root: &MenuNode, extra
     for n in own {
         menu_node(app, ui, n, extra);
     }
+    let in_pitch = |menu: &str| menu == soundcraft_engine::pack::PITCH_MENU;
+    if let Some(p) = crate::pack::some_menus(ui, |menu, _| in_pitch(menu)) {
+        crate::pack::process(app, p);
+        ui.close();
+    }
     ui.separator();
     ui.menu_button(crate::localization::text("Built-in Plugins"), |ui| {
         if !soundcraft_engine::pack::in_use() {
@@ -586,7 +581,8 @@ fn audiosuite_menu(app: &mut SoundApp, ui: &mut egui::Ui, root: &MenuNode, extra
             }
             return;
         }
-        if let Some(p) = crate::pack::menus(ui, |_| true) {
+        let chosen = crate::pack::some_menus(ui, |menu, _| !in_pitch(menu));
+        if let Some(p) = crate::pack::relay(ui).or(chosen) {
             crate::pack::process(app, p);
             ui.close();
         }
@@ -670,7 +666,11 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
 /// disabled) and `ui.menu.invoke` refuses them, so nothing claims an effect it doesn't have
 /// (AGENTS.md rule 15); engine callers still reach them and are told so in the result. Remove one
 /// when its feature lands.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[];
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
+    ("options.trackpunch", "tracks can't be punched in and out one by one during a take yet"),
+    ("options.layered_editing", "a clip that is covered is still trimmed"),
+    ("event.renumber_bars", "bars always start at 1"),
+];
 
 /// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
@@ -754,7 +754,11 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.plugin_browser") => app.ui.show_plugin_browser,
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
-        Some("options.quickpunch") => e.quickpunch,
+        Some("options.quickpunch") => !e.flag(soundcraft_engine::cmd::NO_QUICK_PUNCH),
+        Some("options.midi_thru") => !e.flag(soundcraft_mix::NO_MIDI_THRU),
+        Some("options.mirrored_midi") => e.mirrored_midi,
+        Some("video.online") => !e.flag(crate::video_track::OFFLINE_FLAG),
+        Some("options.scrolling") => params_for(path, "options.scrolling")["mode"] == e.scrolling.as_str(),
         Some("mix.preamp_all") => soundcraft_engine::cmd::preamp::any_on(app.engine.session()),
         Some("options.pre_post_roll") => e.pre_post_roll,
         Some("options.link_timeline_edit") => e.link_timeline_edit,
@@ -792,7 +796,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.config_auto_update") => app.extra.auto_update_config,
         Some("view.mix_section") => path.rsplit(" > ").next().map(mix_section_id).is_some_and(|s| app.ui.mix_views.iter().any(|v| v == s)),
         // Edit Window Views: `view.edit_io` shows the column of the flag `edit_view.io`. All and Minimal have no flag.
-        Some(id) => id.strip_prefix("view.edit_").is_some_and(|view| e.flag(&format!("edit_view.{view}"))),
+        Some(id) => soundcraft_engine::cmd::switch_flag(id).is_some_and(|flag| e.flag(flag)),
         None => false,
     }
 }
@@ -878,6 +882,8 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Hardware...", "window.playback_engine"),
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
+    ("Setup > Peripherals...", "window.peripherals"),
+    ("Setup > Click/Countoff...", "window.click_countoff"),
     ("Setup > I/O...", "window.io_setup"),
     ("Setup > Disk Allocation...", "window.disk_allocation"),
     ("Track > ARA Plugins > ARA Plug-ins...", "window.ara_plugins"),
@@ -1038,8 +1044,6 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "event.tempo_scale" => open_tempo_op(app, "scale"),
         "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
-        // Shows what the command returns in the Session Info window.
-        "file.get_info" => app.ui.show_session_info = true,
         // Its dialog had no clip to show, and without one the command would reset the clips.
         "clip.elastic_properties" => app.ui.say(app.ui.language.text("Select an audio clip.").to_owned()),
         // The amount is chosen in the MIDI Operations window.
@@ -1185,6 +1189,11 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.transcribe" => crate::transcribe::command,
         "ui.machine_arm" => crate::machine::command,
         "ui.control_surfaces" => crate::surface::run,
+        "window.click_countoff" => |app, p| {
+            app.click_window = p.get("value").and_then(Value::as_bool).unwrap_or(!app.click_window);
+            Ok(json!({"value": app.click_window}))
+        },
+        "window.peripherals" => |app, p| Ok(crate::peripherals::open(app, p.get("value").and_then(Value::as_bool))),
         "window.control_surfaces" => |app, p| Ok(crate::surface::window::open(app, p.get("value").and_then(Value::as_bool))),
         #[cfg(not(target_arch = "wasm32"))]
         "window.transcribe" => |app, _| {
@@ -1341,11 +1350,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"cancelled": busy})
         }
         "session.open.cancel" => json!({"cancelled": crate::opening::cancel(app)}),
-        "window.session_info" => toggle(&mut app.ui.show_session_info),
-        "window.audio_health" => {
-            app.audio_health_report = None;
-            toggle(&mut app.ui.show_audio_health)
-        }
         "window.about" => toggle(&mut app.ui.show_about),
         "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
         "window.midi_front" => {
@@ -1461,6 +1465,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             } else {
                 let n = app.ui.configurations.len() + 1;
                 app.ui.configurations.push((format!("Configuration {n}"), v));
+                app.ui.say(crate::localized_format!("Saved configuration {name}", name = format!("Configuration {n}")));
             }
             json!({"configurations": app.ui.configurations.len()})
         }
@@ -1481,8 +1486,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_plugins = false;
             app.ui.show_plugin_browser = false;
             app.ui.show_plugin_slot = false;
-            app.ui.show_session_info = false;
-            app.ui.show_audio_health = false;
             app.ui.show_preferences = false;
             crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
@@ -1989,11 +1992,7 @@ mod tests {
         let command = command_for_path("Event > Beat Detective", &ui_aliases()).unwrap();
         invoke_menu(&mut app, &command, "Event > Beat Detective");
         assert!(app.ui.show_beat_detective);
-        for (path, expected) in [
-            ("AudioSuite > Pitch Shift > Vari-Fi", "Speed Ramp"),
-            ("AudioSuite > Harmonic > Lo-Fi", "Bit Crusher"),
-            ("Options > Activate HEAT", "Activate Preamps"),
-        ] {
+        for (path, expected) in [("AudioSuite > Harmonic > Lo-Fi", "Bit Crusher"), ("Options > Activate HEAT", "Activate Preamps")] {
             assert_eq!(display_menu_label(path, path.rsplit(" > ").next().unwrap()), expected);
         }
     }
@@ -2015,10 +2014,6 @@ mod tests {
             Vec::new()
         }
         let tree = tree();
-        let pitch_shift = labels(&tree, "AudioSuite > Pitch Shift");
-        assert!(pitch_shift.contains(&"Pitch Shift"), "{pitch_shift:?}");
-        assert!(pitch_shift.contains(&"Pitch Shift Legacy"), "{pitch_shift:?}");
-        assert!(pitch_shift.contains(&"Time Stretch"), "the Time Shift item keeps our processor name: {pitch_shift:?}");
         let other = labels(&tree, "AudioSuite > Other");
         assert!(other.contains(&"Time Compression Expansion"), "{other:?}");
         for path in DEFERRED_LABELS {
@@ -2108,7 +2103,8 @@ mod tests {
                 leaves(&n.children, out);
             }
         }
-        assert!(NOT_IMPLEMENTED.is_empty() && NOT_AVAILABLE_YET.is_empty());
+        let waiting: Vec<&str> = NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
+        assert!(waiting == ["options.trackpunch", "options.layered_editing", "event.renumber_bars"] && NOT_AVAILABLE_YET.is_empty());
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let mut paths = Vec::new();
         leaves(&tree(), &mut paths);

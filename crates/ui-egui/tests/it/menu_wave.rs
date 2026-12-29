@@ -82,36 +82,6 @@ fn a_dragged_clip_says_what_it_does_and_what_it_covers() {
 }
 
 #[test]
-fn an_expanded_send_has_its_controls_on_every_strip_that_uses_it() {
-    let mut h = harness();
-    h.state_mut().run("window.mix", json!({})).unwrap();
-    h.run_steps(4);
-    assert!(h.query_by_label("Send level, Send A for Keys").is_none());
-    on(&mut h, "view.expanded_send_a");
-    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
-    let send = |h: &Harness<'_, SoundApp>| {
-        h.state().engine.session().track(keys).unwrap().mixer.sends[0].as_ref().map(|s| (s.mute, s.pre_fader, s.level_db)).unwrap()
-    };
-    let before = send(&h);
-    h.get_by_label("Mute send, Send A for Keys").click();
-    h.run_steps(3);
-    h.get_by_label("Pre-fader, Send A for Keys").click();
-    h.run_steps(3);
-    assert_eq!(send(&h), (!before.0, !before.1, before.2));
-    let bar = h.get_by_label("Send level, Send A for Keys").rect();
-    press(&mut h, bar.center(), true, Modifiers::NONE);
-    for k in 1..=10 {
-        h.hover_at(bar.center() + vec2(k as f32 * 2.0, 0.0));
-        h.run_steps(1);
-    }
-    press(&mut h, bar.center() + vec2(20.0, 0.0), false, Modifiers::NONE);
-    assert!(send(&h).2 > before.2 + 3.0, "{} from {}", send(&h).2, before.2);
-    h.state_mut().run("view.expanded_sends_none", json!({})).unwrap();
-    h.run_steps(3);
-    assert!(h.query_by_label("Send level, Send A for Keys").is_none());
-}
-
-#[test]
 fn a_new_marker_goes_on_the_selected_track_when_asked_to() {
     let mut h = harness();
     let bass = h.state().engine.session().tracks.iter().find(|t| t.name == "Bass").unwrap().id;

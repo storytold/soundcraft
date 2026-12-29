@@ -828,7 +828,6 @@ fn undo_and_redo_leave_the_view_settings_and_the_tool_alone() {
         // Where a new session has what the command sets, the one that sets the opposite runs first.
         let opposite = match spec.id {
             "view.edit_minimal" => Some("view.edit_all"),
-            "view.expanded_sends_none" => Some("view.expanded_sends_all"),
             "view.waveform_peak" => Some("view.waveform_power"),
             "view.zoom_toggle_cancel" => Some("view.zoom_toggle"),
             _ => None,

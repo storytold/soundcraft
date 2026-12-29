@@ -203,3 +203,52 @@ fn the_control_surfaces_window_gives_keys_other_commands() {
     h.run_steps(2);
     assert!(h.state().ui.surfaces.keys.is_empty());
 }
+
+#[test]
+fn every_menu_item_that_promises_a_window_shows_something() {
+    fn leaves(nodes: &[menus::MenuNode], out: &mut Vec<String>) {
+        for n in nodes {
+            if n.children.is_empty() {
+                out.push(n.path.clone());
+            }
+            leaves(&n.children, out);
+        }
+    }
+    let mut paths = Vec::new();
+    leaves(&menus::tree(), &mut paths);
+    let mut nothing = Vec::new();
+    for path in paths.iter().filter(|p| p.ends_with("...") || p.ends_with('…')) {
+        let mut app = demo();
+        let Some(id) = menus::command_for_path(path, &menus::ui_aliases()) else {
+            nothing.push(format!("{path}: no command"));
+            continue;
+        };
+        if !menus::item_state(&app, path, Some(&id)).0 {
+            continue;
+        }
+        app.run("edit.select_none", json!({})).ok();
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        let mut h = harness(app);
+        let look = |h: &egui_kittest::Harness<'_, SoundApp>| h.query_all(egui_kittest::kittest::By::new()).count();
+        let before = (look(&h), h.state().ui.status.clone(), h.state().engine.revision);
+        menus::invoke_menu(h.state_mut(), &id, path);
+        h.run_steps(3);
+        if (look(&h), h.state().ui.status.clone(), h.state().engine.revision) == before {
+            nothing.push(format!("{path}: {id}"));
+        }
+    }
+    assert!(nothing.is_empty(), "{nothing:#?}");
+}
+
+#[test]
+fn peripherals_has_a_tab_for_each_kind() {
+    let mut h = harness(demo());
+    choose(&mut h, "Setup > Peripherals...");
+    h.get_by_label("Detect");
+    for (tab, holds) in [("Synchronization", "MIDI Beat Clock"), ("Machine Control", "Device number"), ("MIDI Inputs", "No MIDI input")] {
+        h.get_by_label(tab).click();
+        h.run_steps(2);
+        h.get_by_label(holds);
+    }
+}

@@ -752,6 +752,10 @@ impl PluginEditor for ClapEditor {
         self.link.set_aside(aside);
     }
 
+    fn picture_asked(&mut self) -> bool {
+        self.link.picture_asked()
+    }
+
     fn picture(&mut self) -> Option<soundcraft_dsp::WindowPicture> {
         self.link.picture()
     }

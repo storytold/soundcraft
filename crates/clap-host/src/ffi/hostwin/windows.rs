@@ -4,7 +4,7 @@ use super::sizer::{GuiSizer, sizing_rect};
 use clap_sys::ext::gui::clap_window_handle;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
@@ -28,9 +28,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetPropW,
     SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL,
     WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT, WM_SIZE,
-    WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    WM_SIZING, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows_sys::core::{PCWSTR, w};
+
+#[path = "camera.rs"]
+mod camera;
 
 pub const SUPPORTED: bool = true;
 
@@ -44,6 +48,8 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+/// With it and without an icon of its own, a window has none in its title bar.
+const EX_STYLE: u32 = WS_EX_DLGMODALFRAME;
 
 /// What the window procedure shares with its `HostWindow`, kept in the window's user data
 /// (one `Arc` reference, stored by `new` and released on `WM_NCDESTROY`).
@@ -55,6 +61,9 @@ struct WindowState {
     /// `IsWindowVisible`, which is also false while the owner window is minimized (owned
     /// windows are hidden with it): that must not close the editor.
     closed: AtomicBool,
+    /// The camera button's window, 0 without one, and whether it was pressed since the app last asked.
+    camera: AtomicIsize,
+    picture_asked: AtomicBool,
 }
 
 /// The window's state from its user data, borrowed for one message.
@@ -160,6 +169,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 s.user_resized(w, h, |cw, ch| resize(hwnd, cw, ch));
             }
         }
+        // Moved, resized, shown or hidden: the camera button goes along.
+        WM_WINDOWPOSCHANGED => {
+            // SAFETY: default handling, which also sends WM_SIZE.
+            let done = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if let Some(s) = window_state(hwnd) {
+                camera::follow(hwnd, s.camera.load(Ordering::Relaxed) as HWND);
+            }
+            return done;
+        }
+        camera::PRESSED => {
+            if let Some(s) = window_state(hwnd) {
+                s.picture_asked.store(true, Ordering::Relaxed);
+            }
+            return 0;
+        }
         // The plugin made a window inside: it may take the keyboard before the next frame.
         WM_PARENTNOTIFY if wparam as u32 & 0xFFFF == WM_CREATE => guard_window(lparam as HWND),
         WM_NCDESTROY => {
@@ -238,14 +262,14 @@ impl HostWindow {
         }
         let class = class_name().ok_or_else(|| "cannot register the editor window class".to_string())?;
         let title = wide(title);
-        let (ow, oh) = outer_size(STYLE, 0, w, h);
+        let (ow, oh) = outer_size(STYLE, EX_STYLE, w, h);
         // SAFETY: main thread; the active window (or null) of this thread's queue.
         let owner = unsafe { GetActiveWindow() };
         // SAFETY: registered class and NUL-terminated strings that outlive the call; the
         // owner is null or a window of this thread.
         let hwnd = unsafe {
             CreateWindowExW(
-                0,
+                EX_STYLE,
                 class.as_ptr(),
                 title.as_ptr(),
                 STYLE,
@@ -276,6 +300,8 @@ impl HostWindow {
             }
             return Err("cannot set up the editor window".into());
         }
+        camera::darken(hwnd);
+        state.camera.store(camera::attach(hwnd) as isize, Ordering::Relaxed);
         // `AdjustWindowRectEx` assumed the system DPI; size the client area by the real frame.
         resize(hwnd, w, h);
         Ok(HostWindow { hwnd, state })
@@ -368,6 +394,11 @@ impl HostWindow {
             // SAFETY: as above.
             unsafe { ShowWindow(h, SW_SHOWNA) };
         }
+    }
+
+    /// Whether the camera button was pressed since this was last asked.
+    pub fn picture_asked(&self) -> bool {
+        self.state.picture_asked.swap(false, Ordering::Relaxed)
     }
 
     /// What the window shows inside its frame. Windows is asked for it as it composes it, with what the plugin draws by

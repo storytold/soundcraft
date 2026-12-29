@@ -1,5 +1,5 @@
 //! #486: picking a plugin for an insert slot opens it straight away, as DAWs do, from the Mix
-//! window's slots and the Edit window's Inserts column alike.
+//! window's slots.
 
 use egui::{Key, vec2};
 use egui_kittest::Harness;
@@ -11,7 +11,6 @@ use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 fn harness(engine: soundcraft_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = window;
-    app.run("view.edit_inserts_ae", json!({})).unwrap();
     app.run("track.height", json!({"tracks": ["Vox"], "height": "medium"})).unwrap();
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
@@ -135,17 +134,6 @@ fn replacing_a_filled_insert_opens_the_new_plugin() {
     pick(&mut h, "Insert A for Vox", &category, second.name);
     assert_eq!(inserted(&h).as_deref(), Some(second.id));
     assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
-}
-
-/// Choosing a plugin from the Edit window's insert column inserts it and opens its window.
-#[test]
-fn the_edit_windows_inserts_column_opens_it_too() {
-    let (category, plugin, _) = two_effects();
-    let mut h = harness(vox(), MainWindow::Edit);
-    pick(&mut h, "Insert A for Vox", &category, plugin.name);
-    assert_eq!(inserted(&h).as_deref(), Some(plugin.id));
-    let id = vox_id(&h);
-    assert_eq!(h.state().ui.plugin_windows, vec![(id, 0)]);
 }
 
 /// #1979: a filled insert with `first` in slot A, its first parameter moved off its default.

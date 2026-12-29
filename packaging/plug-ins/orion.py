@@ -30,6 +30,9 @@ pub fn logo(ui: &mut egui::Ui) {
 }
 '''
 
+# These came later: nobody has presets of theirs in a folder of the old name.
+NEW = ("Auto Pitch", "Pitch Shifter")
+
 
 def block(text, start):
     """The end of the item that starts at `start`: after the brace that closes it."""
@@ -58,6 +61,10 @@ def without_updates(name, editor):
         r"^ *let mut child = ui\.new_child\([^\n]*foot\.shrink2[^\n]*;\n",
         r"^ *let (?:foot|layout) = [^\n]*(?:side\.bottom\(\) - 28\.0|centered_and_justified)[^\n]*;\n",
         r"^ *let corner = Rect::from_min_size\(history_rect[^\n]*;\n",
+        r"^ *let corner = Rect::from_min_max\([^\n]*UPDATE_MENU_WIDTH[^\n]*;\n",
+        r"^ *let layout = egui::Layout::right_to_left\(egui::Align::Max\);\n",
+        r"^/// The update menu's width[^\n]*\nconst UPDATE_MENU_WIDTH[^\n]*\n\n",
+        r"^ *// In the scale panel's free corner[^\n]*\n",
         r"^ *// (?:The update menu \(ADR 0017\)|there is room for it at every|In the history's corner|The title is the update menu)[^\n]*\n",
         r"^ */// The (?:opt-in update (?:check|notice)|header's update menu)[^\n]*\n",
     ]
@@ -86,6 +93,8 @@ def change(src, out):
     editor = re.sub(r'"(?:OPEN|Open) (' + re.escape(name) + ')"', r'"\1"', editor, flags=re.I)
     editor = editor.replace(f'PresetMenu::new("{name}"', f'PresetMenu::new("Open {name}"')
     editor = re.sub(r'(PresetMenu::new\(\s*)"(?!Open )', r'\1"Open ', editor)
+    if name in NEW:
+        editor = editor.replace(f'PresetMenu::new("Open {name}"', f'PresetMenu::new("{name}"')
     # With the logo these two headers are too full for the width of their window.
     if name == "Limiter":
         editor, n = re.subn(r"\n *ui\.label\(\s*RichText::new\(\"Brickwall[^;]*;", "", editor)

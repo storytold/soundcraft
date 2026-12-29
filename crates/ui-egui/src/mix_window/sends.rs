@@ -163,84 +163,6 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     }
 }
 
-/// How much an expanded send adds under its slot (View › Expanded Sends).
-pub(super) const EXPANDED_H: f32 = 42.0;
-
-/// Whether slot `slot`'s sends show their controls in the Mix window.
-pub(super) fn expanded(s: &soundcraft_model::Session, slot: usize) -> bool {
-    s.edit.flag(&format!("expanded_send.{}", (b'a' + slot as u8) as char))
-}
-
-/// An expanded send's controls in `r`, under its slot: pan, pre-fader, mute, and the level as a number and a bar.
-pub(super) fn send_controls(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
-    let Some(send) = track.mixer.sends.get(slot).and_then(Option::as_ref) else { return };
-    let t = Tokens::current();
-    let (id, which) = (track.id, (b'A' + slot as u8) as char);
-    let of = |what: &str| format!("{}, {}", crate::localization::text(what), crate::localized_format!("Send {} for {}", which, track.name));
-    let knob = 26.0;
-    let right = r.with_min_x(r.min.x + knob + 3.0);
-    if destination_channels(app, &send.target) > 1 {
-        let kr = Rect::from_min_size(pos2(r.min.x, r.min.y + 2.0), vec2(knob, knob));
-        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr).id_salt(("send-pan", slot)));
-        if !is_panned(app, id) {
-            c.disable();
-        }
-        let mut pan = send.pan;
-        say_why_off(pan_knob(&mut c, knob, &mut pan, &of("Send pan")));
-        if (pan - send.pan).abs() > f32::EPSILON {
-            let set = json!({"track": id.0, "slot": slot, "pan": pan});
-            let _ = app.engine.execute_merged("mix.send_level", &set, &format!("send-pan:{}:{slot}", id.0));
-        }
-    }
-    let keys = right.with_max_y(r.min.y + 14.0);
-    let mut c =
-        ui.new_child(egui::UiBuilder::new().max_rect(keys).id_salt(("send-keys", slot)).layout(egui::Layout::left_to_right(egui::Align::Min)));
-    c.spacing_mut().item_spacing.x = 2.0;
-    let key = vec2((right.width() - 2.0) * 0.5, 14.0);
-    if text_toggle(&mut c, key, "P", send.pre_fader, t.accent, &of("Pre-fader")).clicked() {
-        let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "pre_fader": !send.pre_fader}));
-    }
-    if text_toggle(&mut c, key, "M", send.mute, t.mute, &of("Mute send")).clicked() {
-        let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": !send.mute}));
-    }
-    let number = Rect::from_min_size(pos2(right.min.x, keys.max.y + 2.0), vec2(right.width(), 13.0));
-    crate::widgets::inset(ui.painter(), number, t.counter_bg);
-    let readout = Readout {
-        name: &of("Send level value"),
-        display: &db_text(send.level_db),
-        edit_initial: &format!("{:.1}", send.level_db),
-        parse: parse_db,
-        reset: 0.0,
-    };
-    let (_, typed) = editable_readout(ui, number, ui.scope_id().with(("send-number", id.0, slot)), readout);
-    if let Some(db) = typed {
-        set_send_level(app, id, slot, db);
-    }
-    // The level lies down: from -inf on the left to +12 dB.
-    let bar = Rect::from_min_max(pos2(r.min.x, number.max.y + 2.0), pos2(r.max.x, r.max.y - 2.0));
-    let resp = ui.interact(bar, ui.scope_id().with(("send-bar", id.0, slot)), Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(send.level_db), of("Send level")));
-    let (track_r, at) = (bar.shrink2(vec2(3.0, 0.0)), soundcraft_model::fader_db_to_pos(send.level_db));
-    let groove = Rect::from_center_size(track_r.center(), vec2(track_r.width(), 3.0));
-    ui.painter().rect_filled(groove, 1.0, t.counter_bg);
-    let x = track_r.min.x + track_r.width() * at;
-    ui.painter().rect_filled(groove.with_max_x(x), 1.0, if send.mute { t.text_dim } else { t.accent });
-    let zero = track_r.min.x + track_r.width() * soundcraft_model::fader_db_to_pos(0.0);
-    ui.painter().vline(zero, bar.y_range(), Stroke::new(1.0, t.text_dim));
-    ui.painter().rect_filled(Rect::from_center_size(pos2(x, bar.center().y), vec2(4.0, bar.height())), 1.0, t.text);
-    show_focus(ui.painter(), bar, &resp);
-    if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
-        set_send_level(app, id, slot, 0.0);
-    } else if resp.dragged() {
-        let (dx, fine) = ui.input(|i| (i.pointer.delta().x, i.modifiers.shift || i.modifiers.command));
-        if dx != 0.0 {
-            let to = (at + dx / track_r.width() * if fine { 0.1 } else { 1.0 }).clamp(0.0, 1.0);
-            move_send_fader(app, id, slot, soundcraft_model::fader_pos_to_db(to));
-        }
-    }
-    resp.on_hover_text(of("Send level"));
-}
-
 /// The Send window, as in Pro Tools: one send's fader, level, pan, Mute and Pre-fader. Clicking a
 /// send's level opens it, moves it to that send, or closes it; Escape closes it when it is on top
 /// ([`crate::panels::floating`]).
@@ -1257,7 +1179,6 @@ mod tests {
         ctx.set_embed_viewports(false);
         egui::Context::set_immediate_viewport_renderer(render_mix);
         let (mut app, track) = app_with_send();
-        app.run("view.edit_sends_ae", json!({})).unwrap();
         app.run("window.mix_separate", json!({"value": true})).unwrap();
         let draw = |app: &mut SoundApp, mix_focused, time| {
             MIX_INPUT.set((mix_focused, time));
@@ -1306,22 +1227,19 @@ mod tests {
     }
 
     #[test]
-    fn pre_fader_send_marker_preserves_mute_and_targets_in_mix_and_edit() {
+    fn pre_fader_send_marker_preserves_mute_and_targets() {
         use crate::{MainWindow, theme::ThemeMode};
         use egui::{Color32, Event, PointerButton, Shape};
 
         let _palette = crate::theme::lock_test_palette();
         for theme in [ThemeMode::Dark, ThemeMode::Light] {
-            for (window, height, compact) in
-                [(MainWindow::Mix, "medium", false), (MainWindow::Edit, "medium", false), (MainWindow::Edit, "small", true)]
-            {
+            for (window, height, compact) in [(MainWindow::Mix, "medium", false)] {
                 let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
                 app.ui.theme = theme;
                 app.ui.window = window;
                 app.run("track.new", json!({"name": "Vox"})).unwrap();
                 let track = app.engine.session().tracks[0].id;
                 app.run("track.height", json!({"tracks": [track.0], "height": height})).unwrap();
-                app.run("view.edit_sends_ae", json!({})).unwrap();
                 app.run("mix.new_bus", json!({"name": "Verb"})).unwrap();
                 app.run("mix.send", json!({"track": track.0, "slot": 0, "bus": "Verb", "level_db": -12.0})).unwrap();
 

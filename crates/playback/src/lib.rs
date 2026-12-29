@@ -1035,6 +1035,11 @@ impl Player {
         }
     }
 
+    /// The slots whose editor window had its camera button pressed since the last call. Main thread only.
+    pub fn pictures_asked(&self) -> Vec<(TrackId, usize)> {
+        self.side().editors.iter_mut().filter_map(|(&k, e)| e.picture_asked().then_some(k)).collect()
+    }
+
     /// What the open editor window of a slot shows now. Main thread only.
     pub fn editor_picture(&self, track: TrackId, slot: usize) -> Option<soundcraft_dsp::WindowPicture> {
         self.side().editors.get_mut(&(track, slot)).filter(|e| e.is_open())?.picture()

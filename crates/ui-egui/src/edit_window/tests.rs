@@ -1546,14 +1546,10 @@ fn a_file_dragged_from_the_clip_list_with_a_finger_lands_where_a_mouse_would_dro
 }
 
 #[test]
-fn the_output_and_send_windows_open_beside_a_finger_as_beside_a_mouse() {
+fn the_output_window_opens_beside_a_finger_as_beside_a_mouse() {
     let opened = |window: &str, control: &str, lifted: &[egui::Event]| {
         let mut h = smart_demo();
-        for (command, params) in [
-            ("view.edit_io", json!({"value": true})),
-            ("view.edit_sends_ae", json!({"value": true})),
-            ("track.height", json!({"tracks": ["Snare"], "height": "medium"})),
-        ] {
+        for (command, params) in [("view.edit_io", json!({"value": true})), ("track.height", json!({"tracks": ["Snare"], "height": "medium"}))] {
             h.state_mut().run(command, params).unwrap();
         }
         h.run_steps(3);
@@ -1565,9 +1561,8 @@ fn the_output_and_send_windows_open_beside_a_finger_as_beside_a_mouse() {
         h.run_steps(2);
         h.ctx.memory(|m| m.area_rect(egui::Id::unique(window))).expect(window).min - at
     };
-    for (window, control) in [("output_window", "Output window for Snare"), ("send_window", "Send A level for Snare")] {
-        assert_eq!(opened(window, control, &[egui::Event::PointerGone]), opened(window, control, &[]), "{window}");
-    }
+    let (window, control) = ("output_window", "Output window for Snare");
+    assert_eq!(opened(window, control, &[egui::Event::PointerGone]), opened(window, control, &[]));
 }
 
 #[test]

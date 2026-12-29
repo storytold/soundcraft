@@ -96,6 +96,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, i
             }
         });
     });
+    configurations(app, ui, (tid, slot), info, ins, &unit);
     ui.separator();
     let (outputs, inputs) = app.relay_channels();
     let mut set = Vec::new();
@@ -152,6 +153,83 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, i
     round_trip(app, ui, (tid, slot), ins, &route);
     ui.separator();
     notes(app, ui, tid, slot, &unit);
+}
+
+/// The configurations kept for the person's units, one for each: to recall, save and delete.
+fn configurations(app: &mut SoundApp, ui: &mut Ui, (tid, slot): (TrackId, usize), info: &PluginInfo, ins: &Insert, unit: &Unit) {
+    let Some(dir) = super::plugins::preset_dir(app, info.id) else { return };
+    let mut names = super::plugins::preset_names(&dir);
+    names.sort_by_key(|n| n.to_lowercase());
+    let chosen = names.contains(&ins.preset).then(|| ins.preset.clone());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let label = ui.label(tr("Configuration"));
+        let shown = chosen.clone().unwrap_or_else(|| tr(if names.is_empty() { "None saved" } else { "Choose…" }).to_owned());
+        let menu = egui::ComboBox::from_id_salt("relay_configuration").width(170.0).selected_text(shown).show_ui(ui, |ui| {
+            for name in &names {
+                if ui.selectable_label(chosen.as_ref() == Some(name), name).clicked() {
+                    recall(app, (tid, slot), info, &dir, name);
+                }
+            }
+        });
+        menu.response.labelled_by(label.id);
+        // One saved before is brought up to date; a new one is named after the unit.
+        let name = if unit.device.trim().is_empty() { chosen.clone().unwrap_or_default() } else { unit.device.clone() };
+        let save = ui.add_enabled(!name.trim().is_empty(), egui::Button::new(tr("Save")));
+        let save = save.on_hover_text(tr("Saves the outputs, inputs, levels, round trip, notes and photo under the name of the unit"));
+        if save.on_disabled_hover_text(tr("Type the name of the unit first")).clicked() {
+            keep(app, (tid, slot), &dir, &name, ins, unit);
+        }
+        if ui.add_enabled(chosen.is_some(), egui::Button::new(tr("Delete"))).clicked()
+            && let Some(name) = &chosen
+        {
+            let gone = super::plugins::preset_file(&dir, name, true).and_then(std::fs::remove_file);
+            app.ui.say(match gone {
+                Ok(()) => crate::localized_format!("Deleted configuration {name}", name = name),
+                Err(e) => e.to_string(),
+            });
+        }
+    });
+}
+
+fn keep(app: &mut SoundApp, (tid, slot): (TrackId, usize), dir: &std::path::Path, name: &str, ins: &Insert, unit: &Unit) {
+    let setup = ins.params.get(soundcraft_engine::cmd::relay::SETUP).copied();
+    let params = super::plugins::preset_params(&ins.params);
+    let body = json!({"format": "soundcraft-plugin-preset", "plugin": ins.plugin, "params": params, "setup": setup, "unit": unit});
+    match super::plugins::save_preset_as(dir, name, &body) {
+        Ok(clean) => {
+            let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
+            app.ui.say(crate::localized_format!("Saved configuration {name}", name = clean));
+        }
+        Err(e) => app.ui.say(crate::localized_format!("Could not save the preset: {e}", e = e)),
+    }
+}
+
+/// Sets the insert as the configuration has it, in one undo step. Its round trip counts as measured only with the devices and
+/// buffers it was measured with.
+fn recall(app: &mut SoundApp, (tid, slot): (TrackId, usize), info: &PluginInfo, dir: &std::path::Path, name: &str) {
+    let read = super::plugins::preset_file(dir, name, false).and_then(std::fs::read_to_string);
+    let kept: serde_json::Value = match read.map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+        Ok(kept) => kept,
+        Err(e) => return app.ui.say(e),
+    };
+    let params = kept["params"].as_object().map(|p| super::plugins::recallable(info, p)).unwrap_or_default();
+    let latency = params.get("latency").and_then(serde_json::Value::as_f64).unwrap_or(0.0).round() as u64;
+    let unit: Unit = serde_json::from_value(kept["unit"].clone()).unwrap_or_default();
+    let mut steps = vec![
+        ("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": name})),
+        ("mix.relay_describe", json!({"track": tid.0, "slot": slot, "device": unit.device, "notes": unit.notes, "photo": unit.photo})),
+    ];
+    if let Some(setup) = kept["setup"].as_f64() {
+        steps.push(("mix.relay_measured", json!({"track": tid.0, "slot": slot, "latency": latency, "setup": setup})));
+    }
+    app.engine.end_merge();
+    for (id, step) in steps {
+        if let Err(e) = app.engine.execute_merged(id, &step, "relay_configuration") {
+            app.ui.say(crate::localization::error_text(&e.to_string()));
+        }
+    }
+    app.engine.end_merge();
 }
 
 /// One of the meters as it is shown: it rises at once and falls slowly, with its highest held.

@@ -290,7 +290,8 @@ pub(crate) fn own_effects(app: &mut SoundApp, ui: &mut Ui) -> Option<String> {
         return plugin_search(ui, &mut search, false, &marks);
     }
     let picked = favorites(ui, &marks, false);
-    hosted_menus(ui, false, &marks).or(picked)
+    // The menu has the built-in plugins in a submenu of their own.
+    hosted_menus_without(ui, false, &marks, soundcraft_engine::pack::holds).or(picked)
 }
 
 /// `Move to` and `Copy to`: each lists the tracks the Mix window shows, and each track its insert
@@ -866,6 +867,11 @@ pub(super) fn styled_menu_row(ui: &mut Ui, selected: bool, text: egui::RichText)
 /// returns the id picked. A format not scanned yet is scanned the first time its submenu opens, and the menu takes
 /// the result from its host on the next frame.
 fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<String> {
+    hosted_menus_without(ui, instruments, marks, |_| false)
+}
+
+/// [`hosted_menus`] without the plugins that `elsewhere` says are in another menu beside it.
+fn hosted_menus_without(ui: &mut Ui, instruments: bool, marks: &MenuMarks, elsewhere: fn(&str) -> bool) -> Option<String> {
     let mut picked = None;
     // Close when the click is outside, not when it is the Scan row: the default closes on any
     // click inside, so the list that follows never gets a frame. A plugin pick still closes the
@@ -886,7 +892,7 @@ fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<Str
                 scanning_label(ui, done, total);
                 return;
             };
-            let shown: Vec<&Hosted> = list.iter().filter(|d| d.instrument == instruments && !marks.hidden(&d.id)).collect();
+            let shown: Vec<&Hosted> = list.iter().filter(|d| d.instrument == instruments && !marks.hidden(&d.id) && !elsewhere(&d.id)).collect();
             if let Some(p) = vendor_menus(ui, shown, none, marks.by) {
                 picked = Some(p);
             }

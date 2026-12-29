@@ -1,5 +1,5 @@
 use crate::{MainWindow, SoundApp, theme::Tokens};
-use egui::{Context, DragAndDrop, Event, LayerId, Order, PointerButton, Rect, Response, Stroke, ViewportId, pos2};
+use egui::{Context, DragAndDrop, Event, LayerId, Order, PointerButton, Pos2, Rect, Response, Stroke, Ui, ViewportId, pos2};
 use serde_json::json;
 use soundcraft_model::TrackId;
 
@@ -19,11 +19,64 @@ struct TrackDrag {
     document: u64,
     /// Whether the window had focus when the drag began. Scripted gestures never have it.
     focused: bool,
+    /// Where the button went down: let go there, the track stays.
+    from: Option<Pos2>,
 }
 
+impl TrackDrag {
+    fn new(app: &SoundApp, ctx: &Context, track: TrackId, view: View) -> TrackDrag {
+        let (focused, from) = ctx.input(|i| (i.focused, i.pointer.press_origin()));
+        TrackDrag { track, view, viewport_id: ctx.viewport_id(), document: app.doc_epoch, focused, from }
+    }
+}
+
+/// How long the button is held on a track header, without moving, to pick the track up.
+pub(crate) const HOLD_SECONDS: f64 = 0.35;
+/// The hand's own movement while it holds still.
+const STILL: f32 = 6.0;
+
 pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: View) {
-    let focused = response.ctx.input(|i| i.focused);
-    response.dnd_set_drag_payload(TrackDrag { track, view, viewport_id: response.ctx.viewport_id(), document: app.doc_epoch, focused });
+    if response.drag_started() || response.dragged() {
+        response.dnd_set_drag_payload(TrackDrag::new(app, &response.ctx, track, view));
+    }
+}
+
+/// Picks `track` up when the button is held on `head`, its header, but not on `keys`, nor on a control that is dragged itself.
+/// `own` is the name plate, which picks it up as well.
+pub(crate) fn begin_held(app: &SoundApp, ui: &Ui, track: TrackId, view: View, head: Rect, keys: Rect, own: egui::Id) {
+    let ctx = ui.ctx();
+    let Some((from, since)) = ui.input(|i| {
+        let p = &i.pointer;
+        let (from, since) = (p.press_origin()?, p.press_start_time()?);
+        let still = p.primary_down() && !p.secondary_down() && p.latest_pos().is_some_and(|at| at.distance(from) <= STILL);
+        (still && !i.modifiers.any()).then_some((from, i.time - since))
+    }) else {
+        return;
+    };
+    let on_head = head.intersect(ui.clip_rect()).contains(from) && !keys.contains(from) && ctx.layer_id_at(from) == Some(ui.layer_id());
+    if !on_head || DragAndDrop::has_any_payload(ctx) {
+        return;
+    }
+    let under: Vec<egui::Id> = ctx.interaction_snapshot(|s| s.contains_pointer.iter().copied().collect());
+    let dragged_itself = ctx.viewport(|v| {
+        let control = |id: &egui::Id| v.prev_pass.widgets.get(*id).is_some_and(|w| w.sense.senses_drag() && head.expand(3.0).contains_rect(w.rect));
+        under.iter().any(|id| *id != own && control(id))
+    });
+    if dragged_itself {
+        return;
+    }
+    if since >= HOLD_SECONDS {
+        DragAndDrop::set_payload(ctx, TrackDrag::new(app, ctx, track, view));
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(HOLD_SECONDS - since));
+    }
+}
+
+/// Whether `track` is among those in the hand in the Edit window.
+pub(crate) fn is_held(app: &SoundApp, ctx: &Context, track: TrackId) -> bool {
+    DragAndDrop::payload::<TrackDrag>(ctx)
+        .is_some_and(|d| d.view == View::Edit && soundcraft_engine::folders::dragged_tracks(app.engine.session(), d.track).contains(&track))
 }
 
 /// The view owns the drag after its source row scrolls away. Preview folder bodies and gap markers
@@ -56,6 +109,11 @@ pub(crate) fn update(
     }
     // Motion later in the same pass can move the preview but must not retarget a completed drop.
     let p = release_pos.or_else(|| ctx.pointer_latest_pos())?;
+
+    if released && drag.from.is_some_and(|from| from.distance(p) <= STILL) {
+        DragAndDrop::clear_payload(ctx);
+        return None;
+    }
 
     let y = p.y.clamp(viewport.min.y, viewport.max.y);
     let mut marker = viewport.min.y;
@@ -160,7 +218,10 @@ mod tests {
         let button = |pressed| Event::PointerButton { pos: release, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         let view = View::Tracks(MainWindow::Edit);
         ctx.run_ui(input(vec![Event::PointerMoved(release), button(true)]), |ui| {
-            DragAndDrop::set_payload(ui.ctx(), TrackDrag { track, view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false });
+            DragAndDrop::set_payload(
+                ui.ctx(),
+                TrackDrag { track, view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false, from: None },
+            );
         })
         .textures_delta
         .clear();
@@ -217,6 +278,7 @@ mod tests {
                     viewport_id: ViewportId::ROOT,
                     document: app.doc_epoch,
                     focused: false,
+                    from: None,
                 },
             );
         })
@@ -275,7 +337,7 @@ mod tests {
         ctx.run_ui(input(true), |ui| {
             DragAndDrop::set_payload(
                 ui.ctx(),
-                TrackDrag { track: before[0], view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false },
+                TrackDrag { track: before[0], view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false, from: None },
             );
         })
         .textures_delta

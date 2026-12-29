@@ -500,6 +500,10 @@ pub trait PluginEditor: Send {
     /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
     /// editor whose window can go behind SoundCraft's ignores it. Main thread only.
     fn set_aside(&mut self, _aside: bool) {}
+    /// Whether the camera button in the title bar of the open window was pressed since this was last asked. Main thread only.
+    fn picture_asked(&mut self) -> bool {
+        false
+    }
     /// What the open window shows now. `None` where the system gives no picture of it. Main thread only.
     fn picture(&mut self) -> Option<WindowPicture> {
         None

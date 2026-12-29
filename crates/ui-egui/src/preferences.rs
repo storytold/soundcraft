@@ -851,6 +851,7 @@ fn session_switch(edit: &soundcraft_model::EditState, name: &str) -> bool {
         "delay_compensation" => edit.delay_compensation,
         "pre_fader_metering" => edit.pre_fader_metering,
         "mirrored_midi" => edit.mirrored_midi,
+        "options.midi_thru" => !edit.flag(soundcraft_mix::NO_MIDI_THRU),
         flag => edit.flag(flag),
     }
 }

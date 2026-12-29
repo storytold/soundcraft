@@ -70,7 +70,7 @@ impl SoundApp {
     /// Whether a track plays the live MIDI input.
     fn plays_live_midi(&self) -> bool {
         let s = self.engine.session();
-        s.tracks.iter().any(|t| t.kind.is_midi() && (soundcraft_mix::midi_thru(t) || super::playback::plays_live(s, t)))
+        s.tracks.iter().any(|t| t.kind.is_midi() && (soundcraft_mix::midi_thru(s, t) || super::playback::plays_live(s, t)))
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the

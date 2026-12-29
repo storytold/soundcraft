@@ -48,6 +48,9 @@ const fn analyzer(name: &'static str, id: &'static str, home: &'static str) -> P
     PackPlugin { name, kind: Kind::Analyzer, found: Found::Clap(id), home }
 }
 
+/// The menu that Audio Processing has beside its built-in plug-ins, not in them.
+pub const PITCH_MENU: &str = "Pitch Shift";
+
 /// The menus they are in, and what each holds.
 pub const MENUS: &[(&str, &[PackPlugin])] = &[
     ("Equalization", &[effect("Parametric EQ", "clap:com.hamelatoire.parametric-eq", "https://github.com/hamelatoire-plugins/open-parametric-eq")]),
@@ -71,6 +74,13 @@ pub const MENUS: &[(&str, &[PackPlugin])] = &[
         &[
             effect("Stereo Delay", "clap:com.hamelatoire.delay", "https://github.com/hamelatoire-plugins/open-delay"),
             effect("Reverberation", "clap:com.hamelatoire.reverb", "https://github.com/hamelatoire-plugins/open-reverb"),
+        ],
+    ),
+    (
+        PITCH_MENU,
+        &[
+            effect("Auto Pitch", "clap:com.hamelatoire.auto-pitch", "https://github.com/hamelatoire-plugins/open-auto-pitch"),
+            effect("Pitch Shifter", "clap:com.hamelatoire.pitch-shifter", "https://github.com/hamelatoire-plugins/open-pitch-shifter"),
         ],
     ),
     (
@@ -150,6 +160,15 @@ pub fn in_use() -> bool {
     IN_USE.get().is_some()
 }
 
+/// Whether the plug-in `id` is one of the pack's, which the menus of the built-in plug-ins offer.
+pub fn holds(id: &str) -> bool {
+    in_use() && in_menus(id)
+}
+
+fn in_menus(id: &str) -> bool {
+    MENUS.iter().flat_map(|(_, list)| *list).any(|p| matches!(p.found, Found::Clap(own) if own == id))
+}
+
 /// The pack's own folders.
 pub(crate) fn folders() -> impl Iterator<Item = PathBuf> {
     IN_USE.get().into_iter().flatten().cloned()
@@ -203,10 +222,11 @@ mod tests {
             assert!(soundcraft_dsp::plugin_info(id).is_some_and(|p| !p.is_instrument), "{id}");
         }
         let all: Vec<&PackPlugin> = MENUS.iter().flat_map(|(_, l)| *l).collect();
-        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), 19);
         let sampler = all.iter().find(|p| p.kind == Kind::Instrument).unwrap();
         assert_eq!(sampler.installed(), Installed::Yes("daft_mug".into()));
         assert!(soundcraft_dsp::plugin_info("daft_mug").is_some_and(|p| p.is_instrument));
+        assert!(in_menus("clap:com.hamelatoire.delay") && !in_menus("clap:com.other.delay"));
         for (i, p) in all.iter().enumerate() {
             assert!(all[..i].iter().all(|o| o.found != p.found && o.name != p.name), "{}", p.name);
             assert!(p.home.starts_with("https://"));

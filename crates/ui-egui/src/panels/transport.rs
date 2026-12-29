@@ -131,7 +131,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// View › Transport › Synchronization: following the timecode of another machine, and sending it the beat.
-fn synchronization(app: &mut SoundApp, ui: &mut egui::Ui) {
+pub(crate) fn synchronization(app: &mut SoundApp, ui: &mut egui::Ui) {
     use crate::localization::text;
     let edit = &app.engine.session().edit;
     let (online, clock) = (edit.flag("options.transport_online"), edit.flag("midi.beat_clock"));

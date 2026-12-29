@@ -6,7 +6,7 @@ Plugins, in the insert and instrument menus and in the plug-in panels. They are 
 - **Nothing of them is compiled into the app**, and only what changes them is in this repository. They are files the CLAP and VST3 hosts load, from
   the folder `plug-ins` beside the app (or up to three folders above it, where a build of the source has it), or from the
   system's plug-in folders. The folder is not tracked by git.
-- **Licences.** The fifteen "Open …" plug-ins (<https://github.com/hamelatoire-plugins>) are GPL-3.0-or-later: a copy
+- **Licences.** The seventeen "Open …" plug-ins (<https://github.com/hamelatoire-plugins>) are GPL-3.0-or-later: a copy
   that is passed on comes with its licence text and a way to its source.
 - **Daft Mug is built in.** Its author, who owns Orion-Studio, has it in the app itself: the engine is
   `crates/dsp/src/plugins/daft_mug`, a Rust version of the engine of <https://github.com/Tigroufou29/daft_mug> with the
@@ -21,7 +21,7 @@ Plugins, in the insert and instrument menus and in the plug-in panels. They are 
   crate's README for what this means for a copy of the app that is passed on).
 - **They are changed for Orion-Studio** by `packaging/plug-ins/orion.py`: Orion-Studio's logo and a name without "Open" in
   their windows, and no check for updates. Their sound, ids, presets folders and authors stay. To build them: clone the
-  fifteen projects in one folder, run the script, and build each with
+  seventeen projects in one folder, run the script, and build each with
   `cargo build --release --lib` (`-Zbuild-std --target x86_64-pc-windows-gnu` for Windows from Linux); the library, renamed
   to `.clap`, goes in the folder `plug-ins`.
 - **The built-in effects** they replace are no longer offered, but are still there: sessions that use them sound as they

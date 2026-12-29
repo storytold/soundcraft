@@ -320,7 +320,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(out)
             }
         ),
-        cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
         #[cfg(any(unix, windows))]
         cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders, forget_drives?: [folder, ..] (use these as they are now, also where the drive they were on is away)} (this computer's Media Folders)", always, configure_media),
         #[cfg(any(unix, windows))]

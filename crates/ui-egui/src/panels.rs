@@ -29,7 +29,7 @@ mod tracks;
 mod transport;
 mod valvra;
 
-use about::{about, session_info};
+use about::about;
 pub use clips::clip_list;
 pub use color_palette::PaletteTarget;
 pub(crate) use color_palette::{
@@ -42,6 +42,7 @@ pub(crate) use plugins::hosted_menus;
 pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
+pub(crate) use transport::synchronization;
 use transport::{big_counter, transport_window};
 pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
@@ -134,7 +135,6 @@ pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
     crate::mix_window::send_window(app, ctx);
     crate::mix_window::output_window(app, ctx);
     about(app, ctx);
-    session_info(app, ctx);
 }
 
 /// End of the pass, after every window that can hold a text field has drawn: records whether a menu or a text

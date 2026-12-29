@@ -436,9 +436,10 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         app.plugin_slot.focus_search.here(ui.ctx());
     }
     app.plugin_slot.item_focused = focused.is_some();
+    let folder = crate::plugin_pictures::folder(app);
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
-    let mut cx = Cx { t, s, want, asks };
+    let mut cx = Cx { t, s, want, asks, pictures: &mut app.plugin_pictures, folder: folder.as_deref() };
     // The items the keyboard has or asks for are always laid out, wherever they are scrolled to.
     let focused = focused.map(|at| item_id(&plugins[order[at].0].id, order[at].1.as_deref()));
     let kept = |id: egui::Id| want == Some(id) || focused == Some(id);
@@ -604,6 +605,9 @@ struct Cx<'a> {
     s: &'a SlotPanel,
     want: Option<egui::Id>,
     asks: &'a mut Vec<Ask>,
+    /// The user's pictures of the plugins, and the folder they are in.
+    pictures: &'a mut crate::plugin_pictures::PluginPictures,
+    folder: Option<&'a std::path::Path>,
 }
 
 /// A list row: the category swatch, the name and `sub` (the maker or category). A preset line names the preset, and
@@ -637,10 +641,15 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>,
     match preset {
         None => {
             let swatch = Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(10.0, 10.0));
-            painter.rect_filled(swatch, 2.0, tint(t, &p.category));
+            let picture = Rect::from_min_size(pos2(r.min.x + 8.0, r.min.y + 2.0), vec2(36.0, r.height() - 4.0));
+            let pictured = crate::plugin_pictures::draw_from(cx.pictures, cx.folder, ui, &p.id, picture, crate::plugin_pictures::Fit::Whole);
+            if !pictured {
+                painter.rect_filled(swatch, 2.0, tint(t, &p.category));
+            }
+            let name_x = if pictured { picture.max.x } else { swatch.max.x } + 8.0;
             let sub_rect = painter.text(pos2(r.max.x - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, sub, regular(12.0), dim);
             ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(sub_rect.min.x - 8.0, r.max.y))).text(
-                pos2(swatch.max.x + 8.0, r.center().y),
+                pos2(name_x, r.center().y),
                 egui::Align2::LEFT_CENTER,
                 &p.name,
                 bold(12.5),
@@ -664,7 +673,7 @@ fn preset_line(plugin: Option<&str>, preset: &str) -> String {
     }
 }
 
-/// A grid tile: a block in the category's colour with the favorite star and the format, then the name and maker.
+/// A grid tile: the plugin's picture, or a block in the category's colour, with the favorite star and the format, then the name and maker.
 fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     let (t, s, want) = (cx.t, cx.s, cx.want);
     let id = item_id(&p.id, None);
@@ -680,8 +689,13 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.is_none();
     let block = Rect::from_min_size(r.min, vec2(width, 72.0));
     let painter = ui.painter();
-    let fill = tint(t, &p.category);
-    painter.rect_filled(block, 6.0, fill);
+    let pictured = crate::plugin_pictures::draw_from(cx.pictures, cx.folder, ui, &p.id, block, crate::plugin_pictures::Fit::Cover);
+    let fill = if pictured { t.panel_bg2 } else { tint(t, &p.category) };
+    if pictured {
+        painter.rect_stroke(block, 6.0, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    } else {
+        painter.rect_filled(block, 6.0, fill);
+    }
     if on {
         painter.rect_stroke(block, 6.0, egui::Stroke::new(2.5, t.accent), egui::StrokeKind::Outside);
     } else if resp.hovered() {
@@ -691,6 +705,9 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
         painter.rect_stroke(block.expand(3.0), 8.0, egui::Stroke::new(1.5, t.text), egui::StrokeKind::Outside);
     }
     let star = Rect::from_center_size(pos2(block.max.x - 12.0, block.min.y + 12.0), vec2(22.0, 22.0));
+    if pictured {
+        painter.circle_filled(star.center(), 10.0, fill);
+    }
     // Filled or hollow says whether it is a favorite; the colour only has to read on the tile.
     painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(15.0), t.text_on(fill));
     let badge_text = crate::localization::text(format_label(&p.format)).to_uppercase();

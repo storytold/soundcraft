@@ -2,7 +2,7 @@
 //! in the plugin browser.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{ColorImage, Rect, TextureHandle, TextureId, Ui, pos2, vec2};
 
@@ -12,20 +12,25 @@ use crate::localization::text;
 use crate::plugin_windows::{slot_plugin, window_id};
 use crate::theme::Tokens;
 
-/// The most a picture is wide in its file, the size of its small one in the list, and of the one beside it.
+/// The most a picture is wide in its file, and the sizes it is shown from: each place takes the nearest above its own,
+/// since a picture shrunk by much more than half on the graphics card flickers.
 const WIDEST: u32 = 800;
-const SMALL: u32 = 96;
-const SHOWN: u32 = 560;
+const SIZES: [u32; 4] = [96, 192, 384, 560];
 /// A screen of 8K, 4 bytes a pixel.
 const MOST_BYTES: usize = 7680 * 4320 * 4;
 
 type Slot = (soundcraft_model::TrackId, usize);
 
-/// One plugin's picture, whole and small.
-#[derive(Clone)]
-struct Kept {
-    whole: TextureHandle,
-    small: TextureHandle,
+/// One plugin's picture, in `SIZES`.
+type Kept = [TextureHandle; SIZES.len()];
+
+/// How a picture is put in a block of another shape.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Fit {
+    /// All of it.
+    Whole,
+    /// Over the whole block, corners rounded, its top kept.
+    Cover,
 }
 
 /// A window of the app's own being taken: it comes in front first, then the frame is asked for.
@@ -43,39 +48,61 @@ pub struct PluginPictures {
     taking: Option<Taking>,
 }
 
-/// The file a plugin's picture is in, by its id.
-fn file(app: &SoundApp, plugin: &str) -> Option<PathBuf> {
-    let name: String = plugin.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();
-    Some(app.engine.settings_dir()?.join("plugin-pictures").join(format!("{name}.png")))
+/// The folder the pictures are in.
+pub(crate) fn folder(app: &SoundApp) -> Option<PathBuf> {
+    Some(app.engine.settings_dir()?.join("plugin-pictures"))
 }
 
-fn kept(app: &mut SoundApp, ctx: &egui::Context, plugin: &str) -> Option<Kept> {
-    if let Some(known) = app.plugin_pictures.kept.get(plugin) {
+/// The file a plugin's picture is in, by its id.
+fn file(folder: Option<&Path>, plugin: &str) -> Option<PathBuf> {
+    let name: String = plugin.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();
+    Some(folder?.join(format!("{name}.png")))
+}
+
+fn kept(pictures: &mut PluginPictures, folder: Option<&Path>, ctx: &egui::Context, plugin: &str) -> Option<Kept> {
+    if let Some(known) = pictures.kept.get(plugin) {
         return known.clone();
     }
-    let read = file(app, plugin).and_then(|f| std::fs::read(f).ok()).and_then(|bytes| image::load_from_memory(&bytes).ok());
+    let read = file(folder, plugin).and_then(|f| std::fs::read(f).ok()).and_then(|bytes| image::load_from_memory(&bytes).ok());
     let made = read.map(|picture| {
         let texture = |picture: &image::RgbaImage| {
             let size = [picture.width() as usize, picture.height() as usize];
             ctx.load_texture("plugin picture", ColorImage::from_rgba_unmultiplied(size, picture.as_raw()), egui::TextureOptions::LINEAR)
         };
-        // Twice as large as the pane shows it, for screens with more than one pixel a point.
-        let whole = if picture.width() > SHOWN { picture.resize(SHOWN, SHOWN, image::imageops::FilterType::CatmullRom) } else { picture.clone() };
-        Kept { whole: texture(&whole.to_rgba8()), small: texture(&picture.thumbnail(SMALL, SMALL).to_rgba8()) }
+        SIZES.map(|size| {
+            let made = if picture.width() > size { picture.resize(size, u32::MAX, image::imageops::FilterType::CatmullRom) } else { picture.clone() };
+            texture(&made.to_rgba8())
+        })
     });
-    app.plugin_pictures.kept.insert(plugin.to_string(), made.clone());
+    pictures.kept.insert(plugin.to_string(), made.clone());
     made
 }
 
 /// Draws the plugin's picture as large as it fits in `r`. False when it has none.
 pub(crate) fn draw(app: &mut SoundApp, ui: &Ui, plugin: &str, r: Rect) -> bool {
-    let Some(kept) = kept(app, ui.ctx(), plugin) else { return false };
-    let texture = if r.width() * ui.pixels_per_point() <= SMALL as f32 { &kept.small } else { &kept.whole };
-    let size = texture.size_vec2();
-    let scale = (r.width() / size.x).min(r.height() / size.y);
-    let at = Rect::from_center_size(r.center(), size * scale);
-    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    ui.painter().image(TextureId::from(texture), at, whole, egui::Color32::WHITE);
+    let folder = folder(app);
+    draw_from(&mut app.plugin_pictures, folder.as_deref(), ui, plugin, r, Fit::Whole)
+}
+
+/// `draw` for a list that holds the app: `folder` is `folder(app)`.
+pub(crate) fn draw_from(pictures: &mut PluginPictures, folder: Option<&Path>, ui: &Ui, plugin: &str, r: Rect, fit: Fit) -> bool {
+    let Some(kept) = kept(pictures, folder, ui.ctx(), plugin) else { return false };
+    let [first, .., last] = &kept;
+    let of = first.size_vec2();
+    let (across, down) = (r.width() / of.x, r.height() / of.y);
+    let scale = if fit == Fit::Cover { across.max(down) } else { across.min(down) };
+    let size = of * scale;
+    let needed = size.x * ui.pixels_per_point();
+    let texture = TextureId::from(kept.iter().find(|t| t.size_vec2().x >= needed).unwrap_or(last));
+    if fit == Fit::Whole {
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ui.painter().image(texture, Rect::from_center_size(r.center(), size), whole, egui::Color32::WHITE);
+    } else {
+        let part = r.size() / size;
+        let left = (1.0 - part.x) / 2.0;
+        let uv = Rect::from_min_size(pos2(left, 0.0), part);
+        ui.painter().add(egui::epaint::RectShape::filled(r, 6.0, egui::Color32::WHITE).with_texture(texture, uv));
+    }
     true
 }
 
@@ -119,6 +146,10 @@ pub(crate) fn take_open(app: &mut SoundApp, plugin: &str) {
 
 /// Goes on with a picture of one of the app's own windows. Every frame, after the windows are drawn.
 pub(crate) fn serve(app: &mut SoundApp, ctx: &egui::Context) {
+    // The camera buttons in the plugins' own windows.
+    for at in app.player().map(soundcraft_playback::Player::pictures_asked).unwrap_or_default() {
+        take(app, at);
+    }
     let Some(mut taking) = app.plugin_pictures.taking.take() else { return };
     let id = window_id(taking.window);
     let Some(rect) = ctx.memory(|m| m.area_rect(id)).filter(|_| app.ui.plugin_windows.contains(&taking.window)) else { return };
@@ -166,7 +197,7 @@ fn cut(frame: &ColorImage, window: Rect, scale: f32) -> Option<image::RgbaImage>
 fn keep(app: &mut SoundApp, plugin: &str, picture: image::DynamicImage) {
     let picture = if picture.width() > WIDEST { picture.resize(WIDEST, WIDEST, image::imageops::FilterType::CatmullRom) } else { picture };
     let write = || -> Result<(), String> {
-        let path = file(app, plugin).ok_or("no settings folder")?;
+        let path = file(folder(app).as_deref(), plugin).ok_or("no settings folder")?;
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         }
@@ -183,7 +214,7 @@ fn keep(app: &mut SoundApp, plugin: &str, picture: image::DynamicImage) {
 
 /// Forgets a plugin's picture and deletes its file.
 pub(crate) fn remove(app: &mut SoundApp, plugin: &str) {
-    if let Some(path) = file(app, plugin) {
+    if let Some(path) = file(folder(app).as_deref(), plugin) {
         let _ = std::fs::remove_file(path);
     }
     app.plugin_pictures.kept.remove(plugin);
@@ -210,15 +241,17 @@ mod tests {
         assert!(part.pixels().all(|p| p.0 == [255, 0, 0, 255]));
         assert!(cut(&frame, Rect::from_min_max(pos2(200.0, 5.0), pos2(212.0, 10.0)), 2.0).is_none());
 
-        let folder = std::env::temp_dir().join(format!("orion-pictures-{}", std::process::id()));
+        let settings = std::env::temp_dir().join(format!("orion-pictures-{}", std::process::id()));
         let mut app = SoundApp::new(soundcraft_engine::Engine::new(soundcraft_model::Session::default()), None, crate::Services::default());
-        app.engine.set_settings_dir(&folder);
+        app.engine.set_settings_dir(&settings);
         let ctx = egui::Context::default();
-        assert!(kept(&mut app, &ctx, "clap:some/plugin").is_none());
+        let pictures = folder(&app);
+        let shown = |app: &mut SoundApp| kept(&mut app.plugin_pictures, pictures.as_deref(), &ctx, "clap:some/plugin");
+        assert!(shown(&mut app).is_none());
         keep(&mut app, "clap:some/plugin", image::DynamicImage::ImageRgba8(part));
-        assert!(kept(&mut app, &ctx, "clap:some/plugin").is_some());
+        assert!(shown(&mut app).is_some());
         remove(&mut app, "clap:some/plugin");
-        assert!(kept(&mut app, &ctx, "clap:some/plugin").is_none());
-        let _ = std::fs::remove_dir_all(folder);
+        assert!(shown(&mut app).is_none());
+        let _ = std::fs::remove_dir_all(settings);
     }
 }

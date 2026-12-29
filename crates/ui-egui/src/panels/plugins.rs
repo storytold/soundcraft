@@ -377,20 +377,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if bypass.clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    let presets = crate::widgets::menu_with_a_field(ui, crate::localization::text("Presets v"), |ui| {
-                        popups.push((ui.layer_id(), at));
-                        preset_menu(app, ui, tid, slot, info, &ins);
-                        ui.will_parent_close()
-                    });
-                    // Read after the menu was shown: a click that closed it this frame has already said so.
-                    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&presets.response));
-                    ui.ctx().accesskit_node_builder(presets.response.id, |node| {
-                        node.set_has_popup(egui::accesskit::HasPopup::Menu);
-                        node.set_expanded(menu_open);
-                    });
-                    // An item that closed the menu had the focus: it goes back to the menu's button.
-                    if presets.inner == Some(true) {
-                        presets.response.request_focus();
+                    // RELAY has its configurations in the window itself.
+                    if ins.plugin != soundcraft_dsp::plugins::relay::ID {
+                        popups.extend(presets_button(app, ui, at, info, &ins).map(|layer| (layer, at)));
                     }
                     if soundcraft_mix::takes_key(&ins.plugin) {
                         let source = key_name(app, tid, &ins);
@@ -1135,6 +1124,34 @@ struct NameDraft {
 }
 
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
+/// The Presets menu of a plugin window; its popup's layer while it is open.
+fn presets_button(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    (tid, slot): (soundcraft_model::TrackId, usize),
+    info: &soundcraft_dsp::PluginInfo,
+    ins: &soundcraft_model::Insert,
+) -> Option<egui::LayerId> {
+    let mut layer = None;
+    let presets = crate::widgets::menu_with_a_field(ui, crate::localization::text("Presets v"), |ui| {
+        layer = Some(ui.layer_id());
+        preset_menu(app, ui, tid, slot, info, ins);
+        ui.will_parent_close()
+    });
+    // Read after the menu was shown: a click that closed it this frame has already said so.
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&presets.response));
+    ui.ctx().accesskit_node_builder(presets.response.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(menu_open);
+    });
+    // An item that closed the menu had the focus: it goes back to the menu's button.
+    if presets.inner == Some(true) {
+        presets.response.request_focus();
+    }
+    layer
+}
+
+/// The presets of a plugin, to choose and to save.
 fn preset_menu(
     app: &mut SoundApp,
     ui: &mut Ui,

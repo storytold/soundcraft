@@ -111,14 +111,23 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .id(egui::Id::unique("Control Surfaces"))
         .default_pos(ctx.content_rect().center() - egui::vec2(330.0, 260.0));
     let shown = window.open(&mut open_now).default_width(660.0).show(ctx, |ui| {
-        ui.label(text("Faders, knobs and keys that speak Mackie Control (MCU). Put the surface in this mode first."));
-        ui.add_space(6.0);
-        units(app, ui);
-        ui.separator();
-        keys(app, ui);
+        contents(app, ui);
     });
     crate::panels::escape_window(ctx, &shown, &mut open_now);
     app.surface.open = open_now;
+}
+
+/// Looks for the ports there are, before the contents are shown.
+pub(crate) fn look(app: &mut SoundApp) {
+    app.surface.view.look();
+}
+
+pub(crate) fn contents(app: &mut SoundApp, ui: &mut egui::Ui) {
+    ui.label(text("Faders, knobs and keys that speak Mackie Control (MCU). Put the surface in this mode first."));
+    ui.add_space(6.0);
+    units(app, ui);
+    ui.separator();
+    keys(app, ui);
 }
 
 fn port(ui: &mut egui::Ui, salt: (&str, usize), name: &str, value: &mut String, ports: &[String]) {

@@ -19,7 +19,6 @@ File > Export > Selected Tracks as New Session...
 File > Export > MIDI...
 File > Export > Sibelius...
 File > Export > Session Info as Text...
-File > Get Info...
 File > Score Setup...
 File > Print Score...
 Edit > Can't Undo
@@ -135,10 +134,6 @@ View > Narrow Mix
 View > Edit Window Views > Comments
 View > Edit Window Views > Mic Preamps
 View > Edit Window Views > Instruments
-View > Edit Window Views > Inserts A-E
-View > Edit Window Views > Inserts F-J
-View > Edit Window Views > Sends A-E
-View > Edit Window Views > Sends F-J
 View > Edit Window Views > I/O
 View > Edit Window Views > Object
 View > Edit Window Views > Real-Time Properties
@@ -201,18 +196,6 @@ View > Waveforms > Outlines
 View > Waveforms > Overlapped Crossfades
 View > Automation > Trim Playlist
 View > Automation > Composite Playlist
-View > Expanded Sends > All
-View > Expanded Sends > None
-View > Expanded Sends > Send A
-View > Expanded Sends > Send B
-View > Expanded Sends > Send C
-View > Expanded Sends > Send D
-View > Expanded Sends > Send E
-View > Expanded Sends > Send F
-View > Expanded Sends > Send G
-View > Expanded Sends > Send H
-View > Expanded Sends > Send I
-View > Expanded Sends > Send J
 View > Track Number
 View > Track Transcription Lane
 View > Dropped Video Frame Indicator
@@ -368,10 +351,6 @@ AudioSuite > Dynamics > Dyn3 Compressor/Limiter
 AudioSuite > Dynamics > Dyn3 De-Esser
 AudioSuite > Dynamics > Dyn3 Expander/Gate
 AudioSuite > Dynamics > Maxim
-AudioSuite > Pitch Shift > Pitch II
-AudioSuite > Pitch Shift > Pitch Shift Legacy
-AudioSuite > Pitch Shift > Time Shift
-AudioSuite > Pitch Shift > Vari-Fi
 AudioSuite > Reverb > D-Verb
 AudioSuite > Delay > Mod Delay III
 AudioSuite > Modulation > Sci-Fi
@@ -387,7 +366,6 @@ AudioSuite > Other > Normalize
 AudioSuite > Other > Reverse
 AudioSuite > Other > Signal Generator
 AudioSuite > Other > Time Compression Expansion
-Options > Destructive Record
 Options > Loop Record
 Options > QuickPunch
 Options > TrackPunch

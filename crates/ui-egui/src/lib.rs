@@ -24,6 +24,7 @@ pub mod audio_editor;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
+mod click_window;
 mod console_skin;
 pub mod control;
 mod dashboard;
@@ -55,6 +56,7 @@ pub mod os_window;
 mod pack;
 pub mod palette;
 pub mod panels;
+mod peripherals;
 pub mod plugin_browser;
 pub mod plugin_manager;
 pub mod plugin_pictures;
@@ -175,8 +177,6 @@ pub struct UiState {
     pub show_plugin_browser: bool,
     /// The slot panel, filling an empty insert slot.
     pub show_plugin_slot: bool,
-    pub show_session_info: bool,
-    pub show_audio_health: bool,
     pub show_about: bool,
     pub show_midi_editor: bool,
     /// The MIDI Editor is in a window of its own, in the docked one's place.
@@ -423,8 +423,6 @@ impl Default for UiState {
             show_plugins: false,
             show_plugin_browser: false,
             show_plugin_slot: false,
-            show_session_info: false,
-            show_audio_health: false,
             show_about: false,
             show_midi_editor: false,
             midi_window: false,
@@ -910,7 +908,6 @@ pub struct SoundApp {
     copy_to_send_status: Option<String>,
     /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
     save_note: Option<String>,
-    pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
     pub native_menu_bar: bool,
@@ -1229,6 +1226,8 @@ pub struct SoundApp {
     /// The external recorder in use.
     pub(crate) machine: machine::Machine,
     pub(crate) surface: surface::Surface,
+    pub(crate) peripherals: peripherals::Peripherals,
+    pub(crate) click_window: bool,
     /// Window › Transcript.
     pub(crate) transcript: transcript_window::TranscriptWindow,
     /// Export AAF/OMF.

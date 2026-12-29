@@ -59,6 +59,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if crate::widgets::clip_light(ui, meter, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
+    let keys = Rect::from_min_size(head.min + vec2(18.0, 18.0), vec2(107.0, 19.0));
+    crate::track_reorder::begin_held(app, ui, id, crate::track_reorder::View::Edit, head, keys, name);
+    if crate::track_reorder::is_held(app, ui.ctx(), id) {
+        ui.painter().rect_filled(head, 0.0, Tokens::current().accent.gamma_multiply(0.35));
+    }
     // Last, so a slot inside the header takes a drop on it first.
     crate::plugin_browser::drop_target(app, ui, &bg, crate::plugin_browser::DropTarget::Track(id));
 }
@@ -818,7 +823,7 @@ fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
     ui.new_child(egui::UiBuilder::new().id_salt(("edit_column", col)).max_rect(r))
 }
 
-/// One optional Edit-window column for a track (I/O, inserts, sends, comments).
+/// One optional Edit-window column for a track (I/O, instrument, comments).
 pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
     match col {
         "io" => io_column(app, ui, track, r),
@@ -842,7 +847,8 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
                 app.store_track_comments(track.id, &c);
             }
         }
-        _ => plugin_column(app, ui, track, col, r),
+        "instruments" => instrument_column(app, ui, track, r),
+        _ => {}
     }
 }
 
@@ -1135,46 +1141,22 @@ fn pan_sliders(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
-/// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
-/// on a neutral well, or on tracks too short for three of them, a row of squares.
-fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
+/// The instrument, on a neutral well.
+fn instrument_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     ui.painter().rect_filled(r, 0.0, t.slot_well);
     let rows = if r.height() < 16.0 { 0 } else { ((r.height() - 16.0) / 18.0) as usize + 1 };
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
-    let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
-    let mut ui = column_ui(ui, col, r);
-    if col == "instruments" {
-        if rows > 0 {
-            crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
-        }
-        // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
-        if rows > 1 && track.kind.is_midi() {
-            let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
-            let name = crate::localized_format!("MIDI input for {}", track.name);
-            let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
-            compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, t.text);
-            crate::mix_window::route_popup(app, &resp.on_hover_text(input), track.id, true);
-        }
-        return;
+    let mut ui = column_ui(ui, "instruments", r);
+    if rows > 0 {
+        crate::mix_window::instrument_row(app, &mut ui, track, cell(0));
     }
-    if col.starts_with("sends") && !soundcraft_mix::has_pan_and_sends(track.kind) {
-        return;
-    }
-    let inserts = soundcraft_engine::cmd::INSERT_SECTIONS.iter().find(|s| s.id == col);
-    let off = inserts.map_or(if col == "sends_ae" { 0 } else { 5 }, |s| s.first);
-    let slot = if inserts.is_some() { crate::mix_window::insert_slot } else { crate::mix_window::send_slot };
-    let n = match rows {
-        0 => 0,
-        1 | 2 => 5,
-        _ => rows.min(5),
-    };
-    for i in 0..n {
-        slot(app, &mut ui, track, off + i, if rows < 3 { square(i, 0) } else { cell(i) });
-    }
-    if rows == 2 {
-        for i in 0..5 {
-            ui.painter().rect_filled(square(i, 1), 1.5, t.slot_empty);
-        }
+    // Under it, the MIDI device and channel the track plays and records: the I/O column's Input selector, narrower.
+    if rows > 1 && track.kind.is_midi() {
+        let (r, input) = (cell(1), crate::mix_window::input_name(app, track));
+        let name = crate::localized_format!("MIDI input for {}", track.name);
+        let resp = header_selector_frame(&ui, r, ui.scope_id().with(("instrument_midi_in", track.id.0)), &input, true, &name);
+        compact_route_label(ui.painter(), r.with_max_x(r.max.x - 7.0), &input, t.text);
+        crate::mix_window::route_popup(app, &resp.on_hover_text(input), track.id, true);
     }
 }

@@ -1,13 +1,12 @@
 use super::{Arc, Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
 use soundcraft_engine::Engine;
-use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::ZoomState;
 
 pub const HEADER_W: f32 = 136.0;
 
 pub const COLUMN_W: f32 = 112.0;
 
-/// Insert, send and instrument columns: Pro Tools' narrow stacks of slots.
+/// Preamp and instrument columns.
 const PLUGIN_COLUMN_W: f32 = 75.0;
 
 /// The track colour strip at the left of each track header.
@@ -21,11 +20,9 @@ pub(super) type Column = (&'static str, &'static str, &'static str, f32);
 
 /// Every optional column, left to right.
 pub(super) fn columns() -> impl Iterator<Item = Column> {
-    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.label, s.title, PLUGIN_COLUMN_W));
-    let first = [("mic_preamps", "Mic Preamps", "PREAMP", PLUGIN_COLUMN_W), ("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W)];
-    first.into_iter().chain(inserts).chain([
-        ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
-        ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
+    [
+        ("mic_preamps", "Mic Preamps", "PREAMP", PLUGIN_COLUMN_W),
+        ("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W),
         ("io", "I/O", "I/O", 94.0),
         ("realtime_properties", "Real-Time Properties", "REAL-TIME", 104.0),
         ("marker_controls", "Marker Controls", "MARKERS", 84.0),
@@ -33,7 +30,8 @@ pub(super) fn columns() -> impl Iterator<Item = Column> {
         ("pinned_tracks", "Pinned Tracks", "PIN", 34.0),
         ("object", "Object", "OBJECT", 58.0),
         ("comments", "Comments", "COMMENTS", COLUMN_W),
-    ])
+    ]
+    .into_iter()
 }
 
 /// Optional Edit-window columns (View › Edit Window Views) that are switched on, left to right.

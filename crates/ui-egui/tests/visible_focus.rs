@@ -140,10 +140,10 @@ fn assert_shown(h: &mut Harness<'_, SoundApp>, starts: &[(&str, usize, usize)]) 
 fn every_control_tab_reaches_in_the_edit_window_shows_the_focus() {
     let _turn = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut h = harness(MainWindow::Edit);
-    // Tall enough for every row of the headers, with the inputs, outputs and inserts beside them.
+    // Tall enough for every row of the headers, with the inputs and outputs beside them.
     let all: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.name.clone()).collect();
     h.state_mut().run("track.height", json!({"tracks": all, "height": "large"})).unwrap();
-    for column in ["instruments", "inserts_ae", "sends_ae", "io", "comments"] {
+    for column in ["instruments", "io", "comments"] {
         h.state_mut().engine.session_mut().edit.set_flag(&format!("edit_view.{column}"), true);
     }
     // Lit keys and rows, and GRID with an outline of its own.

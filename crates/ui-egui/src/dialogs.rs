@@ -2968,10 +2968,7 @@ mod tests {
     }
 
     #[test]
-    fn speed_ramp_menu_opens_the_window_and_its_choices_reach_the_engine() {
-        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        crate::menus::invoke_menu(&mut app, "audiosuite.process", "AudioSuite > Pitch Shift > Vari-Fi");
-        assert_eq!(app.ui.audiosuite.as_deref(), Some("speed_ramp"));
+    fn the_choices_of_the_speed_ramp_reach_the_engine() {
         // Renders the Kick clip with `params` and returns its new length and samples.
         let render = |params: Value| {
             let mut e = soundcraft_engine::demo::demo_engine();

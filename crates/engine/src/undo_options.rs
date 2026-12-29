@@ -6,14 +6,15 @@ use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and which groups the Groups list shows.
-const FLAGS: [&str; 13] = [
+const FLAGS: [&str; 14] = [
     "groups_display_edit",
     "groups_display_mix",
     "options.destructive_punch",
     "options.transport_online",
     "options.dynamic_transport",
     "options.marker_target_follows_first_selected_track",
-    "options.midi_thru",
+    soundcraft_mix::NO_MIDI_THRU,
+    crate::cmd::NO_QUICK_PUNCH,
     "options.auto_spot_clips",
     "options.edit_tool_mode_keyboard_lock",
     "options.calibration_mode",

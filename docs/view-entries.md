@@ -3,8 +3,6 @@
 What entries that were only stored before now do (`crates/ui-egui/src/edit_window/track_columns.rs`, `clips.rs`, `rulers.rs`,
 `crates/ui-egui/src/mix_window/sends.rs`).
 
-- *View > Expanded Sends > Send A to J, All, None*: under the slot, in the Mix window: pan, P (pre-fader), M (mute), the level as a
-  number to type and as a bar to drag. Every strip makes room, so that the faders stay level.
 - *View > Edit Window Views*: *Mic Preamps* (input trim), *Real-Time Properties* (velocity, transpose, duration and delay of a MIDI
   track's notes as they play; Alt-click takes one off), *Marker Controls* (the track's marker before and after, and a new one),
   *Track Color* (opens the wheel).

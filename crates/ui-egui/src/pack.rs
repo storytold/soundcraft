@@ -8,8 +8,13 @@ use soundcraft_model::TrackKind;
 
 /// Their menus, for the insert (`instruments` false) or instrument picker. The one chosen.
 pub(crate) fn menus(ui: &mut egui::Ui, wanted: impl Fn(Kind) -> bool) -> Option<&'static PackPlugin> {
+    some_menus(ui, |_, list| list.iter().any(|p| wanted(p.kind)))
+}
+
+/// The menus that `wanted` says, by name and plug-ins.
+pub(crate) fn some_menus(ui: &mut egui::Ui, wanted: impl Fn(&str, &[PackPlugin]) -> bool) -> Option<&'static PackPlugin> {
     let mut chosen = None;
-    for (menu, plugins) in MENUS.iter().filter(|(_, l)| l.iter().any(|p| wanted(p.kind))) {
+    for (menu, plugins) in MENUS.iter().filter(|(m, l)| wanted(m, l)) {
         ui.menu_button(text(menu), |ui| {
             for p in *plugins {
                 if ui.button(text(p.name)).clicked() {
@@ -20,6 +25,19 @@ pub(crate) fn menus(ui: &mut egui::Ui, wanted: impl Fn(Kind) -> bool) -> Option<
         });
     }
     chosen
+}
+
+/// RELAY, under the menus: it plays the track through outboard hardware, so it goes on the selected track.
+pub(crate) fn relay(ui: &mut egui::Ui) -> Option<&'static PackPlugin> {
+    const RELAY: PackPlugin = PackPlugin {
+        name: soundcraft_dsp::plugins::relay::INFO.name,
+        kind: Kind::Analyzer,
+        found: soundcraft_engine::pack::Found::BuiltIn(soundcraft_dsp::plugins::relay::ID),
+        home: "",
+    };
+    ui.separator();
+    let button = ui.button(RELAY.name).on_hover_text(text("Outboard hardware as an insert, on the selected track"));
+    button.clicked().then_some(&RELAY)
 }
 
 impl SoundApp {

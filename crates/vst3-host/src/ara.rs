@@ -370,6 +370,13 @@ impl PluginEditor for AraEditor {
     fn set_aside(&mut self, aside: bool) {
         self.with_view(|v| v.editor.set_aside(aside));
     }
+
+    fn picture_asked(&mut self) -> bool {
+        let mut asked = false;
+        self.with_view(|v| asked = v.editor.picture_asked());
+        asked
+    }
+
     fn picture(&mut self) -> Option<soundcraft_dsp::WindowPicture> {
         let mut out = None;
         self.with_view(|v| out = v.editor.picture());

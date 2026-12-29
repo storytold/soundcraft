@@ -162,9 +162,12 @@ pub const AUDITION_SILENT: f32 = 1e-4;
 /// counts as over: a release with gaps in it (a delay, a tremolo) goes on through them.
 pub const AUDITION_QUIET_SECS: f64 = 0.25;
 
-/// Whether a track plays live MIDI input: record-enabled or input-monitored.
-pub fn midi_thru(t: &Track) -> bool {
-    !t.inactive && (t.mixer.record_arm || t.mixer.input_monitor)
+/// The flag that turns Options > MIDI Thru off: what comes in is recorded, but no track sounds it.
+pub const NO_MIDI_THRU: &str = "options.no_midi_thru";
+
+/// Whether a track plays live MIDI input: record-enabled or input-monitored, with MIDI Thru on.
+pub fn midi_thru(s: &soundcraft_model::Session, t: &Track) -> bool {
+    !t.inactive && (t.mixer.record_arm || t.mixer.input_monitor) && !s.edit.flag(NO_MIDI_THRU)
 }
 
 /// Session flag behind Options > Monitor Input on Record-Enabled Tracks. On: a record-enabled audio

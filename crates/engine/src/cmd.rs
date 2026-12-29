@@ -132,6 +132,7 @@ pub use midi::{
 pub use midi_drums::{Drum, midi_drum_rows};
 pub use midi_feel::{midi_editor_held_key, midi_editor_key, midi_editor_root, midi_has_own_groove};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
+pub use options::NO_QUICK_PUNCH;
 
 pub(crate) use edit::remember_selection;
 pub(crate) use mix::{LinkedMoves, current_value};
@@ -610,4 +611,16 @@ mod tests {
             }
         }
     }
+}
+
+/// The session flag that the switch `id` of the View and Options menus turns on and off; `None` for other commands. Found
+/// once, by asking each switch in an empty session.
+pub fn switch_flag(id: &str) -> Option<&'static str> {
+    static FLAGS: std::sync::OnceLock<std::collections::HashMap<&'static str, String>> = std::sync::OnceLock::new();
+    let flags = FLAGS.get_or_init(|| {
+        let mut e = Engine::default();
+        let switches = view_more::specs().into_iter().chain(setup_more::specs()).filter(|c| c.params.starts_with("{value?: bool}"));
+        switches.filter_map(|c| Some((c.id, e.execute(c.id, &serde_json::json!({"value": true})).ok()?.get("flag")?.as_str()?.to_owned()))).collect()
+    });
+    flags.get(id).map(String::as_str)
 }

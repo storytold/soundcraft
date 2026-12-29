@@ -409,6 +409,12 @@ impl GuiLink {
         }
     }
 
+    /// Whether the camera button of the open window was pressed since this was last asked. Main thread only.
+    pub fn picture_asked(&self) -> bool {
+        let g = self.lock();
+        !g.closing && g.window.as_ref().is_some_and(|w| w.picture_asked())
+    }
+
     /// What the open window shows. Main thread only.
     pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
         let g = self.lock();

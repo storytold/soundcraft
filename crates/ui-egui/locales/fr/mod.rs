@@ -1862,6 +1862,42 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "New Session Height to Stereo" => "Nouvelle session : hauteur vers stéréo",
         "New Session Surround to 5.1" => "Nouvelle session : surround vers 5.1",
         "New Session Surround to 7.1" => "Nouvelle session : surround vers 7.1",
+        "Auto Pitch" => "Auto Pitch",
+        "Outboard hardware as an insert, on the selected track" => "Un appareil externe en insert, sur la piste sélectionnée",
+        "Click/Countoff" => "Clic/Décompte",
+        "Only during record" => "Seulement pendant l'enregistrement",
+        "A click every" => "Un clic tous les",
+        "Beat of the meter" => "Temps de la mesure",
+        "Count off before playback and recording" => "Décompter avant la lecture et l'enregistrement",
+        "Bars" => "Mesures",
+        "Saved configuration {name}" => "Configuration {name} enregistrée",
+        "Deleted configuration {name}" => "Configuration {name} supprimée",
+        "Peripherals" => "Périphériques",
+        "With Online on, playback follows the MIDI timecode that comes in." => "Avec « En ligne » activé, la lecture suit le timecode MIDI reçu.",
+        "The MIDI devices heard on armed tracks. A device plugged in later joins the list." => {
+            "Les appareils MIDI entendus sur les pistes armées. Un appareil branché plus tard s'ajoute à la liste."
+        }
+        "No MIDI input" => "Aucune entrée MIDI",
+        "control surface" => "surface de contrôle",
+        "in use by another program" => "utilisée par un autre programme",
+        "Stop first: with Options › Punch Recording off, Record doesn't punch in during playback." => {
+            "Arrêtez d'abord : avec « Enregistrement punch » désactivé dans Options, Enregistrer ne lance pas de prise pendant la lecture."
+        }
+        "Configuration" => "Configuration",
+        "Saves the outputs, inputs, levels, round trip, notes and photo under the name of the unit" => {
+            "Enregistre sorties, entrées, niveaux, délai aller-retour, notes et photo sous le nom de l'appareil"
+        }
+        "Type the name of the unit first" => "Tapez d'abord le nom de l'appareil",
+        "MIDI Inputs" => "Entrées MIDI",
+        "Accented note" => "Note accentuée",
+        "Accent velocity" => "Vélocité de l'accent",
+        "Other notes" => "Autres notes",
+        "None saved" => "Aucune enregistrée",
+        "tracks can't be punched in and out one by one during a take yet" => {
+            "les pistes ne peuvent pas encore entrer et sortir une par une pendant une prise"
+        }
+        "a clip that is covered is still trimmed" => "un clip recouvert est encore coupé",
+        "bars always start at 1" => "les mesures commencent toujours à 1",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
