@@ -153,10 +153,10 @@ use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
-use stream::{NoneWorked, first_open, pick_output_config, pick_wider_output_config};
+use stream::{NoneWorked, first_open, pick_output_config, pick_wider_output_config, throwaway_read};
 use stream::{
-    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, build_output, first_started, first_working, output_attempts, output_config,
-    running_buffer, settle_rate_switch, start_stream, throwaway_output,
+    Opened, Output, OutputAttempt, RATE_SETTLE, ReturnedOnDrop, Throwaway, build_output, first_started, first_working, output_attempts,
+    output_config, probe_config, running_buffer, settle_rate_switch, start_stream, throwaway_output,
 };
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
@@ -1759,31 +1759,33 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
             // On Core Audio, a device at another rate switches on a throwaway stream first,
             // so the stream that plays does not end on the device's late report of its own
             // switch. `settle_rate_switch` does nothing on other hosts, which open as before.
-            // It runs before the buffer probe below, and its throwaway sets no buffer size, so
-            // the probe still reads the size the device ran at, at a rate it no longer switches.
+            // A throwaway that sets no buffer size also gives the size the device runs at, read
+            // after the wait, for `devices::default_buffer` below, saving a second stream within
+            // the open's time limit (see `Throwaway`).
+            let read = std::cell::Cell::new(None);
             if let Some((config, format, _)) = *picked {
                 use cpal::traits::DeviceTrait;
                 let current = || device.default_output_config().ok().map(|c| c.sample_rate());
                 let target = config.sample_rate;
                 let build = |device_buffer: bool, report| {
                     let buffer_size = if device_buffer { cpal::BufferSize::Default } else { config.buffer_size };
-                    throwaway_output(device, cpal::StreamConfig { buffer_size, ..config }, format, report)
+                    let stream = throwaway_output(device, cpal::StreamConfig { buffer_size, ..config }, format, report)?;
+                    Some(Throwaway { stream, sets_no_size: buffer_size == cpal::BufferSize::Default, read: &read })
                 };
                 if settle_rate_switch(std::env::consts::OS, current, target, build, RATE_SETTLE) {
                     log::info!("audio device: {name} switched to {target} Hz before opening");
                 }
             }
-            // The device's own buffer by size, read from the first configuration that asks for a
-            // fixed size (`devices::default_buffer`; Core Audio only).
-            let (probe, format, _) = picked
-                .iter()
-                .chain(default)
-                .find(|(c, ..)| matches!(c.buffer_size, cpal::BufferSize::Fixed(_)))
-                .or(picked.as_ref().or(default.as_ref()))
-                .copied()?;
-            let device_buffer = devices::default_buffer(device, probe.buffer_size, {
+            // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
+            // at the picked rate, which a settle that built a throwaway has switched it to.
+            let (probe, format, want) = probe_config(*picked, *default)?;
+            let read = read.get();
+            let device_buffer = devices::default_buffer(device, want, {
                 let device = device.clone();
-                move || stream::buffer_now(&device, probe, format)
+                move || match read {
+                    Some(size) => size,
+                    None => stream::buffer_now(&device, probe, format),
+                }
             });
             // The config picked for the chosen rate first, then the device default, each at the
             // buffer sizes in order (see `output_attempts`).

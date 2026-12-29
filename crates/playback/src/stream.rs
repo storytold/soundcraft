@@ -75,8 +75,8 @@ pub(crate) const RATE_SETTLE: std::time::Duration = std::time::Duration::from_mi
 /// without reading the device's rate (`current`) or building anything: a settle there would only
 /// wait out `wait` for nothing. `build(device_buffer, report)` builds the throwaway at the
 /// device's own buffer size first (`device_buffer` true): such a stream sets no buffer size on the
-/// device, so the size the device ran at can still be read afterwards (`devices::default_buffer`).
-/// Only if that is refused is one with the chosen buffer size built; cpal sets the rate before the
+/// device, so the size the device runs at can be read from it (`devices::default_buffer`). Only
+/// if that is refused is one with the chosen buffer size built; cpal sets the rate before the
 /// buffer size, so either can have switched the device, and the one that built takes the report.
 /// Returns whether a throwaway switched the device. Nothing is built when the device already runs
 /// at `target` or its rate cannot be read.
@@ -95,6 +95,30 @@ pub(crate) fn settle_rate_switch<S>(
     let _ = reported.recv_timeout(wait);
     drop(stream);
     true
+}
+
+/// A throwaway stream of [`settle_rate_switch`] that, as it is dropped after the wait, leaves in
+/// `read` the buffer size the device runs at ([`throwaway_read`]): read then, not as it is
+/// built, because the device may still be finishing the switch until it has reported it.
+pub(crate) struct Throwaway<'a> {
+    pub(crate) stream: cpal::Stream,
+    /// Built at cpal's default buffer, which sets no size on the device.
+    pub(crate) sets_no_size: bool,
+    pub(crate) read: &'a std::cell::Cell<Option<Option<u32>>>,
+}
+
+impl Drop for Throwaway<'_> {
+    fn drop(&mut self) {
+        use cpal::traits::StreamTrait;
+        self.read.set(Some(throwaway_read(self.sets_no_size, || self.stream.buffer_size().ok())));
+    }
+}
+
+/// The device's own buffer size as a throwaway stream leaves it: `size` read from a stream that
+/// set no buffer size; else `None`, since one built at a fixed size has set that size on the
+/// device, and it must not be remembered as the device's own.
+pub(crate) fn throwaway_read(sets_no_size: bool, size: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    if sets_no_size { size() } else { None }
 }
 
 /// An output stream that is built and never started: it only switches the device to `config`'s
@@ -406,6 +430,25 @@ pub(crate) fn first_open<D, C, S>(
 /// output that may upmix, and only the main mix's width opens.
 pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
     if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+}
+
+/// What to read the device's own buffer size with (`devices::default_buffer`): the picked
+/// configuration, else the default one, and the buffer size asked for, the first fixed one of
+/// either. The picked rate comes first because a Core Audio device was switched to it before the
+/// open (`settle_rate_switch`), and a probe stream at another rate would switch it back. `None`
+/// when there is neither.
+pub(crate) fn probe_config(
+    picked: Option<OutputConfig>,
+    default: Option<OutputConfig>,
+) -> Option<(cpal::StreamConfig, cpal::SampleFormat, cpal::BufferSize)> {
+    let (config, format, _) = picked.or(default)?;
+    let want = [picked, default]
+        .into_iter()
+        .flatten()
+        .map(|(c, ..)| c.buffer_size)
+        .find(|b| matches!(b, cpal::BufferSize::Fixed(_)))
+        .unwrap_or(config.buffer_size);
+    Some((config, format, want))
 }
 
 /// Configure `device` for output: the configuration picked for the chosen rate, the device's

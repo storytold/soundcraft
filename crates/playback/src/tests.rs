@@ -177,6 +177,30 @@ fn a_device_that_refuses_the_picked_rate_falls_back_to_its_default_config() {
     assert_eq!(tried, [(cpal::BufferSize::Fixed(512), cpal::BufferSize::Default), (cpal::BufferSize::Default, cpal::BufferSize::Default)]);
 }
 
+/// The device's own buffer is read at the picked rate, which a Core Audio device was just switched
+/// to (a probe at the default configuration's rate would switch it back), with the first fixed
+/// size of either configuration as the size asked for.
+#[test]
+fn the_buffer_probe_runs_at_the_picked_rate() {
+    let config = |rate, buffer| cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: buffer };
+    let picked = (config(48_000, cpal::BufferSize::Default), cpal::SampleFormat::F32, None);
+    let default = (config(44_100, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::I32, None);
+    let (probe, format, want) = probe_config(Some(picked), Some(default)).unwrap();
+    assert_eq!((probe.sample_rate, format, want), (48_000, cpal::SampleFormat::F32, cpal::BufferSize::Fixed(256)));
+    let (probe, _, want) = probe_config(None, Some(default)).unwrap();
+    assert_eq!((probe.sample_rate, want), (44_100, cpal::BufferSize::Fixed(256)));
+    let (_, _, want) = probe_config(Some(picked), None).unwrap();
+    assert_eq!(want, cpal::BufferSize::Default);
+    assert!(probe_config(None, None).is_none());
+    // Both fixed: the picked size is the one asked for.
+    let picked = (config(48_000, cpal::BufferSize::Fixed(128)), cpal::SampleFormat::F32, None);
+    assert_eq!(probe_config(Some(picked), Some(default)).unwrap().2, cpal::BufferSize::Fixed(128));
+    // A throwaway gives the device's size only when it set none itself; one at a fixed size has
+    // set that size, so nothing is read from it.
+    assert_eq!(throwaway_read(true, || Some(512)), Some(512));
+    assert_eq!(throwaway_read(false, || panic!("a fixed-size throwaway is not read")), None);
+}
+
 /// At a supported rate, a preferred sample format wins over more channels; output stays between stereo and the
 /// requested channel cap. A mono-only device takes the default path, and a wider one is left to
 /// `pick_wider_output_config`.
@@ -8187,7 +8211,8 @@ fn a_rate_switch_settles_on_a_throwaway_stream_before_the_stream_that_plays() {
     assert_eq!(tried, [true]);
 }
 
-/// Only Core Audio reports a device's own rate switch late (see `settle_rate_switch`). WASAPI shared mode and ALSA send no such report, so a settle there would wait its whole
+/// Only Core Audio reports a device's own rate switch late (see `settle_rate_switch`). WASAPI
+/// shared mode and ALSA send no such report, so a settle there would wait its whole
 /// budget on the UI thread for nothing and build an extra stream. The host is passed as a value, so
 /// this runs every host's case on whichever system runs the tests.
 #[test]
