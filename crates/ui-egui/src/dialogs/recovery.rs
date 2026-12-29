@@ -200,11 +200,12 @@ fn answer_button(ui: &mut egui::Ui, label: &'static str) -> bool {
 /// question doesn't answer this one.
 fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
     let assistive = ui.input(|i| i.has_accesskit_action_request(button.id, egui::accesskit::Action::Click));
-    // Focus decides which button receives a fresh key, even after the question stops being modal.
+    // Craft can deliver a key from the start of the pass after a drop moved focus to the session.
+    // Check focus again here. Tab can still return to the question once it is set aside.
     button.clicked()
         && (button.clicked_by(egui::PointerButton::Primary)
             || assistive
-            || (ui.input(|i| i.raw.hovered_files.is_empty()) && !crate::dialogs::only_key_repeats(ui)))
+            || (button.has_focus() && ui.input(|i| i.raw.hovered_files.is_empty()) && !crate::dialogs::only_key_repeats(ui)))
 }
 
 fn ago(secs: u64) -> String {
