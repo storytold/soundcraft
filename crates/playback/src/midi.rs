@@ -288,6 +288,8 @@ pub struct RetroMidi {
     pub status: u8,
     pub data1: u8,
     pub data2: u8,
+    /// An echo of SoundCraft's own clip output ([`LiveMidi::echo`]).
+    pub echo: bool,
 }
 
 impl RetroMidi {
@@ -1485,7 +1487,7 @@ impl MidiFeed {
     pub fn take_retro(&self, out: &mut Vec<RetroMidi>) -> u32 {
         while let Some((at, e)) = self.retro_played.pop() {
             let e = unpack(e);
-            out.push(RetroMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2 });
+            out.push(RetroMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2, echo: e.echo });
         }
         self.retro_lost.swap(0, Ordering::Relaxed)
     }

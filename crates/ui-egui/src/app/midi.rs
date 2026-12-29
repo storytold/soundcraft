@@ -953,7 +953,7 @@ impl SoundApp {
                 status: if e.is_wrap() { MidiTakeEvent::WRAP } else { e.status },
                 data1: e.data1,
                 data2: e.data2,
-                echo: false,
+                echo: e.echo,
             })
             .collect();
         let lo = events.iter().map(|e| e.at).min().unwrap_or(0);
@@ -1968,7 +1968,7 @@ mod tests {
         use soundcraft_playback::midi::RetroMidi;
 
         fn ev(at: i64, status: u8, data1: u8, data2: u8) -> RetroMidi {
-            RetroMidi { at, port: 0, status, data1, data2 }
+            RetroMidi { at, port: 0, status, data1, data2, echo: false }
         }
 
         fn app() -> (SoundApp, TrackId, TrackId) {
@@ -2008,6 +2008,25 @@ mod tests {
             assert_eq!(app.engine.undo_label(), Some("Retrospective Record"));
             app.run("edit.undo", json!({})).unwrap();
             assert!(clips(&app, keys).is_empty(), "one undo step");
+        }
+
+        /// "Keys" plays its clips to SYN on channel 1 and takes every device, and SYN sends them
+        /// back. Those echoes are its own playback and stay out of the clip, as in a record pass;
+        /// what was played goes in, also from SYN.
+        #[test]
+        fn the_tracks_own_echo_stays_out_of_the_clip() {
+            let (mut app, keys, _) = app();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["SYN".into()]));
+            let syn = app.midi_inputs.as_ref().unwrap().feed().ports().assign("SYN");
+            app.run("track.midi_output", json!({"tracks": [keys.0], "output": "MIDI:1:SYN"})).unwrap();
+            let played = |at, status, data1, data2| RetroMidi { port: syn, ..ev(at, status, data1, data2) };
+            let echo = |at, status, data1, data2| RetroMidi { echo: true, ..played(at, status, data1, data2) };
+            app.retro.begin(96_000, None);
+            app.retro.keep(&[echo(110_000, 0x90, 64, 90), played(120_000, 0x90, 60, 100), echo(126_000, 0x80, 64, 0), played(132_000, 0x80, 60, 0)]);
+            app.retro.end(192_000);
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 1, "{r}");
+            assert_eq!(clips(&app, keys), [(96_000, 96_000, vec![(960, 480)])]);
         }
 
         #[test]
