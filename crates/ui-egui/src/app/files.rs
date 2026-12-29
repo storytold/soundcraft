@@ -11,6 +11,8 @@ impl SoundApp {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
+        // The marker a command went to was the old session's.
+        self.marker_shown = None;
         self.replaced_states.clear();
         self.watched_plugins.clear();
         self.export_edits.clear();

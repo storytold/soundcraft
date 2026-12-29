@@ -75,7 +75,7 @@ pub(crate) use session::save_session_copy_to;
 pub(crate) use session::{
     SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
 };
-pub use session::{follow_saved_copy, open_session, save_copy, save_session, save_session_copy};
+pub use session::{follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
@@ -2575,7 +2575,69 @@ fn write_session(
     left_out: Option<&mut LeftOut>,
     confirm: Option<ConfirmDirectory>,
 ) -> Result<(Session, usize, PathBuf)> {
-    write_session_at(session, session_file(path), overwrite, given, left_out, confirm)
+    write_session_at(session, session_file(path), overwrite, given, left_out, confirm, false)
+}
+
+// Browser downloads cannot reuse a file in a native session folder.
+#[cfg(target_arch = "wasm32")]
+fn holds_memory_audio(_: &Path, _: &SourceAudio) -> bool {
+    false
+}
+
+/// A same-folder copy can reuse a saved file, including a 24-bit take, only
+/// while it still decodes to what is playing. Compare bounded blocks and
+/// fall back to writing from the pool on any discrepancy.
+#[cfg(not(target_arch = "wasm32"))]
+fn holds_memory_audio(path: &Path, audio: &SourceAudio) -> bool {
+    if soundcraft_mix::streamed(audio).is_some()
+        || crate::file_access::check_read(path).is_err()
+        || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
+    let Ok(file) = open_regular(path) else { return false };
+    let ext = path.extension().and_then(OsStr::to_str);
+    let Ok(mut decoder) = craft_audio::Decoder::open(Arc::new(file), ext, &Default::default()) else { return false };
+    let buf = &audio.buffer;
+    if decoder.info().sample_rate != buf.sample_rate || decoder.info().channels != buf.num_channels() {
+        return false;
+    }
+    let mut at = 0usize;
+    loop {
+        let block = match decoder.next_block() {
+            Ok(Some(block)) => block,
+            Ok(None) => return at == buf.frames(),
+            Err(_) => return false,
+        };
+        let end = at.saturating_add(block.frames());
+        if end <= at
+            || end > buf.frames()
+            || block.num_channels() != buf.num_channels()
+            || !buf.channels.iter().zip(&block.channels).all(|(original, part)| {
+                original
+                    .get(at..end)
+                    .is_some_and(|samples| samples.len() == part.len() && samples.iter().zip(part).all(|(a, b)| a.to_bits() == b.to_bits()))
+            })
+        {
+            return false;
+        }
+        at = end;
+    }
+}
+
+/// A copy must never remove a sibling it did not create, even one named
+/// like the temporary file of a normal Save.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_session_copy(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    for tmp in temp_names(path) {
+        if let Some(mut file) = create_new_file(&tmp)? {
+            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            return replace_with(&tmp, path, written);
+        }
+    }
+    Err(EngineError::Io(format!("{}: no free temporary name", path.display())))
 }
 
 /// Write to the already chosen destination, without probing for another extension.
@@ -2588,6 +2650,7 @@ fn write_session_at(
     given: &mut NewFiles,
     mut left_out: Option<&mut LeftOut>,
     confirm: Option<ConfirmDirectory>,
+    explicit_copy: bool,
 ) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -2646,14 +2709,27 @@ fn write_session_at(
                 .into_string()
                 .map_err(|_| EngineError::Io("missing audio file path is not valid Unicode".into()))?;
         }
-        let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && file_found(dir.join(&src.path));
+        let reusable = |path: &Path| {
+            if src.unsaved {
+                return false;
+            }
+            // A scoped save may have set this path without confirming it.
+            // Don't retire the checkpoint on the strength of a file name.
+            let audio = s.pool.get(src.id);
+            if explicit_copy || confirm.is_some() && audio.is_some_and(|a| soundcraft_mix::streamed(a).is_none()) {
+                audio.is_some_and(|a| holds_memory_audio(path, a))
+            } else {
+                file_found(path)
+            }
+        };
+        let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && reusable(&dir.join(&src.path));
         let shared = shared_paths.get(i).copied().unwrap_or(false);
-        if exists_rel && !src.unsaved && !shared {
+        if exists_rel && !shared {
             continue;
         }
         let at = Path::new(&src.path);
         let in_folder = at.strip_prefix(&audio_dir).or_else(|_| at.strip_prefix(&full_audio_dir)).ok().and_then(Path::to_str).map(str::to_string);
-        if let Some(f) = in_folder.filter(|_| !src.unsaved && file_found(&src.path)) {
+        if let Some(f) = in_folder.filter(|_| reusable(at)) {
             src.path = format!("Audio Files/{f}");
             continue;
         }
@@ -2769,6 +2845,11 @@ fn write_session_at(
                 hook();
             }
         });
+        // Streamed copies are checked when rebinding. Check short takes too,
+        // before publishing a project that could retire the last good copy.
+        if confirm.is_some() && soundcraft_mix::streamed(audio).is_none() && !holds_memory_audio(&audio_dir.join(&name), audio) {
+            return Err(EngineError::Io(format!("{name}: could not verify the saved audio. The recovery copy was kept.")));
+        }
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -2808,6 +2889,11 @@ fn write_session_at(
     let tmp = p.with_extension("scraft.tmp");
     if !overwrite && read_file(&p).is_ok_and(|old| old != text.as_bytes()) {
         back_up(&p);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if explicit_copy {
+        publish_session_copy(&p, text.as_bytes())?;
+        return Ok((s, written, p));
     }
     replace_file_checked(&tmp, &p, text.as_bytes(), confirm)?;
     Ok((s, written, p))
@@ -5127,7 +5213,7 @@ fn input_start(t: &soundcraft_model::Track) -> usize {
 }
 
 /// The first record-enabled audio track whose input channels do not all exist on a device with
-/// `input_channels` ([`plan_takes`] would wrap them into its range), with its name and the number
+/// `input_channels` ([`plan_takes`] refuses such a track), with its name and the number
 /// of input channels it needs ("In 3" on a mono track needs 3). A track with no input records
 /// silence and needs none.
 pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, usize)> {
@@ -5139,10 +5225,39 @@ pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, 
         .find(|(_, needed)| *needed > input_channels)
 }
 
+/// A record-enabled track whose input names a channel the open input does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingInput {
+    pub track: String,
+    /// The track's input channels (0-based) the input does not have.
+    pub missing: Vec<usize>,
+    /// The channels the open input has.
+    pub available: usize,
+    /// The channels the track has.
+    pub width: usize,
+}
+
+impl MissingInput {
+    /// Whether the track is too wide for every input path of the open input, so that choosing another one can't help.
+    /// A one-channel input records on every channel of a track that starts at In 1.
+    pub fn no_input_fits(&self) -> bool {
+        self.available != 1 && self.width > self.available
+    }
+}
+
+impl std::fmt::Display for MissingInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inputs: Vec<String> = self.missing.iter().map(|i| format!("In {}", i.saturating_add(1))).collect();
+        write!(f, "the track \"{}\" records {}, but the audio input has {} channel(s)", self.track, inputs.join(", "), self.available)
+    }
+}
+
 /// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
-/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
-/// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
+/// route names, "In 3" → 2; with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL),
+/// which records silence) and a new take file `<track>_<NN>.wav` in the `Audio Files` of the
+/// session's folder (`unsaved_dir` until it is saved). A track whose input names a channel beyond
+/// the open input's `input_channels` is refused, never recorded from another channel. Only a
+/// one-channel input goes to every channel of a track that starts at In 1.
 /// A name whose first file or any later part is already there, or is played by a source whose file
 /// is missing from that folder, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
@@ -5160,11 +5275,18 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let mut plan = Vec::new();
     for t in s.tracks.iter().filter(|t| records_audio_on(t)) {
         let first = input_start(t);
-        let inputs = if t.mixer.input == soundcraft_model::Route::None {
+        let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+        } else if input_channels == 1 && first == 0 {
+            // A one-channel microphone goes to every channel of the track.
+            vec![0; t.channels()]
         } else {
-            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+            (0..t.channels()).map(|k| first.saturating_add(k)).collect()
         };
+        let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
+        if !missing.is_empty() {
+            return Err(EngineError::MissingInput(MissingInput { track: t.name.clone(), missing, available: input_channels, width: t.channels() }));
+        }
         // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
         let name = sanitize_name(&t.name);
         let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", fit_name(&name, &format!("_{n:02}-999.wav"))));

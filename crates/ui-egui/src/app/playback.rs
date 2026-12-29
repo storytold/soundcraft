@@ -6,6 +6,9 @@ use crate::{TakeEnd, TakeTail};
 /// How long Stop and Record wait for the autosave to write the plan of a take waiting to be placed.
 const WAITING_TAKE_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long reading the files for a record pass may take with what is played meanwhile still in the pass.
+const SHORT_READ: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// What Stop's notice about a take it couldn't read back starts with.
 pub(super) fn take_unread() -> &'static str {
     crate::localization::text("A take couldn't be read from its Media Folder.")
@@ -414,6 +417,28 @@ impl SoundApp {
         }
     }
 
+    /// Goes to `at`. When that is the marker a command went to, it stays in view: a stop just before
+    /// may have scrolled back to where playback was.
+    fn locate_showing(&mut self, at: Samples, marker_shown: Option<Samples>) {
+        self.locate(at);
+        if marker_shown == Some(at) && !self.is_playing() {
+            self.scroll_into_view(at, 0.25);
+        }
+    }
+
+    /// Scrolls the timeline to show `at`, unless it is in view already. `lead` is how much of the
+    /// view stays before it: 0.0 puts it at the left edge.
+    pub(super) fn scroll_into_view(&mut self, at: Samples, lead: f64) {
+        let at = at.max(0);
+        let z = &self.engine.session().edit.zoom;
+        let width = f64::from(self.edit_layout.timeline[2] - self.edit_layout.timeline[0]).max(0.0);
+        let shown = width * z.samples_per_px.max(0.01);
+        if at < z.scroll || at >= z.scroll.saturating_add(shown as Samples) {
+            let to = at.saturating_sub((shown * lead) as Samples).max(0);
+            let _ = self.engine.execute("view.scroll", &json!({ "to": to }));
+        }
+    }
+
     /// Start a record pass, into `asked` when the Record was asked with another selection than
     /// the edit selection now (a Return to Zero after it moved that), else the edit selection.
     pub(crate) fn start_recording(&mut self, asked: Option<Range>) {
@@ -491,7 +516,7 @@ impl SoundApp {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.cancel_midi_take();
-                    self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
+                    self.ui.say(crate::localized_format!("Cannot record: {err}", err = err));
                     return;
                 }
             }
@@ -520,10 +545,21 @@ impl SoundApp {
 
     /// Read what plays where a record pass from stop starts. A take is placed where the transport
     /// starts, so the input is armed right after this and not before; a pass that is refused reads nothing.
+    /// After a read longer than [`SHORT_READ`] the MIDI take begins again: what was played while the files
+    /// were read would all go to the start of the take.
     fn read_for_recording(&mut self, asked: Option<Range>) {
         if !self.is_playing() {
             let pass = self.pass_from_stop(asked);
+            let began = web_time::Instant::now();
             self.cue_disk(pass.from, pass.looped);
+            if began.elapsed() > SHORT_READ {
+                // The new start goes in before the queue is emptied, or a callback in between could still
+                // write what was played during the read into the take.
+                if let Some(m) = &self.midi_inputs {
+                    m.feed().begin_pass_from(pass.from);
+                }
+                self.begin_midi_take(Some(pass.from));
+            }
         }
     }
 
@@ -657,7 +693,7 @@ impl SoundApp {
         let r = self.recorder.as_mut().ok_or_else(no_input)?;
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
-        // put right afterwards. (An input the user chose, or the default, keeps that wrapping.)
+        // put right afterwards. (On an input the user chose, or the default, `plan_takes` refuses it below.)
         if r.fell_back
             && let Some((track, needed)) = soundcraft_engine::io::track_beyond_input(&self.engine, r.channels)
         {
@@ -668,7 +704,10 @@ impl SoundApp {
                 needed = needed
             ));
         }
-        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
+        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| match e {
+            soundcraft_engine::EngineError::MissingInput(m) => super::audio::missing_input_text(&m, &r.device_name),
+            e => e.to_string(),
+        })?;
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
         }
@@ -1468,6 +1507,78 @@ impl SoundApp {
         }
     }
 
+    /// After an Undo or a Redo: a group member whose ride went with it is let go, also with the lead still held, and plays
+    /// its curve again. Its fader or send is back at a level that has nothing to do with the ride, so it must not be
+    /// written. The next move takes the member on from its curve. One whose ride is still there goes on: also when only
+    /// the newest segment after a locate is taken back, or the fader is held over a loop end and nothing is written for
+    /// it now; so does one whose send is out, as its curve is.
+    pub(crate) fn end_undone_rides(&mut self) {
+        self.forget_replaced_sends();
+        let (lead, held) = match &self.gesture {
+            Some(Gesture::Fader { track, .. }) => (Some(*track), "volume".to_string()),
+            Some(Gesture::SendFader { track, slot }) => (Some(*track), send_lane(*slot)),
+            _ => (None, String::new()),
+        };
+        let send = match &self.gesture {
+            Some(Gesture::SendFader { slot, .. }) => Some(*slot),
+            _ => None,
+        };
+        let riding: Vec<TrackId> = lead
+            .filter(|_| self.pointer_down && !self.write_pass.held_over_wrap)
+            .map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect());
+        // Those a move has carried along since the last write are not in the pass yet.
+        let mut lanes = self.write_pass.carried.clone();
+        if lead.is_some() {
+            lanes.extend(self.carried.keys().filter(|t| Some(**t) != lead).map(|t| (*t, held.clone())));
+        }
+        for key in lanes {
+            let Some(param) = soundcraft_model::AutoParam::parse(&key.1) else { continue };
+            // Its send is out, and its curve with it: the lane says nothing about the ride then, and a later Undo can bring
+            // both back for the pass to go on with.
+            if self.level_now(key.0, &key.1).is_none() {
+                continue;
+            }
+            // The member's send isn't back yet: another is in its slot, and what the ride wrote went with it.
+            if let Some(slot) = send.filter(|_| key.1 == held)
+                && let Some(listed) = self.carried.get(&key.0)
+                && *listed != self.engine.send_generation(key.0, slot)
+            {
+                continue;
+            }
+            let pass = &mut self.write_pass;
+            let before = pass.writing.get(&key).or_else(|| pass.returning.iter().find(|r| r.0 == key).map(|r| &r.1));
+            let now = self.engine.session().track(key.0).and_then(|t| t.lane(&param)).map_or(&[][..], |l| &l.points);
+            // In a later round of a loop, `before` has the earlier rounds in it, and one Undo can take them all back.
+            let untouched = pass.first.get(&key).is_some_and(|lane| lane.points == now);
+            // The pre-pass curve differing from the lane means an earlier part of the ride is still in the song: a round
+            // before a loop end, or a segment before a locate. What was written since `before` may be taken back, and the
+            // member goes on from there. A lane carried by a move but not written yet has no such curve.
+            let ridden = pass.first.contains_key(&key) || before.is_some_and(|lane| lane.points != now);
+            if !untouched && ridden {
+                // Let go by itself (the held send was removed), and the Undo took its glide back out along with that:
+                // it is held again and goes on as if it had never been let go.
+                let glide = pass.returning.iter().position(|r| r.0 == key);
+                if let Some(i) = glide.filter(|i| key.1 == held && riding.contains(&key.0) && !now.iter().any(|p| p.at == pass.returning[*i].2)) {
+                    let (_, lane, _) = pass.returning.remove(i);
+                    pass.writing.insert(key, lane);
+                }
+                continue;
+            }
+            pass.writing.remove(&key);
+            pass.first.remove(&key);
+            pass.began.remove(&key);
+            pass.returning.retain(|r| r.0 != key);
+            pass.carried.remove(&key);
+            match param {
+                soundcraft_model::AutoParam::SendLevel(slot) => _ = self.touched_sends.remove(&(key.0, slot.into())),
+                _ => _ = self.touched.remove(&key.0),
+            }
+            if key.1 == held {
+                self.carried.remove(&key.0);
+            }
+        }
+    }
+
     /// A level for each send the pass has none for yet (one put into a slot during the pass, or into the slot of one
     /// that was replaced), as it is before it is ridden: what its lane with no points plays, and what a Touch lane
     /// returns to. Those already remembered are left as they are.
@@ -1487,10 +1598,12 @@ impl SoundApp {
         let pass = &mut self.write_pass;
         let mut held = crate::SendPass {
             writing: pass.writing.remove(&key),
+            first: pass.first.remove(&key),
             level: pass.levels.remove(&key),
             began: pass.began.remove(&key),
             returning: Vec::new(),
             touched: self.touched_sends.remove(&(t, slot)),
+            carried: pass.carried.remove(&key),
         };
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut pass.returning).into_iter().partition(|r| r.0 == key);
         pass.returning = rest;
@@ -1505,6 +1618,9 @@ impl SoundApp {
         if let Some(lane) = held.writing {
             pass.writing.insert(key.clone(), lane);
         }
+        if let Some(lane) = held.first {
+            pass.first.insert(key.clone(), lane);
+        }
         if let Some(level) = held.level {
             pass.levels.insert(key.clone(), level);
         }
@@ -1512,6 +1628,9 @@ impl SoundApp {
             pass.began.insert(key.clone(), at);
         }
         pass.returning.extend(held.returning.into_iter().map(|(lane, back)| (key.clone(), lane, back)));
+        if held.carried {
+            pass.carried.insert(key);
+        }
         if held.touched {
             self.touched_sends.insert((t, slot));
         }
@@ -1550,10 +1669,12 @@ impl SoundApp {
         };
         let fader_group = members(fader_track, None);
         let send_group = members(send_fader.map(|(t, _)| t), send_fader.map(|(_, slot)| slot));
-        // One that stopped following (left the group, set to Read, its send replaced) needs a new move to follow again.
-        if fader_track.is_some() || send_fader.is_some() {
-            let send_lead = send_fader.map(|(t, _)| t);
-            self.carried.retain(|t, _| fader_group.contains(t) || send_group.contains(t) || send_lead == Some(*t));
+        // One that stopped following (left the group, set to Read) needs a new move to follow again. While the held send
+        // or the member's own is removed or replaced, the member isn't written but stays listed: Undo can bring that send
+        // back, and it then goes on with the ride.
+        if let Some((lead, send)) = fader_track.map(|t| (t, None)).or(send_fader.map(|(t, slot)| (t, Some(slot)))) {
+            let riding: Vec<TrackId> = crate::mix_window::ridden_members(self, lead, send).map(|m| m.id).collect();
+            self.carried.retain(|t, _| riding.contains(t) || send.is_some() && *t == lead);
         }
         let writes = |m: M, touched_now: bool, touched: bool| match m {
             M::Write => true,
@@ -1562,18 +1683,31 @@ impl SoundApp {
             _ => false,
         };
         let mut points = Vec::new();
+        let carried = &mut self.write_pass.carried;
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
-            if writes(m, dragging && (fader_track == Some(t.id) || fader_group.contains(&t.id)), self.touched.contains(&t.id)) {
+            let member = fader_group.contains(&t.id);
+            if writes(m, dragging && (fader_track == Some(t.id) || member), self.touched.contains(&t.id)) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
+                if member {
+                    carried.insert((t.id, "volume".to_string()));
+                } else if fader_track == Some(t.id) {
+                    carried.remove(&(t.id, "volume".to_string()));
+                }
             }
             for (slot, s) in t.mixer.sends.iter().enumerate() {
                 let Some(s) = s else { continue };
-                let held = send_fader.is_some_and(|(track, held)| held == slot && (track == t.id || send_group.contains(&t.id)));
-                if writes(m, dragging && held, self.touched_sends.contains(&(t.id, slot))) {
+                let member = send_fader.is_some_and(|(_, held)| held == slot) && send_group.contains(&t.id);
+                let lead = send_fader == Some((t.id, slot));
+                if writes(m, dragging && (lead || member), self.touched_sends.contains(&(t.id, slot))) {
                     points.push((t.id, send_lane(slot), s.level_db, m));
                     self.touched_sends.insert((t.id, slot));
+                    if member {
+                        carried.insert((t.id, send_lane(slot)));
+                    } else if lead {
+                        carried.remove(&(t.id, send_lane(slot)));
+                    }
                 }
             }
         }
@@ -1636,6 +1770,7 @@ impl SoundApp {
             ),
         };
         self.write_pass.began.insert(key.clone(), at);
+        self.write_pass.first.entry(key.clone()).or_insert_with(|| lane.clone());
         self.write_pass.writing.insert(key, lane);
         if !cut
             && at > 0
@@ -1935,6 +2070,8 @@ impl SoundApp {
         self.note_pass_leaving();
         // The pass's lanes end where the playhead leaves, as at a locate.
         self.leave_pass(self.engine.transport.position);
+        // In the departed ride's own undo step, as at a locate.
+        self.engine.end_merge();
         // A punch still in its tail takes in what was played up to its punch-out
         // until the tail ends: after the jump the input would hear `at` instead
         // and put it into the end of the punch. Finish it first, as a new pass
@@ -2167,6 +2304,7 @@ impl SoundApp {
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
+        let marker_shown = self.marker_shown.take();
         while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
             let moved_stopped = r.moves_playhead() && !self.is_playing();
@@ -2270,7 +2408,7 @@ impl SoundApp {
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
-                    self.locate(at);
+                    self.locate_showing(at, marker_shown);
                 }
                 // Rewind or Fast Forward that ends a pass stops a step away from the press.
                 TransportRequest::Step(at) => self.locate_then_stop(at, false, cue_after),
@@ -5523,6 +5661,7 @@ mod tests {
             app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let armed = app.engine.session().tracks[1].id;
+            app.run("track.input", json!({"tracks": [armed], "input": "In 1"})).unwrap();
             let recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
             let input = std::sync::Arc::new(recorder.test_input());
             // Each read this thread waits for takes as long as the input needs for these samples.
@@ -6690,6 +6829,60 @@ mod tests {
         assert_eq!(clips[0].start, 48_000);
         let soundcraft_model::ClipContent::Midi { sequence, .. } = &clips[0].content else { panic!("a MIDI clip") };
         assert_eq!(sequence.notes.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(60, 0), (62, 0)]);
+    }
+
+    /// Reading the files that play where a pass starts can take long. What is played meanwhile is not
+    /// in the take, or it would all sound at its start; a key pressed right after is.
+    #[test]
+    fn a_key_pressed_during_a_long_read_is_not_in_the_take() {
+        let (mut app, track) = app_with_a_keyboard();
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("long.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480_000]] };
+        std::fs::write(&long, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
+        // Only the instrument track records.
+        let ids: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).filter(|id| *id != track).collect();
+        app.run("mix.record_arm", json!({"tracks": ids, "value": false})).unwrap();
+        app.run("edit.select", json!({"start": 48_000, "end": 48_000})).unwrap();
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        let (keys, window) = (std::sync::Arc::clone(&feed), std::thread::current().id());
+        // Set once Record is pressed: opening the file reads it too.
+        let pressed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let record = std::sync::Arc::clone(&pressed);
+        let audio = soundcraft_mix::open_streamed_mono(
+            &long,
+            48_000,
+            480_000,
+            move |_, n| {
+                if std::thread::current().id() != window {
+                    return Err("only this thread reads".into());
+                }
+                if record.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    keys.receive(0, &[0x90, 60, 100]);
+                    keys.receive(0, &[0x80, 60, 0]);
+                    keys.receive(0, &[0x90, 61, 100]);
+                    std::thread::sleep(super::SHORT_READ * 2);
+                }
+                Ok(vec![0.0; n])
+            },
+            None,
+        )
+        .unwrap();
+        let s = app.engine.session_mut();
+        let source = s.sources[0].id;
+        s.pool.insert(source, audio);
+        pressed.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.start_recording(None);
+        assert!(!pressed.load(std::sync::atomic::Ordering::Relaxed), "the file is read before playback starts");
+        feed.receive(0, &[0x90, 62, 100]);
+        let_the_engine_run();
+        app.stop_play();
+        let s = app.engine.session();
+        let clips = s.track(track).unwrap().clips();
+        assert_eq!(clips.len(), 1, "{}", app.ui.status);
+        let soundcraft_model::ClipContent::Midi { sequence, .. } = &clips[0].content else { panic!("a MIDI clip") };
+        assert_eq!(sequence.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [62]);
     }
 
     /// Stop before the audio engine has started the transport: a key held meanwhile makes no

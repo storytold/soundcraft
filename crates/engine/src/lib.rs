@@ -161,6 +161,8 @@ pub enum EngineError {
     Unsupported(String),
     #[error("internal error in `{0}`: {1}")]
     Internal(String, String),
+    #[error("{0}")]
+    MissingInput(io::MissingInput),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -787,6 +789,9 @@ pub struct Engine {
     preview: Option<io::PreviewSource>,
     /// Document revision at the last stopped Main Counter step that kept its Edit range.
     stopped_step_revision: Option<u64>,
+    /// How many inputs the audio interface has: new tracks take only those. The window sets it; `None` when not known
+    /// (the CLI, headless MCP, no device), and new tracks then take In 1 to In 8.
+    pub device_inputs: Option<usize>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
@@ -1090,6 +1095,7 @@ impl Engine {
             preview: None,
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
+            device_inputs: None,
             path: None,
             recovery: Default::default(),
             revision: 1,
@@ -2218,6 +2224,11 @@ impl Engine {
         }
     }
 
+    /// Whether the transport plays once the requests already waiting for the host have run.
+    pub fn will_play(&self) -> bool {
+        cmd::midi::plays_on(self)
+    }
+
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
     /// session or quit under it, and the Track menu's commands that add, duplicate, delete or split
     /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
@@ -2342,7 +2353,10 @@ impl Engine {
         // then calls `end_merge`. Ending it here would put those points in the step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(|r| r.moves_playhead()));
+            && self
+                .transport_requests
+                .get(side_effects.2.len()..)
+                .is_some_and(|new| new.iter().any(|r| r.moves_playhead() || matches!(r, TransportRequest::PlayFrom(_))));
         if result.is_ok() && copied && !locates {
             // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
             // left it equal does too: it is in the journal, and a cancel must not go back to before it. One that fails
