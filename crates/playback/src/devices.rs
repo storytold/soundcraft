@@ -1343,6 +1343,18 @@ mod tests {
         assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
     }
 
+    /// Under ASIO a device's id is its driver's name (cpal's ASIO `Device::id`), and an input opened on the open output's
+    /// driver has that id too: it is the interface that plays, so Low Latency Monitoring can leave
+    /// its monitored inputs to it. Another driver's input is not.
+    #[test]
+    fn an_input_on_the_open_asio_driver_is_the_interface_that_plays() {
+        for driver in ["ASIO4ALL v2", "Model Mixer ASIO", "ASIO Fireface USB"] {
+            assert!(names_one_interface("ASIO", driver, Some(cpal::InterfaceType::Unknown)), "{driver}");
+            assert!(one_clock((driver, driver), (driver, driver)), "{driver}");
+        }
+        assert!(!one_clock(("ASIO4ALL v2", "ASIO4ALL v2"), ("Model Mixer ASIO", "Model Mixer ASIO")));
+    }
+
     /// Two devices of one name: the window says which one is open, not which one was chosen.
     #[test]
     fn the_open_device_is_told_from_another_of_its_name() {
