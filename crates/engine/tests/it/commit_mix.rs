@@ -350,13 +350,13 @@ fn a_sound_that_never_ends_is_cut_30_seconds_after_the_last_clip() {
     assert_eq!(e.session().track_by_name("Vox.cm").unwrap().clips()[0].end(), FRAMES as i64 + 30 * 8_000);
 }
 
-/// Another track's reverb is not in the render, so nothing waits for it.
+/// Another track's reverb is not in the render, so nothing waits for it: three quiet seconds are enough.
 #[test]
 fn a_track_has_rung_out_whatever_the_others_have_on_them() {
     let mut e = session(ChannelFormat::Mono);
     run(&mut e, &[("mix.insert", json!({"track": "Band", "slot": 0, "plugin": "room_reverb", "params": {"decay": 8.0}}))]);
     let vox = e.session().track_by_name("Vox").unwrap().id;
     let least = FRAMES as i64 + 16_000;
-    let render = soundcraft_mix::render_track_pre_fader(e.session(), vox, Range::new(0, least + 16_000), least);
+    let render = soundcraft_mix::render_track_pre_fader(e.session(), vox, Range::new(0, least + 32_000), least);
     assert!(render.rung_out);
 }
