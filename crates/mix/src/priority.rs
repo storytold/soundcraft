@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use rustix::process::{Resource, getrlimit};
 use thread_priority::{Error, NormalThreadSchedulePolicy, RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
 
@@ -16,7 +17,10 @@ pub enum PriorityRefused {
 impl std::fmt::Display for PriorityRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PriorityRefused::NotAllowed => write!(f, "this user may not use it (set \"rtprio\" in /etc/security/limits.d to allow it)"),
+            PriorityRefused::NotAllowed if cfg!(target_os = "linux") => {
+                write!(f, "this user may not use it (set \"rtprio\" in /etc/security/limits.d to allow it)")
+            }
+            PriorityRefused::NotAllowed => write!(f, "this user may not use it"),
             PriorityRefused::Capped(us) => {
                 write!(f, "Linux would end SoundCraft if a block took over {} ms (RLIMIT_RTTIME, set by what started SoundCraft)", us / 1000)
             }
@@ -45,8 +49,7 @@ pub fn raise_audio_priority() -> Result<(), PriorityRefused> {
     if !matches!(thread_priority::thread_schedule_policy(), Ok(ThreadSchedulePolicy::Normal(_))) {
         return Ok(());
     }
-    let cap = getrlimit(Resource::Rttime);
-    if let Some(us) = cap.current.or(cap.maximum) {
+    if let Some(us) = longest_without_a_pause() {
         // PipeWire's library sets the cap itself, inside the program, for a user without the right:
         // it is the right that is missing then.
         return Err(if may_be_realtime() { PriorityRefused::Capped(us) } else { PriorityRefused::NotAllowed });
@@ -61,8 +64,27 @@ pub fn raise_audio_priority() -> Result<(), PriorityRefused> {
 }
 
 /// If the user's limit allows our priority. Root may have it whatever the limit says.
+#[cfg(target_os = "linux")]
 fn may_be_realtime() -> bool {
     getrlimit(Resource::Rtprio).current.is_none_or(|most| most >= u64::from(PRIORITY))
+}
+
+/// How many microseconds a realtime thread may work without a pause before Linux ends the program.
+#[cfg(target_os = "linux")]
+fn longest_without_a_pause() -> Option<u64> {
+    let cap = getrlimit(Resource::Rttime);
+    cap.current.or(cap.maximum)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn may_be_realtime() -> bool {
+    true
+}
+
+/// FreeBSD has no such limit.
+#[cfg(not(target_os = "linux"))]
+fn longest_without_a_pause() -> Option<u64> {
+    None
 }
 
 /// Takes back what [`raise_audio_priority`] gave the calling thread; true if it had it. Another
@@ -86,7 +108,6 @@ pub fn lower_audio_priority() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::process::{Rlimit, getpriority_process, setrlimit};
     use thread_priority::{set_thread_priority_and_policy, thread_native_id, thread_schedule_policy_param};
 
     fn on_a_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -125,8 +146,10 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_thread_that_linux_would_end_the_program_for_stays_as_it_was() {
+        use rustix::process::{Rlimit, setrlimit};
         let (before, asked, without_the_right, after) = on_a_thread(|| {
             let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
             let (before, time, right) = (now(), getrlimit(Resource::Rttime), getrlimit(Resource::Rtprio));
@@ -151,7 +174,11 @@ mod tests {
     #[test]
     fn a_thread_gives_the_priority_back() {
         let (before, raised, lowered, after) = on_a_thread(|| {
-            let now = || (thread_schedule_policy_param(thread_native_id()).unwrap(), getpriority_process(None).unwrap());
+            #[cfg(target_os = "linux")]
+            let nice = || rustix::process::getpriority_process(None).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let nice = || 0;
+            let now = || (thread_schedule_policy_param(thread_native_id()).unwrap(), nice());
             (now(), raise_audio_priority().is_ok(), lower_audio_priority(), now())
         });
         assert_eq!((lowered, after.0), (raised, before.0));

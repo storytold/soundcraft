@@ -1533,6 +1533,12 @@ pub(crate) fn next_render_round() {
     RENDER_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
 }
 
+/// Makes `round` this thread's hint round: a helper that renders ahead gives every track's block at
+/// the same time the same round, whichever helper renders it.
+pub(crate) fn set_render_round(round: u64) {
+    RENDER_ROUND.with(|r| r.set(round));
+}
+
 fn render_round() -> u64 {
     RENDER_ROUND.with(std::cell::Cell::get)
 }

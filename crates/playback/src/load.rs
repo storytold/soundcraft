@@ -31,8 +31,8 @@ pub struct AudioLoad {
     pub peak: f32,
     /// The heaviest callback since the stream opened, or since the last reset.
     pub worst: f32,
-    /// Callbacks that took longer than their buffer lasts (dropouts), since the stream opened or
-    /// the last reset.
+    /// Callbacks that took longer than their buffer lasts, or left out part of a track that another
+    /// core had not finished (dropouts), since the stream opened or the last reset.
     pub late: u64,
     /// Callbacks timed since the stream opened, or since the last reset.
     pub callbacks: u64,
@@ -164,6 +164,12 @@ impl LoadMeter {
 
     fn shown_xruns(&self, count: u64) -> Option<u64> {
         (self.reports_xruns || count > 0).then_some(count)
+    }
+
+    /// A callback that was on time left out part of a track, which is heard as a dropout too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_gap(&self) {
+        self.late.fetch_add(1, Relaxed);
     }
 
     /// The device reported an underrun. Lock-free; any thread.

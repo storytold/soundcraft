@@ -5,6 +5,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
+use crate::cores::Cores;
 use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
 use soundcraft_mix::{LiveMidi, Parts, PartsMaker, PreparedSendSession, main_first_channel, midi_port_bit, midi_thru};
@@ -48,7 +49,8 @@ pub struct AudioHealth {
     pub callbacks: u64,
     /// Underruns (dropouts) the device reported.
     pub xruns: u64,
-    /// Callbacks that overran their buffer period. Not every one is an audible gap, and the
+    /// Callbacks that overran their buffer period, or left out part of a track that another core had
+    /// not finished in time. Not every one that overran is an audible gap, and the
     /// device may report the same overrun as an xrun too (CoreAudio does).
     pub late_callbacks: u64,
     /// The slowest callback's render time as a share of its buffer period, to 0.001 (1.0 = it
@@ -97,6 +99,12 @@ impl Fault {
             self.late_callbacks.fetch_add(1, Ordering::Relaxed);
         }
         self.worst_load.fetch_max((load * 1000.0).min(f64::from(u32::MAX)) as u32, Ordering::Relaxed);
+    }
+
+    /// A callback that was on time left out part of a track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_gap(&self) {
+        self.late_callbacks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The stream reported an error (on the audio thread or another). A lost stream is recorded
@@ -201,6 +209,9 @@ pub(crate) struct Publication {
     /// Empty meters for the new tracks, for `unsent` and for the snapshot the UI reads.
     pub(crate) meters: [HashMap<TrackId, StripMeter>; 2],
     old_meters: Vec<StripMeter>,
+    /// Sessions the tracks rendered ahead are done with. Has its room from the control side.
+    #[cfg(not(target_arch = "wasm32"))]
+    old_shared: Vec<Arc<Session>>,
 }
 
 impl Publication {
@@ -245,6 +256,8 @@ impl Publication {
             parts,
             mix,
             meters,
+            #[cfg(not(target_arch = "wasm32"))]
+            old_shared: MixEngine::room_for_old_sessions(),
         }
     }
 }
@@ -458,6 +471,11 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// After a start or a jump: frames playback may still be held for the tracks rendered ahead.
+    hold: i64,
+    /// Another patience with tracks rendered ahead, for tests that must not depend on time.
+    #[cfg(test)]
+    pub(crate) ahead_patience: Option<std::time::Duration>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     #[cfg(test)]
     garbage: Sender<Vec<Box<dyn Plugin>>>,
@@ -512,7 +530,10 @@ fn new_output(main: usize, hardware: usize) -> (Vec<Vec<f32>>, line::Line) {
     (vec![vec![0.0; BLOCK]; main], line::Line::new(main + hardware))
 }
 
-fn new_engine(sr: f32) -> MixEngine {
+/// The longest a start or a jump waits for the tracks rendered ahead; then it plays what there is.
+const MAX_HOLD_SECONDS: f64 = 0.1;
+
+fn new_engine(sr: f32, cores: &Cores) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.audition = Vec::with_capacity(crate::audition::AUDITIONS);
@@ -520,6 +541,7 @@ fn new_engine(sr: f32) -> MixEngine {
     m.set_path_pdc_controlled();
     m.metronome = true;
     m.measure_loudness(true);
+    cores.start(&mut m);
     m
 }
 
@@ -533,6 +555,7 @@ impl AudioState {
     ) -> Self {
         let sr = session.sample_rate.as_f64() as f32;
         let nch = main_channels(&session);
+        let cores = Arc::clone(&shared.cores);
         AudioState {
             #[cfg(test)]
             garbage: _garbage,
@@ -549,7 +572,7 @@ impl AudioState {
             fold: fold_gains(&session),
             rx,
             shared,
-            mix: new_engine(sr),
+            mix: new_engine(sr, &cores),
             session: PreparedSendSession::owned_with_budget(session, 0),
             session_generation: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -623,6 +646,9 @@ impl AudioState {
             #[cfg(test)]
             before_capture: None,
             unsent: MeterSnapshot::with_room(),
+            hold: 0,
+            #[cfg(test)]
+            ahead_patience: None,
             #[cfg(test)]
             forget_shared: Vec::new(),
             meters_due: Vec::with_capacity(soundcraft_mix::MAX_OFFERS),
@@ -730,7 +756,7 @@ impl AudioState {
                 Cmd::Session(s, instances, auditions) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
-                        let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32, &self.shared.cores));
                         // Keep even an incompatible graph owned until the control-side return
                         // slot is available. Rate checks keep its histories out of the render.
                         self.mix.replace_path_pdc(old.replace_path_pdc(None));
@@ -792,6 +818,7 @@ impl AudioState {
                     self.midi_stopped = None;
                     self.midi_waiting = None;
                     self.playing = true;
+                    self.hold = self.session.sample_rate.samples(MAX_HOLD_SECONDS);
                     self.drop_waiting();
                     self.rendered_since_reset = false;
                     self.mix.reset();
@@ -835,6 +862,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.break_heard();
                     self.pos = at;
+                    self.hold = self.session.sample_rate.samples(MAX_HOLD_SECONDS);
                     self.heard_from = at;
                     self.started = (at, self.laps);
                     self.drop_waiting();
@@ -900,7 +928,7 @@ impl AudioState {
                 {
                     self.made_here += 1;
                 }
-                new_engine(self.session.sample_rate.as_f64() as f32)
+                new_engine(self.session.sample_rate.as_f64() as f32, &self.shared.cores)
             });
             publication.old_mix = Some(std::mem::replace(&mut self.mix, mix));
             if let Some(old) = &mut publication.old_mix {
@@ -959,6 +987,8 @@ impl AudioState {
             self.mix.set_auditions(a);
         }
         self.mix.swap_retired(&mut publication.retired);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mix.swap_old_sessions(&mut publication.old_shared);
         let Publication { gone, meters: [unsent, _], old_meters, .. } = publication;
         self.unsent.forget(gone, old_meters);
         self.unsent.expect(unsent);
@@ -994,6 +1024,11 @@ impl AudioState {
             hook();
         }
         self.mix.ensure_synced(&self.session);
+        if !self.mix.is_synced(&self.session) {
+            // A helper is in the middle of a track: its next block syncs, and the callback after it
+            // returns what that retired.
+            return;
+        }
         // The UI can briefly hold this slot while discovering it was consumed.
         // Leave retirement storage with the mix and keep the slot owned until next time.
         if let Ok(mut publication) = slot.try_lock() {
@@ -1462,6 +1497,10 @@ impl AudioState {
                 }
             }
         }
+        if self.rounds_ahead == 0 {
+            // The silence before a start that waited for its tracks is not from before that start.
+            self.pos = self.pos.max(self.heard_from);
+        }
         self.shared.position.store(self.pos, Ordering::Relaxed);
     }
 
@@ -1520,13 +1559,46 @@ impl AudioState {
                 ring.pop_into(&mut self.mix.input, n, demand, self.session.sample_rate.hz());
             }
         }
-        self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
+        // The plan for the delays is of the session the plugins and tracks are of. While a helper keeps those back, the
+        // last session plays on, with its own.
+        self.mix.ensure_synced(&self.session);
+        if self.mix.is_synced(&self.session) {
+            self.install_render_path();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mix.set_ahead_plan(self.looped, self.end);
+            // Three quarters of the time the block lasts at the speed it plays at.
+            let lasts = n as f64 / (self.session.sample_rate.as_f64() * self.speed());
+            let patience = std::time::Duration::from_secs_f64(lasts * 0.75);
+            #[cfg(test)]
+            let patience = self.ahead_patience.unwrap_or(patience);
+            self.mix.set_ahead_patience(patience);
+            // A recording never waits: what is played starts it.
+            if self.hold > 0 && self.playing && !self.recording && !self.mix.prepare_ahead(&self.session, self.next, n, patience * 2 / 3) {
+                self.hold -= n as i64;
+                for c in &mut self.pending {
+                    c.iter_mut().take(n).for_each(|x| *x = 0.0);
+                }
+                self.queue(n);
+                return;
+            }
+            if self.playing {
+                self.hold = 0;
+            }
+        }
+        self.due_midi(n);
         self.mix.punch = self.punch;
-        self.install_render_path();
+        #[cfg(target_arch = "wasm32")]
         self.mix.render_prepared(&self.session, self.next, n, &mut self.pending);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mix.render_shared_prepared(&self.session, self.next, n, &mut self.pending);
+            self.shared.cores.watch(&self.mix);
+        }
         self.rendered_since_reset = self.playing;
         // The block played the auditions.
         self.mix.audition.clear();
@@ -1584,6 +1656,12 @@ impl AudioState {
             m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
         }
+    }
+
+    /// Parts of tracks left out so far because a helper was not done with them in time.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn gaps(&self) -> u64 {
+        self.mix.ahead_stats().missed
     }
 
     /// Note when `next`, the first sample this fill outputs (see `next_heard`, taken before the
@@ -2519,6 +2597,8 @@ pub(crate) struct Side {
     pub(crate) revision: u64,
     /// What the engine holds after that session, to make ahead what the next one needs.
     maker: PartsMaker,
+    /// What the callback's engines play with ([`Side::play_with`]).
+    cores: Arc<Cores>,
     /// How many plugins the engine can retire at its next synchronization: what it held at the last one, and every
     /// instance sent since.
     may_retire: usize,
@@ -2639,6 +2719,7 @@ impl Side {
             tracks: HashSet::new(),
             revision: 0,
             maker: PartsMaker::default(),
+            cores: Arc::default(),
             may_retire: 0,
             trouble: Vec::new(),
             #[cfg(test)]
@@ -2653,6 +2734,13 @@ impl Side {
     pub(crate) fn with_device_channels(mut self, channels: usize) -> Side {
         self.hardware = channels.clamp(1, soundcraft_mix::MAX_HARDWARE_CHANNELS);
         self
+    }
+
+    /// The engines made here play with `cores`, as the callback's first one does.
+    pub(crate) fn play_with(&mut self, cores: &Arc<Cores>) {
+        self.cores = Arc::clone(cores);
+        #[cfg(not(target_arch = "wasm32"))]
+        cores.fit(&mut self.maker);
     }
 
     /// Note `s`'s tracks; the ones the previous session had and `s` doesn't.
@@ -3248,7 +3336,7 @@ impl Side {
             output: (self.sent_format != Some(format)).then(|| new_output(main_channels(&session), self.hardware)),
             parts,
             mix: ((plan.rate - self.rate).abs() > 0.5).then(|| {
-                let mut mix = new_engine(plan.rate);
+                let mut mix = new_engine(plan.rate, &self.cores);
                 mix.fit_main(&session);
                 mix
             }),

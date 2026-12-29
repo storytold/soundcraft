@@ -1,0 +1,209 @@
+//! How many processor cores play the song: helper threads render tracks ahead of the audio thread
+//! (`soundcraft_mix::AheadConfig`), unless the user, the computer or a helper is against it.
+
+use soundcraft_mix::MixEngine;
+#[cfg(not(target_arch = "wasm32"))]
+use soundcraft_mix::{AheadConfig, PartsMaker};
+use soundcraft_model::TrackId;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+/// Other programs need cores too. Three are enough for about 100 tracks with our own plug-ins, also on a busy computer;
+/// one that is not needed sleeps.
+#[cfg(not(target_arch = "wasm32"))]
+const MOST_HELPERS: usize = 6;
+
+/// How many blocks ahead a track is rendered. More brought nothing.
+#[cfg(not(target_arch = "wasm32"))]
+const BLOCKS: usize = 4;
+
+/// Why one core plays the whole song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneCore {
+    /// The user chose it ([`crate::AudioConfig::one_core`]).
+    Chosen,
+    /// There is no audio device, so nothing is played in time anyway.
+    NoDevice,
+    /// The computer has no core to spare.
+    SmallComputer,
+    /// The helper threads did not start with audio priority: other programs could hold them up.
+    NoPriority,
+    /// A helper has been busy with this track for so long that it is taken to hang. The track is silent.
+    NotAnswering(TrackId),
+    /// The web version has no helper threads.
+    Web,
+}
+
+impl OneCore {
+    /// For commands and the control channel.
+    pub fn english(self) -> &'static str {
+        match self {
+            OneCore::Chosen => "chosen",
+            OneCore::NoDevice => "no audio device",
+            OneCore::SmallComputer => "this computer has too few cores",
+            OneCore::NoPriority => "the helper threads could not start with audio priority",
+            OneCore::NotAnswering(_) => "a track stopped answering on another core",
+            OneCore::Web => "the web version plays on one core",
+        }
+    }
+}
+
+/// How many cores render tracks, or why it is one.
+pub type CoresInUse = Result<usize, OneCore>;
+
+/// Helper threads for a computer with `cores` (as the system counts them).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn helpers_for(cores: usize) -> usize {
+    if cores <= 2 { 0 } else { (cores / 2).min(MOST_HELPERS) }
+}
+
+/// What the engines of one output play with, and what became of it.
+pub(crate) struct Cores {
+    /// Set before the first engine is made, or by an engine being made: never by the audio thread.
+    now: Mutex<CoresInUse>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wanted: Option<AheadConfig>,
+    #[cfg(not(target_arch = "wasm32"))]
+    raise: soundcraft_mix::Raise,
+    /// Written by the audio thread: the track whose helper hangs.
+    hangs: AtomicBool,
+    hanging: AtomicU64,
+    /// Whether the user has been told.
+    told: AtomicBool,
+}
+
+impl Default for Cores {
+    /// One core, as without an audio device.
+    fn default() -> Self {
+        Cores {
+            now: Mutex::new(Err(OneCore::NoDevice)),
+            #[cfg(not(target_arch = "wasm32"))]
+            wanted: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            raise: soundcraft_mix::helper_priority,
+            hangs: AtomicBool::new(false),
+            hanging: AtomicU64::new(0),
+            told: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Cores {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn of(_: bool) -> Self {
+        Cores { now: Mutex::new(Err(OneCore::Web)), ..Cores::default() }
+    }
+
+    /// For a real output device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(one_core: bool) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Cores::with(one_core, cores, soundcraft_mix::helper_priority)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with(one_core: bool, cores: usize, raise: soundcraft_mix::Raise) -> Self {
+        let helpers = helpers_for(cores);
+        let (wanted, now) = match (one_core, helpers) {
+            (true, _) => (None, Err(OneCore::Chosen)),
+            (false, 0) => (None, Err(OneCore::SmallComputer)),
+            (false, _) => (Some(AheadConfig { helpers, blocks: BLOCKS }), Ok(helpers + 1)),
+        };
+        Cores { now: Mutex::new(now), wanted, raise, ..Cores::default() }
+    }
+
+    /// `SOUNDCRAFT_AHEAD=<helpers>,<blocks ahead>`, for measurements, wins over everything else; 0 helpers is one core. With `,all` after that
+    /// also the tracks that otherwise stay on the audio thread for their plug-ins.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wanted(&self) -> Option<AheadConfig> {
+        let Ok(asked) = std::env::var("SOUNDCRAFT_AHEAD") else { return self.wanted };
+        let mut parts = asked.split(',');
+        let mut number = || parts.next()?.trim().parse().ok();
+        let (Some(helpers), Some(blocks)) = (number(), number()) else { return self.wanted };
+        Some(AheadConfig { helpers, blocks }).filter(|c| c.helpers > 0)
+    }
+
+    /// Starts the helpers of an engine being made. Not for the audio thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn start(&self, mix: &mut MixEngine) {
+        // Once refused, an engine for another sample rate does not ask again: nothing is made ahead for helpers.
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        if *now == Err(OneCore::NoPriority) {
+            return;
+        }
+        let Some(cfg) = self.wanted() else {
+            if now.is_ok() {
+                *now = Err(OneCore::Chosen);
+            }
+            return;
+        };
+        // One core is safer than helpers other programs can hold up.
+        *now = mix.start_ahead(cfg, self.raise).map(|()| cfg.helpers + 1).map_err(|e| {
+            log::warn!("playing on one core: {e}");
+            OneCore::NoPriority
+        });
+        if std::env::var("SOUNDCRAFT_AHEAD").is_ok_and(|v| v.ends_with(",all")) {
+            mix.keep_on_audio_thread(|_| false);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn start(&self, _: &mut MixEngine) {}
+
+    /// Makes ahead what an engine started here needs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fit(&self, maker: &mut PartsMaker) {
+        maker.set_ahead(self.wanted().filter(|_| self.in_use() != Err(OneCore::NoPriority)).map_or(0, |c| c.blocks.max(1)));
+    }
+
+    /// From the audio thread, after each block of the engine that plays: one for another sample rate starts afresh.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn watch(&self, mix: &MixEngine) {
+        match mix.stopped_answering() {
+            Some(t) if !self.hangs.load(Ordering::Relaxed) => {
+                self.hanging.store(t.0, Ordering::Relaxed);
+                self.told.store(false, Ordering::Relaxed);
+                self.hangs.store(true, Ordering::Release);
+            }
+            None if self.hangs.load(Ordering::Relaxed) => self.hangs.store(false, Ordering::Release),
+            _ => {}
+        }
+    }
+
+    /// The track whose helper hangs, once.
+    pub(crate) fn news(&self) -> Option<TrackId> {
+        match self.in_use() {
+            Err(OneCore::NotAnswering(track)) if !self.told.swap(true, Ordering::Relaxed) => Some(track),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn in_use(&self) -> CoresInUse {
+        if self.hangs.load(Ordering::Acquire) {
+            return Err(OneCore::NotAnswering(TrackId(self.hanging.load(Ordering::Relaxed))));
+        }
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// A session at another sample rate brings an engine with helpers of its own.
+    #[test]
+    fn a_new_engine_is_not_blamed_for_the_helper_that_hung_in_the_last_one() {
+        let cores = Cores::with(false, 8, soundcraft_mix::leave_priority);
+        let hang = |c: &Cores| {
+            c.hanging.store(7, Ordering::Relaxed);
+            c.hangs.store(true, Ordering::Release);
+        };
+        hang(&cores);
+        assert_eq!((cores.news(), cores.news()), (Some(TrackId(7)), None), "it is told once");
+        let mut next = MixEngine::new(96_000.0, 512);
+        cores.start(&mut next);
+        assert_eq!(cores.in_use(), Err(OneCore::NotAnswering(TrackId(7))), "the last engine still plays");
+        cores.watch(&next);
+        assert!(cores.in_use().is_ok_and(|n| n > 1));
+    }
+}

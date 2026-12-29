@@ -375,6 +375,29 @@ pub(crate) struct Strip {
     /// The latency its plugins had when it went over in the middle of playback: the mix keeps
     /// waiting as long until playback starts anew, or every other track would skip ahead.
     pub(crate) held_latency: usize,
+    /// The lane this track may render ahead in, and the frames of the current block it has given so
+    /// far (see `ahead.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) lane: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) got: usize,
+    /// Buffers for a lane, until it takes them, and then what it had before.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) lane_room: Option<super::ahead::LaneRoom>,
+    /// How long this block's source and inserts took to render, in seconds, on whichever thread.
+    pub(crate) spent: f32,
+    /// Whether the track's source and inserts are in its lane now.
+    pub(crate) away: bool,
+    /// The last sample of each channel, and whether the track faded out because it was not ready.
+    pub(crate) tail: Vec<f32>,
+    pub(crate) gone: bool,
+    /// For how many frames in a row it has been missing, and since when.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) gone_for: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) gone_since: Option<std::time::Instant>,
+    /// Its source stays with a helper that hangs, and an edit went on without it: silent for good.
+    pub(crate) lost: bool,
 }
 
 /// Most latency delay compensation handles: 2^20 samples, about 22 s at 48 kHz. A strip reports
@@ -618,6 +641,7 @@ impl Strip {
         self.clipbuf = vec![vec![0.0; mb]; ch];
         self.steps = super::param_steps::room(ch);
         self.scratch.resize(self.scratch.len().max(mb), 0.0);
+        self.tail.resize(ch, 0.0);
         for copies in [&mut self.pre, &mut self.outbuf] {
             copies.clear();
             copies.resize_with(ch, || Vec::with_capacity(mb));
@@ -670,6 +694,8 @@ impl Strip {
         self.align_pre.move_to(&mut room.align_pre);
         self.out_extra.move_to(&mut room.out_extra);
         self.lfe.move_to(&mut room.lfe);
+        #[cfg(not(target_arch = "wasm32"))]
+        std::mem::swap(&mut self.lane_room, &mut room.lane_room);
     }
 
     pub(crate) fn new() -> Self {
@@ -722,7 +748,98 @@ impl Strip {
             running: false,
             joins_frozen: false,
             held_latency: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            lane: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            lane_room: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            got: 0,
+            spent: 0.0,
+            away: false,
+            tail: Vec::new(),
+            gone: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            gone_for: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            gone_since: None,
+            lost: false,
         }
+    }
+
+    /// Reset the track's plugins, notes and delay lines (on stop / seek). Allocation-free.
+    pub(crate) fn reset(&mut self) {
+        for p in self.plugins.iter_mut().flatten() {
+            p.plugin.reset();
+            p.starting = true;
+            if p.failed && !p.retried {
+                p.failed = false;
+                p.retried = true;
+            }
+        }
+        if let Some(i) = &mut self.instrument {
+            i.plugin.all_notes_off();
+            i.plugin.reset();
+            i.starting = true;
+            if i.failed && !i.retried {
+                i.failed = false;
+                i.retried = true;
+            }
+        }
+        self.held.fill(0);
+        self.chase = true;
+        self.forget_faders();
+        self.live.clear();
+        // A start begins at once, not with the fade of a block missed before it.
+        self.gone = false;
+        self.tail.fill(0.0);
+        (self.running, self.joins_frozen, self.held_latency) = (false, false, 0);
+        self.forget_delay();
+        self.lfe.reset();
+        self.started = false;
+        for fx in self.clip_fx.values_mut() {
+            fx.reset();
+        }
+    }
+
+    /// Sends the value the track stores for a parameter to its plugin again in the next block ([`crate::MixEngine::resend_param`]).
+    pub(crate) fn send_again(&mut self, t: &Track, slot: usize, id: &str) {
+        let (ins, live) = if slot == crate::INSTRUMENT_SLOT {
+            (t.instrument.as_ref(), self.instrument.as_mut())
+        } else {
+            (t.mixer.inserts.get(slot).and_then(Option::as_ref), self.plugins.get_mut(slot).and_then(Option::as_mut))
+        };
+        if let (Some(ins), Some(live)) = (ins, live) {
+            live.send_again(ins, id);
+        }
+    }
+
+    /// A block went by: from here on, settings glide. Also those of a bypassed plugin, which had no part in it.
+    pub(crate) fn note_started(&mut self) {
+        self.started = true;
+        self.plugins.iter_mut().flatten().chain(&mut self.instrument).for_each(|p| p.starting = false);
+    }
+
+    /// Exchanges what renders the source and the inserts, and leaves each strip its own buffers,
+    /// fader and delay lines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn swap_source(&mut self, o: &mut Strip) {
+        use std::mem::swap;
+        swap(&mut self.scratch, &mut o.scratch);
+        swap(&mut self.plugins, &mut o.plugins);
+        swap(&mut self.instrument, &mut o.instrument);
+        swap(&mut self.sample, &mut o.sample);
+        swap(&mut self.sample_source, &mut o.sample_source);
+        swap(&mut self.steps, &mut o.steps);
+        swap(&mut self.started, &mut o.started);
+        swap(&mut self.held, &mut o.held);
+        swap(&mut self.live, &mut o.live);
+        swap(&mut self.chase, &mut o.chase);
+        swap(&mut self.restore_controllers, &mut o.restore_controllers);
+        swap(&mut self.clips_played, &mut o.clips_played);
+        swap(&mut self.clip_fx, &mut o.clip_fx);
+        swap(&mut self.clip_fx_made, &mut o.clip_fx_made);
+        swap(&mut self.clipbuf, &mut o.clipbuf);
+        swap(&mut self.failures, &mut o.failures);
     }
 }
 
@@ -1322,6 +1439,14 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
+    if process_source(s, t, strip, busses, live, blk) {
+        finish_strip(s, t, strip, blk);
+    }
+}
+
+/// The first part of [`process_strip`]: source, trim and inserts. False when nothing is left to do: the interface
+/// plays the track's input itself.
+pub(crate) fn process_source(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) -> bool {
     let Block { pos, frames, .. } = blk;
     // Bus readers initialize the entire strip in read_aux_bus. A frozen track's render is played into a zeroed one.
     if strip.plays_frozen || !crate::routing::reads_bus(t) || crate::plays_live_input(t) {
@@ -1368,8 +1493,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // As when it plays live: one that nothing goes into has no say in the delay of its folder.
         strip.resting = reads_bus(t) && bus_read(t, busses).is_none_or(|b| b.age == SignalAge::Empty);
         play_frozen(t, strip, pos, frames);
-        finish_strip(s, t, strip, blk);
-        return;
+        return true;
     }
     if direct_monitor {
         // While playing, its clips are rendered under the input that replaces them, as below.
@@ -1381,7 +1505,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         strip.listening = false;
         strip.heard = 0..0;
         note_insert_latency(t, strip, blk, SignalAge::Known(0));
-        return;
+        return false;
     }
     // Whether this block ends on live input, set by the arm that feeds it.
     let mut ends_on_input = false;
@@ -1472,7 +1596,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }
-    finish_strip(s, t, strip, blk);
+    true
 }
 
 /// The frozen audio of the block, in place of everything up to the last insert.
@@ -1531,8 +1655,8 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: B
     }
 }
 
-/// The end of [`process_strip`], the same for a frozen track: pre-fader copy, mute and fader.
-fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+/// The second part of [`process_strip`], the same for a frozen track: solo, the pre-fader copy, mute and fader.
+pub(crate) fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { frames, soloed_out, .. } = blk;
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {

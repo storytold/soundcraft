@@ -6910,6 +6910,7 @@ dependencies = [
 name = "soundcraft-mix"
 version = "0.21.0"
 dependencies = [
+ "audio_thread_priority",
  "craft-audio",
  "log",
  "rayon",

@@ -1,0 +1,331 @@
+//! The player sounds the same with tracks rendered ahead on helper threads as on one thread.
+use super::*;
+use soundcraft_mix::{AheadConfig, leave_priority};
+use soundcraft_model::{ChannelFormat, Clip, Insert, Route, Session, SourceAudio, SourceId, TrackKind};
+use std::time::{Duration, Instant};
+
+const RATE: i64 = 48_000;
+
+fn noise(seed: u32, n: usize) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(2_654_435_761).max(1);
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32) - 0.5
+        })
+        .collect()
+}
+
+/// Four tracks with effects, some with latency and tails.
+fn song() -> (Session, Vec<TrackId>) {
+    let mut s = Session::default();
+    let effects: [&[&str]; 4] = [&["eq_7band", "compressor"], &["maximizer"], &["plate_reverb"], &["mod_delay"]];
+    let ids = effects.into_iter().enumerate().map(|(i, plugins)| {
+        let src = SourceId(1000 + i as u64);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![noise(i as u32 + 1, 3 * RATE as usize)] };
+        s.pool.insert(src, Arc::new(SourceAudio::new(audio)));
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let clip = s.new_clip_id();
+        let t = s.track_mut(id).unwrap();
+        t.playlist_mut().unwrap().clips.push(Clip::audio(clip, "c", src, 0, 0, 3 * RATE));
+        for (slot, p) in plugins.iter().enumerate() {
+            t.mixer.inserts[slot] = Some(Insert::new(*p));
+        }
+        id
+    });
+    let ids = ids.collect();
+    (s, ids)
+}
+
+struct One {
+    st: AudioState,
+    tx: Sender<Cmd>,
+    ring: Arc<record::InputRing>,
+    shared: Arc<Shared>,
+}
+
+/// The same player twice, one of them with helpers.
+///
+/// The second field: wait for the helpers after every callback, so nothing depends on the
+/// computer's speed.
+struct Pair([One; 2], bool);
+
+impl Pair {
+    fn new(s: &Session) -> Pair {
+        let one = |helpers| {
+            let shared = Arc::new(Shared {
+                position: AtomicI64::new(0),
+                playing: AtomicBool::new(false),
+                speed: AtomicU32::new(1000),
+                meters: Mutex::new(MeterSnapshot::default()),
+                output_latency: Default::default(),
+                one_device: AtomicBool::new(true),
+                heard: Default::default(),
+                audition: Default::default(),
+                preview: Default::default(),
+                cores: Default::default(),
+            });
+            let (tx, rx) = channel();
+            let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+            st.mix.start_ahead(AheadConfig { helpers, blocks: 6 }, leave_priority).unwrap();
+            st.ahead_patience = Some(Duration::from_secs(20));
+            let ring = record::InputRing::new(1, 48_000);
+            tx.send(Cmd::Input(Arc::clone(&ring), false)).unwrap();
+            One { st, tx, ring, shared }
+        };
+        Pair([one(0), one(2)], true)
+    }
+
+    fn each(&self, f: impl Fn(&One)) {
+        self.0.iter().for_each(f);
+    }
+
+    fn send(&self, c: impl Fn() -> Cmd) {
+        self.each(|p| p.tx.send(c()).unwrap());
+    }
+
+    fn settle(&self) {
+        let start = Instant::now();
+        while !self.0[1].st.mix.ahead_settled() {
+            assert!(start.elapsed() < Duration::from_secs(60), "the helpers never finished");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// One device callback on both. The peak of what it played, or None when they differ.
+    fn play(&mut self, frames: usize) -> Option<f32> {
+        let mut outs = [vec![0.0f32; 2 * frames], vec![0.0f32; 2 * frames]];
+        for (p, o) in self.0.iter_mut().zip(&mut outs) {
+            p.st.fill(o, 2);
+        }
+        if self.1 {
+            self.settle();
+        }
+        let same = outs[0].iter().map(|x| x.to_bits()).eq(outs[1].iter().map(|x| x.to_bits()));
+        same.then(|| outs[1].iter().fold(0.0f32, |m, x| m.max(x.abs())))
+    }
+
+    fn missed(&self) -> u64 {
+        self.0[1].st.mix.ahead_stats().missed
+    }
+
+    /// Nothing was lost, and the helpers did work.
+    fn check(&self) {
+        let st = self.0[1].st.mix.ahead_stats();
+        assert!(st.missed == 0 && st.ready > st.fell_back, "{st:?}");
+    }
+}
+
+#[test]
+fn every_speed_with_and_without_a_loop_sounds_the_same() {
+    let (s, _) = song();
+    for looped in [None, Some(Range::new(9_000, 9_000 + 2_345))] {
+        let mut p = Pair::new(&s);
+        p.send(|| Cmd::Play { id: 0, from: 8_000, end: None, looped });
+        // Changed while it plays, too.
+        for speed in [1000, 500, 2000, 730, 1000] {
+            p.each(|p| p.shared.speed.store(speed, Ordering::Relaxed));
+            for k in 0..60 {
+                assert!(p.play(256).is_some_and(|x| x > 0.01), "{looped:?}, speed {speed}, callback {k}");
+            }
+        }
+        p.check();
+    }
+}
+
+#[test]
+fn a_punch_on_one_track_while_the_others_play_sounds_the_same() {
+    let (mut s, ids) = song();
+    let t = s.track_mut(ids[1]).unwrap();
+    t.mixer.record_arm = true;
+    t.mixer.input = Route::Hardware("In 1".into());
+    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    let mut p = Pair::new(&s);
+    p.send(|| Cmd::Recording(true, 1));
+    p.send(|| Cmd::Punch(Some(Range::new(3_000, 9_000))));
+    p.send(|| Cmd::Play { id: 0, from: 0, end: None, looped: None });
+    for k in 0..80 {
+        let input = noise(500 + k, 256);
+        p.each(|p| p.ring.push(&input));
+        assert!(p.play(256).is_some_and(|x| x > 0.01), "callback {k}");
+    }
+    // The track is disarmed while playing, and goes to the helpers with the rest.
+    s.track_mut(ids[1]).unwrap().mixer.record_arm = false;
+    p.send(|| Cmd::Recording(false, 1));
+    p.send(|| Cmd::Session(Arc::new(s.clone()), Vec::new(), None));
+    for k in 0..80 {
+        assert!(p.play(256).is_some(), "after disarming, callback {k}");
+    }
+    p.check();
+}
+
+/// Everything both players played since the last start or jump.
+#[derive(Default)]
+struct Since {
+    heard: [Vec<f32>; 2],
+    missed: u64,
+}
+
+impl Since {
+    /// Play or a jump, with the position stored first, as `Player` does.
+    fn start(p: &Pair, at: i64, c: impl Fn() -> Cmd) -> Since {
+        p.each(|p| p.shared.position.store(at, Ordering::Relaxed));
+        p.send(c);
+        Since { missed: p.missed(), ..Since::default() }
+    }
+
+    /// One callback. The second player may have waited for its tracks: then it plays silence
+    /// first, and after that exactly what the first one played. False when a track dropped out.
+    fn play(&mut self, p: &mut Pair, what: &str) -> bool {
+        for (one, h) in p.0.iter_mut().zip(&mut self.heard) {
+            let at = h.len();
+            h.resize(at + 256, 0.0);
+            one.st.fill(&mut h[at..], 2);
+        }
+        if p.1 {
+            p.settle();
+        }
+        let at = |i: usize| p.0[i].shared.position.load(Ordering::Relaxed);
+        let waited = usize::try_from(at(0) - at(1)).unwrap() * 2;
+        let [one, two] = &self.heard;
+        let (silence, sound) = two.split_at(waited);
+        let same = silence.iter().all(|x| *x == 0.0) && sound == &one[..one.len() - waited];
+        // What a late helper cost is heard until the next start, and no longer.
+        assert!(same || (!p.1 && p.missed() > self.missed), "{what}, {waited} samples later");
+        same
+    }
+}
+
+#[test]
+fn starting_and_stopping_hundreds_of_times_sounds_the_same() {
+    let (s, _) = song();
+    // With the helpers done after every callback, and in the middle of something.
+    for settle in [true, false] {
+        let mut p = Pair::new(&s);
+        p.1 = settle;
+        if !settle {
+            p.0[1].st.ahead_patience = None;
+        }
+        let mut compared = 0;
+        for k in 0..400i64 {
+            let from = (k * 7_919) % (2 * RATE);
+            let mut since = Since::start(&p, from, || Cmd::Play { id: 0, from, end: None, looped: None });
+            for _ in 0..k % 4 {
+                compared += usize::from(since.play(&mut p, &format!("start {k}")));
+            }
+            match k % 3 {
+                0 => {
+                    let to = (from + 5_000) % RATE;
+                    since = Since::start(&p, to, || Cmd::Locate(to));
+                }
+                1 => {
+                    p.send(|| Cmd::Stop);
+                    assert!(p.play(128) == Some(0.0), "stop {k}");
+                    continue;
+                }
+                _ => {}
+            }
+            since.play(&mut p, &format!("after {k}"));
+        }
+        assert!(compared > 300, "{compared} of 600 the same");
+        assert!(!settle || p.missed() == 0);
+    }
+}
+
+#[test]
+fn a_start_that_waits_for_the_tracks_plays_them_all_from_the_first_sample() {
+    let (s, _) = song();
+    let mut p = Pair::new(&s);
+    // No time to get anything ready within a callback: it has to come from the helpers.
+    p.0[1].st.ahead_patience = Some(Duration::ZERO);
+    let mut waited = 0;
+    for (round, from) in [8_000, 60_000].into_iter().cycle().take(20).enumerate() {
+        if round % 3 == 1 {
+            p.send(|| Cmd::Locate(from));
+        } else {
+            p.send(|| Cmd::Play { id: 0, from, end: None, looped: None });
+        }
+        let mut heard = [Vec::new(), Vec::new()];
+        for _ in 0..40 {
+            for (p, h) in p.0.iter_mut().zip(&mut heard) {
+                let mut out = vec![0.0f32; 512];
+                p.st.fill(&mut out, 2);
+                h.extend(out);
+            }
+            p.settle();
+        }
+        let late = heard[1].iter().take_while(|x| **x == 0.0).count() - heard[0].iter().take_while(|x| **x == 0.0).count();
+        assert!(late < 512 * 10, "start {round}: {late}");
+        waited += usize::from(late > 0);
+        assert!(heard[1][late..] == heard[0][..heard[0].len() - late], "start {round}, {late} later");
+        assert_eq!(p.0[1].shared.position.load(Ordering::Relaxed) + late as i64 / 2, p.0[0].shared.position.load(Ordering::Relaxed));
+    }
+    assert!(waited > 0, "some starts found the helpers not done yet");
+    assert_eq!(p.missed(), 0);
+}
+
+#[test]
+fn a_bounce_while_playing_changes_neither() {
+    let (s, _) = song();
+    let range = Range::new(0, RATE);
+    let before = soundcraft_mix::render_range(&s, range, 512);
+    let mut p = Pair::new(&s);
+    p.send(|| Cmd::Play { id: 0, from: 0, end: None, looped: None });
+    let done = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            for _ in 0..3 {
+                assert!(soundcraft_mix::render_range(&s, range, 512) == before);
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut k = 0;
+        while !done.load(Ordering::Acquire) || k < 50 {
+            assert!(p.play(256).is_some(), "callback {k}");
+            k += 1;
+        }
+    });
+    p.check();
+}
+
+#[test]
+fn the_song_sounds_the_same_on_as_many_cores_as_there_are() {
+    use crate::cores::{Cores, OneCore};
+    let (s, _) = song();
+    let play = |cores: Cores| {
+        let shared = Shared::on(cores);
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+        st.ahead_patience = Some(Duration::from_secs(20));
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        let mut heard = Vec::new();
+        for _ in 0..60 {
+            let mut out = vec![0.0f32; 2 * 256];
+            st.fill(&mut out, 2);
+            heard.extend(out);
+        }
+        (heard, shared.cores.in_use(), st.mix.ahead_stats().ready)
+    };
+    let (one, ..) = play(Cores::with(true, 8, leave_priority));
+    assert!(one.iter().any(|x| x.abs() > 0.01), "something plays");
+    // With helpers the start may wait for the first blocks: the same sound, a little later.
+    let (several, cores, ready) = play(Cores::with(false, 8, leave_priority));
+    let first = |x: &[f32]| x.iter().position(|v| *v != 0.0).unwrap();
+    let (a, b) = (first(&one), first(&several));
+    let n = one.len() - a.max(b);
+    assert!(one[a..a + n] == several[b..b + n], "{a} {b}");
+    assert!(cores.is_ok_and(|n| n > 1) && ready > 0, "{cores:?} {ready}");
+    let refused = || Err("no".to_string());
+    for (cores, why) in [
+        (Cores::with(true, 8, leave_priority), OneCore::Chosen),
+        (Cores::with(false, 1, leave_priority), OneCore::SmallComputer),
+        (Cores::with(false, 2, leave_priority), OneCore::SmallComputer),
+        (Cores::with(false, 8, refused), OneCore::NoPriority),
+    ] {
+        let (heard, now, ready) = play(cores);
+        assert!(heard == one, "{why:?}");
+        assert_eq!((now, ready), (Err(why), 0));
+    }
+}

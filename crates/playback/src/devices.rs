@@ -35,6 +35,9 @@ pub struct AudioConfig {
     /// Further output devices, each with the hardware outputs it plays ([`crate::extra`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_outputs: Vec<crate::extra::ExtraOutput>,
+    /// Render every track on the audio thread. Otherwise other processor cores help where they can
+    /// ([`crate::Player::cores`]).
+    pub one_core: bool,
 }
 
 /// One device as the settings window lists it.
@@ -799,6 +802,7 @@ mod tests {
             sample_rate: Some(48_000),
             buffer_size: Some(256),
             extra_outputs: vec![crate::extra::ExtraOutput { device: "Line 3-4".into(), first: 2, channels: 2 }],
+            one_core: true,
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);

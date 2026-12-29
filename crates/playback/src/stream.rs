@@ -146,7 +146,7 @@ where
             guard.output_latency.observe(crate::latency::report_of(host, report), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
-            let started = std::time::Instant::now();
+            let (started, gaps) = (std::time::Instant::now(), state.gaps());
             // When this buffer is heard, for the external MIDI outputs' presentation timeline.
             // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
             // would go out uncompensated (`compensation` in the UI's `midi_sync`).
@@ -177,8 +177,13 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let took = started.elapsed();
-                meter.record(&mut window, took.as_secs_f64(), (data.len() / frame) as f64 / rate);
+                let lasts = (data.len() / frame) as f64 / rate;
+                meter.record(&mut window, took.as_secs_f64(), lasts);
                 failed.note_callback(took, data.len() / frame, rate);
+                if state.gaps() > gaps && took.as_secs_f64() <= lasts {
+                    meter.note_gap();
+                    failed.note_gap();
+                }
             }
             #[cfg(target_arch = "wasm32")]
             let _ = (&meter, &mut window, rate);
