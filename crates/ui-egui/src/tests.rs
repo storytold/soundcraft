@@ -6655,3 +6655,49 @@ fn undo_of_a_removed_linked_send_takes_it_on_after_a_move_or_another_send() {
         assert!((after - -20.0).abs() < 0.5, "replaced: {replaced}: the curve after the ride stays at {after}");
     }
 }
+
+/// The words of the recovery offer's warning that the session file is newer.
+const RECOVERY_NEWER: &str = "saved after this autosave";
+
+/// The offer of the leftover autosave under `root`, drawn: whether it warns that its session file is newer, and whether
+/// Recover is there to press.
+fn recovery_offer(root: &std::path::Path) -> (bool, bool) {
+    use egui_kittest::kittest::Queryable;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.autosave_dir = None;
+    app.leftovers = soundcraft_engine::autosave::leftovers(root);
+    assert_eq!(app.leftovers.len(), 1, "the unsaved work is offered");
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(|ctx| {
+            crate::framework::install_headless(ctx);
+            crate::fonts::install(ctx, true);
+        })
+        .with_size(egui::vec2(1200.0, 800.0))
+        .build_ui_state(|ui, app: &mut SoundApp| crate::recovery::show(app, ui.ctx()), app);
+    h.run_steps(3);
+    (h.query_by_label_contains(RECOVERY_NEWER).is_some(), h.query_by_label("Recover").is_some())
+}
+
+/// When the session file was saved after the autosave, the recovery offer says so before Recover can be pressed, so the
+/// older copy isn't taken for the newest work. An older session file gets no such warning.
+#[test]
+fn the_recovery_offer_warns_when_its_session_file_was_saved_after_the_autosave() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.scraft");
+    let root = dir.path().join("Autosave");
+    let mut earlier = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    earlier.autosave_dir = Some(root.clone());
+    earlier.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    earlier.run("session.save_as", json!({"path": path})).unwrap();
+    earlier.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    earlier.close_autosave();
+    drop(earlier);
+    let saved = soundcraft_engine::autosave::leftovers(&root)[0].saved;
+    let set_time = |t| std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+
+    set_time(saved - Duration::from_secs(2));
+    assert_eq!(recovery_offer(&root), (false, true), "a session file older than the autosave");
+    set_time(saved + Duration::from_secs(2));
+    assert_eq!(recovery_offer(&root), (true, true), "a session file saved after the autosave");
+}
