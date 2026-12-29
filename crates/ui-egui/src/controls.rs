@@ -124,7 +124,15 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     let (id, rect) = ui.allocate_space(galley.size());
     let rect = ui.layout().align_size_within_rect(galley.size(), rect);
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
-    paint_text(ui, &galley, id, rect, how, ui.visuals().text_color())
+    // Some glyphs extend past their advance. Only extend the paint box, leaving the
+    // caption's layout, accessibility bounds and intentional truncation unchanged.
+    let overhang = if how == Elide::Off { (galley.mesh_bounds.right() - galley.rect.right()).max(0.).ceil() } else { 0. };
+    let paint = egui::Rect::from_min_size(rect.min, rect.size() + egui::vec2(overhang, 0.));
+    let mut response = paint_text(ui, &galley, id, paint, how, ui.visuals().text_color());
+    if overhang > 0. {
+        restore_bounds(ui, &mut response, rect);
+    }
+    response
 }
 fn paint_text(ui: &mut Ui, galley: &egui::Galley, id: egui::Id, rect: egui::Rect, how: Elide, ink: Color32) -> Response {
     let runs: Vec<_> = galley
@@ -199,6 +207,43 @@ impl Action {
     }
 }
 
+fn restore_bounds(ui: &Ui, response: &mut Response, rect: egui::Rect) {
+    response.rect = rect;
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_bounds(egui::accesskit::Rect::new(rect.min.x.into(), rect.min.y.into(), rect.max.x.into(), rect.max.y.into()));
+    });
+}
+
+// A clip or MIDI note popup owns its own navigation, so it supplies no active Craft menu row.
+// Keep the Craft command, shortcut and hit target, and show the same feedback as adjacent items.
+fn shortcut_row(ui: &mut Ui, item: MenuItem<'_>, rect: egui::Rect) -> craft_ui::menu::MenuItemOutput {
+    // Match the host's text column without expanding the hit area into the popup margin.
+    let inset = (craft_ui::runtime::env::Env::of(ui).tokens.space.pad.regular - ui.spacing().button_padding.x).max(0.);
+    let frame = ui.painter().add(egui::Shape::Noop);
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(clip.intersect(rect));
+    let mut output = item.show_at(ui, rect.expand2(egui::vec2(inset, 0.)));
+    ui.set_clip_rect(clip);
+    let id = output.response.id;
+    restore_bounds(ui, &mut output.response, rect);
+    if ui.is_enabled()
+        && !output.active
+        && let Some(state) = ui.ctx().read_response(id)
+        && (state.hovered() || state.highlighted() || state.has_focus() || state.is_pointer_button_down_on() || state.clicked())
+    {
+        let look = ui.style().interact(&state);
+        let face = egui::epaint::RectShape::new(
+            rect.expand(look.expansion),
+            look.corner_radius,
+            look.weak_bg_fill,
+            look.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().set(frame, face);
+    }
+    output
+}
+
 impl Widget for Action {
     fn ui(self, ui: &mut Ui) -> Response {
         let in_menu = egui::containers::menu::is_in_menu(ui);
@@ -213,20 +258,22 @@ impl Widget for Action {
         let label = self.label.text().to_owned();
         let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
         // A compact action drops vertical padding but keeps the regular button label.
-        let text = styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
+        let text = if in_menu && !menu && ui.wrap_mode() == TextWrapMode::Wrap {
+            styled.into_galley(ui, Some(TextWrapMode::Wrap), (ui.available_width() - 2. * pad.x).max(0.), TextStyle::Button)
+        } else {
+            styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button)
+        };
         let mut size = text.size() + 2. * pad;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
         }
-        if menu {
-            size.x += 2. * ui.spacing().item_spacing.x;
-        }
         if let Some(k) = &self.key
             && !k.text().is_empty()
         {
+            let gap = craft_ui::runtime::env::Env::of(ui).tokens.space.gap.section;
             size.x +=
                 ui.painter().layout_no_wrap(k.text().to_owned(), TextStyle::Button.resolve(ui.style()), ui.visuals().weak_text_color()).size().x
-                    + 2. * ui.spacing().item_spacing.x;
+                    + gap;
         }
         if ui.wrap_mode() == TextWrapMode::Truncate {
             size.x = size.x.min(ui.available_width());
@@ -259,7 +306,8 @@ impl Widget for Action {
                     ui.painter().rect_filled(rect, style.corner_radius, style.weak_bg_fill);
                 }
                 let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
-                let area = egui::Rect::from_min_size(start, text.size());
+                // Keep the row's trailing padding available for glyphs that overhang their advance.
+                let area = egui::Rect::from_min_size(start, egui::vec2((rect.right() - start.x).max(text.size().x), text.size().y));
                 let face = paint_text(ui, &text, id.with("caption"), area, Elide::Off, ink);
                 // The action above already exposes the name and toggle state.
                 ui.ctx().accesskit_node_builder(face.id, |node| {
@@ -298,23 +346,38 @@ impl Widget for Action {
                 });
                 item = item.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
             }
-            let output = item.show_at(ui, rect);
+            let output = shortcut_row(ui, item, rect);
             let mut response = output.response;
-            response.rect = rect;
             if response.enabled() && (output.ran || keyed) && !response.clicked() {
                 response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
             }
             response
         } else if let Some(selected) = self.selected {
+            // Preferences uses the application selection colours. Keep the toggle's
+            // interaction and focus state, including any custom search-result ink.
+            let plate = selected.then(|| ui.painter().add(egui::Shape::Noop));
             let mut button =
-                ToggleButton::new(label, Bind::given(selected)).variant(craft_theme::Variant::GHOST).active_look(ActiveLook::Solid).id(id);
-            if formatted {
+                ToggleButton::new(label, Bind::given(selected)).variant(craft_theme::Variant::GHOST).active_look(ActiveLook::Bare).id(id);
+            if formatted || selected {
                 button = button.painted("");
             }
             let response = button.show_at(ui, rect).edit.response;
-            if formatted {
+            let style = ui.style().interact_selectable(&response, selected);
+            if let Some(plate) = plate {
+                ui.painter().set(
+                    plate,
+                    egui::epaint::RectShape::new(
+                        rect.expand(style.expansion),
+                        style.corner_radius,
+                        style.weak_bg_fill,
+                        style.bg_stroke,
+                        egui::StrokeKind::Inside,
+                    ),
+                );
+            }
+            if formatted || selected {
                 let start = rect.center() - text.size() * 0.5;
-                ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact_selectable(&response, selected).fg_stroke.color);
+                ui.painter().with_clip_rect(rect).galley(start, text, style.fg_stroke.color);
             }
             response
         } else {
@@ -328,14 +391,20 @@ impl Widget for Action {
             }
             // Craft's compact face uses a smaller label. Paint the label we measured once,
             // just as for an explicitly formatted action, and keep Craft's control and hit target.
-            let paint_label = formatted || self.small;
+            let paint_label = formatted || self.small || rect.width() > text.size().x + 2. * pad.x + 0.5;
             if paint_label {
                 button = button.painted("");
             }
             let mut response = button.show_at(ui, rect).response;
             if paint_label {
-                let start = rect.center() - text.size() * 0.5;
+                let align = egui::Align2([ui.layout().horizontal_align(), egui::Align::Center]);
+                let start = align.align_size_within_rect(text.size(), rect.shrink2(egui::vec2(pad.x, 0.))).min;
                 ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
+            }
+            if self.frame && response.has_focus() {
+                // The default accent ring disappears on the primary button's accent fill.
+                let active = ui.visuals().widgets.active;
+                ui.painter().rect_stroke(rect.expand(active.expansion), active.corner_radius, active.bg_stroke, egui::StrokeKind::Inside);
             }
             response.rect = rect;
             response
@@ -653,3 +722,8 @@ fn rich_actions_and_the_new_badge_keep_their_ink_and_type() {
     assert_eq!(style("NEW").background, t.meter_green);
     output.textures_delta.clear();
 }
+
+#[cfg(test)]
+mod action_tests;
+#[cfg(test)]
+mod menu_tests;
