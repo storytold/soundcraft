@@ -554,7 +554,7 @@ fn strip_to_template(s: &mut Session) {
     }
     s.sources.clear();
     s.videos.clear();
-    s.room_tone = None;
+    crate::clip_effects::clear_room_tone(s);
     s.midi_originals.clear();
     s.auto_names.clear();
     s.edit.selected_clips.clear();
@@ -580,8 +580,8 @@ fn keep_used_media(s: &mut Session) {
     s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
     s.auto_names.retain(|id, _| schemes.contains(id));
     // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
-    if s.room_tone.is_some_and(|t| !audio.contains(&t.source)) {
-        s.room_tone = None;
+    if s.room_tone.is_none_or(|t| !audio.contains(&t.source)) {
+        crate::clip_effects::clear_room_tone(s);
     }
     s.edit.selected_clips.retain(|c| clips.contains(c));
     s.edit.selected_sources.retain(|f| audio.contains(f));

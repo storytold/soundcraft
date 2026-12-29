@@ -196,12 +196,67 @@ pub struct ClipEffects {
     gain_bypassed: bool,
 }
 
+// RoomTone stores the effective gain in the session document. Keep the rest in edit
+// values so it survives deletion of the original clip and does not belong to any clip id.
+const TONE_FX: &str = "room_tone.fx.";
+const TONE_PARAMS: &str = "room_tone.fx.params.";
+const TONE_BYPASS: &str = "room_tone.fx.bypass";
+const TONE_BYPASSED_GAIN: &str = "room_tone.fx.bypassed_gain_db";
+
+pub(crate) fn clear_room_tone(s: &mut Session) {
+    s.room_tone = None;
+    s.edit.values.retain(|key, _| !key.starts_with(TONE_FX));
+}
+
+fn params<'a>(s: &'a Session, prefix: &'a str) -> impl Iterator<Item = (&'a str, f64)> {
+    s.edit.values.range(prefix.to_owned()..).map_while(move |(key, value)| Some((key.strip_prefix(prefix)?, *value)))
+}
+
 impl ClipEffects {
+    /// Save just the audio settings. Bypassed clip gain still needs its original level
+    /// when enabled again. Keeping the effective level in RoomTone also serves old readers.
+    pub(crate) fn capture_tone(s: &mut Session, clip: ClipId, gain_db: f32) -> bool {
+        let bypassed = s.edit.flag(&bypass(clip));
+        let gain_bypassed = soundcraft_mix::clip_gain_bypassed(s, clip);
+        let Some(effects) = Self::tone_audio(s, &prefix(clip), bypassed, gain_bypassed, 1) else { return false };
+        clear_room_tone(s);
+        if bypassed {
+            s.edit.values.insert(TONE_BYPASS.into(), 1.0);
+        }
+        if gain_bypassed {
+            s.edit.values.insert(TONE_BYPASSED_GAIN.into(), f64::from(gain_db));
+        }
+        s.edit.values.extend(effects.settings.into_iter().map(|(key, value)| (format!("{TONE_PARAMS}{key}"), value)));
+        true
+    }
+
+    pub(crate) fn for_fill(s: &Session, copies: usize) -> Option<(ClipEffects, f32)> {
+        let tone = s.room_tone?;
+        let gain = s.edit.values.get(TONE_BYPASSED_GAIN).copied();
+        let effects = Self::tone_audio(s, TONE_PARAMS, s.edit.values.contains_key(TONE_BYPASS), gain.is_some(), copies)?;
+        Some((effects, gain.map_or(tone.gain_db, |db| db as f32)))
+    }
+
+    // Match selection_repeat's metadata budget across the whole fill, including both
+    // flags. Bound each suffix before cloning it: effects_set accepts 64 Unicode
+    // characters, so even with a 20-digit id every generated key is under 300 bytes.
+    fn tone_audio(s: &Session, prefix: &str, bypassed: bool, gain_bypassed: bool, copies: usize) -> Option<ClipEffects> {
+        const MAX_ENTRIES: usize = 65_536;
+        let limit = (MAX_ENTRIES.checked_div(copies)?).checked_sub(usize::from(bypassed) + usize::from(gain_bypassed))?;
+        let mut effects = ClipEffects { bypassed, gain_bypassed, ..Default::default() };
+        for (key, value) in params(s, prefix) {
+            if effects.settings.len() >= limit || key.len() > 64 * 4 || !value.is_finite() {
+                return None;
+            }
+            effects.settings.push((key.to_owned(), value));
+        }
+        Some(effects)
+    }
+
     /// Those of `clip` in `s`.
     pub(crate) fn of(s: &Session, clip: ClipId) -> ClipEffects {
         let prefix = prefix(clip);
-        let settings =
-            s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value))).collect();
+        let settings = params(s, &prefix).map(|(key, value)| (key.to_owned(), value)).collect();
         let swing_prefix = step_swing_state_prefix(clip);
         let step_swing_state = s
             .edit
