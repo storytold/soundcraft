@@ -99,6 +99,8 @@ mod panic_probe {
 
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
+pub(crate) use clap::no_plugin;
+pub use clap::{hosted_plugin_name, plugin_info};
 pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
 pub use event::humanize_preview;

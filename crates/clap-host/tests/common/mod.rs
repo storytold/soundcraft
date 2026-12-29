@@ -13,7 +13,8 @@ pub fn fixture_dir() -> &'static Path {
         // The test harness: scans read only this folder and `CLAP_PATH`, never the machine's
         // installed plugins.
         soundcraft_clap_host::set_system_folders(false);
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
+        // From whichever crate's tests include this file, in `crates` or in `apps`.
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/clap-host/tests/fixture/Cargo.toml");
         // Integration tests get a temp folder from Cargo; unit tests (another crate's) don't, so
         // they use one beside their own binary (`target/<profile>/deps/..`), which `cargo clean`
         // clears, rather than the system's temp folder.

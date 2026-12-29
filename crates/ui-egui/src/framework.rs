@@ -335,7 +335,7 @@ pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
 /// tool windows that leave the rest usable are none. A bounce counts from its start, a pass before its progress shows.
 pub(crate) fn question_open(app: &SoundApp, ctx: &egui::Context) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
-        || app.bounce.is_some()
+        || crate::bounce::under_way(app)
         || app.ui.show_preferences
         || app.ui.show_search
         || ctx.memory(|memory| memory.top_modal_layer()).is_some()
@@ -373,18 +373,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clearing_preferences_restores_the_runtime_shortcut_for_identify_sync_point() {
-        let mut changed = crate::keymap::Rebinds::default();
-        let mut dialog = changed.shared(true);
-        assert!(dialog.clear(&"setup.preferences".into()));
-        changed.follow(&dialog);
-        let mac = command_overrides(&changed, true);
-        assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
-        let comma = crate::keymap::default_of("clip.identify_sync_point").unwrap();
-        assert_eq!(mac.get("clip.identify_sync_point"), Some(&[crate::shortcuts::shortcut_label(comma, true)][..]));
-        let pc = command_overrides(&changed, false);
-        assert_eq!(pc.get("setup.preferences"), None);
-        assert_eq!(pc.get("clip.identify_sync_point"), None);
+    fn clearing_preferences_leaves_identify_sync_point_unbound_on_macos() {
+        for host_mac in [false, true] {
+            crate::keymap::on_platform(host_mac, || {
+                let mut changed = crate::keymap::Rebinds::default();
+                let mut dialog = changed.shared(true);
+                assert!(dialog.clear(&"setup.preferences".into()));
+                changed.follow(&dialog);
+                let mac = command_overrides(&changed, true);
+                assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
+                assert_eq!(mac.get("clip.identify_sync_point"), None);
+                let pc = command_overrides(&changed, false);
+                assert_eq!(pc.get("setup.preferences"), None);
+                assert_eq!(pc.get("clip.identify_sync_point"), None);
+
+                let mut taken = crate::keymap::Rebinds::default();
+                crate::keymap::on_platform(true, || taken.set("clip.identify_sync_point", Some("Cmd+,")).unwrap());
+                let mac = command_overrides(&taken, true);
+                assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
+                assert_eq!(mac.get("clip.identify_sync_point"), Some(&[crate::shortcuts::shortcut_label("Cmd+,", true)][..]));
+            });
+        }
     }
 
     /// The runtime is told of a changed shortcut by the command's id, next to the keys the app itself takes from
