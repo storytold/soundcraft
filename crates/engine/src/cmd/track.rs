@@ -448,7 +448,7 @@ pub fn can_create_track(kind: TrackKind) -> bool {
 }
 
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
-fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
+pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
     let kind = match str_param(p, "kind") {
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
@@ -1635,7 +1635,7 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
 /// The bus the members of `folder` sum through: a routing folder's own. A basic folder has none,
 /// whatever its input says, so its members play into the nearest routing folder around it (walks at
 /// most 64 levels), and through their own outputs when there is none.
-fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
+pub(super) fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
     let mut folder = s.track(folder)?;
     for _ in 0..64 {
         if folder.kind != TrackKind::BasicFolder {
