@@ -2,7 +2,7 @@ use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transp
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{ChaseEvent, chase_controllers, chase_scratch, schedule_notes};
+use super::midi::{ChaseEvent, chase_controllers, chase_scratch, midi_offset, schedule_notes};
 use super::pan::{PanSpec, apply_matrix_span, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -334,6 +334,8 @@ pub(crate) struct Strip {
     pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
+    /// How late the clips' MIDI played in the last block that played them ([`midi_offset`]).
+    clips_offset: i64,
     pub(crate) muted: bool,
     /// The interface is monitoring this live input. Keep its input meter, skip software routing.
     pub(crate) direct_monitor: bool,
@@ -936,6 +938,7 @@ impl Strip {
             chase: true,
             restore_controllers: false,
             clips_played: false,
+            clips_offset: 0,
             muted: false,
             direct_monitor: false,
             input_level: [0.0; MAX_CHANNELS],
@@ -1293,6 +1296,16 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             chase_controllers(s, t, pos, inst, &mut strip.chase_events, channels, &mut strip.live);
             // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
             strip.live.resend_controllers(inst.plugin.as_mut());
+        }
+        // An offset changed while playing moves the clips under the playhead: what they set in between
+        // (a pedal going up) is not played, so each controller gets its value at the new place.
+        if !live.monitor_only {
+            let offset = midi_offset(s, t);
+            let moved = std::mem::replace(&mut strip.clips_offset, offset) != offset;
+            if moved && !chase && strip.clips_played {
+                chase_controllers(s, t, pos, inst, &mut strip.chase_events, 0, &mut strip.live);
+                strip.live.resend_controllers(inst.plugin.as_mut());
+            }
         }
         // Live sources that went away (a port that lost input, an input the track no longer
         // listens to) let go first, before anything of this block reaches the instrument. The

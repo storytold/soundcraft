@@ -1821,6 +1821,99 @@ fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
     }
 }
 
+/// Plays `s` for 24 blocks of 512 samples on an instrument that hears what it is sent, with `change` made to the session
+/// before the block at `at`. Returns what it heard from there on.
+fn heard_after_a_change(mut s: Session, id: &str, at: i64, change: impl FnOnce(&mut Session)) -> Vec<(i64, [u8; 3])> {
+    let t = s.tracks[0].id;
+    s.track_mut(t).unwrap().instrument = Some(Insert::new(id));
+    let block = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire = Wire { inner: soundcraft_dsp::create("gain").unwrap(), block: Arc::clone(&block), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: id.into(), ch: 2, plugin: Box::new(wire) }]);
+    let mut change = Some(change);
+    for pos in (0..24).map(|b| b * 512) {
+        if pos == at {
+            change.take().unwrap()(&mut s);
+            heard.lock().unwrap().clear();
+        }
+        block.store(pos, std::sync::atomic::Ordering::Relaxed);
+        render_block(&mut eng, &s, pos);
+    }
+    std::mem::take(&mut *heard.lock().unwrap())
+}
+
+/// One track with a clip of a second at the session start, holding `notes` (pitch, start and length in ticks of 25
+/// samples) and `ctrls`.
+fn one_midi_clip(notes: &[(u8, i64, i64)], ctrls: &[(i64, CtrlKind, i32)]) -> Session {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.extend(notes.iter().map(|&(pitch, start, length)| soundcraft_midi::Note {
+        pitch,
+        velocity: 100,
+        release_velocity: 64,
+        channel: 0,
+        start,
+        length,
+    }));
+    seq.ctrls.extend(ctrls.iter().map(|&(tick, kind, value)| soundcraft_midi::CtrlEvent { tick, channel: 0, kind, value }));
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
+    s
+}
+
+fn set_offset(s: &mut Session, samples: f64) {
+    let key = format!("midi.offset.{}", s.tracks[0].id.0);
+    s.edit.values.insert(key, samples);
+}
+
+/// Lowering the track's offset moves the block past the end of a note that sounds: it ends there (#4308). A note
+/// that still sounds at the new place goes on, and ends once.
+#[test]
+fn a_lowered_offset_ends_the_notes_whose_end_it_skips() {
+    // 60 ends at sample 2000 and 64 at 10000. The change at 1536 goes on from 3584.
+    for global in [false, true] {
+        let s = one_midi_clip(&[(60, 0, 80), (64, 0, 400)], &[]);
+        let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| {
+            if global {
+                s.edit.values.insert(GLOBAL_MIDI_OFFSET.into(), -2048.0);
+            } else {
+                set_offset(s, -2048.0);
+            }
+        });
+        assert_eq!(heard, [(3 * 512, [0x80, 60, 0]), (10_000 - 2048, [0x80, 64, 0])], "global {global}");
+    }
+}
+
+/// Raising it moves the block back to before a note that sounds: that ends, and is struck again at its new place.
+#[test]
+fn a_raised_offset_ends_a_note_before_it_strikes_it_again() {
+    let s = one_midi_clip(&[(60, 40, 80)], &[]);
+    let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, 2048.0));
+    assert_eq!(heard, [(3 * 512, [0x80, 60, 0]), (1000 + 2048, [0x90, 60, 100]), (3000 + 2048, [0x80, 60, 0])]);
+}
+
+/// The sustain pedal holds notes over their note-offs, so a pedal-up that is skipped has to be sent too.
+#[test]
+fn a_lowered_offset_lifts_the_pedal_whose_end_it_skips() {
+    let s = one_midi_clip(&[(60, 0, 40)], &[(10, CtrlKind::Cc(64), 127), (100, CtrlKind::Cc(64), 0)]);
+    let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0));
+    assert_eq!(heard, [(3 * 512, [0xB0, 64, 0])]);
+}
+
+/// A clip deleted while its note sounds takes the note's end with it.
+#[test]
+fn a_clip_deleted_while_its_note_sounds_ends_the_note() {
+    let s = one_midi_clip(&[(60, 0, 1024)], &[]);
+    let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| {
+        let t = s.tracks[0].id;
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.clear();
+    });
+    assert_eq!(heard, [(3 * 512, [0x80, 60, 0])]);
+}
+
 /// The chase sends each controller's last value. Channel-mode messages (CC 120-127, such as
 /// Reset All Controllers) are not values to restore: chased in number order they would go out
 /// after the controllers and wipe them, whenever they were recorded. They are left out.

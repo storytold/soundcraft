@@ -190,6 +190,9 @@ pub(crate) fn schedule_notes(
     // Offsets can arrive out of order when clips overlap. Keep the final event by
     // sample for the block-end bitmap, with a later traversal event winning ties.
     let mut latest = [[0usize; 128]; 16];
+    // The notes held since the last block that the clips still have sounding at its start.
+    let before = *held;
+    let mut covered = [0u128; 16];
     // Passes over all the clips on one sample, so overlapping clips keep the order too:
     // note-offs, then controllers and Program Change, then note-ons. An instrument reads a
     // controller when a note starts, so it must come first; before a note-off it would be applied
@@ -208,6 +211,13 @@ pub(crate) fn schedule_notes(
                     // struck and released together in the note-on pass: its note-off cannot come
                     // first, or the note would stay held.
                     let instant = off <= on;
+                    if pass == 0
+                        && on < pos
+                        && off >= pos
+                        && let Some(covered) = covered.get_mut(held_channel)
+                    {
+                        *covered |= 1u128 << pitch;
+                    }
                     let off_here = off >= pos && off < end;
                     if pass == 2 && ((on >= pos && on < end) || (chase && on < pos && off > pos)) {
                         let at = frame(on);
@@ -241,6 +251,25 @@ pub(crate) fn schedule_notes(
                 }
             }
         });
+        if pass == 0 {
+            release_lost(inst, held, live, before, covered);
+        }
+    }
+}
+
+/// End the notes held `before` the block that no clip has sounding at its start (`covered`). The
+/// track's offset, or an edit, moved the block past their note-off, which will not be played.
+fn release_lost(inst: &mut PluginSlot, held: &mut [u128; 16], live: &mut LiveNotes, before: [u128; 16], covered: [u128; 16]) {
+    for (channel, ((held, before), covered)) in (0u8..).zip(held.iter_mut().zip(before).zip(covered)) {
+        let lost = before & !covered;
+        *held &= !lost;
+        for pitch in (0..128u8).filter(|pitch| lost & (1u128 << pitch) != 0) {
+            if channel == 0 && live.holds(pitch) {
+                live.clip_off_held_back(pitch, 0);
+            } else {
+                inst.plugin.note_off_channel(0, channel, pitch);
+            }
+        }
     }
 }
 
