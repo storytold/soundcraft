@@ -1045,6 +1045,7 @@ mod tests {
             (22_050.0, 20.0, 19_000.0),
         ] {
             let mut r = reverb(vec![vec![1.0]], sr, 1);
+            r.prepare(sr, 512, 1);
             r.set_param("low_cut", low);
             r.set_param("high_cut", high);
             r.reset();
