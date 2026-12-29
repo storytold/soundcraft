@@ -81,6 +81,8 @@ impl SoundApp {
             stop_note: Vec::new(),
             lost_refusal: None,
             stall: None,
+            lost_output: false,
+            loss_said: None,
             output_wait_said: false,
             audio_problem: None,
             presses_after_panels: Vec::new(),
