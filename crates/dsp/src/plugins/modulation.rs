@@ -1,7 +1,7 @@
 //! Delay and modulation effects: Mod Delay, Chorus, Flanger, Phaser, Ring Modulator.
 
 use crate::params::{Params, choice, lin, log, param_plumbing};
-use crate::util::{DelayLine, Lfo, Rng, Smoother, flush, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, GONE, Lfo, Rng, Smoother, Switch, flush, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
 
 /// Per-channel LFO phase offset for stereo movement (channel 1 is offset by `spread` cycles).
@@ -47,6 +47,8 @@ pub struct ModDelay {
     mix: Smoother,
     depth: Smoother,
     lp_coef: f32,
+    /// Frames in a row in which only silence came in and nothing that can be heard went round.
+    quiet: usize,
 }
 
 impl Default for ModDelay {
@@ -68,6 +70,7 @@ impl ModDelay {
             mix: Smoother::new(0.0),
             depth: Smoother::new(0.0),
             lp_coef: 0.0,
+            quiet: 0,
         };
         d.update();
         d
@@ -79,6 +82,38 @@ impl ModDelay {
         self.mix.set(self.p.v(2) / 100.0);
         self.depth.set(self.p.v(4) / 100.0 * MOD_DELAY_DEPTH_MS);
         self.lp_coef = (-std::f32::consts::TAU * self.p.v(5) / self.sr).exp();
+    }
+
+    /// Whether the echoes have ended and no setting is on its way: silence then only moves the modulation.
+    fn at_rest(&self) -> bool {
+        self.quiet >= self.lines.iter().map(DelayLine::room).max().unwrap_or(0)
+            && [&self.time, &self.fb, &self.mix, &self.depth].into_iter().all(|s| s.is_still())
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.lines.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let inc = self.p.v(3) / self.sr;
+        let a = self.lp_coef;
+        for n in 0..frames {
+            let phase = self.lfo.tick(inc);
+            let t = self.time.next();
+            let fb = self.fb.next();
+            let m = self.mix.next();
+            let depth = self.depth.next();
+            for c in 0..ch {
+                let (Some(buf), Some(line), Some(lp)) = (io.get_mut(c), self.lines.get_mut(c), self.lp.get_mut(c)) else { continue };
+                let Some(x) = buf.get_mut(n) else { continue };
+                let dry = if x.is_finite() { *x } else { 0.0 };
+                // Without depth there is no sine to work out: most delays stand still.
+                let modv = if depth == 0.0 { 0.0 } else { depth * 0.5 * (1.0 + Lfo::sin_at(channel_phase(phase, c, 0.25))) };
+                let d = ms_to_samples(t + modv, self.sr);
+                let y = line.read_cubic(d);
+                *lp = flush(y + (*lp - y) * a);
+                line.push(flush(dry + fb * *lp));
+                *x = dry * (1.0 - m) + *lp * m;
+            }
+        }
     }
 }
 
@@ -111,31 +146,24 @@ impl Plugin for ModDelay {
         for s in [&mut self.time, &mut self.fb, &mut self.mix, &mut self.depth] {
             s.snap();
         }
+        self.quiet = usize::MAX;
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.lines.len().min(io.len());
+        let silent = is_silent(io, frames, ch);
         let frames = frames_in(io, frames, ch);
-        let inc = self.p.v(3) / self.sr;
-        let a = self.lp_coef;
-        for n in 0..frames {
-            let phase = self.lfo.tick(inc);
-            let t = self.time.next();
-            let fb = self.fb.next();
-            let m = self.mix.next();
-            let depth = self.depth.next();
-            for c in 0..ch {
-                let (Some(buf), Some(line), Some(lp)) = (io.get_mut(c), self.lines.get_mut(c), self.lp.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                let dry = if x.is_finite() { *x } else { 0.0 };
-                let modv = depth * 0.5 * (1.0 + Lfo::sin_at(channel_phase(phase, c, 0.25)));
-                let d = ms_to_samples(t + modv, self.sr);
-                let y = line.read_cubic(d);
-                *lp = flush(y + (*lp - y) * a);
-                line.push(flush(dry + fb * *lp));
-                *x = dry * (1.0 - m) + *lp * m;
-            }
+        if silent && self.at_rest() {
+            // Silence stays silent, but the modulation goes on for the sound after it.
+            let inc = self.p.v(3) / self.sr;
+            (0..frames).for_each(|_| {
+                self.lfo.tick(inc);
+            });
+            return;
         }
+        self.render(io, frames);
+        let quiet = silent && self.lines.iter().all(|l| l.pushed_nothing(frames)) && self.lp.iter().all(|v| v.abs() < GONE);
+        self.quiet = if quiet { self.quiet.saturating_add(frames) } else { 0 };
     }
 
     fn tail_samples(&self) -> usize {
@@ -203,6 +231,11 @@ pub struct ModFx {
     depth: Smoother,
     fb: Smoother,
     mix: Smoother,
+    spread: Smoother,
+    /// Nothing has played since the last reset, so the spread starts where it is set.
+    fresh: bool,
+    /// Frames in a row in which only silence came in and nothing that can be heard went round.
+    quiet: usize,
 }
 
 impl ModFx {
@@ -227,6 +260,9 @@ impl ModFx {
             depth: Smoother::new(0.0),
             fb: Smoother::new(0.0),
             mix: Smoother::new(0.0),
+            spread: Smoother::new(0.25),
+            fresh: true,
+            quiet: 0,
         };
         m.update();
         m
@@ -237,6 +273,49 @@ impl ModFx {
         self.depth.set(self.p.v(1) / 100.0);
         self.fb.set(self.p.v(3) / 100.0);
         self.mix.set(self.p.v(4) / 100.0);
+        if self.kind == ModKind::Chorus {
+            self.spread.set(0.25 * self.p.v(5) / 100.0);
+        }
+    }
+
+    /// Whether the echoes have ended and no setting is on its way: silence then only moves the sweep.
+    fn at_rest(&self) -> bool {
+        !self.fresh
+            && self.quiet >= self.lines.iter().map(DelayLine::room).max().unwrap_or(0)
+            && [&self.delay, &self.depth, &self.fb, &self.mix, &self.spread].into_iter().all(|s| s.is_still())
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.lines.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let inc = self.p.v(0) / self.sr;
+        if frames > 0 && std::mem::take(&mut self.fresh) {
+            self.spread.snap();
+        }
+        for n in 0..frames {
+            let spread = self.spread.next();
+            let phase = self.lfo.tick(inc);
+            let base = self.delay.next();
+            let depth = self.depth.next();
+            let fb = self.fb.next();
+            let m = self.mix.next();
+            for c in 0..ch {
+                let (Some(buf), Some(line), Some(fbs)) = (io.get_mut(c), self.lines.get_mut(c), self.fbs.get_mut(c)) else { continue };
+                let Some(x) = buf.get_mut(n) else { continue };
+                let dry = if x.is_finite() { *x } else { 0.0 };
+                let s = Lfo::sin_at(channel_phase(phase, c, spread));
+                let ms = match self.kind {
+                    // Up to ±6 ms of sweep around the base delay.
+                    ModKind::Chorus => base + depth * 6.0 * 0.5 * (1.0 + s),
+                    // Sweep from (1 - depth)·delay up to delay.
+                    ModKind::Flanger => (base * (1.0 - depth * 0.5 * (1.0 - s))).max(0.05),
+                };
+                line.push(flush(dry + fb * *fbs));
+                let y = line.read_cubic(ms_to_samples(ms, self.sr).max(2.0));
+                *fbs = flush(y);
+                *x = dry * (1.0 - m) + y * m;
+            }
+        }
     }
 }
 
@@ -269,7 +348,7 @@ impl Plugin for ModFx {
             })
             .collect();
         self.fbs = vec![0.0; self.lines.len()];
-        for s in [&mut self.delay, &mut self.depth, &mut self.fb, &mut self.mix] {
+        for s in [&mut self.delay, &mut self.depth, &mut self.fb, &mut self.mix, &mut self.spread] {
             s.set_time(30.0, self.sr);
         }
         self.update();
@@ -283,36 +362,25 @@ impl Plugin for ModFx {
         for s in [&mut self.delay, &mut self.depth, &mut self.fb, &mut self.mix] {
             s.snap();
         }
+        self.fresh = true;
+        self.quiet = usize::MAX;
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.lines.len().min(io.len());
+        let silent = is_silent(io, frames, ch);
         let frames = frames_in(io, frames, ch);
-        let inc = self.p.v(0) / self.sr;
-        let spread = if self.kind == ModKind::Chorus { 0.25 * self.p.v(5) / 100.0 } else { 0.25 };
-        for n in 0..frames {
-            let phase = self.lfo.tick(inc);
-            let base = self.delay.next();
-            let depth = self.depth.next();
-            let fb = self.fb.next();
-            let m = self.mix.next();
-            for c in 0..ch {
-                let (Some(buf), Some(line), Some(fbs)) = (io.get_mut(c), self.lines.get_mut(c), self.fbs.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                let dry = if x.is_finite() { *x } else { 0.0 };
-                let s = Lfo::sin_at(channel_phase(phase, c, spread));
-                let ms = match self.kind {
-                    // Up to ±6 ms of sweep around the base delay.
-                    ModKind::Chorus => base + depth * 6.0 * 0.5 * (1.0 + s),
-                    // Sweep from (1 - depth)·delay up to delay.
-                    ModKind::Flanger => (base * (1.0 - depth * 0.5 * (1.0 - s))).max(0.05),
-                };
-                line.push(flush(dry + fb * *fbs));
-                let y = line.read_cubic(ms_to_samples(ms, self.sr).max(2.0));
-                *fbs = flush(y);
-                *x = dry * (1.0 - m) + y * m;
-            }
+        if silent && self.at_rest() {
+            // Silence stays silent, but the sweep goes on for the sound after it.
+            let inc = self.p.v(0) / self.sr;
+            (0..frames).for_each(|_| {
+                self.lfo.tick(inc);
+            });
+            return;
         }
+        self.render(io, frames);
+        let quiet = silent && self.lines.iter().all(|l| l.pushed_nothing(frames)) && self.fbs.iter().all(|v| v.abs() < GONE);
+        self.quiet = if quiet { self.quiet.saturating_add(frames) } else { 0 };
     }
 
     fn tail_samples(&self) -> usize {
@@ -365,6 +433,9 @@ pub struct Phaser {
     fb: Smoother,
     center: Smoother,
     mix: Smoother,
+    stages: Switch,
+    /// The last block was silent and left nothing that can be heard.
+    quiet: bool,
 }
 
 impl Default for Phaser {
@@ -386,6 +457,8 @@ impl Phaser {
             fb: Smoother::new(0.0),
             center: Smoother::new(800.0),
             mix: Smoother::new(0.0),
+            stages: Switch::new(),
+            quiet: false,
         };
         p.update();
         p
@@ -397,39 +470,30 @@ impl Phaser {
         self.center.set(self.p.v(4));
         self.mix.set(self.p.v(5) / 100.0);
     }
-}
 
-impl Plugin for Phaser {
-    param_plumbing!(PHASER_INFO);
-
-    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
-        self.sr = sane_sr(sample_rate);
-        self.ch = sane_channels(channels);
-        self.z = vec![[0.0; MAX_STAGES]; self.ch];
-        self.fbs = vec![0.0; self.ch];
-        for s in [&mut self.depth, &mut self.fb, &mut self.center, &mut self.mix] {
-            s.set_time(30.0, self.sr);
-        }
-        self.update();
-        self.reset();
+    fn wanted_stages(&self) -> usize {
+        STAGE_COUNTS.get(self.p.choice(2)).copied().unwrap_or(6)
     }
 
-    fn reset(&mut self) {
-        self.z.iter_mut().for_each(|z| *z = [0.0; MAX_STAGES]);
-        self.fbs.iter_mut().for_each(|v| *v = 0.0);
-        self.lfo.reset();
-        for s in [&mut self.depth, &mut self.fb, &mut self.center, &mut self.mix] {
-            s.snap();
-        }
+    /// Whether nothing rings and no setting is on its way: silence then only moves the sweep.
+    fn at_rest(&self) -> bool {
+        self.quiet
+            && self.stages.fade_left(self.wanted_stages()) == 0
+            && [&self.depth, &self.fb, &self.center, &self.mix].into_iter().all(|s| s.is_still())
     }
 
-    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
         let inc = self.p.v(0) / self.sr;
-        let stages = STAGE_COUNTS.get(self.p.choice(2)).copied().unwrap_or(6);
+        let stages = self.wanted_stages();
         let nyq = self.sr * 0.45;
         for n in 0..frames {
+            if self.stages.follow(stages) {
+                // The stages that join in hold old sound.
+                self.z.iter_mut().flat_map(|z| z.iter_mut().skip(self.stages.from)).for_each(|zi| *zi = 0.0);
+            }
+            let switch = self.stages;
             let phase = self.lfo.tick(inc);
             let depth = self.depth.next();
             let fb = self.fb.next();
@@ -444,15 +508,69 @@ impl Plugin for Phaser {
                 let t = (std::f32::consts::PI * f / self.sr).tan();
                 let a = (t - 1.0) / (t + 1.0);
                 let mut y = dry + fb * *fbs;
-                for zi in z.iter_mut().take(stages) {
+                let mut leaving = y;
+                for (k, zi) in z.iter_mut().take(switch.from.max(switch.to)).enumerate() {
+                    if k == switch.from.min(switch.to) {
+                        leaving = y;
+                    }
                     let out = a * y + *zi;
                     *zi = flush(y - a * out);
                     y = out;
+                }
+                if switch.fading() {
+                    // `leaving` is the sound after the shorter chain, `y` after the longer one.
+                    y = if switch.from < switch.to { switch.mix(leaving, y) } else { switch.mix(y, leaving) };
                 }
                 *fbs = flush(y);
                 *x = dry * (1.0 - m) + y * m;
             }
         }
+    }
+}
+
+impl Plugin for Phaser {
+    param_plumbing!(PHASER_INFO);
+
+    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
+        self.sr = sane_sr(sample_rate);
+        self.ch = sane_channels(channels);
+        self.z = vec![[0.0; MAX_STAGES]; self.ch];
+        self.fbs = vec![0.0; self.ch];
+        self.stages.prepare(self.sr);
+        for s in [&mut self.depth, &mut self.fb, &mut self.center, &mut self.mix] {
+            s.set_time(30.0, self.sr);
+        }
+        self.update();
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.z.iter_mut().for_each(|z| *z = [0.0; MAX_STAGES]);
+        self.stages.reset();
+        self.fbs.iter_mut().for_each(|v| *v = 0.0);
+        self.lfo.reset();
+        for s in [&mut self.depth, &mut self.fb, &mut self.center, &mut self.mix] {
+            s.snap();
+        }
+        // The next block picks the number of stages.
+        self.quiet = false;
+    }
+
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.ch.min(io.len());
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            // Silence stays silent, but the sweep goes on for the sound after it.
+            let inc = self.p.v(0) / self.sr;
+            (0..frames_in(io, frames, ch)).for_each(|_| {
+                self.lfo.tick(inc);
+            });
+            return;
+        }
+        self.render(io, frames);
+        // The stages that left keep what they held, unheard.
+        let stages = self.stages.from.max(self.stages.to);
+        self.quiet = silent && self.z.iter().flat_map(|z| z.iter().take(stages)).chain(&self.fbs).all(|v| v.abs() < GONE);
     }
 
     fn tail_samples(&self) -> usize {
@@ -515,7 +633,12 @@ pub struct RingMod {
     env_release: f32,
     held: f32,
     hold_left: usize,
-    last_effect: usize,
+    effect: Switch,
+    /// Always the input alone, so the next effect starts on what came before it and not on silence,
+    /// and never on the edge where an effect's own feedback gave way to the input.
+    spare: Vec<DelayLine>,
+    /// The delay lines of the effect a switch is leaving, until the fade ends.
+    leaving: Vec<DelayLine>,
     freq: Smoother,
     res: Smoother,
     depth: Smoother,
@@ -542,7 +665,9 @@ impl RingMod {
             env_release: 0.0,
             held: 0.0,
             hold_left: 0,
-            last_effect: 0,
+            effect: Switch::new(),
+            spare: Vec::new(),
+            leaving: Vec::new(),
             freq: Smoother::new(440.0),
             res: Smoother::new(0.0),
             depth: Smoother::new(0.0),
@@ -579,6 +704,9 @@ impl Plugin for RingMod {
                 d
             })
             .collect();
+        self.spare = self.lines.clone();
+        self.leaving = self.lines.clone();
+        self.effect.prepare(self.sr);
         self.env_attack = time_coef(5.0, self.sr);
         self.env_release = time_coef(100.0, self.sr);
         for s in [&mut self.freq, &mut self.res, &mut self.depth, &mut self.mix] {
@@ -589,14 +717,14 @@ impl Plugin for RingMod {
     }
 
     fn reset(&mut self) {
-        self.lines.iter_mut().for_each(DelayLine::clear);
+        self.lines.iter_mut().chain(&mut self.spare).chain(&mut self.leaving).for_each(DelayLine::clear);
         self.lfo.reset();
         self.rng = Rng::new(RING_SEED);
         self.carrier = 0.0;
         self.env = 0.0;
         self.held = 0.0;
         self.hold_left = 0;
-        self.last_effect = self.p.choice(0);
+        self.effect.reset();
         for s in [&mut self.freq, &mut self.res, &mut self.depth, &mut self.mix] {
             s.snap();
         }
@@ -606,11 +734,6 @@ impl Plugin for RingMod {
         let ch = self.lines.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let effect = self.p.choice(0);
-        if effect != self.last_effect {
-            // The lines hold the previous effect's state.
-            self.lines.iter_mut().for_each(DelayLine::clear);
-            self.last_effect = effect;
-        }
         let source = self.p.choice(3);
         let rate = self.p.v(4);
         let inc = rate / self.sr;
@@ -618,6 +741,14 @@ impl Plugin for RingMod {
         let nyq = self.sr * 0.45;
         let swing = ms_to_samples(RING_FM_SWING_MS, self.sr);
         for n in 0..frames {
+            if self.effect.follow(effect) {
+                // The effect that was playing fades out on its own lines; the new one starts on the input.
+                std::mem::swap(&mut self.lines, &mut self.leaving);
+                for (line, spare) in self.lines.iter_mut().zip(&self.spare) {
+                    line.copy_from(spare);
+                }
+            }
+            let switch = self.effect;
             let level = io.iter().take(ch).filter_map(|b| b.get(n)).filter(|x| x.is_finite()).fold(0.0f32, |m, x| m.max(x.abs()));
             let k = if level > self.env { self.env_attack } else { self.env_release };
             self.env = flush(level + (self.env - level) * k);
@@ -642,30 +773,42 @@ impl Plugin for RingMod {
                 self.carrier -= 1.0;
             }
             let carrier = Lfo::sin_at(self.carrier);
+            let period = self.sr / f;
+            // `rise` lets a resonator's feedback come in with the fade: all at once, it would step a period later.
+            let play = |effect: usize, rise: f32, dry: f32, line: &mut DelayLine| match effect {
+                1 => {
+                    line.push(dry);
+                    line.read_cubic(2.0 + swing * (1.0 + carrier))
+                }
+                2 | 3 => {
+                    let sign = if effect == 2 { 1.0 } else { -1.0 };
+                    let y = flush(dry + sign * fb * rise * line.read_cubic(period));
+                    line.push(y);
+                    y * (1.0 - fb)
+                }
+                _ => dry * carrier,
+            };
             for c in 0..ch {
-                let (Some(buf), Some(line)) = (io.get_mut(c), self.lines.get_mut(c)) else { continue };
+                let (Some(buf), Some(line), Some(spare), Some(leaving)) =
+                    (io.get_mut(c), self.lines.get_mut(c), self.spare.get_mut(c), self.leaving.get_mut(c))
+                else {
+                    continue;
+                };
                 let Some(x) = buf.get_mut(n) else { continue };
                 let dry = if x.is_finite() { *x } else { 0.0 };
-                let wet = match effect {
-                    1 => {
-                        line.push(dry);
-                        line.read_cubic(2.0 + swing * (1.0 + carrier))
-                    }
-                    2 | 3 => {
-                        let sign = if effect == 2 { 1.0 } else { -1.0 };
-                        let y = flush(dry + sign * fb * line.read_cubic(self.sr / f));
-                        line.push(y);
-                        y * (1.0 - fb)
-                    }
-                    _ => dry * carrier,
-                };
+                let mut wet = play(switch.to, switch.level, dry, line);
+                if switch.fading() {
+                    wet = switch.mix(play(switch.from, 1.0, dry, leaving), wet);
+                }
+                spare.push(dry);
                 *x = dry * (1.0 - mix) + wet * mix;
             }
         }
     }
 
     fn tail_samples(&self) -> usize {
-        match self.p.choice(0) {
+        let effect = self.p.choice(0);
+        let tail = match effect {
             1 => ms_to_samples(2.0 * RING_FM_SWING_MS, self.sr) as usize + 4,
             2 | 3 => {
                 // Time for the feedback to fall by 60 dB at the longest period the modulation reaches.
@@ -674,6 +817,70 @@ impl Plugin for RingMod {
                 (self.longest_period() * repeats) as usize
             }
             _ => 0,
+        };
+        // The effect being left still sounds until its fade is over, and a second change waits for
+        // the first fade and then fades on its own.
+        tail.saturating_add(self.effect.fade_left(effect))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::rest_tests::rests_once_the_tail_has_ended;
+
+    #[test]
+    fn a_chorus_or_flanger_resting_on_silence_does_not_change_the_sound() {
+        for new in [ModFx::chorus, ModFx::flanger] {
+            rests_once_the_tail_has_ended(new, ModFx::render, ModFx::at_rest, &[]);
+        }
+    }
+
+    #[test]
+    fn a_delay_resting_after_its_echoes_does_not_change_the_sound() {
+        rests_once_the_tail_has_ended(ModDelay::new, ModDelay::render, ModDelay::at_rest, &[("time", 20.0), ("feedback", 30.0)]);
+    }
+
+    #[test]
+    fn a_phaser_resting_on_silence_does_not_change_the_sound() {
+        rests_once_the_tail_has_ended(Phaser::new, Phaser::render, Phaser::at_rest, &[]);
+    }
+
+    #[test]
+    fn a_phaser_rests_after_a_change_to_fewer_stages() {
+        let mut p = Phaser::new();
+        p.prepare(48_000.0, 256, 1);
+        p.set_param("stages", STAGE_COUNTS.len() as f32 - 1.0);
+        let play = |p: &mut Phaser, level: f32, blocks: usize| {
+            for block in 0..blocks {
+                let mut io = vec![(0..256).map(|n| level * ((block * 256 + n) as f32 * 0.05).sin()).collect()];
+                p.process(&mut io, 256);
+            }
+        };
+        play(&mut p, 0.8, 50);
+        p.set_param("stages", 0.0);
+        play(&mut p, 0.8, 50);
+        assert!(p.z[0][MAX_STAGES - 1].abs() > GONE, "a stage that left holds something");
+        play(&mut p, 0.0, 2_000);
+        assert!(p.at_rest());
+    }
+
+    /// Without depth the sine is left out: the sound is that of a depth too small to matter.
+    #[test]
+    fn a_delay_without_depth_sounds_as_with_the_least_depth() {
+        let (mut a, mut b) = (ModDelay::new(), ModDelay::new());
+        for d in [&mut a, &mut b] {
+            d.prepare(48_000.0, 256, 2);
+            d.set_param("time", 20.0);
+        }
+        b.depth = Smoother::new(1.0e-30);
+        for k in 0..200usize {
+            let mut x: Vec<Vec<f32>> =
+                (0..2).map(|c| (0..256).map(|n| ((k * 256 + n) as f32 * (0.03 + 0.1 * c as f32)).sin() * 0.5).collect()).collect();
+            let mut y = x.clone();
+            a.process(&mut x, 256);
+            b.process(&mut y, 256);
+            assert_eq!(x, y, "block {k}");
         }
     }
 }
