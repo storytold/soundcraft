@@ -55,6 +55,7 @@ pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
+pub mod skin;
 pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
@@ -313,6 +314,8 @@ pub struct UiState {
     pub look_id: Option<String>,
     /// The user's own colours that `ui.theme.look` last replaced, which it offers again as `custom`.
     pub kept_look: Option<look::CustomLook>,
+    /// How the windows of the built-in plugins look (`ui.plugin_skin`).
+    pub plugin_skins: skin::PluginSkins,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -467,6 +470,7 @@ impl Default for UiState {
             custom_look: look::CustomLook::default(),
             look_id: None,
             kept_look: None,
+            plugin_skins: skin::PluginSkins::default(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,

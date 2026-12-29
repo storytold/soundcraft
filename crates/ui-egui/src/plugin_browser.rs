@@ -795,7 +795,7 @@ pub(crate) fn insert_for(app: &mut SoundApp, target: Option<Target>, plugin: &Pl
 }
 
 /// The stored name of the factory default, as the insert's preset menu stores it.
-const FACTORY_DEFAULT: &str = "<factory default>";
+pub(crate) const FACTORY_DEFAULT: &str = "<factory default>";
 
 fn preset_label(name: &str) -> &str {
     if name == FACTORY_DEFAULT { crate::localization::text("Default") } else { name }
