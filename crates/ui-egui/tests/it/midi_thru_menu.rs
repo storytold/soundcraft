@@ -1,8 +1,9 @@
 //! Options › MIDI Thru is on by default and the Options menu shows its check mark, which follows
 //! the option.
+use egui::accesskit::{Role, Toggled};
 use egui::vec2;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -21,13 +22,22 @@ fn harness() -> Harness<'static, SoundApp> {
     h
 }
 
-/// Open the Options menu and say whether its MIDI Thru item is checked. The item's label ends in
-/// a space where a shortcut would go.
+/// The Options menu's MIDI Thru item, when the menu is open: a check item while the option is on,
+/// a plain item while it is off.
+fn item(h: &Harness<'_, SoundApp>) -> Option<(Role, Option<Toggled>)> {
+    h.query_all_by_label("MIDI Thru")
+        .map(|n| (n.accesskit_node().role(), n.accesskit_node().toggled()))
+        .find(|(role, _)| matches!(role, Role::MenuItem | Role::MenuItemCheckBox))
+}
+
+/// Open the Options menu, unless it is still open, and say whether its MIDI Thru item is checked.
 fn checked(h: &mut Harness<'_, SoundApp>) -> bool {
-    h.get_by_label("Options").click();
-    h.run_steps(4);
-    let on = h.query_by_label("✔ MIDI Thru ").is_some();
-    assert!(on || h.query_by_label("MIDI Thru ").is_some(), "the Options menu lists MIDI Thru");
+    if item(h).is_none() {
+        h.get_by_role_and_label(Role::MenuItem, "Options").click();
+        h.run_steps(4);
+    }
+    let (role, toggled) = item(h).expect("the Options menu lists MIDI Thru");
+    let on = role == Role::MenuItemCheckBox && toggled == Some(Toggled::True);
     h.key_press(egui::Key::Escape);
     h.run_steps(4);
     on
