@@ -365,16 +365,17 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     }
     let fmt = tr.format;
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
-    let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
-    let frames = usize::try_from(end).map_err(|_| too_long())?;
+    let least = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
+    let longest = least.checked_add(s.sample_rate.samples(soundcraft_mix::MAX_TAIL_SECS)).ok_or_else(too_long)?;
     // The shared renderer uses a stereo main mix for a mono track, too, and may fold it back to mono.
     // Reject requests it would truncate before rendering or replacing the source track.
-    if frames > soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
+    let limit = Samples::try_from(soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2)).unwrap_or(Samples::MAX);
+    if least > limit {
         return Err(too_long());
     }
     // An instrument plays in stereo on a mono track, too.
     let fmt = soundcraft_mix::strip_processing_format(tr, fmt.channels());
-    let range = Range::new(0, end);
+    let range = Range::new(0, longest.min(limit));
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
     let inserts = tr.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass);
@@ -383,14 +384,22 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     }
     let mut late = Vec::new();
     let mut slots = Vec::new();
+    let mut whole = true;
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
-        let render = soundcraft_mix::render_track_pre_fader(s, t, range);
+        let render = soundcraft_mix::render_track_pre_fader(s, t, range, least);
+        // What still sounds after the longest tail (a signal generator, say) goes on for good, and ends there.
+        whole = render.rung_out || longest <= limit;
         late = render.late;
         slots = render.failed;
         render.audio
     })?;
+    if !whole {
+        return Err(too_long());
+    }
     note_failed_plugins(failed, s, &slots);
-    if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
+    let frames = audio.first().map_or(0, Vec::len);
+    let length = Samples::try_from(frames).unwrap_or(0);
+    if audio.len() != fmt.channels() || length < least || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
@@ -424,7 +433,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         ntr.mixer = Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, ..mixer };
         ntr.automation = automation;
         if let Some(pl) = ntr.playlist_mut() {
-            pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
+            pl.clips.push(Clip::audio(cid, name, src, 0, 0, length));
         }
     }
     // What moves the other tracks of a group moves the new track in place of the old one, which is hidden now.

@@ -313,3 +313,31 @@ fn a_committed_track_stays_in_its_group() {
     let volume = |name: &str| e.session().tracks.iter().find(|t| t.name == name).unwrap().mixer.volume_db;
     assert_eq!((volume("Band"), volume("Vox.cm")), (-6.0, -6.0));
 }
+
+/// Two seconds after the last clip, a long reverb is far from over.
+#[test]
+fn a_long_tail_is_whole_after_commit() {
+    let mut before = session(ChannelFormat::Stereo);
+    run(
+        &mut before,
+        &[
+            ("mix.mute", json!({"tracks": ["Band"], "value": true})),
+            ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "room_reverb", "params": {"decay": 8.0, "mix": 100.0}})),
+        ],
+    );
+    let mut after = Engine::new(before.session().clone());
+    run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+    let end = FRAMES as i64;
+    let late = |e: &Engine| {
+        let audio = soundcraft_mix::render_range(e.session(), Range::new(0, end + 40_000), 1_024);
+        audio.into_iter().map(|c| c[FRAMES + 16_000..].to_vec()).collect::<Vec<_>>()
+    };
+    let (want, got) = (late(&before), late(&after));
+    let loudest = |audio: &[Vec<f32>]| audio.iter().flatten().fold(0.0f32, |most, x| most.max(x.abs()));
+    let apart: Vec<Vec<f32>> = want.iter().zip(&got).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a - b).collect()).collect();
+    assert!(loudest(&want) > 1e-3 && loudest(&apart) < loudest(&want) * 0.01, "{} apart of {}", loudest(&apart), loudest(&want));
+    // A track that doesn't ring gets no longer than it was made before.
+    run(&mut before, &[("mix.insert_remove", json!({"track": "Vox", "slot": 1})), ("track.commit", json!({"tracks": ["Vox"]}))]);
+    let ends = |e: &Engine| e.session().track_by_name("Vox.cm").unwrap().clips()[0].end();
+    assert!(ends(&before) == end + 16_000 && ends(&after) > end + 40_000, "{} {}", ends(&before), ends(&after));
+}

@@ -1,5 +1,6 @@
 use super::PreparedSendSession;
 use super::clips::{ClipFx, clip_fx_params, render_clip};
+use super::freeze::{QUIET, is_over};
 use super::pan::itu_stereo_fold;
 use super::send_automation::{MAX_VALIDITY_BYTES, SignalAge, TrackValidity, prepare_validity};
 use super::strip::strip_channels;
@@ -14,24 +15,25 @@ pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 /// order). The mix's delay-compensation latency is removed, so the result lines up with the
 /// timeline.
 pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, None, range, block, |_, _| {}).0
+    render_in_memory(s, None, range, block, |_, _, _| true).0
 }
 
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
 pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, Some(bus), range, block, |_, _| {}).0
+    render_in_memory(s, Some(bus), range, block, |_, _, _| true).0
 }
 
 /// The audio, and the plugins that dropped out of it ([`MixEngine::failed_plugins`]).
-/// `after` is called behind each block, with the render and the number of samples rendered before the block.
+/// `after` is called behind each block, with the render, the number of samples rendered before the block and the audio
+/// so far, and says whether to go on.
 fn render_in_memory(
     s: &Session,
     bus: Option<BusId>,
     range: Range,
     block: usize,
-    mut after: impl FnMut(&RangeRender, usize),
+    mut after: impl FnMut(&RangeRender, usize, &[Vec<f32>]) -> bool,
 ) -> (Vec<Vec<f32>>, Vec<(TrackId, usize)>) {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
@@ -43,7 +45,9 @@ fn render_in_memory(
         for (o, c) in out.iter_mut().zip(chunk) {
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
-        after(&render, before);
+        if !after(&render, before, &out) {
+            break;
+        }
         before = render.done;
     }
     (out, render.failed_plugins(s))
@@ -408,17 +412,29 @@ pub struct PreFader {
     pub late: Vec<(Samples, Samples)>,
     /// The plugins that dropped out of the render ([`MixEngine::failed_plugins`]).
     pub failed: Vec<(TrackId, usize)>,
+    /// The track had rung out before the end of the range.
+    pub rung_out: bool,
 }
 
-/// Render one track through its inserts (pre-fader) — Commit / Freeze.
-pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
+/// Render one track through its inserts (pre-fader) — Commit. It is as long as `least`, and longer while the track still
+/// rings (a reverb, a delay, a synth's release), up to the end of `range`.
+pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range, least: Samples) -> PreFader {
     let mut late: Vec<(Samples, Samples)> = Vec::new();
     let (solo, bus) = pre_fader_session(s, track);
-    let (mut audio, failed) = render_in_memory(&solo, bus, range, 1024, |render, before| {
+    let least = usize::try_from(least).unwrap_or(0);
+    // Samples up to and including the last one heard.
+    let (mut heard, mut looked_at, mut rung_out) = (0, 0, false);
+    let (mut audio, failed) = render_in_memory(&solo, bus, range, 1024, |render, before, audio| {
         // A block that ends inside the head that is taken off left nothing in the audio.
         if render.done <= render.latency {
-            return;
+            return true;
         }
+        for channel in audio {
+            let new = channel.get(looked_at..).unwrap_or_default();
+            heard = new.iter().rposition(|x| x.abs() > QUIET).map_or(heard, |last| heard.max(looked_at + last + 1));
+        }
+        looked_at = audio.first().map_or(0, Vec::len);
+        rung_out = is_over(&solo, &render.eng, looked_at.saturating_sub(heard.max(least)));
         let head = Samples::try_from(render.latency).unwrap_or(Samples::MAX);
         let age = match render.eng.strips.get(&track).map(|strip| strip.send_post_age) {
             Some(SignalAge::Known(age)) => Samples::try_from(age).unwrap_or(Samples::MAX),
@@ -428,7 +444,9 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
         if late.last().is_none_or(|&(_, last)| last != by) {
             late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
         }
+        !rung_out
     });
+    audio.iter_mut().for_each(|c| c.truncate(heard.max(least)));
     // Mono strips: fold back to one channel (undo the centre pan law).
     if s.track(track).is_some_and(|t| strip_channels(t, 2) == 1)
         && let Some(l) = audio.first().cloned()
@@ -436,7 +454,7 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
         let g = std::f32::consts::SQRT_2;
         audio = vec![l.iter().map(|x| x * g).collect()];
     }
-    PreFader { audio, late, failed }
+    PreFader { audio, late, failed, rung_out }
 }
 
 /// The session in which only `track` plays, and only up to its fader, with the bus it comes out on when it is too
