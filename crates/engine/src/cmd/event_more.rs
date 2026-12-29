@@ -1726,4 +1726,16 @@ mod tests {
         assert_eq!(r["offsets"][0]["offset"], 480.0);
         assert_eq!(e.undo_history().len(), undo, "settings are not undo steps");
     }
+
+    #[test]
+    fn undo_and_redo_of_an_edit_leave_the_global_midi_offset_as_it_is() {
+        let (mut e, _) = midi_engine();
+        let global = |e: &mut Engine| e.execute("event.midi_track_offsets", &json!({})).unwrap()["global"].as_f64();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("event.midi_track_offsets", &json!({"global": 480})).unwrap();
+        for step in ["edit.undo", "edit.redo"] {
+            e.execute(step, &json!({})).unwrap();
+            assert_eq!(global(&mut e), Some(480.0), "after {step}");
+        }
+    }
 }
