@@ -42,7 +42,7 @@ impl Rig {
     fn frame(&mut self, events: Vec<Event>) {
         let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 900.0))), events, ..Default::default() };
         self.app.raw_input_hook(&self.ctx, &mut raw);
-        self.app.before_input(&self.ctx);
+        self.app.before_input(&self.ctx, &raw);
         self.ctx
             .run_ui(raw, |ui| {
                 self.app.logic(ui.ctx());
@@ -110,6 +110,187 @@ fn pinch_and_cmd_scroll_zoom_around_the_pointer_and_shift_scroll_pans() {
     r.send("ui.scroll", json!({"x": x, "y": y, "dy": -100.0, "shift": true}));
     assert_eq!(r.view(), (spp, scroll + to_samples(100.0 * spp)));
     assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+}
+
+#[test]
+fn alt_scroll_zooms_around_the_centred_playhead_without_scrolling_tracks() {
+    let mut r = Rig::new(1400.0);
+    let tl = r.timeline();
+    let (x, y) = (tl.min.x + 120.0, tl.center().y);
+    let at = 480_000;
+    r.app.engine.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+    r.app.engine.execute("edit.select", &json!({"start": at, "end": at})).unwrap();
+    r.app.engine.execute("view.scroll", &json!({"to": 400_000})).unwrap();
+    r.frames(2);
+    let scroll_y = r.app.edit_layout.scroll_y;
+    let spp_before = r.view().0;
+    let cursor_col = |r: &Rig| (at - r.view().1) as f64 / r.view().0;
+    r.send("ui.scroll", json!({"x": x, "y": y, "dy": 100.0, "alt": true}));
+    let spp_in = r.view().0;
+    assert!(spp_in < spp_before, "Alt+scroll up should zoom in: {spp_before} -> {spp_in}");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "Alt+scroll must not scroll tracks vertically");
+    assert!((cursor_col(&r) - f64::from(tl.width()) * 0.5).abs() < 2.0, "playhead at {}px, expected ~{}px", cursor_col(&r), tl.width() * 0.5);
+    r.send("ui.scroll", json!({"x": x, "y": y, "dy": -100.0, "alt": true}));
+    let spp_out = r.view().0;
+    assert!(spp_out > spp_in, "Alt+scroll down should zoom out: {spp_in} -> {spp_out}");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "Alt+scroll out must not scroll tracks vertically");
+    assert!((cursor_col(&r) - f64::from(tl.width()) * 0.5).abs() < 2.0, "playhead at {}px, expected ~{}px", cursor_col(&r), tl.width() * 0.5);
+    r.send("ui.scroll", json!({"x": x, "y": y, "dy": -60.0}));
+    assert!(r.app.edit_layout.scroll_y > scroll_y, "plain vertical scroll should work again after Alt+scroll");
+
+    // Releasing Alt mid-gesture must keep vertical track scroll suppressed until a new gesture starts.
+    let scroll_y = r.app.edit_layout.scroll_y;
+    assert!(scroll_y > 0.0);
+    let wheel = |phase, dy, modifiers| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers,
+    };
+    r.frame(vec![Event::PointerMoved(egui::pos2(x, y)), wheel(egui::TouchPhase::Start, 20.0, Modifiers::ALT)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 40.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "releasing Alt mid-gesture must not scroll tracks vertically");
+    r.frame(vec![wheel(egui::TouchPhase::Start, 0.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 40.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert!(r.app.edit_layout.scroll_y < scroll_y, "a new plain-scroll gesture should scroll tracks again");
+
+    // Pressing Shift or Command mid-gesture overrides the Alt latch and runs the normal pan/zoom path.
+    r.frame(vec![Event::ModifiersChanged(Modifiers::ALT), wheel(egui::TouchPhase::Start, 0.0, Modifiers::ALT)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 10.0, Modifiers::ALT)]);
+    let scroll_before = r.view().1;
+    let scroll_y_before = r.app.edit_layout.scroll_y;
+    r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), wheel(egui::TouchPhase::Move, -80.0, Modifiers::SHIFT)]);
+    let scroll_after_shift = r.view().1;
+    assert!(
+        scroll_after_shift > scroll_before,
+        "Shift mid-gesture should pan horizontally: scroll {} -> {}, scroll_y {} -> {}",
+        scroll_before,
+        scroll_after_shift,
+        scroll_y_before,
+        r.app.edit_layout.scroll_y
+    );
+    // Releasing Shift before lifting fingers keeps horizontal panning instead of stalling.
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(egui::TouchPhase::Move, -40.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert!(
+        r.view().1 > scroll_after_shift,
+        "releasing Shift mid-gesture should keep panning horizontally: {} -> {}",
+        scroll_after_shift,
+        r.view().1
+    );
+
+    r.frame(vec![Event::ModifiersChanged(Modifiers::ALT), wheel(egui::TouchPhase::Start, 0.0, Modifiers::ALT)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 10.0, Modifiers::ALT)]);
+    let spp_before_cmd = r.view().0;
+    r.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), wheel(egui::TouchPhase::Move, 80.0, Modifiers::COMMAND)]);
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert!(r.view().0 < spp_before_cmd, "Command mid-gesture should zoom in: {} -> {}", spp_before_cmd, r.view().0);
+}
+
+/// One wheel event as the OS delivers it to the Edit window.
+fn wheel(phase: egui::TouchPhase, source: egui::MouseWheelSource, dy: f32, modifiers: Modifiers) -> Event {
+    Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), phase, source, modifiers }
+}
+
+/// A rig with the pointer over the timeline, the tracks scrolled down and a zoom to watch.
+fn zoomable() -> (Rig, Pos2, f32) {
+    let mut r = Rig::new(1400.0);
+    let tl = r.timeline();
+    let at = pos2(tl.min.x + 120.0, tl.center().y);
+    r.app.engine.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+    r.send("ui.scroll", json!({"x": at.x, "y": at.y, "dy": -60.0}));
+    let scroll_y = r.app.edit_layout.scroll_y;
+    assert!(scroll_y > 0.0);
+    r.frame(vec![Event::PointerMoved(at)]);
+    (r, at, scroll_y)
+}
+
+/// What macOS sends after a swipe: the fingers' End, then the inertia as a Start and Moves of its own.
+fn swipe_with_inertia(r: &mut Rig, held: Modifiers, at_lift: Modifiers, coasting: Modifiers) {
+    use egui::{
+        MouseWheelSource::{Momentum, Trackpad},
+        TouchPhase::{End, Move, Start},
+    };
+    r.frame(vec![Event::ModifiersChanged(held), wheel(Start, Trackpad, 0.0, held)]);
+    r.frame(vec![wheel(Move, Trackpad, 40.0, held)]);
+    r.frame(vec![Event::ModifiersChanged(at_lift), wheel(End, Trackpad, 0.0, at_lift)]);
+    r.frame(vec![Event::ModifiersChanged(coasting), wheel(Start, Momentum, 0.0, coasting)]);
+    r.frame(vec![wheel(Move, Momentum, 40.0, coasting)]);
+    r.frame(vec![wheel(Move, Momentum, 20.0, coasting)]);
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(End, Momentum, 0.0, Modifiers::NONE)]);
+}
+
+#[test]
+fn inertia_after_a_swipe_keeps_what_the_swipe_did_whatever_option_does_then() {
+    // Option released just before the fingers lift: the inertia goes on zooming and does not scroll the tracks.
+    let (mut r, _, scroll_y) = zoomable();
+    let spp = r.view().0;
+    swipe_with_inertia(&mut r, Modifiers::ALT, Modifiers::NONE, Modifiers::NONE);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "inertia of an Option swipe must not scroll the tracks");
+    assert!(r.view().0 < spp, "the swipe zooms in: {spp} -> {}", r.view().0);
+
+    // Option pressed while a plain flick coasts: the tracks go on scrolling and the timeline does not zoom.
+    let (mut r, _, scroll_y) = zoomable();
+    let view = r.view();
+    swipe_with_inertia(&mut r, Modifiers::NONE, Modifiers::NONE, Modifiers::ALT);
+    assert!(r.app.edit_layout.scroll_y < scroll_y, "a plain flick scrolls the tracks to the end");
+    assert_eq!(r.view(), view, "Option during the coast must not zoom or move the timeline");
+}
+
+#[test]
+fn a_plain_wheel_notch_after_releasing_option_scrolls_the_tracks() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let (mut r, _, scroll_y) = zoomable();
+    let spp = r.view().0;
+    r.frame(vec![Event::ModifiersChanged(Modifiers::ALT), wheel(Move, Wheel, 80.0, Modifiers::ALT)]);
+    let zoomed = r.view().0;
+    assert!(zoomed < spp, "Option + wheel zooms in: {spp} -> {zoomed}");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+    // Option let go while the wheel is still turning: no Start or End comes, so each notch speaks for itself.
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(Move, Wheel, 80.0, Modifiers::NONE)]);
+    r.frames(10);
+    assert!(r.app.edit_layout.scroll_y < scroll_y, "a plain notch scrolls the tracks");
+}
+
+#[test]
+fn a_plain_wheel_notch_after_releasing_shift_scrolls_the_tracks() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let (mut r, _, scroll_y) = zoomable();
+    r.app.engine.execute("view.scroll", &json!({"to": 400_000})).unwrap();
+    r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), wheel(Move, Wheel, 80.0, Modifiers::SHIFT)]);
+    r.frames(10);
+    let panned = r.view().1;
+    assert!(panned < 400_000, "Shift + wheel pans the timeline: {panned}");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+    // Shift let go while the wheel is still turning: no Start or End comes, so each notch speaks for itself.
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(Move, Wheel, 80.0, Modifiers::NONE)]);
+    r.frames(10);
+    assert!(r.app.edit_layout.scroll_y < scroll_y, "a plain notch scrolls the tracks");
+    assert_eq!(r.view().1, panned, "and does not pan the timeline");
+}
+
+#[test]
+fn shift_pressed_midway_through_a_vertical_swipe_pans_horizontally() {
+    use egui::{
+        MouseWheelSource::Trackpad,
+        TouchPhase::{End, Move, Start},
+    };
+    let (mut r, _, scroll_y) = zoomable();
+    r.app.engine.execute("view.scroll", &json!({"to": 400_000})).unwrap();
+    r.frame(vec![wheel(Start, Trackpad, 0.0, Modifiers::NONE)]);
+    // Long enough for the swipe to settle on the vertical axis.
+    r.frame(vec![wheel(Move, Trackpad, 30.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(Move, Trackpad, 30.0, Modifiers::NONE)]);
+    assert!(r.app.edit_layout.scroll_y < scroll_y, "the swipe scrolls the tracks");
+    let (scroll_y, scroll) = (r.app.edit_layout.scroll_y, r.view().1);
+    r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), wheel(Move, Trackpad, -40.0, Modifiers::SHIFT)]);
+    r.frame(vec![wheel(Move, Trackpad, -40.0, Modifiers::SHIFT)]);
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(End, Trackpad, 0.0, Modifiers::NONE)]);
+    assert!(r.view().1 > scroll, "Shift mid-swipe pans the timeline: {scroll} -> {}", r.view().1);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "and no longer scrolls the tracks");
 }
 
 /// SoundCraft unbinds the runtime's pane keys, so F6 reaches its own shortcuts.
