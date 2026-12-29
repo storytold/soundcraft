@@ -2012,6 +2012,18 @@ mod tests {
         }
     }
 
+    /// The keys [`the_keys_of_a_command_run_that_command`] leaves out, as commands share them on purpose: another command
+    /// with them would show keys that never run it.
+    #[test]
+    fn no_other_command_joins_the_keys_that_are_shared_on_purpose() {
+        for (keys, sharing) in
+            [("Space", ["transport.play", "transport.stop", "transport.toggle"]), ("Cmd+=", ["window.mix", "window.edit", "window.toggle_mix_edit"])]
+        {
+            let with_keys = crate::keymap::commands().filter(|c| c.3.is_some_and(|k| crate::keymap::same_chord(k, keys)));
+            assert_eq!(with_keys.map(|c| c.0).collect::<Vec<_>>(), sharing, "{keys}");
+        }
+    }
+
     fn app_with_selection() -> crate::SoundApp {
         let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         app.ui.window = crate::MainWindow::Edit;
