@@ -2976,7 +2976,7 @@ mod tests {
             for track in [[0, 0, 0], [40, 40, 42], [90, 140, 220], [230, 200, 60], [255, 255, 255]] {
                 let ink = reference_ink(track, &m);
                 for row in [m.row_white, m.row_black, m.row_in_scale, m.row_out_scale] {
-                    let ratio = craft_theme::contrast::contrast_ratio(ink.into(), row.into());
+                    let ratio = crate::theme::contrast_ratio(ink, row);
                     assert!(ratio >= REFERENCE_CONTRAST, "{name}: {track:?} drawn as {ink:?} is {ratio:.2} on {row:?}");
                 }
             }

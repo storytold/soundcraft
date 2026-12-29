@@ -1728,7 +1728,7 @@ mod tests {
 
     #[test]
     fn midi_scale_rows_are_marked_by_more_than_their_tint() {
-        let ratio = |a: Color32, b: Color32| craft_theme::contrast::contrast_ratio(a.into(), b.into());
+        let ratio = contrast_ratio;
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let m = t.midi;
             assert_ne!(m.row_in_scale, m.row_out_scale, "{name}");
@@ -1742,7 +1742,7 @@ mod tests {
 
     #[test]
     fn the_midi_roll_is_readable_in_both_themes() {
-        let ratio = |a: Color32, b: Color32| craft_theme::contrast::contrast_ratio(a.into(), b.into());
+        let ratio = contrast_ratio;
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let m = t.midi;
             let label = ratio(m.key_label, m.key_white);
