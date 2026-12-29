@@ -572,10 +572,14 @@ fn midi_op_in_clip(
             && let ClipContent::Midi { sequence } = &mut c.content
         {
             let was: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.pitch)).collect();
+            let (notes, ctrls) = (sequence.notes.clone(), sequence.ctrls.clone());
             f(sequence, place);
+            let edited = (sequence.notes.clone(), sequence.ctrls.clone());
             let new_of = if louder_last { super::midi::sort_moved(sequence, &was) } else { super::midi::sort_tracked(sequence) };
             maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
+            // The notes Step Swing moved are known by what they are now: the operation may change that too.
+            crate::clip_effects::follow_swing(s, id, (&notes, &edited.0), (&ctrls, &edited.1));
         }
     }
     Ok(json!({"notes": n, "note_map": maps}))
@@ -583,24 +587,12 @@ fn midi_op_in_clip(
 
 fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
     let st = i64_or(p, "semitones", 0).clamp(-127, 127);
-    let clips: std::collections::HashSet<_> = clip_ids_param(e, "event.transpose", p)?.into_iter().collect();
-    // The notes as they are, in the order the transposition goes over them.
-    let before: Vec<_> = clips
-        .into_iter()
-        .filter_map(|id| match e.session().find_clip(id).map(|(_, c)| &c.content) {
-            Some(ClipContent::Midi { sequence }) => Some((id, sequence.notes.clone())),
-            _ => None,
-        })
-        .collect();
-    let reply = midi_op(e, "event.transpose", p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
-    // Polyphonic aftertouch goes with the key it belongs to.
-    for (id, before) in before {
-        let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        let mut after = before.clone();
-        soundcraft_midi::ops::transpose(&mut after, st as i32);
-        super::midi::pressure_transposes(&mut sequence.ctrls, &before, &after, st);
-    }
-    Ok(reply)
+    midi_op_in_clip(e, "event.transpose", p, false, |seq, _| {
+        let before = seq.notes.clone();
+        soundcraft_midi::ops::transpose(&mut seq.notes, st as i32);
+        // Polyphonic aftertouch goes with the key it belongs to.
+        super::midi::pressure_transposes(&mut seq.ctrls, &before, &seq.notes, st);
+    })
 }
 
 fn grid_ticks(p: &Value) -> i64 {
@@ -804,8 +796,11 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        sequence.notes = notes;
+        let before = std::mem::replace(&mut sequence.notes, notes);
+        let after = sequence.notes.clone();
         let new_of = super::midi::sort_tracked(sequence);
+        // The notes Step Swing moved are known by what they are now: a new length changes that.
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before, &after), (&[], &[]));
         // Only `indices` gets told where its notes went; every changed clip says where each note went.
         if hp.indices.is_some() {
             indices = targets.iter().filter_map(|&i| new_of.get(i).copied()).collect();

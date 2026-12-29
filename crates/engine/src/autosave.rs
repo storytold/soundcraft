@@ -1264,6 +1264,9 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     *e.session_mut() = s;
     e.renew_state_generations();
     e.path = origin;
+    // The recovered work is not what the file at `path` holds, and the Undo that led to it is gone: no track ID is
+    // known to be the file's own track (Revert drops copied track markers).
+    e.id_floor = 0;
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.

@@ -389,7 +389,8 @@ pub struct Player {
     /// (0 for the silent clock).
     pub device_channels: u16,
     /// The buffer in frames the device was opened with when one was chosen, which is longer than a
-    /// choice too short to run (`None`: the device default).
+    /// choice too short to run (`None`: the device default, also when the chosen size was refused or
+    /// the default had to be asked for by size).
     pub device_buffer: Option<u32>,
     /// The buffer range the output device's driver reports, when it reports one.
     pub device_buffer_range: Option<(u32, u32)>,
@@ -1730,8 +1731,9 @@ impl LivePlugins for PlayerLive {
     }
 }
 
-/// Open the output device `cfg` chooses for `session`, trying the requested buffer size before the
-/// device default, and start its stream. When the system default device cannot open or start, the
+/// Open the output device `cfg` chooses for `session`, trying the requested buffer size, then the
+/// device default by size when it is known, then cpal's default (`devices::buffer_attempts`), and
+/// start its stream. When the system default device cannot open or start, the
 /// fallback outputs are tried (see [`devices::fallback_devices`]).
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let want = session.sample_rate.hz();
@@ -1749,11 +1751,15 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
         },
         |device, (config, format, ..)| {
             let extras = extra::Extras::new(host_name, cfg, usize::from(config.channels));
-            // The chosen buffer size first; if the device refuses it, its default.
-            let mut attempts = vec![*config];
-            if config.buffer_size != cpal::BufferSize::Default {
-                attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..*config });
-            }
+            // Buffer sizes in order: the chosen fixed size, the device's remembered default, then
+            // cpal's default (`devices::buffer_attempts`).
+            let asked = config.buffer_size;
+            let default = devices::default_buffer(device, asked, {
+                let device = device.clone();
+                let (config, format) = (*config, *format);
+                move || stream::buffer_now(&device, config, format)
+            });
+            let attempts = devices::buffer_attempts(asked, default).into_iter().map(|buffer_size| cpal::StreamConfig { buffer_size, ..*config });
             first_started(
                 attempts,
                 |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
@@ -1786,7 +1792,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
             .map(|(config, opened)| (config, opened, extras))
         },
     );
-    let (i, device, (_, format, name, buffer_range), (config, opened, mut extras)) = match opened {
+    let (i, device, (asked, format, name, buffer_range), (config, opened, mut extras)) = match opened {
         Ok(found) => found,
         Err(none) => {
             if let Some(e) = &none.first_error {
@@ -1803,6 +1809,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
+    // The default stays reported as the default when it was asked for by size.
+    let config =
+        if config.buffer_size == asked.buffer_size { config } else { cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config } };
     let running = running_buffer(&opened.stream);
     log::info!(
         "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{}",

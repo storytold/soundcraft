@@ -435,7 +435,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         .session()
         .markers
         .iter()
-        .filter(|m| m.kind == soundcraft_model::MarkerKind::Marker && range.contains(m.start))
+        .filter(|m| m.kind == soundcraft_model::MarkerKind::Marker && range.contains(m.start) && m.track.is_none_or(|t| tracks.contains(&t)))
         .map(|m| {
             let mut m = m.clone();
             m.end -= m.start;
@@ -1273,7 +1273,7 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
         let clips = ops::copy_range(s, *t, r);
         let mut fresh = Vec::new();
         for mut c in clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
+            c.id = crate::clip_effects::id_for_part(s, c.id, r.start);
             c.start += r.start;
             fresh.push(c);
         }
