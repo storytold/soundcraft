@@ -238,6 +238,11 @@ When `ui.theme` or `ui.theme.color` requests arrive over the control channel, th
 after a frame's drain paints SoundCraft's own painting and egui's widgets in that frame, and
 craft-ui's widgets from the next frame.
 
+`ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. Without `plugin` it sets the skin of
+the plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
+or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
+
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown, unless the session is replaced or Undo or Redo takes the track away first; a window that has no row for the track (a video track in the Mix, a hidden track, one in a closed folder) keeps the request it already had. With `"reveal":true`, a hidden track, or one in a closed folder, is

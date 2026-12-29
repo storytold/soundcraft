@@ -2,6 +2,7 @@
 
 use crate::SoundApp;
 use crate::controls::EditorUi as _;
+use crate::skin::Look;
 use crate::theme::{ThemeMode, Tokens};
 use egui::{Key, Modifiers, RichText, Stroke, vec2};
 use serde_json::json;
@@ -209,6 +210,7 @@ const fn src_quality_label(q: soundcraft_dsp::offline::SrcQuality) -> &'static s
 #[derive(Debug, Clone, Copy)]
 struct PreferencesDraft {
     theme: ThemeMode,
+    plugin_skin: Look,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     midi_note_compensation: bool,
@@ -218,6 +220,7 @@ struct PreferencesDraft {
     /// The open session's global MIDI playback offset, in samples.
     midi_offset: i64,
     theme_edited: bool,
+    plugin_skin_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     midi_note_compensation_edited: bool,
@@ -232,6 +235,7 @@ impl PreferencesDraft {
     fn from_live(app: &SoundApp) -> Self {
         Self {
             theme: app.ui.theme,
+            plugin_skin: app.ui.plugin_skins.preferred(),
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             midi_note_compensation: app.ui.midi_sync.compensation.notes,
@@ -240,6 +244,7 @@ impl PreferencesDraft {
             loop_record_new_playlists: app.ui.loop_record_new_playlists,
             midi_offset: global_midi_offset(app),
             theme_edited: false,
+            plugin_skin_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             midi_note_compensation_edited: false,
@@ -254,6 +259,9 @@ impl PreferencesDraft {
     fn sync_unedited_from_live(&mut self, app: &SoundApp) {
         if !self.theme_edited {
             self.theme = app.ui.theme;
+        }
+        if !self.plugin_skin_edited {
+            self.plugin_skin = app.ui.plugin_skins.preferred();
         }
         if !self.reduce_visual_effects_edited {
             self.reduce_visual_effects = app.ui.reduce_visual_effects;
@@ -324,6 +332,7 @@ enum Control {
     Button(&'static str),
     Radios(&'static str, &'static [&'static str]),
     Theme,
+    PluginSkin,
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
@@ -344,6 +353,7 @@ impl Control {
             | Self::Value(label, _)
             | Self::Radios(label, _) => label,
             Self::Theme => "UI Theme",
+            Self::PluginSkin => "Plugin Skin",
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
@@ -358,6 +368,7 @@ impl Control {
     const fn description(self) -> Option<&'static str> {
         match self {
             Self::Theme => Some("Choose the app's light or dark appearance, or follow the system setting."),
+            Self::PluginSkin => Some("Choose how the windows of built-in plugins with a Skin menu look, unless that menu picks another."),
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
@@ -388,6 +399,10 @@ impl Control {
                 format!("{} {} {}", both(label), both(value), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" "))
             }
             Self::Radios(label, values) => format!("{} {}", both(label), values.iter().map(|value| both(value)).collect::<Vec<_>>().join(" ")),
+            Self::PluginSkin => {
+                let looks = Look::ALL.map(|look| both(look.label())).join(" ");
+                format!("{} {looks}", both(self.label()))
+            }
             Self::ReduceVisualEffects => {
                 let modes = ReduceVisualEffects::ALL.map(|mode| both(mode.label())).join(" ");
                 format!("{} {modes}", both(self.label()))
@@ -437,6 +452,7 @@ const DISPLAY: &[Section] = &[
             Control::Choice("Language", "English"),
             Control::Check("Default Automatic Naming to English"),
             Control::Theme,
+            Control::PluginSkin,
             Control::ReduceVisualEffects,
         ],
     },
@@ -1041,6 +1057,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         }
         Some(Action::Apply) => {
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
+            // Only a look that was picked here: one from a later SoundCraft shows as Metal and stays as it is.
+            if draft.plugin_skin_edited {
+                let _ = app.run("ui.plugin_skin", json!({"skin": draft.plugin_skin.id()}));
+            }
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.midi_output_compensation", json!({"value": draft.midi_note_compensation}));
@@ -1354,6 +1374,18 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 |ui| {
                     for mode in ThemeMode::ALL {
                         ui.choose(&mut draft.theme, mode, crate::localization::text(mode.label()));
+                    }
+                },
+            );
+        }
+        Control::PluginSkin => {
+            crate::controls::Picker::labelled(id, label("Plugin Skin")).selected_text(crate::localization::text(draft.plugin_skin.label())).show_ui(
+                ui,
+                |ui| {
+                    for look in Look::ALL {
+                        // The one shown counts as a pick too: it may stand in for a look only a later version knows.
+                        let entry = ui.choose(&mut draft.plugin_skin, look, crate::localization::text(look.label()));
+                        draft.plugin_skin_edited |= entry.clicked();
                     }
                 },
             );
@@ -2008,6 +2040,7 @@ mod tests {
         app.run("window.config_new", json!({})).unwrap();
         let saved = app.ui.configurations[0].1.clone();
 
+        app.run("ui.plugin_skin", json!({"plugin": "eq_7band", "skin": "stock"})).unwrap();
         app.ui.recent_sessions = vec!["/new.scraft".into(), "/old.scraft".into()];
         app.ui.audio.output = Some("New interface".into());
         app.ui.midi_inputs_off = vec!["New keyboard".into()];
@@ -2021,6 +2054,7 @@ mod tests {
         assert_eq!(app.ui.recent_sessions, recent);
         assert_eq!(app.ui.audio, audio);
         assert_eq!(app.ui.midi_inputs_off, inputs);
+        assert_eq!(app.ui.plugin_skins.of("eq_7band"), Look::Stock);
         assert_eq!((app.ui.workspace_dir.as_str(), app.ui.status.as_str()), ("/new", "New message"));
     }
 
