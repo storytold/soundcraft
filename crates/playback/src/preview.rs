@@ -233,6 +233,8 @@ fn before(at: usize, place: usize) -> bool {
 
 /// The callback's side of the ring.
 pub(crate) struct PreviewOut {
+    /// Monitor the preview in mono, including the tail of a stopped preview.
+    pub(crate) mono_listen: bool,
     /// The last frame played.
     last: [f32; 2],
     /// What dies away of a preview that was cut off.
@@ -243,7 +245,7 @@ pub(crate) struct PreviewOut {
 
 impl Default for PreviewOut {
     fn default() -> Self {
-        PreviewOut { last: [0.0; 2], tail: [0.0; 2], gain: 1.0 }
+        PreviewOut { mono_listen: false, last: [0.0; 2], tail: [0.0; 2], gain: 1.0 }
     }
 }
 
@@ -287,13 +289,11 @@ impl PreviewOut {
                 *s += *tail;
             }
             let main = main.min(frame.len());
-            match &mut frame[..main] {
-                [mono] => *mono = (*mono + 0.5 * (sample[0] + sample[1])).clamp(-1.0, 1.0),
-                [l, r, ..] => {
-                    *l = (*l + sample[0]).clamp(-1.0, 1.0);
-                    *r = (*r + sample[1]).clamp(-1.0, 1.0);
-                }
-                [] => {}
+            if main == 1 || self.mono_listen {
+                sample = [0.5 * (sample[0] + sample[1]); 2];
+            }
+            for (output, side) in frame[..main].iter_mut().zip(sample) {
+                *output = (*output + side).clamp(-1.0, 1.0);
             }
         }
         ring.read.store(read, Ordering::Release);
@@ -490,6 +490,34 @@ mod tests {
             assert_eq!(frame[2..], [0.0; 2], "{frame:?}");
             assert!(frame[0] > frame[1] && frame[1] > 0.0, "{frame:?}");
         }
+    }
+
+    #[test]
+    fn mono_listen_folds_a_playing_file_preview_and_restores_stereo() {
+        use crate::{AudioState, Cmd, Shared, channel};
+
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::default(), 48_000.0, channel().0);
+        let turn = shared.preview.begin(48_000, 0.0);
+        shared.preview.push(turn, &[vec![0.8; 4096], vec![0.2; 4096]], 0);
+        let mut listen = || {
+            let mut out = [0.0; 4 * 1024];
+            state.fill(&mut out, 4);
+            *out.last_chunk::<4>().unwrap()
+        };
+
+        let stereo = listen();
+        assert!(stereo[0] > stereo[1] && stereo[1] > 0.0, "{stereo:?}");
+
+        tx.send(Cmd::MonoListen(true)).unwrap();
+        let mono = listen();
+        let average = (stereo[0] + stereo[1]) * 0.5;
+        assert!(mono[..2].iter().all(|s| (s - average).abs() < 1e-6), "{mono:?}");
+        assert_eq!(mono[2..], [0.0; 2]);
+
+        tx.send(Cmd::MonoListen(false)).unwrap();
+        assert_eq!(listen(), stereo);
     }
 
     #[test]
