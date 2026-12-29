@@ -2259,7 +2259,7 @@ impl TakeWriter<'_> {
         if self.within(stamp) {
             let at = self.at(age);
             if self.before_end(at) {
-                self.feed.record(at, e);
+                self.feed.record(at, stamp, e);
             }
         }
     }
@@ -2315,7 +2315,7 @@ impl TakeWriter<'_> {
         if round == take_round {
             self.reach = self.reach.max(at);
         }
-        self.feed.record(at, e);
+        self.feed.record(at, stamp, e);
     }
 
     /// Write down that the ports in `bits` lost input at the time `stamp`, `age` session frames
@@ -2324,7 +2324,7 @@ impl TakeWriter<'_> {
         if self.within(stamp) {
             let at = self.at(age);
             if self.before_end(at) {
-                self.feed.record_lost(at, bits);
+                self.feed.record_lost(at, stamp, bits);
             }
         }
     }

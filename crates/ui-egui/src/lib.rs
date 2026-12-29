@@ -920,6 +920,9 @@ pub struct SoundApp {
     midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
+    /// The MIDI takes of the current pass that start or end during it: a track put in or taken
+    /// out of record, or given another input.
+    midi_take_changes: app::MidiTakeChanges,
     /// What was played outside record passes, for Retrospective Record (see `app::midi`).
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.

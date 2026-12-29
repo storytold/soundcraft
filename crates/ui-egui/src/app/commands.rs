@@ -800,6 +800,7 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.follow_record_changes(id, &v);
                 self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
@@ -809,6 +810,20 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// After command `id` answered `v`: say why a record enable left audio tracks as they were,
+    /// and, during a record pass, let the MIDI takes follow the tracks put in or out of record (or
+    /// given another input) from now, not from the next frame.
+    fn follow_record_changes(&mut self, id: &str, v: &Value) {
+        if id == "mix.record_arm" && v["unchanged"].as_array().is_some_and(|left| !left.is_empty()) {
+            // Other tracks changed, but not every audio track: say why, as a refusal does.
+            let why = soundcraft_engine::EngineError::audio_record_arm_locked();
+            self.ui.status = crate::localization::error_text(&why.to_string());
+        }
+        if self.engine.transport.recording && !id.starts_with("transport.") {
+            self.follow_midi_record_changes(false);
         }
     }
 

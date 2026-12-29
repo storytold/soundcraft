@@ -607,8 +607,8 @@ fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
         a.run("transport.record", json!({})).unwrap();
         a.handle_transport(0.0);
         assert!(a.engine.transport.recording);
-        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
-        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         a.handle_transport(0.5);
 
         let (tx, rx) = channel();
