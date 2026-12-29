@@ -211,9 +211,9 @@ impl Widget for Action {
         // a layout, so let Craft handle the button and paint that layout once.
         let formatted = !matches!(&self.label, WidgetText::Text(_));
         let label = self.label.text().to_owned();
-        let face = if self.small { TextStyle::Small } else { TextStyle::Button };
         let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
-        let text = styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
+        // A compact action drops vertical padding but keeps the regular button label.
+        let text = styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
         let mut size = text.size() + 2. * pad;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
@@ -326,11 +326,14 @@ impl Widget for Action {
             if self.small {
                 button = button.size(craft_theme::ControlSize::Sm);
             }
-            if formatted {
+            // Craft's compact face uses a smaller label. Paint the label we measured once,
+            // just as for an explicitly formatted action, and keep Craft's control and hit target.
+            let paint_label = formatted || self.small;
+            if paint_label {
                 button = button.painted("");
             }
             let mut response = button.show_at(ui, rect).response;
-            if formatted {
+            if paint_label {
                 let start = rect.center() - text.size() * 0.5;
                 ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
             }

@@ -416,6 +416,33 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
     assert_ne!(app_notes(h.state(), clip), before, "Legato from the Actions menu runs");
 }
 
+#[test]
+fn with_no_notes_selected_the_velocity_steps_keep_their_whole_labels() {
+    let mut h = harness();
+    soundcraft_ui_egui::fonts::install(&h.ctx, false);
+    // The toolbar is placed with the width it measured the frame before, so give it frames to settle.
+    h.run_steps(8);
+    assert!(h.state().midi.selected.is_empty(), "no note is selected");
+    let style = h.ctx.global_style();
+    let font = egui::TextStyle::Button.resolve(&style);
+    let pad = style.spacing.button_padding.x;
+    for name in ["Vel −10", "Vel +10"] {
+        let r = h.get_by_role_and_label(Role::Button, name).rect();
+        let text = h.ctx.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), font.clone(), egui::Color32::WHITE).size().x);
+        assert!(r.width() + 0.5 >= text + 2.0 * pad, "{name} needs its label ({text} pt) and padding ({pad} pt each side), got {}", r.width());
+        let painted: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.galley.size().x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted, [text], "{name} is painted once at the regular button size");
+    }
+}
+
 fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
     match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
         Some(ClipContent::Midi { sequence }) => serde_json::to_value(&sequence.notes).unwrap(),

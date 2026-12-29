@@ -222,3 +222,35 @@ fn the_send_options_level_box_shows_db() {
     let shown = h.get_by_role_and_label(Role::SpinButton, "Level").value().unwrap_or_default();
     assert!(shown.starts_with("-10") && shown.ends_with(" dB"), "the Level box shows {shown:?}");
 }
+
+fn button_text_width(h: &Harness<SoundApp>, name: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(&h.ctx.global_style());
+    h.ctx.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), font, egui::Color32::WHITE).size().x)
+}
+
+#[test]
+fn the_options_menu_leaves_room_for_mute_before_pre_fader() {
+    let mut h = harness();
+    options_menu(&mut h);
+    // The accessible bounds cover the box. Its label needs room before the next box.
+    let mute = h.get_by_role_and_label(Role::CheckBox, "Mute").rect();
+    let pre = h.get_by_role_and_label(Role::CheckBox, "Pre-fader").rect();
+    let room = pre.min.x - mute.max.x;
+    let text = button_text_width(&h, "Mute");
+    assert!(room + 0.5 >= text, "Mute has {room} pt before Pre-fader for a {text} pt label");
+}
+
+#[test]
+fn the_options_menu_steps_fit_their_labels() {
+    let mut h = harness();
+    options_menu(&mut h);
+    for name in ["−3", "−1", "+1", "+3", "0 dB", "−∞"] {
+        let text = button_text_width(&h, name);
+        let mut steps = h.query_all_by_role_and_label(Role::Button, name).peekable();
+        assert!(steps.peek().is_some(), "missing step {name}");
+        for step in steps {
+            let width = step.rect().width();
+            assert!(width + 0.5 >= text, "{name} has {width} pt for a {text} pt label");
+        }
+    }
+}
