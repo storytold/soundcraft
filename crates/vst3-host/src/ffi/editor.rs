@@ -331,6 +331,8 @@ pub(super) struct EditorInner {
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The controller gave no view when the editor was last asked to open: the plugin has none.
+    pub(super) viewless: bool,
     /// The plugin's name, for the note that its view is being taken away.
     pub(super) title: String,
 }
@@ -353,6 +355,11 @@ impl EditorLink {
 
     pub(super) fn has_controller(&self) -> bool {
         self.lock().controller.is_some()
+    }
+
+    /// Whether opening the editor showed that the plugin has no view.
+    pub fn viewless(&self) -> bool {
+        self.lock().viewless
     }
 
     /// A new view from the controller (`None` once the instance is gone).
@@ -433,7 +440,9 @@ impl EditorLink {
                 return Err("the editor is still closing".into());
             }
         }
-        let view = EditorLink::create_view(g.controller.as_ref())?;
+        let view = EditorLink::create_view(g.controller.as_ref());
+        g.viewless = view.is_err() && g.controller.is_some();
+        let view = view?;
         let platforms = EditorLink::supported_platforms(&view, true)?;
         let controller = g.controller.clone();
         let g = &mut *g;
@@ -603,7 +612,9 @@ impl EditorLink {
     /// Closes the editor. Main thread only (no-op elsewhere).
     pub fn close(&self) {
         if window::on_main_thread() {
-            EditorLink::close_view(&mut self.lock());
+            let mut g = self.lock();
+            g.viewless = false;
+            EditorLink::close_view(&mut g);
         }
     }
 
