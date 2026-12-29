@@ -1,4 +1,4 @@
-//! SoundCraft / Setup › Preferences: working settings with optional disabled placeholders.
+//! SoundCraft settings: working settings with optional disabled placeholders.
 
 use crate::SoundApp;
 use crate::theme::{ThemeMode, Tokens};
@@ -11,6 +11,10 @@ pub const MAX_WINDOW_POSITION: f32 = 1.0e6;
 
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
+/// The content width of Preferences in a window of its own: every tab shows in English.
+const PREFERENCES_TABS_WIDTH: f32 = 780.0;
+/// The footer under the page: its separator and the Cancel and OK row.
+const PREFERENCES_FOOTER_HEIGHT: f32 = 40.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
@@ -184,6 +188,23 @@ impl PreferencesPage {
 }
 
 /// Values edited in the window before the user applies or cancels them.
+/// The Sample Rate Conversion Quality stored as `id` (the default for an unknown one).
+pub fn src_quality(id: &str) -> soundcraft_dsp::offline::SrcQuality {
+    soundcraft_dsp::offline::SrcQuality::parse(id).unwrap_or_default()
+}
+
+/// The name Preferences gives a Sample Rate Conversion Quality.
+const fn src_quality_label(q: soundcraft_dsp::offline::SrcQuality) -> &'static str {
+    use soundcraft_dsp::offline::SrcQuality;
+    match q {
+        SrcQuality::Low => "Low (Fastest)",
+        SrcQuality::Medium => "Medium",
+        SrcQuality::Good => "Good",
+        SrcQuality::Better => "Better",
+        SrcQuality::Best => "Best (Slowest)",
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PreferencesDraft {
     theme: ThemeMode,
@@ -191,6 +212,7 @@ struct PreferencesDraft {
     undo_levels: usize,
     midi_note_compensation: bool,
     sends_default: SendsDefault,
+    src_quality: soundcraft_dsp::offline::SrcQuality,
     loop_record_new_playlists: bool,
     /// The open session's global MIDI playback offset, in samples.
     midi_offset: i64,
@@ -199,6 +221,7 @@ struct PreferencesDraft {
     undo_levels_edited: bool,
     midi_note_compensation_edited: bool,
     sends_default_edited: bool,
+    src_quality_edited: bool,
     loop_record_new_playlists_edited: bool,
     midi_offset_edited: bool,
 }
@@ -212,6 +235,7 @@ impl PreferencesDraft {
             undo_levels: app.ui.undo_levels,
             midi_note_compensation: app.ui.midi_sync.compensation.notes,
             sends_default: app.ui.sends_default,
+            src_quality: src_quality(&app.ui.src_quality),
             loop_record_new_playlists: app.ui.loop_record_new_playlists,
             midi_offset: global_midi_offset(app),
             theme_edited: false,
@@ -219,6 +243,7 @@ impl PreferencesDraft {
             undo_levels_edited: false,
             midi_note_compensation_edited: false,
             sends_default_edited: false,
+            src_quality_edited: false,
             loop_record_new_playlists_edited: false,
             midi_offset_edited: false,
         }
@@ -241,6 +266,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.src_quality_edited {
+            self.src_quality = src_quality(&app.ui.src_quality);
+        }
         if !self.loop_record_new_playlists_edited {
             self.loop_record_new_playlists = app.ui.loop_record_new_playlists;
         }
@@ -256,6 +284,7 @@ impl PreferencesDraft {
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.midi_note_compensation_edited |= self.midi_note_compensation != before.midi_note_compensation;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.src_quality_edited |= self.src_quality != before.src_quality;
         self.loop_record_new_playlists_edited |= self.loop_record_new_playlists != before.loop_record_new_playlists;
         self.midi_offset_edited |= self.midi_offset != before.midi_offset;
     }
@@ -297,6 +326,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    SrcQuality,
     LoopRecordNewPlaylists,
     GlobalMidiOffset,
     MidiNoteCompensation,
@@ -316,6 +346,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::SrcQuality => "Sample Rate Conversion Quality",
             Self::LoopRecordNewPlaylists => "Create New Playlists when Loop Recording",
             Self::GlobalMidiOffset => "Global MIDI Playback Offset",
             Self::MidiNoteCompensation => "MIDI Notes and Controllers",
@@ -329,6 +360,9 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::SrcQuality => Some(
+                "How audio imported or recorded at another sample rate is converted to the session's: higher keeps more of the top of the band and lets less alias through, and takes longer.",
+            ),
             Self::LoopRecordNewPlaylists => Some("Loop Record also copies each take but the last to a new playlist of its track."),
             Self::GlobalMidiOffset => {
                 Some("Play every MIDI and instrument track this many samples later (earlier when negative), on top of its own MIDI Track Offset.")
@@ -360,6 +394,10 @@ impl Control {
             Self::SendsDefault => {
                 let levels = SendsDefault::ALL.map(|level| both(level.label())).join(" ");
                 format!("{} {levels}", both(self.label()))
+            }
+            Self::SrcQuality => {
+                let choices = soundcraft_dsp::offline::SrcQuality::ALL.map(|q| both(src_quality_label(q))).join(" ");
+                format!("{} {choices}", both(self.label()))
             }
             _ => both(self.label()),
         };
@@ -733,7 +771,7 @@ const PROCESSING: &[Section] = &[
             Control::Check("Import Sliced Loops as Clip Groups"),
             Control::Check("Automatically Create Fades"),
             Control::Radios("Desktop Drag-and-Drop Conforms to Session Tempo", &["No Files", "Tagged Loop Files Only", "All Files"]),
-            Control::Choice("Sample Rate Conversion Quality", "Highest"),
+            Control::SrcQuality,
         ],
     },
     Section {
@@ -871,24 +909,23 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut requested_page = app.ui.preferences_page;
     let mut show_unavailable = app.ui.show_unavailable_preferences;
     let mut action = None;
-    select_page_from_keyboard(ctx, &mut requested_page, show_unavailable);
-    // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
-    // ownership before drawing so Enter in Search cannot also apply and close the window.
-    let typing = crate::framework::widget_has_keyboard(ctx);
     // egui closes a ComboBox before this window observes Escape, so preserve the previous frame's
     // popup state to keep the same key from also canceling the complete Preferences window.
     let popup_was_open = app.preferences.popup_open;
 
-    // A transparent middle-layer area makes this a modal window without borrowing the app while
-    // the window body is drawn. The Preferences window itself is on the foreground layer.
     let screen = ctx.content_rect();
     let window_height = preferences_window_height(screen.height());
     let body_height = (PREFERENCES_BODY_HEIGHT - 24.0 - (PREFERENCES_WINDOW_HEIGHT - window_height)).max(136.0);
-    egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-        ui.allocate_exact_size(screen.size(), egui::Sense::CLICK | egui::Sense::DRAG);
-    });
+    // A transparent middle-layer area makes this a modal window without borrowing the app while
+    // the window body is drawn. The Preferences window itself is on the foreground layer. In a
+    // window of its own the app-modal window blocks the others instead.
+    if !crate::os_dialog::native(ctx) {
+        egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), egui::Sense::CLICK | egui::Sense::DRAG);
+        });
+    }
 
-    let mut window = egui::Window::new(crate::localization::text("SoundCraft Preferences"))
+    let mut window = egui::Window::new(crate::localization::text("Settings"))
         .id(egui::Id::unique("preferences_window"))
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -901,27 +938,45 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         window = window.default_pos(egui::pos2(x, y));
     }
 
-    let shown = window.show(ctx, |ui| {
+    let mut esc = false;
+    let mut enter = false;
+    let title = "SoundCraft Preferences";
+    // In a window of its own Preferences is as wide as its tabs and as tall as the user makes it; the page scrolls.
+    let native = crate::os_dialog::native(ctx);
+    let size = crate::os_dialog::Size::Height(vec2(PREFERENCES_TABS_WIDTH + 12.0, window_height - 40.0));
+    let closed = crate::os_dialog::show(ctx, window, title, true, size, |ui| {
+        // The keys come from the window Preferences is in.
+        let keys = ui.ctx().clone();
+        select_page_from_keyboard(&keys, &mut requested_page, show_unavailable);
+        // A single-line text edit releases focus on Enter in the frame that receives the key. Capture
+        // ownership before drawing so Enter in Search cannot also apply and close the window.
+        let typing = crate::framework::widget_has_keyboard(&keys);
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
             crate::icons::draw(ui.painter(), icon_rect.shrink(1.0), "zoom", Tokens::current().text_dim);
             let search_label = ui.label(crate::localization::text("Search"));
-            let edit = egui::TextEdit::singleline(&mut search)
-                .id(egui::Id::unique("preferences_search"))
-                .hint_text(crate::localization::text("Type to search preferences"))
-                .desired_width(f32::INFINITY);
-            ui.add(edit).labelled_by(search_label.id);
-            if !search.is_empty() && ui.small_button(crate::localization::text("Clear")).clicked() {
-                search.clear();
-            }
+            // Clear is laid out first, from the right, and the field takes what it leaves: a field that took the whole
+            // row would push Clear out and widen a window that takes its content's size.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !search.is_empty() && ui.small_button(crate::localization::text("Clear")).clicked() {
+                    search.clear();
+                }
+                let edit = egui::TextEdit::singleline(&mut search)
+                    .id(egui::Id::unique("preferences_search"))
+                    .hint_text(crate::localization::text("Type to search preferences"))
+                    .desired_width(ui.available_width());
+                ui.add(edit).labelled_by(search_label.id);
+            });
         });
         ui.checkbox(&mut show_unavailable, crate::localization::text("Show unavailable settings"));
         let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
-        ui.separator();
+        ui.add_space(6.0);
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
+        // In its own window the page scrolls in what the footer leaves, however short the user makes it.
+        let body_height = if native { (ui.available_height() - PREFERENCES_FOOTER_HEIGHT).max(0.0) } else { body_height };
         let body_top = ui.cursor().top();
         if page == PreferencesPage::Agents {
             // The shared page has no scroller of its own: keep the footer reachable on short screens.
@@ -931,7 +986,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| agents_page(app, ui));
-        } else if window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
+        } else if native || window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")
                 .max_height(body_height)
@@ -954,21 +1009,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 action = Some(Action::Apply);
             }
         });
+        app.preferences.popup_open = keys.any_popup_open();
+        esc = crate::framework::escape_pressed(&keys);
+        enter = keys.input(|i| i.key_pressed(Key::Enter)) && !typing;
     });
-    if let Some(shown) = shown {
-        let rect = shown.response.rect;
-        if rect.min.x.is_finite() && rect.min.y.is_finite() {
-            app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
-        }
+    if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::unique("preferences_window")))
+        && rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+    {
+        app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
     }
     draft.remember_user_edits(draft_before_ui);
-    app.preferences.popup_open = ctx.any_popup_open();
 
-    if crate::framework::escape_pressed(ctx) && !popup_was_open {
+    if esc && !popup_was_open {
         action = Some(Action::Cancel);
-    } else if action.is_none() && ctx.input(|i| i.key_pressed(Key::Enter)) && !typing {
+    } else if action.is_none() && enter {
         action = Some(Action::Apply);
     }
+    open &= !closed;
 
     if !open && action.is_none() {
         action = Some(Action::Cancel);
@@ -986,6 +1044,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.midi_output_compensation", json!({"value": draft.midi_note_compensation}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.src_quality", json!({"quality": draft.src_quality.id()}));
             let _ = app.run("ui.loop_record_new_playlists", json!({"value": draft.loop_record_new_playlists}));
             // A session setting: only an actual change is written, so OK alone leaves the session
             // as it was.
@@ -1107,26 +1166,82 @@ fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
 fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, agents: bool, show_unavailable: bool) -> PreferencesPage {
     let mut shown_page = if requested_page.visible(show_unavailable, agents) { *requested_page } else { PreferencesPage::Display };
     let t = Tokens::current();
-    egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
-                if !candidate.visible(show_unavailable, agents) {
-                    continue;
-                }
-                let hit = page_matches(candidate, search, show_unavailable);
-                let text = if !search.is_empty() && hit {
-                    RichText::new(crate::localization::text(candidate.label())).color(t.meter_yellow)
-                } else {
-                    RichText::new(crate::localization::text(candidate.label()))
-                };
-                if ui.selectable_label(shown_page == candidate, text).clicked() {
-                    *requested_page = candidate;
-                    shown_page = candidate;
-                }
-            }
-        });
+    let pages: Vec<_> = PreferencesPage::ALL
+        .into_iter()
+        .chain(agents.then_some(PreferencesPage::Agents))
+        .filter(|candidate| candidate.visible(show_unavailable, agents))
+        .collect();
+    let labels = pages.iter().map(|candidate| {
+        let text = RichText::new(crate::localization::text(candidate.label()));
+        if !search.is_empty() && page_matches(*candidate, search, show_unavailable) { text.color(t.meter_yellow) } else { text }
     });
+    let shown = pages.iter().position(|candidate| *candidate == shown_page).unwrap_or(0);
+    if let Some(index) = folder_tabs(ui, "preferences_tabs", labels, shown) {
+        *requested_page = pages[index];
+        shown_page = pages[index];
+    }
     shown_page
+}
+
+/// Folder tabs over a page, the shown one open onto it; returns the tab clicked. Tabs wider than the window scroll.
+pub(crate) fn folder_tabs(ui: &mut egui::Ui, salt: &str, labels: impl IntoIterator<Item = RichText>, shown_index: usize) -> Option<usize> {
+    let mut clicked = None;
+    let line = Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.6));
+    let page_fill = ui.visuals().window_fill;
+    let mut shown = None;
+    let mut bottom = f32::NAN;
+    // Tabs wider than the window scroll; the faded edges show it, a scroll bar would cover the page below.
+    let strip =
+        egui::ScrollArea::horizontal().id_salt(salt).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (index, text) in labels.into_iter().enumerate() {
+                    let selected = index == shown_index;
+                    let galley =
+                        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+                    let (rect, response) = ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), egui::Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, galley.text()));
+                    if response.clicked() {
+                        clicked = Some(index);
+                    }
+                    bottom = rect.bottom();
+                    // A folder tab: the shown one has the page's colour and opens onto it; the others sit behind.
+                    let top = egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+                    if selected {
+                        ui.painter().rect(rect, top, page_fill, line, egui::StrokeKind::Inside);
+                        let gap = egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + line.width, rect.bottom() - line.width),
+                            rect.right_bottom() - vec2(line.width, 0.0),
+                        );
+                        ui.painter().rect_filled(gap, 0.0, page_fill);
+                        shown = Some(rect);
+                    } else {
+                        let fill =
+                            if response.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { ui.visuals().widgets.inactive.weak_bg_fill };
+                        ui.painter().rect(rect.with_min_y(rect.top() + 2.0), top, fill, line, egui::StrokeKind::Inside);
+                    }
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(rect.shrink(2.0), 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                    }
+                    let color = if selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+                    ui.painter().galley(rect.center() - galley.size() / 2.0 + vec2(0.0, 1.0), galley, color);
+                }
+            });
+        });
+    // The line the tabs stand on, open under the shown tab.
+    let clip = strip.inner_rect;
+    let y = bottom - line.width / 2.0;
+    let full = ui.max_rect().x_range();
+    match shown.map(|tab| tab.intersect(clip)).filter(|tab| tab.is_positive()) {
+        Some(tab) => {
+            ui.painter().hline(full.min..=tab.left(), y, line);
+            ui.painter().hline(tab.right()..=full.max, y, line);
+        }
+        None => {
+            ui.painter().hline(full, y, line);
+        }
+    }
+    clicked
 }
 
 /// Draws one page using its standard two-column section layout.
@@ -1184,20 +1299,27 @@ fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search
 fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     let t = Tokens::current();
     let section_hit = text_matches(&bilingual(section.title), search);
-    let stroke = if !search.is_empty() && section_hit { Stroke::new(1.5, t.meter_yellow) } else { Stroke::new(1.0, t.border) };
-    egui::Frame::new().fill(t.panel_bg2).stroke(stroke).corner_radius(3.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.set_min_width((ui.available_width() - 12.0).max(280.0));
-        egui::Frame::new().fill(t.toolbar_group).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-            let title = if !search.is_empty() && section_hit {
-                RichText::new(crate::localization::text(section.title)).strong().color(t.meter_yellow)
-            } else {
-                RichText::new(crate::localization::text(section.title)).strong()
-            };
-            ui.label(title);
-        });
-        ui.add_space(3.0);
-        add_contents(ui);
-    });
+    let highlight = !search.is_empty() && section_hit;
+    // The highlight is painted over the 1 pt border: a wider frame stroke would move the section's content.
+    let shown = egui::Frame::new().fill(t.panel_bg2).stroke(Stroke::new(1.0, t.border)).corner_radius(3.0).inner_margin(egui::Margin::same(6)).show(
+        ui,
+        |ui| {
+            ui.set_min_width((ui.available_width() - 12.0).max(280.0));
+            egui::Frame::new().fill(t.toolbar_group).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                let title = if !search.is_empty() && section_hit {
+                    RichText::new(crate::localization::text(section.title)).strong().color(t.meter_yellow)
+                } else {
+                    RichText::new(crate::localization::text(section.title)).strong()
+                };
+                ui.label(title);
+            });
+            ui.add_space(3.0);
+            add_contents(ui);
+        },
+    );
+    if highlight {
+        ui.painter().rect_stroke(shown.response.rect, 3.0, Stroke::new(1.5, t.meter_yellow), egui::StrokeKind::Inside);
+    }
 }
 
 /// Draws one long section in two columns at a stable catalog index.
@@ -1259,6 +1381,15 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::SrcQuality => {
+            egui::ComboBox::new(id, label("Sample Rate Conversion Quality"))
+                .selected_text(crate::localization::text(src_quality_label(draft.src_quality)))
+                .show_ui(ui, |ui| {
+                    for q in soundcraft_dsp::offline::SrcQuality::ALL {
+                        ui.selectable_value(&mut draft.src_quality, q, crate::localization::text(src_quality_label(q)));
+                    }
+                });
         }
         Control::LoopRecordNewPlaylists => {
             ui.checkbox(&mut draft.loop_record_new_playlists, label("Create New Playlists when Loop Recording"));
@@ -1552,7 +1683,7 @@ mod tests {
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Metering);
         assert!(harness.get_by_label("Track and Master Meter Types Linked").accesskit_node().is_disabled());
 
-        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display").click();
+        harness.get_by_role_and_label(egui::accesskit::Role::Tab, "Display").click();
         harness.run_steps(2);
         assert_eq!(harness.state().ui.preferences_page, PreferencesPage::Display);
 
@@ -1563,7 +1694,7 @@ mod tests {
         assert!(harness.query_by_label("UI Theme").is_some());
 
         // Explicitly choosing the already highlighted fallback replaces the hidden request.
-        let display = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Display");
+        let display = harness.get_by_role_and_label(egui::accesskit::Role::Tab, "Display");
         assert_eq!(display.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
         display.click();
         harness.run_steps(2);
@@ -1727,6 +1858,42 @@ mod tests {
         assert!(app.preferences.search.is_empty());
         assert_eq!(app.ui.theme, ThemeMode::Dark);
         assert_eq!(app.ui.undo_levels, 64);
+    }
+
+    /// Sample Rate Conversion Quality is a preference: recalling a layout, saved with another
+    /// quality or before the preference existed, keeps the current one.
+    #[test]
+    fn configuration_recall_keeps_the_conversion_quality() {
+        for legacy in [false, true] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.src_quality = "low".into();
+            app.run("window.config_new", json!({})).unwrap();
+            let mut saved = app.ui.configurations[0].1.clone();
+            if legacy {
+                saved.as_object_mut().unwrap().remove("src_quality");
+            }
+            app.run("ui.src_quality", json!({"quality": "best"})).unwrap();
+            crate::windows::recall_configuration(&mut app, &saved).unwrap();
+            assert_eq!(app.ui.src_quality, "best");
+            assert_eq!(app.engine.src_quality(), soundcraft_dsp::offline::SrcQuality::Best, "the engine keeps it too");
+        }
+    }
+
+    /// Two windows in one process (two test harnesses) each keep their own quality while both
+    /// draw frames: nothing is shared between their engines.
+    #[test]
+    fn two_apps_keep_their_own_src_quality() {
+        use soundcraft_dsp::offline::SrcQuality;
+        let mut low = preferences_harness(egui::vec2(800.0, 600.0));
+        let mut best = preferences_harness(egui::vec2(800.0, 600.0));
+        low.state_mut().run("ui.src_quality", json!({"quality": "low"})).unwrap();
+        best.state_mut().run("ui.src_quality", json!({"quality": "best"})).unwrap();
+        for _ in 0..3 {
+            low.run_steps(1);
+            best.run_steps(1);
+        }
+        assert_eq!(low.state().engine.src_quality(), SrcQuality::Low);
+        assert_eq!(best.state().engine.src_quality(), SrcQuality::Best);
     }
 
     /// Window-layout recall preserves live preferences and drafts, including with legacy snapshots.
@@ -1938,6 +2105,42 @@ mod tests {
         }
     }
 
+    /// Sample Rate Conversion Quality is a working choice, applied on OK to this app's engine,
+    /// which converts at it; Cancel leaves both as they were.
+    #[test]
+    fn src_quality_applies_on_ok_and_sets_the_conversion() {
+        use soundcraft_dsp::offline::SrcQuality;
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Processing;
+        harness.run_steps(4);
+        harness.get_by_value("Better").click();
+        harness.run_steps(2);
+        harness.get_by_label("Low (Fastest)").click();
+        harness.run_steps(2);
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.src_quality, "better", "Cancel keeps the preference");
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Better, "Cancel keeps the engine's");
+        harness.state_mut().ui.show_preferences = true;
+        harness.state_mut().ui.preferences_page = PreferencesPage::Processing;
+        harness.run_steps(4);
+        harness.get_by_value("Better").click();
+        harness.run_steps(2);
+        harness.get_by_label("Best (Slowest)").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.src_quality, "better", "staged until OK");
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Better, "staged until OK");
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.src_quality, "best");
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Best, "imports convert at it");
+        assert!(harness.state_mut().run("ui.src_quality", json!({"quality": "fastest"})).is_err());
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Best, "a refused quality changes nothing");
+        assert_eq!(harness.state_mut().run("ui.src_quality", json!({"quality": "better"})).unwrap()["quality"], "better");
+        assert_eq!(harness.state().engine.src_quality(), SrcQuality::Better);
+        assert!(!harness.state().engine.is_dirty(), "a preference doesn't modify the session");
+    }
+
     /// Create New Playlists when Loop Recording is a working checkbox, off by default: a click
     /// applies on OK, not on Cancel, and the window opens again showing the setting as it is.
     #[test]
@@ -2036,9 +2239,15 @@ mod tests {
     #[test]
     fn soundcraft_menu_opens_preferences_through_the_same_command() {
         let app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        let mut harness =
-            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut harness = Harness::builder()
+            .with_context_setup(|ctx| {
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                crate::framework::install_headless(ctx);
+            })
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
                 |ui, app: &mut SoundApp| {
+                    ui.ctx().set_os(egui::os::OperatingSystem::Mac);
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
                 },
@@ -2049,7 +2258,7 @@ mod tests {
         harness.run_steps(2);
         // A pointer press and release in frames of their own, as a mouse gives them; a picked menu row reaches the app
         // through the runtime's frame output, which `before_input` reads at the start of each frame, as the host does.
-        let at = harness.get_by_label("Preferences...").rect().center();
+        let at = harness.get_by_label("Settings...").rect().center();
         let pressed =
             |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let events = [vec![egui::Event::PointerMoved(at)], vec![pressed(true)], vec![pressed(false)], vec![], vec![], vec![], vec![]];
@@ -2070,9 +2279,15 @@ mod tests {
     fn soundcraft_menu_disables_preferences_during_playback() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.engine.transport.playing = true;
-        let mut harness =
-            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut harness = Harness::builder()
+            .with_context_setup(|ctx| {
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                crate::framework::install_headless(ctx);
+            })
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
                 |ui, app: &mut SoundApp| {
+                    ui.ctx().set_os(egui::os::OperatingSystem::Mac);
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
                 },
@@ -2081,7 +2296,7 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        assert!(harness.get_by_label("Preferences...").accesskit_node().is_disabled());
+        assert!(harness.get_by_label("Settings...").accesskit_node().is_disabled());
     }
 
     /// Page declaration order remains identical to number-shortcut order.

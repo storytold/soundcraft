@@ -110,6 +110,8 @@ pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dy
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, scripted.clone()));
     let windows = Arc::new(ScriptedWindows { system, scripted });
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
+    #[cfg(target_os = "macos")]
+    ctx.add_plugin(crate::os_dialog::Escape::default());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
 
@@ -170,6 +172,10 @@ fn app_overrides() -> Overrides {
 /// palette shows the keys in force, and a runtime default yields to a command that was given its chord. Built again
 /// only when the changes are other ones.
 pub(crate) fn command_overrides(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
+    crate::keymap::on_platform(mac, || command_overrides_current(changed, mac))
+}
+
+fn command_overrides_current(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
     type Built = Option<(crate::keymap::Rebinds, bool, Arc<Overrides>)>;
     thread_local!(static BUILT: std::cell::RefCell<Built> = const { std::cell::RefCell::new(None) });
     BUILT.with_borrow_mut(|built| {
@@ -178,9 +184,10 @@ pub(crate) fn command_overrides(changed: &crate::keymap::Rebinds, mac: bool) -> 
         }
         let mut overrides = app_overrides();
         if !changed.0.is_empty() {
-            for (id, _, _, default) in crate::keymap::commands() {
-                let now = changed.shortcut_of(id);
-                if now.as_deref() != default {
+            let defaults = crate::keymap::Rebinds::default();
+            for (id, _, _, _) in crate::keymap::commands() {
+                let now = changed.shortcut_on(id, mac);
+                if now != defaults.shortcut_on(id, mac) {
                     let text = now.map(|s| crate::shortcuts::shortcut_label(&s, mac)).filter(|s| craft_keymap::Binding::parse(s).is_ok());
                     overrides.insert(id, text.into_iter().collect());
                 }
@@ -198,6 +205,8 @@ impl SoundApp {
     /// `raw` is the frame's input, as the hook is given it.
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
         let mac = ctx.os().is_mac();
+        let modal = crate::os_dialog::take_modal(ctx);
+        crate::os_dialog::block_main_window(ctx, modal.is_some());
         // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
         // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting. Follow System
         // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
@@ -210,14 +219,17 @@ impl SoundApp {
         let light = crate::theme::wants_light(self.ui.theme, os.flatten());
         // The same goes for the custom look: put it in force before the root takes the theme.
         self.sync_look();
-        embed::before_input(ctx, |output| self.frame_input(output, mac, light));
+        embed::before_input(ctx, |output| self.frame_input(output, mac, light, modal));
     }
 
     /// The root values of this frame. SoundCraft registers its commands with the runtime (keys stay SoundCraft's own),
     /// so the command palette lists them and the menu bar leaves their Alt+letter chords alone; of the output it acts
     /// only on the menu bar's picked rows (`menubar::take_fired`), and it lets the runtime toggle no chrome. The
     /// interface scale is the one SoundCraft applied last (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+    /// A modal dialog in a window of its own (`os_dialog`) blocks the app's other windows.
+    fn frame_input(&mut self, output: FrameOutput, mac: bool, light: bool, modal: Option<egui::ViewportId>) -> FrameInput {
+        crate::keymap::set_platform(mac);
+        crate::keymap::sync(&self.ui.shortcuts);
         crate::menubar::take_fired(self, &output.fired);
         self.end_agent_input();
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
@@ -235,7 +247,7 @@ impl SoundApp {
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
         }
-        FrameInput::new(root).commands(commands).host(host)
+        FrameInput::new(root).commands(commands).host(host).app_modal(modal)
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
@@ -359,6 +371,21 @@ fn window_cancel_pending(ctx: &egui::Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_preferences_restores_the_runtime_shortcut_for_identify_sync_point() {
+        let mut changed = crate::keymap::Rebinds::default();
+        let mut dialog = changed.shared(true);
+        assert!(dialog.clear(&"setup.preferences".into()));
+        changed.follow(&dialog);
+        let mac = command_overrides(&changed, true);
+        assert_eq!(mac.get("setup.preferences"), Some(&[][..]));
+        let comma = crate::keymap::default_of("clip.identify_sync_point").unwrap();
+        assert_eq!(mac.get("clip.identify_sync_point"), Some(&[crate::shortcuts::shortcut_label(comma, true)][..]));
+        let pc = command_overrides(&changed, false);
+        assert_eq!(pc.get("setup.preferences"), None);
+        assert_eq!(pc.get("clip.identify_sync_point"), None);
+    }
 
     /// The runtime is told of a changed shortcut by the command's id, next to the keys the app itself takes from
     /// the runtime's commands: one set, so neither undoes the other.

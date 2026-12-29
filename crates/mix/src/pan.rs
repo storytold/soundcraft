@@ -106,6 +106,11 @@ pub(crate) fn build_matrix(src_fmt: ChannelFormat, ns: usize, dst_fmt: ChannelFo
     if ns == 0 || nd == 0 {
         return m;
     }
+    if ns == 1 && nd == 1 {
+        // Mono into mono has no panner: it passes at unity.
+        m[0][0] = 1.0;
+        return m;
+    }
     if nd == 1 {
         // Mono destination: the stereo routing summed at -6 dB.
         let st = build_matrix(src_fmt, ns, ChannelFormat::Stereo, 2, pan, law);
@@ -308,12 +313,7 @@ fn layout_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
     m
 }
 
-/// `dst[d] += Σ_s src[s] × gain × m[s][d]` for every destination channel (no allocation).
-pub(crate) fn apply_matrix(src: &[Vec<f32>], frames: usize, dst: &mut [Vec<f32>], m: &Matrix, gain: f32) {
-    apply_matrix_span(src, 0..frames, dst, m, gain);
-}
-
-/// [`apply_matrix`] over the frames in `span` only.
+/// `dst[d] += Σ_s src[s] × gain × m[s][d]` for each destination channel over the frames in `span` (no allocation).
 pub(crate) fn apply_matrix_span(src: &[Vec<f32>], span: std::ops::Range<usize>, dst: &mut [Vec<f32>], m: &Matrix, gain: f32) {
     for c in m.straight() {
         let (Some(from), Some(to)) = (src.get(c), dst.get_mut(c)) else { break };

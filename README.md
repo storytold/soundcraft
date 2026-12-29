@@ -251,7 +251,7 @@ soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 # MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
 # server; the client starts it as below (use the absolute path if it isn't on PATH).
 cargo install --path apps/soundcraft-cli --locked
-# In the open window: let agents in ("Let AI agents use this window" on Preferences > AI Agents;
+# In the open window: let agents in ("Let AI agents use this window" on Settings > AI Agents;
 # with the suite's AI-MCP flag, the ArtCraft Launcher's AI agents switch), then register
 #   /absolute/path/to/soundcraft-cli mcp
 # Headless, the agent's files kept to two folders (reads and writes are separate roots):
@@ -325,6 +325,13 @@ very welcome, in the issues or on Discord. To help test recording, follow the st
 ## Downloads
 
 **Download SoundCraft** from GitHub: the [latest release](https://github.com/storytold/soundcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/soundcraft/releases) have earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask soundcraft    # the app
+brew install soundcraft-cli       # the command-line tool (built from source on Intel Macs)
+```
 
 ### Windows
 

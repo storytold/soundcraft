@@ -12,6 +12,8 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(target_os = "macos")]
+mod apple_events;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
@@ -43,14 +45,16 @@ use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 /// The window's app, its logger, the environment, the settings notice that a file still loading at
-/// launch may have replaced on the status line (put back once it is done), on macOS the menu, and on Windows what
-/// sends for overdue frames.
+/// launch may have replaced on the status line (put back once it is done), on macOS the menu, the
+/// queue of Apple events and the held window, and on Windows what sends for overdue frames.
 struct App(
     SoundApp,
     Option<&'static logging::AppLogger>,
     Env,
     Option<String>,
     #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>,
+    #[cfg(target_os = "macos")] apple_events::AppleEvents,
+    #[cfg(target_os = "macos")] Option<HeldWindow>,
     #[cfg(windows)] Option<overdue::Overdue>,
 );
 
@@ -83,6 +87,36 @@ fn set_title(ctx: &egui::Context, title: String) {
     if ctx.data(|d| d.get_temp::<String>(id)).as_deref() != Some(title.as_str()) {
         ctx.data_mut(|d| d.insert_temp(id, title.clone()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+}
+
+#[cfg(target_os = "macos")]
+type HeldWindow = (objc2::rc::Weak<objc2_app_kit::NSWindow>, bool);
+
+/// A title change can still be queued when the modal opens. Match the root's content view instead.
+#[cfg(target_os = "macos")]
+fn hold_still(held: &mut Option<HeldWindow>, blocked: bool, frame: &eframe::Frame) {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    if !blocked {
+        if let Some((window, movable)) = held.take()
+            && let Some(window) = window.load()
+        {
+            window.setMovable(movable);
+        }
+        return;
+    }
+    if held.is_some() {
+        return;
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(root) = handle.as_raw() else { return };
+    for window in objc2_app_kit::NSApplication::sharedApplication(mtm).windows() {
+        if window.contentView().is_some_and(|view| std::ptr::eq(objc2::rc::Retained::as_ptr(&view).cast(), root.ns_view.as_ptr())) {
+            *held = Some((objc2::rc::Weak::from_retained(&window), window.isMovable()));
+            window.setMovable(false);
+            break;
+        }
     }
 }
 
@@ -163,6 +197,9 @@ impl eframe::App for App {
                 dialogs::open_path(&mut self.0, f.path());
             }
         }
+        // Files opened from Finder and the Dock's Quit (see `apple_events`).
+        #[cfg(target_os = "macos")]
+        apple_events::apply(&mut self.0, ctx, self.5.pending());
         if self.0.quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -209,6 +246,8 @@ impl eframe::App for App {
         #[cfg(windows)]
         watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        #[cfg(target_os = "macos")]
+        hold_still(&mut self.6, soundcraft_ui_egui::main_window_blocked(ui.ctx()), frame);
         #[cfg(target_os = "macos")]
         let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
@@ -329,7 +368,22 @@ fn services() -> Services {
             d.save_file()
         })),
         pick_folder: Some(Box::new(|start: &std::path::Path| rfd::FileDialog::new().set_directory(start).pick_folder())),
+        open_midi_studio: open_midi_studio(),
         ..Services::default()
+    }
+}
+
+/// Setup › MIDI › MIDI Studio: on macOS, Audio MIDI Setup, where MIDI devices are named (Pro Tools
+/// Reference Guide p.196). Other systems have no such app.
+fn open_midi_studio() -> Option<soundcraft_ui_egui::OpenMidiStudioFn> {
+    if cfg!(target_os = "macos") {
+        Some(Box::new(|| {
+            // `open -b` launches the app by bundle id, or brings it forward if it is running.
+            let status = std::process::Command::new("/usr/bin/open").args(["-b", "com.apple.audio.AudioMIDISetup"]).status()?;
+            if status.success() { Ok("Audio MIDI Setup".to_string()) } else { Err(soundcraft_ui_egui::MidiStudioError::Exited(status)) }
+        }))
+    } else {
+        None
     }
 }
 
@@ -545,6 +599,10 @@ fn main() -> eframe::Result {
         Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
     }
 
+    // Before the event loop starts: the Finder double-click that launched the app arrives as an
+    // Apple event while it finishes launching, before the first frame.
+    #[cfg(target_os = "macos")]
+    let apple_events = apple_events::AppleEvents::install();
     let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     // Plugin favorites and hidden plugins are kept per user, beside `ui.json`; with saved
     // preferences turned off they last for this run only.
@@ -672,7 +730,7 @@ fn main() -> eframe::Result {
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
         app.extra.ui_scale = prefs.ui_scale;
-        app.ui = prefs;
+        app.set_ui_state(prefs);
         // The Nightly window has no control server: no inherited port, no stable token file.
         if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
             let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
@@ -719,6 +777,8 @@ fn main() -> eframe::Result {
                 settings_notice = None;
             }
         }
+        #[cfg(target_os = "macos")]
+        apple_events.connect(&cc.egui_ctx);
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
         let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx, other_viewports) {
@@ -738,7 +798,9 @@ fn main() -> eframe::Result {
             settings_notice,
             #[cfg(target_os = "macos")]
             menu,
-            #[cfg(windows)]
+            #[cfg(target_os = "macos")]
+            apple_events,
+            #[cfg(any(target_os = "macos", windows))]
             None,
         )))
     };
