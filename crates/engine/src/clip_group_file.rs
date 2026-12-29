@@ -4,6 +4,7 @@
 //! The file is JSON: clips per lane with starts relative to the group, plus the audio they play
 //! as 32-bit float WAVs in a `<name> Audio/` folder next to it.
 
+use crate::clip_effects::step_swing_key;
 use crate::{Engine, EngineError, Result};
 use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,12 @@ struct Beside {
     effects: BTreeMap<String, f64>,
     #[serde(default)]
     effects_bypassed: bool,
+    /// The Step Sequencer's swing, in percent.
+    #[serde(default)]
+    step_swing: Option<f64>,
+    /// Per-note and aftertouch provenance for Step Swing.
+    #[serde(default)]
+    step_swing_state: Option<String>,
     /// Whether its clip gain is bypassed.
     #[serde(default)]
     gain_bypassed: bool,
@@ -93,6 +100,8 @@ impl Beside {
         Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            step_swing: s.edit.values.get(&step_swing_key(c.id)).copied(),
+            step_swing_state: crate::clip_effects::raw_swing_state(s, c.id),
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, c.id),
             performance: s.midi_originals.get(&c.id.0).cloned(),
             ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
@@ -113,6 +122,12 @@ impl Beside {
         s.edit.values.extend(usable.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), capped(&setting, value))));
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
+        }
+        if let Some(swing) = self.step_swing.filter(|v| (0.0..=100.0).contains(v)) {
+            s.edit.values.insert(step_swing_key(clip), swing);
+        }
+        if let Some(state) = self.step_swing_state.and_then(|raw| crate::clip_effects::SwingState::decode(&raw)) {
+            crate::clip_effects::set_swing_state(s, clip, &state);
         }
         if self.gain_bypassed {
             crate::clip_effects::bypass_gain(s, clip, true);
@@ -271,6 +286,7 @@ fn decode_group_audio(
     audio_entries: &BTreeMap<u64, String>,
     dir: &Path,
     rate: u32,
+    quality: crate::SrcQuality,
     cmd_id: &str,
 ) -> Result<(Vec<(String, craft_audio::AudioBuffer)>, BTreeMap<u64, usize>)> {
     let (mut decoded, mut index, mut file_of) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
@@ -296,7 +312,7 @@ fn decode_group_audio(
             None => {
                 let bytes = crate::io::read_file_inside(&full, &root)?;
                 let (_, buf) = craft_audio::decode(&bytes, Some("wav")).map_err(|err| EngineError::Io(format!("{rel}: {err}")))?;
-                let buf = crate::io::at_rate(buf, rate, crate::io::MAX_IMPORT_SAMPLES)
+                let buf = crate::io::at_rate(buf, rate, quality, crate::io::MAX_IMPORT_SAMPLES)
                     .map_err(|r| EngineError::Io(format!("{rel}: {}", r.message("too large to import"))))?;
                 decoded.push((rel.clone(), buf));
                 index.insert(key, decoded.len() - 1);
@@ -358,7 +374,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
     let rate = e.session().sample_rate.hz();
-    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
+    let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, e.src_quality(), id)?;
     // Nothing to place (video only, or no lanes): leave the session as it is, with no sources or tracks added.
     if file.lanes.is_empty() {
         return Ok((Vec::new(), 0));

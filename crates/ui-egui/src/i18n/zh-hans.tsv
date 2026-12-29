@@ -1008,6 +1008,10 @@ automation	trim	微调
 	Set the session tempo from the beats	用这些节拍设定会话速度
 	Timecode burn-in	烧录时间码
 	Delay compensation	延迟补偿
+	Memory: SoundCraft {}; session audio in memory {:.1} MB; disk read-ahead {:.1} MB	内存：SoundCraft {}；内存中的会话音频 {:.1} MB；磁盘预读 {:.1} MB
+	{:.0} MB	{:.0} MB
+	Disk: {} files played from disk; {} samples read late, {} reads failed	磁盘：{} 个文件从磁盘播放；{} 个采样读取过晚，{} 次读取失败
+	not reported	未报告
 	Volume	音量
 	Pan {n}	声像 {n}
 	Send {slot} level	发送 {slot} 电平
@@ -1209,6 +1213,7 @@ automation	trim	微调
 	Quantize	量化
 	Return to Zero (Home)	回到零点 (Home)
 	Select an instrument track	请选择一条乐器轨道
+	Make the track active to use its instrument	请先启用该轨道以使用其乐器
 	Send {which}	发送 {which}
 	Send {which} · Choose destination	发送 {which} · 选择目标
 	Send {which} · {name}	发送 {which} · {name}
@@ -1262,6 +1267,8 @@ automation	trim	微调
 	Join us on Discord	加入我们的 Discord
 	Loading SoundCraft…	正在加载 SoundCraft…
 	Loop Length	循环长度
+	Fit to Grid	适应网格
+	{n} clip(s) were not looped: {reason}	有 {n} 个片段未被循环：{reason}
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
 	MIDI input was dropped during the take: it is incomplete, and notes held at that point end there	录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束
@@ -1439,6 +1446,11 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+
+# MIDI Studio messages (Setup > MIDI > MIDI Studio).
+	MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.	此系统暂不支持 MIDI 工作室：SoundCraft 按系统提供的名称列出 MIDI 设备。
+	{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports.	已打开 {}：请在其 MIDI Studio 窗口（Window > Show MIDI Studio）中为 MIDI 设备命名。SoundCraft 按系统报告的名称列出 MIDI 端口。
+	Could not open the system's MIDI studio setup: {}	无法打开系统的 MIDI 工作室设置：{}
 	MIDI input {name} was disconnected. Notes held on it were released.	MIDI 输入 {name} 已断开连接。在它上面按住的音符已释放。
 	MIDI inputs {names} were disconnected. Notes held on them were released.	MIDI 输入 {names} 已断开连接。在它们上面按住的音符已释放。
 	MIDI input {name} is connected again.	MIDI 输入 {name} 已重新连接。

@@ -137,11 +137,11 @@ pub(crate) fn track_volume_level<'a>(s: &Session, t: &'a Track) -> Level<'a> {
 }
 
 /// A track's trim automation: an offset on top of its volume.
-pub(crate) fn trim_level(t: &Track) -> Level<'_> {
+pub(crate) fn trim_level<'a>(s: &Session, t: &'a Track) -> Level<'a> {
     t.automation
         .iter()
         .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
-        .filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty())
+        .filter(|l| !l.points.is_empty() && (t.mixer.automation_mode.reads() || !soundcraft_model::volume_trim_enabled(s, t)))
         .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0))
 }
 

@@ -352,9 +352,8 @@ impl Vst3Plugin {
     /// started), runs `setActive(false)` then `setActive(true)`, and resumes processing if it was
     /// on; otherwise the next block starts it. The bus layout and the setup from `prepare` are
     /// kept, and every parameter value is sent again with the next block, because a plugin may
-    /// reset its parameters while activating. Only a MIDI controller's stand-in parameter (one the
-    /// controller drives and that can't be automated) is left out, while it is at its default and the
-    /// host never set it.
+    /// reset its parameters while activating. Only a parameter a MIDI controller drives is left out,
+    /// while it is at its default and the host never set it.
     ///
     /// Not realtime-safe: plugins free and allocate memory in `setActive`, and some take locks.
     /// Call it from the control thread while the plugin is not being processed, never from the
@@ -472,7 +471,11 @@ impl Vst3Plugin {
     /// start of the block, after anything the host sends in it.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
-        for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
+        // Every parameter, stopping only when the queue is full: the ones left out do not use up room.
+        for i in 0..self.ids.len() {
+            if self.pending.len() >= PARAM_QUEUE_CAP {
+                break;
+            }
             if !self.is_known(i) || self.untouched_stand_in(i) {
                 continue;
             }
@@ -484,10 +487,11 @@ impl Vst3Plugin {
         }
     }
 
-    /// Whether parameter `i` only stands in for a MIDI controller: one drives it, and it can't be
-    /// automated. A parameter that can is a real one with a controller mapped to it.
+    /// Whether a MIDI controller drives parameter `i` (on any channel). Plugins list those as
+    /// ordinary parameters, and sending one its untouched default plays the controller: a CC volume
+    /// at 0 mutes the instrument (#1445). They stay in the parameter list, automatable or not.
     fn is_stand_in(&self, i: usize) -> bool {
-        flag(&self.midi_driven, i) && self.info.params.get(i).is_some_and(|p| !p.automatable)
+        flag(&self.midi_driven, i)
     }
 
     /// Whether parameter `i` is a stand-in at its default that the host never set. One the plugin
@@ -498,15 +502,31 @@ impl Vst3Plugin {
             && self.info.params.get(i).zip(self.values.get(i)).is_some_and(|(p, now)| now.to_bits() == p.default.to_bits())
     }
 
-    /// Whether setting parameter `i` to `v` would only play a MIDI controller message for a default
-    /// the plugin already has. Sessions saved while choosing a plugin stored every reported default
-    /// (#2681) set every untouched stand-in to its default this way, CC 121 and CC 123 included.
-    /// Only for a stand-in: a real parameter with a controller mapped to it may have been moved by
-    /// the plugin itself. And only until a controller message has played, or a value set for a
-    /// parameter a controller drives: after that a default is a change, such as a "reset all
-    /// controllers".
+    /// Whether restoring the stored value `v` of parameter `i` would only play a MIDI controller
+    /// message for a default the plugin already has. Sessions saved while choosing a plugin stored
+    /// every reported default (#2681) and set every untouched stand-in to its default this way, CC
+    /// 121 and CC 123 included. Only for a stand-in, and only until a controller message has
+    /// played, or a value set for a parameter a controller drives: after that a default is a
+    /// change, such as a "reset all controllers". A value that is chosen now (an edit, a reset or
+    /// automation) is never held back.
     fn repeats_a_stored_default(&self, i: usize, v: f32) -> bool {
         self.untouched_stand_in(i) && !self.controller_played && self.values.get(i).is_some_and(|&now| now.to_bits() == v.to_bits())
+    }
+
+    /// Sets a parameter. `restore`: the value comes from the session's stored parameters rather
+    /// than from a choice made now, so the untouched default of a stand-in stays back.
+    fn admit(&mut self, id: &str, value: f32, restore: bool) -> ParamAdmission {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let Some(pi) = self.info.params.get(i) else { return ParamAdmission::Rejected };
+        if restore && self.repeats_a_stored_default(i, pi.clamp(value)) {
+            return ParamAdmission::Accepted;
+        }
+        let admission = self.set_value(i, value);
+        if admission == ParamAdmission::Accepted {
+            // An edit from the plugin's window that no block took yet is older than this value.
+            self.edits.take(i);
+        }
+        admission
     }
 
     /// Sets the `i`th parameter from the next block on, when the queue has room for it.
@@ -768,17 +788,11 @@ impl Plugin for Vst3Plugin {
     }
 
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
-        let Some(pi) = self.info.params.get(i) else { return ParamAdmission::Rejected };
-        if self.repeats_a_stored_default(i, pi.clamp(value)) {
-            return ParamAdmission::Accepted;
-        }
-        let admission = self.set_value(i, value);
-        if admission == ParamAdmission::Accepted {
-            // An edit from the plugin's window that no block took yet is older than this value.
-            self.edits.take(i);
-        }
-        admission
+        self.admit(id, value, false)
+    }
+
+    fn admit_restored_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        self.admit(id, value, true)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -923,6 +937,9 @@ impl Plugin for Vst3Plugin {
     }
 
     fn idle(&mut self) {
+        // No message loop runs between offline blocks either. What the plugin posted to itself comes
+        // first: it may send its other half something from there.
+        self.inst.deliver_own_messages();
         // Offline render blocks have no UI idle: deliver the conn proxy queues here (#1358).
         // `deliver_conn` runs the delivery on the main thread only — `IConnectionPoint::notify`
         // is a UI-thread call — so an offline render must be driven there.

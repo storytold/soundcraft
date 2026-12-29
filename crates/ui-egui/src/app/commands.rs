@@ -26,7 +26,7 @@ fn clears_trim_special(id: &str) -> bool {
     matches!(id, "edit.clear_all_automation" | "edit.clear_plugin_automation")
 }
 
-/// These range commands can reach Trim via the shown lane or all existing lanes.
+/// These automation edits can reach Trim via the shown lane or all existing lanes.
 fn indirect_trim_writer(id: &str) -> bool {
     matches!(
         id,
@@ -36,6 +36,8 @@ fn indirect_trim_writer(id: &str) -> bool {
             | "edit.automation_trim_to_all"
             | "edit.automation_glide_to_current"
             | "edit.automation_glide_to_all"
+            | "automation.thin"
+            | "automation.thin_all"
     )
 }
 
@@ -55,6 +57,7 @@ impl SoundApp {
         let lane_clear = id == "automation.clear" && soundcraft_engine::cmd::clears_trim_lane(params);
         let special_clear = clears_trim_special(id);
         let copying = self.is_playing() && matches!(id, "track.split_into_mono" | "track.duplicate" | "track.commit" | "track.bounce");
+        let preset = id == "track.load_preset";
         let writer = soundcraft_engine::cmd::edits_trim_lane(id, params);
         let indirect_writer = indirect_trim_writer(id);
         if !writer
@@ -65,10 +68,16 @@ impl SoundApp {
             && !lane_clear
             && !special_clear
             && !copying
+            && !preset
         {
             return Ok(Vec::new());
         }
-        let mut tracks = soundcraft_engine::cmd::tracks_required(&self.engine, id, params).map_err(|e| e.to_string())?;
+        let mut tracks = if id == "automation.thin_all" {
+            // Thin All visits every track, irrespective of selection.
+            self.engine.session().tracks.iter().map(|t| t.id).collect()
+        } else {
+            soundcraft_engine::cmd::tracks_required(&self.engine, id, params).map_err(|e| e.to_string())?
+        };
         if copying {
             // A newly created Write Trim track would begin a new zero-offset
             // pass on the next tick, not inherit the source's held value.
@@ -84,6 +93,14 @@ impl SoundApp {
         }
         if indirect_writer {
             tracks.retain(|track| self.engine.session().track(*track).is_some_and(|t| soundcraft_engine::cmd::writes_current_trim(id, t)));
+        }
+        if preset && tracks.iter().any(|t| self.volume_trim.contains_key(t) && self.trim_locked(*t)) {
+            // A track preset replaces the mixer, including automation mode.
+            // Do not change who owns a Trim pass by loading a preset.
+            return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+        }
+        if preset {
+            return Ok(tracks);
         }
         if id == "mix.automation_mode" {
             tracks = tracks.into_iter().flat_map(|t| soundcraft_engine::cmd::grouped_ids(self.engine.session(), t, "automation_mode")).collect();
@@ -158,6 +175,7 @@ impl SoundApp {
                 | "track.commit"
                 | "track.bounce"
                 | "file.import_session_data"
+                | "track.load_preset"
         ) {
             if matches!(id, "edit.undo" | "edit.redo" | "track.delete") {
                 // Undo can rewind the allocator. Retire missing participants now,
@@ -201,7 +219,7 @@ impl SoundApp {
             let old: super::HashSet<_> = self.volume_trim.keys().copied().collect();
             self.reset_trim_pass();
             for track in targets {
-                if id == "mix.automation_mode" {
+                if matches!(id, "mix.automation_mode" | "track.load_preset") {
                     self.trim_entries.remove(&track);
                 }
                 if old.contains(&track) != self.volume_trim.contains_key(&track) {
@@ -348,6 +366,13 @@ impl SoundApp {
         }
     }
 
+    /// Say which record-enabled tracks can't be recorded.
+    fn explain_refused_takes(&mut self, result: &Value) {
+        if let Some(why) = result["warnings"].as_array() {
+            self.ui.say(why.iter().filter_map(Value::as_str).map(crate::localization::error_text).collect::<Vec<_>>().join(". "));
+        }
+    }
+
     /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
     /// it; `sent` stays true only when it is in the player's queue.
     fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
@@ -475,12 +500,14 @@ impl SoundApp {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
             self.editor_states_unread.clear();
+            if !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
+                self.recovery_retention = crate::RecoveryRetention::PendingSave;
+            }
         }
         if replacing {
-            self.recovered_by_command = false;
             self.release_autosave(keep);
-        } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
-            self.recovered_by_command = false;
+        } else if id.starts_with("session.save") && !self.engine.is_dirty() && !self.engine.needs_recovery_copy() && self.take_plan.is_none() {
+            self.recovery_retention = crate::RecoveryRetention::Normal;
             // (an import Redo can bring back may have its autosave's copy as all that is left of it)
             if !self.engine.plays_unsaved_original() {
                 self.release_autosave(false);
@@ -492,8 +519,20 @@ impl SoundApp {
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
             matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
-        if let Some(why) = result["warning"].as_str().filter(|_| says) {
-            self.ui.say(crate::localization::error_text(why));
+        let mut warning = result["warning"].as_str().filter(|_| says).map(crate::localization::error_text);
+        if let Some(folder) = result["recovery_folder"].as_str() {
+            let notice = if result["recovery_acknowledged"] == true {
+                crate::localized_format!("Saved with missing audio. Recovery files are still in {folder}.", folder = folder)
+            } else {
+                crate::localized_format!("Saved with missing audio. Recovery may appear again. Check {folder}.", folder = folder)
+            };
+            warning = Some(match warning {
+                Some(why) => format!("{why}\n{notice}"),
+                None => notice,
+            });
+        }
+        if let Some(why) = warning {
+            self.ui.say(why);
         }
     }
 
@@ -705,6 +744,33 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Say that a Merge Markers left copied track markers out, on the status line and to screen
+    /// readers, and take that warning back when a later paste skips none. It is its own function so
+    /// the command dispatcher stays within its complexity budget.
+    fn report_merge_marker_skips(&mut self, id: &str, v: &Value) {
+        if id != "edit.paste_merge_markers" {
+            return;
+        }
+        let skipped = v["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            let warning = if skipped == 1 {
+                crate::localized_format!("1 copied track marker was skipped: its track is gone")
+            } else {
+                crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
+            };
+            self.ui.status = warning.clone();
+            self.ui.announcement = warning.clone();
+            self.ui.announcements += 1;
+            self.ui.merge_markers_warning = warning;
+        } else {
+            // A later paste that skips nothing takes back its own warning, not another message.
+            if self.ui.status == self.ui.merge_markers_warning {
+                self.ui.status.clear();
+            }
+            self.ui.merge_markers_warning.clear();
+        }
+    }
+
     /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
     /// The count is the open input's, or a cached answer probed off the UI thread (`input_width`): the audio driver
     /// is never asked synchronously on startup, device changes, or during an edit, as it can stall. While neither is
@@ -840,6 +906,7 @@ impl SoundApp {
                     self.end_undone_rides();
                     crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
+                self.keep_engine_preferences(id);
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
@@ -872,6 +939,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                self.report_merge_marker_skips(id, &v);
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
@@ -928,7 +996,10 @@ impl SoundApp {
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
                     "track.merge_to_stereo" => self.report_merge(&v),
-                    "mix.record_arm" => self.report_record_safe(&v),
+                    "mix.record_arm" => {
+                        self.report_record_safe(&v);
+                        self.explain_refused_takes(&v);
+                    }
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "event.move_song_start" => self.report_song_start(&v),
                     "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
@@ -948,6 +1019,14 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// The engine keeps the Sample Rate Conversion Quality, this computer's preference: keep the
+    /// saved one with it however `setup.src_quality` was reached (Preferences, an agent, a script).
+    fn keep_engine_preferences(&mut self, id: &str) {
+        if id == "setup.src_quality" {
+            self.ui.src_quality = self.engine.src_quality().id().into();
         }
     }
 

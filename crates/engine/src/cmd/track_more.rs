@@ -305,7 +305,7 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let mut clips = Vec::new();
         for mut c in midi {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             clips.push(c);
         }
         let n = clips.len();
@@ -713,10 +713,12 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     }
     let audio = soundcraft_mix::whole(audio).ok()?;
     let played = &audio.buffer.channels;
-    // Converted to the session's rate the way loading it was: `io::at_rate`, or for an IR Reverb's
-    // impulse response `io::response_at_rate` (`io::add_source`).
+    // Converted to the session's rate the way loading it was: `io::at_rate` at any quality (the
+    // setting may have changed since), or for an IR Reverb's impulse response `io::response_at_rate`.
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
-        same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
+        crate::SrcQuality::ALL
+            .into_iter()
+            .any(|q| same_samples(&soundcraft_dsp::offline::resample_with(&buf.channels, buf.sample_rate, at, q), played))
             || same_samples(&soundcraft_dsp::offline::resample_response(&buf.channels, buf.sample_rate, at), played)
     } else {
         same_samples(&buf.channels, played)
@@ -838,6 +840,8 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.write_midi_rtp", p)?;
     let s = e.session_mut();
     let mut notes = 0;
+    // The clips as they were and as they are written, for what Step Swing remembers of their notes.
+    let mut written = Vec::new();
     for t in &tracks {
         let r = rtp_of(s, *t);
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -845,6 +849,7 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
         // The settings are the track's: they go away for all its playlists, so all get them written.
         for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
+            let was = (sequence.notes.clone(), sequence.ctrls.clone());
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
                 n.pitch = transposed(n.pitch);
@@ -862,10 +867,14 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
                     c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
                 }
             }
+            written.push((c.id, was, (sequence.notes.clone(), sequence.ctrls.clone())));
             super::midi::sort_tracked(sequence);
         }
         let pre = format!("rtp.{}.", t.0);
         s.edit.values.retain(|k, _| !k.starts_with(&pre));
+    }
+    for (id, was, now) in written {
+        crate::clip_effects::follow_swing(s, id, (&was.0, &now.0), (&was.1, &now.1));
     }
     Ok(json!({"notes": notes}))
 }
@@ -1122,11 +1131,9 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in heard.iter().filter(|t| !relative.contains(&t.id)) {
         let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
         let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
-        // Only ordinary Write has to move the standing fader to retain
-        // the audible flat offset. In Read/Off the fold changes curves,
-        // not the fader that is heard once automation is bypassed.
-        let write = t.mixer.automation_mode == AutomationMode::Write;
-        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, if write { flat_level(trim) } else { 0.0 }, lowered && write)) {
+        // The legacy range-written offset still plays when automation is Off.
+        // Preserve its sound in both the base curve and the standing fader.
+        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_level(trim), lowered)) {
             return Err(bad(id, no_room(t, "the trim")));
         }
     }
@@ -1134,7 +1141,7 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t).filter(|t| plays_trim(t)) else { continue };
-        if relative.contains(t) || tr.mixer.automation_mode != AutomationMode::Write {
+        if relative.contains(t) {
             if fold_trim(tr) {
                 n += 1;
             }
