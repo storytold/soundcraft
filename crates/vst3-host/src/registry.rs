@@ -329,8 +329,9 @@ impl Drop for ScanOwner {
 /// for it rather than starting a second one.
 fn ensure_scanned(r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
     let mut r = r;
-    if r.scanned.is_none() {
-        r = wait_idle(r);
+    // Until there is a list, not until no scan reads: Rescan all goes on with its second scan at once.
+    while r.scanning && r.scanned.is_none() {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
     }
     if r.scanned.is_some() {
         return r;
@@ -507,7 +508,9 @@ fn apply_scan(
         reread.insert(path.clone());
         match read {
             Ok(ds) => {
-                if in_process || is_loaded(&path) {
+                // What an insertion loaded while the files were read has its own record (the file as it was when
+                // its code was loaded): the stamp taken for this scan may be an earlier copy.
+                if in_process || (is_loaded(&path) && !r.loaded.contains_key(&path)) {
                     r.loaded.insert(path.clone(), (stamp.clone(), ds.clone()));
                 }
                 files.insert(path, (stamp, ds));
@@ -812,11 +815,35 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
-/// [`scan_new`] on the background thread, for a caller that already has a list and wants the new and changed files in
-/// it. The receiver gets what the scan read once its list is published, or hangs up if the scan ended without one. A
-/// scan that is running already goes first. `None`, with nothing started, without helper processes (see
+/// A scan on the background thread, for a caller that already has a list: [`scan_new`], or with `all` a scan that reads
+/// every file again. The list there was stays published until the new one takes its place, so nothing that asks for a
+/// plugin meanwhile waits. The receiver gets what the scan read once its list is published, or hangs up if the scan
+/// ended without one. A scan that is running already goes first. `None`, with nothing started, without helper processes (see
 /// [`scan_in_background`]) or when no thread could be started.
-pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
+pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<crate::ScanRead>> {
+    in_background(move || if all { reread_all(crate::isolated::has_cache(), walk) } else { scan_reporting(false) })
+}
+
+/// [`rescan_file`] on the background thread, answered and refused as [`scan_reporting_in_background`] is.
+pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, Vst3Error>>> {
+    in_background(move || rescan_file(&path))
+}
+
+/// Reads every file again with the list there is still published: [`rescan`] takes it away first, and whoever then asks
+/// for a plugin waits for the whole scan. When nothing asked for a plugin in this run yet and the last run's results are
+/// `on_disk`, those are taken in first, so there is a list to keep.
+fn reread_all(on_disk: bool, walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk) -> crate::ScanRead {
+    let mut r = wait_idle(lock());
+    if on_disk && r.scanned.is_none() {
+        r = ensure_scanned_idle(r);
+    }
+    // A plugin that failed to start stays refused while its copy is the one listed: the scan forgets it when it
+    // reads the file again ([`adopt`]), not before, so an insertion meanwhile isn't let into trying the old copy.
+    scan_into_with(r, false, true, walk_with).1
+}
+
+/// Runs `read`, which scans, on the background thread, counted as a running scan from now on.
+fn in_background<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> Option<Receiver<T>> {
     if !crate::isolated::enabled() {
         return None;
     }
@@ -834,7 +861,7 @@ pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
     let spawned = std::thread::Builder::new().name("vst3-scan".into()).spawn(move || {
         let read = {
             let _done = done;
-            scan_reporting(false)
+            read()
         };
         // Sent once the scan no longer counts as running. A caller that is gone needs no answer.
         let _ = tell.send(read);
@@ -1030,11 +1057,16 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     }
 }
 
+/// A param is user-facing unless hidden, read-only or bypass. A MIDI controller's target stays: it
+/// is automated and edited like any other, and `Vst3Plugin` only holds back its untouched default.
+fn user_param(p: &RawParam) -> bool {
+    p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0
+}
+
 /// Builds and leaks the `PluginInfo` for one plugin type. Called once per id (cached), or twice
 /// when the first build was off the main thread and had choice labels to read (`provisional`).
 fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
-    let params: Vec<ParamInfo> =
-        inst.params().iter().filter(|p| p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0).map(|p| param_info(inst, p)).collect();
+    let params: Vec<ParamInfo> = inst.params().iter().filter(|p| user_param(p)).map(|p| param_info(inst, p)).collect();
     let short: String = d.name.chars().take(8).collect();
     Box::leak(Box::new(PluginInfo {
         id: leak(d.id.clone()),
@@ -1050,7 +1082,7 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     // One of them may be the only copy its plugin allows.
-    crate::ffi::release_dropped();
+    crate::ffi::release_dropped(crate::ffi::Release::Ready);
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let (mut desc, known) = {
         let r = ensure_scanned(lock());
@@ -1068,7 +1100,16 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let activity = note(crate::FORMAT, &desc.name, Action::Load);
-    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    let bundle = Bundle::load(&desc.path);
+    let made = bundle.clone().and_then(|b| {
+        b.instantiate(&cid).or_else(|e| {
+            // Perhaps for a copy that still waits for its messages.
+            if !crate::ffi::release_waiting(&b) {
+                return Err(e);
+            }
+            b.instantiate(&cid)
+        })
+    });
     drop(activity);
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
@@ -1104,7 +1145,10 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
             Ok((inst, info))
         }
         Err(e) => {
-            r.failed.insert(id.to_string(), desc.path.clone());
+            // Perhaps refused for a copy that still waits, which only the UI thread can end: not for good then.
+            if !bundle.is_ok_and(|b| crate::ffi::any_waiting(&b)) {
+                r.failed.insert(id.to_string(), desc.path.clone());
+            }
             Err(e)
         }
     }
@@ -1138,7 +1182,11 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         cached
     };
     // Instantiate once to learn the parameters (VST3 exposes them only on a live controller).
-    let built = instantiate_raw(id).map(|(_, info)| info);
+    let built = instantiate_raw(id).map(|(inst, info)| {
+        // It may have posted messages as it started: it waits like any other copy.
+        drop(crate::ffi::Hosted::new(inst));
+        info
+    });
     keep_provisional_on_failure(&mut registry().lock().unwrap_or_else(PoisonError::into_inner), id, cached, built)
 }
 
@@ -1173,6 +1221,20 @@ pub fn mono_to_stereo(id: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn midi_mapped_params_are_not_session_params() {
+        // A MIDI controller's target is listed like any parameter (`Vst3Plugin` holds back its
+        // untouched default, see the plugin tests: sending it silences instruments, #1445).
+        // Ordinary parameters keep any legal id, also at or above `0x4000_0000`.
+        let param = |id, flags| RawParam { id, title: String::new(), units: String::new(), step_count: 0, default_normalized: 0.0, flags };
+        assert!(user_param(&param(0x4000_0007, 0)), "a mapped CC id");
+        assert!(user_param(&param(0x4000_0000, 0)), "an unmapped high id stays");
+        assert!(user_param(&param(7, 0)));
+        assert!(!user_param(&param(7, PARAM_HIDDEN)));
+        assert!(!user_param(&param(7, PARAM_READ_ONLY)));
+        assert!(!user_param(&param(7, PARAM_BYPASS)));
+    }
+
     /// Clears a `background` count this test set, including when an assertion fails.
     struct BackgroundGuard;
     impl Drop for BackgroundGuard {
@@ -1191,6 +1253,35 @@ mod tests {
         assert!(scan_running(), "the queued one is still to come");
         drop(BackgroundDone);
         assert!(!scan_running());
+    }
+
+    /// *Rescan all* publishes the list on disk and reads every file again without letting go in between: a plugin asked
+    /// for during the first scan comes with that list.
+    #[test]
+    fn a_list_is_handed_out_while_the_next_scan_reads() {
+        let _registry = crate::registry_test_guard();
+        let had = lock().scanned.take();
+        let (listed, list_done) = std::sync::mpsc::channel::<()>();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let scans = std::thread::spawn(move || {
+            let (mut r, _) = unlocked(lock(), false, || list_done.recv().is_ok());
+            r.scanned = Some(Vec::new());
+            unlocked(r, false, || answer.recv_timeout(std::time::Duration::from_secs(10)).is_ok()).1
+        });
+        while !lock().scanning {
+            std::thread::yield_now();
+        }
+        let asks = std::thread::spawn(move || {
+            drop(ensure_scanned(lock()));
+            let _ = answered.send(());
+        });
+        // Long enough for the question to be waiting.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        listed.send(()).unwrap();
+        let in_time = scans.join().unwrap();
+        asks.join().unwrap();
+        lock().scanned = had;
+        assert!(in_time, "the question waited for the second scan");
     }
 
     #[test]
@@ -1471,6 +1562,65 @@ mod tests {
         r.loaded.insert(path.clone(), (at(2), vec![desc("vst3:late", &path)]));
         assert!(restart_needed(&r, &path, &at(2), true).is_none(), "the copy now on disk is the one loaded");
         assert!(restart_needed(&r, &path, &at(3), true).is_some(), "a later change still asks for a restart");
+    }
+
+    /// A copy an insertion loaded while a scan's helpers read the files keeps its own record: the scan took an earlier
+    /// stamp of the file, which must not stand for the code that is loaded.
+    #[test]
+    fn a_scan_keeps_the_record_of_a_copy_loaded_while_it_read() {
+        let path = PathBuf::from("Meanwhile.vst3");
+        let mut r = Registry::default();
+        r.loaded.insert(path.clone(), (at(2), vec![desc("vst3:meanwhile", &path)]));
+        let plan = ScanPlan { files: HashMap::new(), failures: HashMap::new(), todo: vec![(path.clone(), at(1))] };
+        apply_scan(&mut r, plan, vec![Ok(vec![desc("vst3:meanwhile", &path)])], false, |_| true);
+        assert!(restart_needed(&r, &path, &at(2), true).is_none(), "the copy loaded is still the one on record");
+    }
+
+    /// While every file is read again in the background, the plugins listed before can still be found; the new list
+    /// takes over at the end.
+    #[test]
+    fn reading_every_file_again_keeps_the_old_list_until_it_ends() {
+        let _guard = crate::registry_test_guard();
+        let gone = PathBuf::from("Gone.vst3");
+        let mut r = lock();
+        let before = (r.files.clone(), r.failures.clone(), r.scanned.clone());
+        r.files.insert(gone.clone(), (at(1), vec![desc("vst3:gone", &gone)]));
+        r.scanned = Some(merged(&r.files));
+        drop(r);
+        let listed = || lock().scanned.as_ref().map(|l| l.iter().any(|d| d.id == "vst3:gone"));
+        let mut during = None;
+        reread_all(false, |_, _| {
+            during = listed();
+            Walk::default()
+        });
+        let after = listed();
+        let mut r = lock();
+        (r.files, r.failures, r.scanned) = before;
+        drop(r);
+        assert_eq!(during, Some(true), "listed while the scan runs");
+        assert_eq!(after, Some(false), "and replaced once it is over");
+    }
+
+    /// Right after a start nothing is listed yet: what the last run left on disk is, before every file is read again.
+    /// Whoever asks for a plugin meanwhile would wait for the whole scan otherwise.
+    #[test]
+    fn reading_every_file_again_first_lists_what_the_last_run_left() {
+        let _guard = crate::registry_test_guard();
+        let mut r = lock();
+        let before = (r.files.clone(), r.failures.clone(), r.scanned.take(), std::mem::replace(&mut r.no_system_folders, true));
+        drop(r);
+        let mut during = [false; 2];
+        for on_disk in [false, true] {
+            lock().scanned = None;
+            reread_all(on_disk, |_, _| {
+                during[usize::from(on_disk)] = lock().scanned.is_some();
+                Walk::default()
+            });
+        }
+        let mut r = lock();
+        (r.files, r.failures, r.scanned, r.no_system_folders) = before;
+        drop(r);
+        assert_eq!(during, [false, true], "there is a list while the files are read when the disk has one");
     }
 
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.

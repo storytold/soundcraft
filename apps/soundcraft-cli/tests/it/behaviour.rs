@@ -702,6 +702,8 @@ fn failed_in_place_convert_keeps_the_input() {
     use std::os::unix::fs::PermissionsExt;
     let dir = sandbox("in-place-fails");
     let before = std::fs::read(dir.join("in.wav")).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let count = files();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let can_create = std::fs::File::create(dir.join("probe")).is_ok();
     if !can_create {
@@ -710,7 +712,7 @@ fn failed_in_place_convert_keeps_the_input() {
         assert_eq!(std::fs::read(dir.join("in.wav")).unwrap(), before);
     }
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+    assert_eq!(files(), count + usize::from(can_create), "no half-written file stays behind");
 }
 
 /// An in-place output that is a link to the input replaces the input, and the link stays a link.

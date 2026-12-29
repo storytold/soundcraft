@@ -92,9 +92,6 @@ them, open **Window › Transport** and turn on **View › Transport › Expande
 **From a cursor.** Click at bar 4, so nothing is selected. Press Record, stop at about bar 6, and
 look at the track. The new clip should start at bar 4, and bar 3 should still hold the old take. Undo.
 
-**Waits on [#2456](https://github.com/storytold/soundcraft/pull/2456)**: until then the new clip starts
-at bar 3 and replaces the old take there.
-
 Turn **Pre/Post-Roll** off.
 
 ## 5. Loop
@@ -117,7 +114,9 @@ After [#1939](https://github.com/storytold/soundcraft/pull/1939), the last round
 there are no new playlists. Every round is in the **Clips** list on the right, so check that all three
 are there, play the one on the track, and stop. You should hear only "third". To hear the first two,
 drag each from the **Clips** list onto the track at an empty bar after the old take, and play it: one
-holds only "first", the other only "second". Then undo those two drags. For step 5, look outside bars
+holds only "first", the other only "second". Then undo those two drags. (The list also holds the whole
+recording, named without the last number: the clip on the track is cut from it, so you can trim that
+clip out over what was recorded around it.) For step 5, look outside bars
 4 and 5 on the track's own playlist. To check the playlists too, turn on **Setup › Preferences ›
 Operation › Create New Playlists when Loop Recording**. Playing the rounds moved the selection, so
 select bars 4 and 5 again, as in step 1 of the table. Then record the three rounds again: "first" and
