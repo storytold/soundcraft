@@ -19,7 +19,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "1 sample" => "1 muestra",
         "1 subframe" => "1 subfotograma",
         "1 track" => "1 pista",
-        "1 {what}" => "1 {what}",
+        "1 clip" => "1 clip",
+        "1 file" => "1 archivo",
         "1 — Shortest" => "1 — Más corto",
         "1/2 frame" => "1/2 fotograma",
         "1/4 frame" => "1/4 fotograma",
@@ -145,7 +146,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Backup Every" => "Copia de seguridad cada",
         "Basics" => "Básico",
         "Beat Detective" => "Beat Detective",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Bouncing {} ({:.0}%)" => "Bounce de {} en curso ({:.0}%)",
         "Bus name: {name}" => "Nombre del bus: {name}",
         "C3" => "C3",
@@ -362,6 +365,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI Input Monitoring Follows Selected Track" => "La monitorización de entrada MIDI sigue a la pista seleccionada",
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Se ha perdido entrada MIDI durante la toma: está incompleta y las notas sostenidas en ese momento terminan ahí"
+        }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Se descartaron mensajes SysEx durante la toma (demasiado grandes, dañados o sin terminar al detener la grabación): está incompleta"
         }
         "MIDI Merge Release Mode" => "Modo de liberación de la fusión MIDI",
         "MIDI Note 60" => "Nota MIDI 60",
@@ -994,6 +1000,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm final ",
         "End to Fill Selection" => "Final hasta llenar la selección",
         "End to Insertion" => "Final hasta el punto de inserción",
+        "Czech" => "Checo",
         "English" => "Inglés",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -1088,6 +1095,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Hardware...",
         "Harmonic" => "Armónicos",
         "Heal Separation" => "Reparar separación",
+        "Groups resumed" => "Grupos reanudados",
+        "Groups suspended" => "Grupos suspendidos",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortiguación HF",
         "HF Freq" => "Frec HF",
@@ -1559,8 +1568,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recording at 24-bit uses {per_min:.1} MB per mono track-minute" => "Grabar a 24 bits ocupa {per_min:.1} MB por minuto de pista mono",
         "Recover" => "Recuperar",
         "Recover Unsaved Work" => "Recuperar el trabajo sin guardar",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "«{name}» recuperado, pero faltan {n} archivo(s) de audio. Guárdalo para conservar los cambios."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "«{name}» recuperado, pero {n} archivo(s) de audio faltan o están incompletos. Guárdalo para conservar los cambios."
         }
         "Recovered “{name}”. Save it to keep the changes." => "«{name}» recuperado. Guárdalo para conservar los cambios.",
         "Recti-Fi" => "Recti-Fi",
@@ -1711,8 +1720,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Send to Back" => "Enviar al fondo",
         "Send To..." => "Enviar a...",
         "Send {which}" => "Envío {which}",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic derecho para opciones"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Envío {which} a {name}: {db} dB\nHaz clic para el fader del envío · arrastra en vertical para ajustar · {fine_drag} o Mayús-arrastrar para ajuste fino · Alt-clic para 0 dB · clic con {mute_key} para silenciar · clic derecho para opciones"
         }
         "Send {which} · Choose destination" => "Envío {which} · Elegir destino",
         "Send {} · {}" => "Envío {} · {}",
@@ -1801,6 +1810,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espaciar clips…",
         "Spanish" => "Español",
         "Simplified Chinese" => "Chino simplificado",
+        "German" => "Alemán",
+        "Finnish" => "Finlandés",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Dividir en mono",
@@ -1835,6 +1846,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround: arrastra el disco · doble clic: centro frontal · Alt-arrastrar: divergencia"
         }
+        "Suspend All Groups" => "Suspender todos los grupos",
         "Sustain" => "Sustain",
         "Swing %" => "Swing %",
         "Sync Point" => "Punto de sincronización",
@@ -1863,8 +1875,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "El disco es demasiado lento: esta toma ya ha perdido {lost} ms de entrada."
         }
         "the file \"{name}\"" => "el archivo «{name}»",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "La mezcla funciona en bloques de 512 muestras; el tamaño del búfer fija la latencia propia del dispositivo."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Los bloques de mezcla siguen la llamada del dispositivo a la frecuencia de muestreo de la sesión, hasta 512 muestras. Las llamadas más grandes se procesan en varios bloques."
         }
         "Theme" => "Tema",
         "Thin" => "Simplificar",
@@ -2041,9 +2053,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{name} loaded into the sampler" => "{name} cargado en el sampler",
         "{n} clips on the timeline, which are removed too." => "{n} clips de la línea de tiempo, que también se quitan.",
         "{n} tracks" => "{n} pistas",
-        "{n} {unit} ago" => "hace {n} {unit}",
-        "{n} {unit}s ago" => "hace {n} {unit}s",
-        "{n} {what}s" => "{n} {what}s",
+        "{n} clips" => "{n} clips",
+        "{n} day ago" => "hace {n} día",
+        "{n} days ago" => "hace {n} días",
+        "{n} files" => "{n} archivos",
+        "{n} hour ago" => "hace {n} hora",
+        "{n} hours ago" => "hace {n} horas",
+        "{n} minute ago" => "hace {n} minuto",
+        "{n} minutes ago" => "hace {n} minutos",
         "{path}\nnot found" => "{path}\nno encontrado",
         "{question} Your changes will be lost." => "{question} Se perderán los cambios.",
         "{seconds:.2} s" => "{seconds:.2} s",
@@ -2176,7 +2193,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` debe ser un número entero de 0 a {max}",
     "`{k}` must be text" => "`{k}` debe ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` es un plug-in alojado; AudioSuite solo ejecuta plug-ins integrados (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` no tiene ninguna pista llamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` no tiene ninguna pista llamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` no tiene el parámetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` no es un instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tiene más de un día de clips que analizar",
@@ -2184,7 +2201,8 @@ error_templates! {
     "`{name}` has no parameter(s): {list}" => "`{name}` no tiene el/los parámetro(s): {list}",
     "`{name}` is not a Video track" => "`{name}` no es una pista de vídeo",
     "`{name}` is not a built-in instrument" => "`{name}` no es un instrumento integrado",
-    "`{name}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too" => "`{name}` lo usan {n} clip{plural} de la línea de tiempo; pasa `with_clips: true` para eliminarlos también",
+    "`{name}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too" => "`{name}` lo usa 1 clip de la línea de tiempo; pasa `with_clips: true` para eliminarlo también",
+    "`{name}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too" => "`{name}` lo usan {n} clips de la línea de tiempo; pasa `with_clips: true` para eliminarlos también",
     "a bus named `{name}` exists" => "ya existe un bus llamado `{name}`",
     "a group named `{name}` already exists" => "ya existe un grupo llamado `{name}`",
     "a group needs at least one track" => "un grupo necesita al menos una pista",
@@ -2273,7 +2291,7 @@ error_templates! {
     "score too large: over {n} bytes" => "partitura demasiado grande: más de {n} bytes",
     "select MIDI clips" => "selecciona clips MIDI",
     "select a MIDI or instrument track" => "selecciona una pista MIDI o de instrumento",
-    "select a VCA master" => "selecciona un VCA master",
+    "select an active VCA master" => "selecciona un VCA master activo",
     "select a clip" => "selecciona un clip",
     "select a clip in the Clip List, or pass `clips`" => "selecciona un clip en la Lista de clips o pasa `clips`",
     "select a range on the timeline" => "selecciona un rango en la línea de tiempo",

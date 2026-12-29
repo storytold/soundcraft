@@ -5,8 +5,15 @@ use soundcraft_model::{EditState, Mixer, Session, Track};
 /// Equal apart from navigation and live input flags, without copying document data.
 pub(super) fn same_document(saved: &Session, doc: &Session) -> bool {
     document_values(saved, &saved.edit) == document_values(doc, &saved.edit)
+        && settings(&saved.edit).eq(settings(&doc.edit))
         && saved.tracks.len() == doc.tracks.len()
         && saved.tracks.iter().zip(&doc.tracks).all(|(saved, doc)| track_values(saved) == track_values(doc))
+}
+
+/// Borrow the settings kept by name. Which playlist a track showed before is not one: it is where Toggle Recent
+/// Playlist goes.
+fn settings(edit: &EditState) -> impl Iterator<Item = (&String, &f64)> {
+    edit.values.iter().filter(|(name, _)| !name.starts_with("playlist.recent."))
 }
 
 /// Borrow persistent session fields; track fields are compared separately.
@@ -28,6 +35,7 @@ fn document_values<'a>(s: &'a Session, navigation: &'a EditState) -> impl Partia
         outputs,
         markers,
         groups,
+        group_attribute_defaults,
         auto_names,
         edit,
         next_id,
@@ -42,6 +50,7 @@ fn document_values<'a>(s: &'a Session, navigation: &'a EditState) -> impl Partia
         (format_version, name, sample_rate, bit_depth, frame_rate, timecode_start, tempo, key_signatures, sources, videos, busses),
         (outputs, markers, groups, auto_names, edit_values(edit, navigation), next_id, comments, midi_originals, pool, folder),
         room_tone,
+        group_attribute_defaults,
     )
 }
 
@@ -147,7 +156,8 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         keyboard_focus,
         timeline_selection: _,
         flags,
-        values,
+        // `settings` borrows these.
+        values: _,
     } = edit;
     // Borrow the saved navigation on both sides instead of overwriting a document clone.
     // Keeping these values in the comparison also preserves PartialEq for non-finite zooms.
@@ -203,7 +213,6 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
             keyboard_focus,
             &navigation.timeline_selection,
             flags,
-            values,
         ),
     )
 }
@@ -226,6 +235,9 @@ mod tests {
         to.playhead = from.playhead;
         to.zoom = from.zoom;
         to.zoom_toggle.clone_from(&from.zoom_toggle);
+        let recent = |name: &String| name.starts_with("playlist.recent.");
+        to.values.retain(|name, _| !recent(name));
+        to.values.extend(from.values.iter().filter(|(name, _)| recent(name)).map(|(name, playlist)| (name.clone(), *playlist)));
         for (saved, doc) in saved.tracks.iter().zip(&mut doc.tracks) {
             doc.mixer.record_arm = saved.mixer.record_arm;
             doc.mixer.input_monitor = saved.mixer.input_monitor;
@@ -254,6 +266,7 @@ mod tests {
         doc.edit.zoom.waveform_zoom = 2.0;
         doc.edit.zoom.presets = [1.0; 5];
         doc.edit.zoom_toggle = Some(ZoomToggle { samples_per_px: 64.0, scroll: 0, heights: Vec::new() });
+        doc.edit.values.insert("playlist.recent.50".into(), 1.0);
         check(&saved, &doc, true, "navigation");
     }
 

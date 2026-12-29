@@ -55,10 +55,12 @@ impl PeakMeter {
         if peak_db >= self.hold_db {
             self.hold_db = peak_db;
             self.hold_left = self.hold_secs;
-        } else if self.hold_left > 0.0 {
-            self.hold_left -= dt;
         } else {
-            self.hold_db = (self.hold_db - self.release_db_per_sec * dt).max(self.level_db);
+            let release_time = (dt - self.hold_left).max(0.0);
+            self.hold_left = (self.hold_left - dt).max(0.0);
+            if release_time > 0.0 {
+                self.hold_db = (self.hold_db - self.release_db_per_sec * release_time).max(self.level_db);
+            }
         }
     }
 
@@ -404,11 +406,45 @@ impl LoudnessMeter {
     pub fn true_peak_db(&self) -> f32 {
         gain_to_db(self.true_peak)
     }
+
+    /// Completes the true peak once the input has ended. The interpolator is causal: the points
+    /// between the last samples come out only as later samples arrive, so a signal that ends on a
+    /// transient reads low. This feeds zeros through the true-peak history only (the loudness
+    /// filters and blocks do not change), as if the input went on in silence. Call it before
+    /// reading [`true_peak_db`](Self::true_peak_db) at the end of an input; [`reset`](Self::reset)
+    /// starts the next one clean.
+    pub fn flush_true_peak(&mut self) {
+        for _ in 1..TP_TAPS {
+            for c in 0..self.tp_hist.len() {
+                self.true_peak_sample(c, 0.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_hold_releases_within_the_block_that_crosses_its_deadline() {
+        let mut meter = PeakMeter::new(48_000.0);
+        meter.process(&[1.0; 750]);
+        let silence = [0.0; 750];
+        for _ in 0..127 {
+            meter.process(&silence);
+        }
+
+        let mut split = meter.clone();
+        split.process(&silence);
+        assert_eq!(split.peak_hold_db(), 0.0);
+        split.process(&silence);
+        assert!((split.peak_hold_db() + 0.3125).abs() < 0.001);
+
+        meter.process(&[0.0; 1_500]);
+        let held_db = meter.peak_hold_db();
+        assert!((held_db - split.peak_hold_db()).abs() < 0.001, "expected -0.3125 dBFS, got {held_db}");
+    }
 
     fn noise(len: usize, seed: u64, amp: f32) -> Vec<f32> {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -439,6 +475,27 @@ mod tests {
             }
         }
         tp
+    }
+
+    /// A signal that ends on a transient: its inter-sample peaks sit between the last samples,
+    /// which the causal interpolator only reaches with later input. The flush must read what the
+    /// same signal followed by silence reads, without touching the loudness.
+    #[test]
+    fn a_flush_completes_the_true_peak_of_a_signal_that_ends_on_a_transient() {
+        let mut x = vec![0.0f32; 4_800];
+        x.extend([0.7, 0.7, -0.7, -0.7]);
+        let mut padded = x.clone();
+        padded.extend([0.0; TP_TAPS]);
+        let mut m = LoudnessMeter::new(48_000.0, 1);
+        let want = true_peak_reference(&m.tp_coefs, &padded);
+        m.process(&[x.clone()], x.len());
+        let (before, lufs) = (m.true_peak, m.integrated_lufs());
+        assert!(want > before * 1.1, "the transient's true peak is past the last sample: {before} vs {want}");
+        m.flush_true_peak();
+        assert_eq!(m.true_peak.to_bits(), want.to_bits());
+        assert_eq!(m.integrated_lufs().to_bits(), lufs.to_bits(), "loudness unchanged");
+        m.flush_true_peak();
+        assert_eq!(m.true_peak.to_bits(), want.to_bits(), "a second flush changes nothing");
     }
 
     #[test]
