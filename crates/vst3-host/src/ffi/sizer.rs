@@ -652,6 +652,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());
@@ -688,6 +689,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());
@@ -722,10 +724,11 @@ mod tests {
     #[test]
     fn a_user_closed_window_takes_the_view_away() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
-        // Windows are created on the app's UI thread, named "main" here.
+        // Windows are created on the app's registered UI thread, which this test thread stands in for.
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let mut win = super::super::window::HostWindow::new("close test", 320.0, 240.0).expect("host window");
@@ -735,10 +738,10 @@ mod tests {
                 let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
                 sizer.set_view(Some(view.clone()), true);
                 win.raise();
-                assert!(win.is_visible(), "the window shows before it is closed");
+                assert!(win.is_open(), "the window is open before it is closed");
                 // SAFETY: a live window of this thread.
                 unsafe { SendMessageW(win.raw().cast(), WM_CLOSE, 0, 0) };
-                assert!(!win.is_visible(), "the close hid the window");
+                assert!(!win.is_open(), "the close closed the window");
                 assert!(!sizer.resizable(), "a closed editor still negotiates resizes");
                 let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
                 // SAFETY: our own frame, called with the view and a valid rect.
@@ -751,17 +754,19 @@ mod tests {
             .expect("test thread");
     }
 
-    /// A plugin `resizeView` whose `onSize` refuses the size puts the window back to the size the
-    /// view last took, rather than leaving it at the refused one.
+    /// A plugin `resizeView` whose `onSize` refuses the size puts the window back at the full
+    /// bounds it had before the request, rather than restoring only the size at a corrected position.
     #[cfg(windows)]
     #[test]
     fn a_plugin_resize_the_view_refuses_puts_the_window_back() {
         use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
-        // Windows are created on the app's UI thread, named "main" here.
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+        // Windows are created on the app's registered UI thread, which this test thread stands in for.
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let client = |h: *mut c_void| {
                     let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     // SAFETY: a live window of this thread; `c` is writable.
@@ -777,17 +782,50 @@ mod tests {
                 let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
                 sizer.set_view(Some(view.clone()), true);
                 assert_eq!(client(win.raw()), (320, 240));
+                let hwnd = win.raw().cast();
+                // SAFETY: `hwnd` is a live window of this thread.
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                // SAFETY: zero is a valid bit pattern for this plain Win32 struct before `cbSize` is set.
+                let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                // SAFETY: `monitor` is valid for this window and `info` is valid, writable memory.
+                assert_ne!(unsafe { GetMonitorInfoW(monitor, &mut info) }, 0);
+                let work = info.rcWork;
+                let mut before = RECT::default();
+                // SAFETY: a live window of this thread; `before` is valid, writable memory.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut before) }, 0);
+                let (width, height) = (before.right - before.left, before.bottom - before.top);
+                let (x, y) = (work.right - width, work.bottom - height);
+                // SAFETY: a live window of this thread; only its position changes.
+                assert_ne!(unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }, 0);
+                // SAFETY: as above.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut before) }, 0);
+                assert_eq!((before.left, before.top, before.right, before.bottom), (x, y, x + width, y + height));
                 fake.size_answer.store(sb::kResultFalse, Ordering::Relaxed);
                 let mut r = sb::ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
                 // SAFETY: our own frame, called with the attached view and a valid rect.
                 assert_ne!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
                 assert_eq!(*fake.sizes.lock().unwrap(), vec![(640, 480)], "the view was asked");
                 assert_eq!(client(win.raw()), (320, 240), "the window kept a size the view refused");
-                // An accepted size moves the window.
+                let mut after = RECT::default();
+                // SAFETY: as above.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut after) }, 0);
+                assert_eq!(
+                    (after.left, after.top, after.right, after.bottom),
+                    (before.left, before.top, before.right, before.bottom),
+                    "a refused resize left the window moved"
+                );
+                // An accepted size still gets its position correction once the view has taken it.
                 fake.size_answer.store(sb::kResultOk, Ordering::Relaxed);
                 // SAFETY: as above.
                 assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
                 assert_eq!(client(win.raw()), (640, 480));
+                // SAFETY: as above.
+                assert_ne!(unsafe { GetWindowRect(hwnd, &mut after) }, 0);
+                assert!(
+                    after.left >= work.left && after.top >= work.top && after.right <= work.right && after.bottom <= work.bottom,
+                    "an accepted resize was not corrected back inside the work area"
+                );
                 win.close();
             })
             .expect("spawn")
@@ -924,6 +962,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(move || {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());
@@ -994,6 +1033,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(move || {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());
@@ -1030,6 +1070,69 @@ mod tests {
         let dropped_during_on_size = done.recv_timeout(Duration::from_secs(10)).expect("the resize finished");
         worker.join().expect("drop thread");
         assert!(!dropped_during_on_size, "the drop finished while onSize still ran");
+    }
+
+    /// A Wayland window standing in for one on a compositor: counts its commits, and keeps its
+    /// size while `fail` is set (as when no new buffer could be made).
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct TestWindow {
+        fail: std::sync::atomic::AtomicBool,
+        commits: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl super::super::window::Parent for TestWindow {
+        fn objects(&self) -> super::super::window::Objects {
+            super::super::window::Objects::default()
+        }
+        fn resize(&self, _w: f64, _h: f64) -> Result<(), String> {
+            if self.fail.load(Ordering::Relaxed) { Err("no buffer".into()) } else { Ok(()) }
+        }
+        fn commit(&self) {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A view in a Wayland window hears `onSize` before its `resizeView` returns, as the VST3 SDK
+    /// asks, and the window is committed after that (the compositor moves the view's subsurface
+    /// then). A size the window could not take is refused, and the view isn't told it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wayland_resize_reaches_on_size_within_the_call_and_only_once_applied() {
+        use sb::IWaylandFrameTrait;
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone()));
+        let win = Arc::new(TestWindow::default());
+        frame.set_wayland(Some(win.clone()), (320, 240));
+        let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        sizer.set_view(Some(view.clone()), false);
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let w = win.clone();
+        *fake.in_size.lock().unwrap() = Some(Box::new(move || seen_tx.send(w.commits.load(Ordering::Relaxed)).unwrap()));
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
+        // SAFETY: our own frame, called with the attached view and a valid rect.
+        assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+        assert_eq!(*fake.sizes.lock().unwrap(), vec![(500, 400)], "onSize came before resizeView returned");
+        let during = seen.try_recv().expect("onSize ran");
+        assert!(win.commits.load(Ordering::Relaxed) > during, "the window was committed after onSize");
+        let wf = frame.as_com_ref::<sb::IWaylandFrame>().unwrap();
+        let mut parent = sb::ViewRect { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: our own frame, with a valid out-pointer.
+        unsafe { wf.getParentSurface(&mut parent, std::ptr::null_mut()) };
+        assert_eq!((parent.right, parent.bottom), (500, 400), "the parent reports its new size");
+
+        win.fail.store(true, Ordering::Relaxed);
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
+        // SAFETY: as above.
+        assert_ne!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk, "a size the window kept was answered as applied");
+        assert_eq!(fake.sizes.lock().unwrap().len(), 1, "the view heard of a size the window never took");
+        assert_eq!(sizer.last(), (500.0, 400.0));
+        // SAFETY: as above.
+        unsafe { wf.getParentSurface(&mut parent, std::ptr::null_mut()) };
+        assert_eq!((parent.right, parent.bottom), (500, 400), "the parent still reports the size it has");
     }
 
     #[test]

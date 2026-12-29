@@ -1,6 +1,8 @@
-//! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates.
+//! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates, and `cargo xtask bench`.
 
+mod exchange;
 mod ico;
+mod plugins;
 mod unsafe_locations;
 mod version;
 
@@ -38,12 +40,14 @@ fn cargo_command(mut command: Command, args: &[&str]) -> Result<(), String> {
 /// Layer table: crate name (minus `soundcraft-`) → layer. Apps and xtask are exempt.
 const LAYERS: &[(&str, u8)] = &[
     ("time", 0),
+    ("ltc", 1),
     ("midi", 0),
     ("video", 0),
     ("dsp", 1),
     ("clap-host", 1),
     ("vst3-host", 1),
     ("au-host", 1),
+    ("winmm-midi", 1),
     ("model", 2),
     ("mix", 3),
     ("interchange", 3),
@@ -135,9 +139,17 @@ fn parity() -> Result<(), String> {
     cargo(&["run", "-q", "-p", "soundcraft-cli", "--", "parity", "--write", "docs/parity-checklist.md"])
 }
 
+/// How many tracks play in time and how much memory long sessions take, on this computer. Not part
+/// of `ci`: the numbers depend on the machine.
+fn bench(args: &[String]) -> Result<(), String> {
+    let run = ["run", "--release", "-q", "-p", "soundcraft-engine", "--example", "session_bench", "--"];
+    cargo(&run.into_iter().chain(args.iter().map(String::as_str)).collect::<Vec<_>>())
+}
+
 /// Crates that must compile for the web.
 const WASM: &[&str] = &[
     "soundcraft-time",
+    "soundcraft-ltc",
     "soundcraft-midi",
     "soundcraft-video",
     "soundcraft-dsp",
@@ -284,9 +296,12 @@ fn main() -> ExitCode {
         Some("assets") => assets(),
         Some("parity") => parity(),
         Some("wasm") => wasm(),
+        Some("bench") => bench(args.get(1..).unwrap_or(&[])),
         Some("version") => version::run(args.get(1..).unwrap_or(&[])),
+        Some("plugins") => plugins::run(args.get(1..).unwrap_or(&[])),
+        Some("exchange") => exchange::run(args.get(1..).unwrap_or(&[])),
         Some("ico") => ico::run(args.get(1..).unwrap_or(&[])),
-        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|version>".into()),
+        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|bench|version|plugins|exchange>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
