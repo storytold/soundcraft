@@ -254,3 +254,45 @@ fn clip_menu_shows_a_shortcut_only_where_it_does_the_same() {
     assert_eq!(h.state().engine.session().edit.selected_clips.len(), 1, "the Grabber click should select the clicked clip");
     assert!(!shows(&h, "Delete"), "Delete removes the selected clip by id, its shortcut clears the clip's span");
 }
+
+/// The edit toolbar and the floating Transport window both open the Play menu.
+#[test]
+fn either_play_menu_draws_loop_playback_and_clicking_its_label_toggles_it() {
+    use egui::accesskit::Role;
+    for floating in [false, true] {
+        let mut h = demo();
+        h.state_mut().ui.show_transport = floating;
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        let plays: Vec<_> = h.query_all_by_role_and_label(Role::Button, "Play").map(|node| node.rect().center()).collect();
+        assert_eq!(plays.len(), if floating { 2 } else { 1 });
+        let play = plays.into_iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        press(&mut h, play.x, play.y, PointerButton::Secondary);
+        for _ in 0..10 {
+            step(&mut h);
+        }
+        let check = h.get_by_role_and_label(Role::CheckBox, "Loop Playback").rect();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Loop Playback" && !t.galley.elided => {
+                    Some(t.visual_bounding_rect().intersect(shape.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("Loop Playback is painted beside its checkbox");
+        assert!(
+            label.is_positive() && check.y_range().contains(label.center().y) && label.left() > check.left(),
+            "label {label:?}, checkbox {check:?}"
+        );
+        let before = h.state().engine.session().edit.loop_playback;
+        press(&mut h, label.center().x, label.center().y, PointerButton::Primary);
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        assert_ne!(h.state().engine.session().edit.loop_playback, before);
+    }
+}

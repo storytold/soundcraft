@@ -1250,15 +1250,11 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
 /// reaches it (and passes over it without changing it while disabled).
 pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
     use craft_ui::contract::{Bind, Props as _, Show as _};
-    let mut check = craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled);
-    // A horizontal menu row sizes itself from its children. Measuring the box alone leaves
-    // no room for the label before the next check box in Send Options.
+    let check = craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled);
+    // A menu column justifies its children. Give each checkbox a natural-width row
+    // so Craft lays out both the box and its label, including in scrolling menus.
     if egui::containers::menu::is_in_menu(ui) && !ui.layout().main_dir().is_horizontal() {
-        // Let the longest entry set the popup width, including when a scroll
-        // area offers its full viewport to a checkbox below the fold.
-        let size = check.measure_in(ui, craft_behavior::Proposal::Ideal);
-        let (id, rect) = ui.allocate_space(size);
-        check.id(id).show_at(ui, rect).response
+        ui.horizontal(|ui| check.show(ui).response).inner
     } else {
         check.show(ui).response
     }
