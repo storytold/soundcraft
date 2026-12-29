@@ -357,6 +357,8 @@ pub(crate) struct Strip {
     clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
+    /// What its plugins' latency is over [`MAX_LATENCY`]: nothing makes up for that part.
+    pub(crate) over_limit: usize,
     /// Sample ages of the selected send taps after their actual applied alignment.
     /// How late the sound was that the inserts got in the last block.
     pub(crate) input_age: SignalAge,
@@ -798,6 +800,12 @@ impl AheadLine {
 }
 
 impl Strip {
+    /// Its plugins delay it by `total` samples: at most [`MAX_LATENCY`] of them count, and the rest is noted.
+    fn set_latency(&mut self, total: usize) {
+        self.latency = total.min(MAX_LATENCY);
+        self.over_limit = total - self.latency;
+    }
+
     /// The track starts playing its frozen audio: its plugins stop here, so they start afresh when
     /// they are used again, the clips' notes held there struck anew.
     pub(crate) fn rest_plugins(&mut self) {
@@ -948,6 +956,7 @@ impl Strip {
             started: false,
             clipbuf: Vec::new(),
             latency: 0,
+            over_limit: 0,
             input_age: SignalAge::Known(0),
             fed_age: SignalAge::Known(0),
             resting: false,
@@ -1504,7 +1513,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
     }
     strip.gr = gr;
-    strip.latency = latency.min(MAX_LATENCY);
+    strip.set_latency(latency);
     strip.input_age = input_age;
     strip.send_pre_age = send_age;
     strip.send_post_age = send_age;
@@ -1773,7 +1782,7 @@ fn play_frozen(t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
     strip.listening = false;
     strip.heard = 0..0;
     strip.gr = 0.0;
-    strip.latency = 0;
+    strip.set_latency(0);
     strip.input_age = strip.frozen_age.delayed(late);
     strip.send_pre_age = strip.input_age;
     strip.send_post_age = strip.input_age;
@@ -1871,7 +1880,7 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
         push_params(slot, ins, t, i, blk.clock(age.delayed(latency)).at(0));
         latency = latency.saturating_add(slot.plugin.latency());
     }
-    strip.latency = latency.min(MAX_LATENCY);
+    strip.set_latency(latency);
 }
 
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {

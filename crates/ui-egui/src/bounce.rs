@@ -199,8 +199,15 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             );
             let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
+            let late: Vec<&str> = done.late_tracks.iter().map(|l| l.track.as_str()).collect();
             // First, so a narrow window doesn't cut it off.
-            Some([missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" "))
+            Some(
+                [missing_audio(&missing), failed_plugins(&failed), late_tracks(&late), Some(bounced)]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
         }
         Err(e) => {
             if let Some(export) = app.stems.take() {
@@ -300,6 +307,19 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
+/// The status line about tracks that are late in a bounce or a Commit.
+fn late_tracks(late: &[&str]) -> Option<String> {
+    match late {
+        [] => None,
+        [track] => Some(crate::localized_format!("The plugins on {track} delay it by more than can be corrected, so it is late.", track = track)),
+        many => Some(crate::localized_format!(
+            "The plugins on {count} tracks delay them by more than can be corrected, so they are late: {names}.",
+            count = many.len(),
+            names = many.join(", ")
+        )),
+    }
+}
+
 /// The status line about audio (each with its track) that a bounce was rendered without.
 fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
     match missing {
@@ -326,7 +346,7 @@ fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts what a command's `reply` says is missing from what it rendered on the status line.
+/// Puts what a command's `reply` says is missing from what it rendered, or late in it, on the status line.
 pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
     let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
         let all = reply[list].as_array().into_iter().flatten();
@@ -334,7 +354,8 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
     };
     let missing = missing_audio(&listed("missing_audio", "audio"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
-    let status: Vec<String> = [missing, failed].into_iter().flatten().collect();
+    let late: Vec<&str> = reply["late_tracks"].as_array().into_iter().flatten().filter_map(|x| x["track"].as_str()).collect();
+    let status: Vec<String> = [missing, failed, late_tracks(&late)].into_iter().flatten().collect();
     if !status.is_empty() {
         app.ui.say(status.join(" "));
     }

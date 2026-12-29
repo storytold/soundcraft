@@ -53,6 +53,30 @@ pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, s
     }
 }
 
+/// A track that is late in a render: its plugins delay it by more than delay compensation handles.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LateTrack {
+    pub track: String,
+    /// How late it is, in samples at the session's rate.
+    pub samples: usize,
+    /// The stems it is late in, by file name (none for a bounce to one file).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: TrackId,
+}
+
+/// Adds the tracks of `s` in `tracks`, each with how many samples late it is, to `late`: each once.
+pub(crate) fn note_late_tracks(late: &mut Vec<LateTrack>, s: &Session, tracks: &[(TrackId, usize)]) {
+    for (track, samples) in tracks {
+        let Some(t) = s.track(*track) else { continue };
+        if !late.iter().any(|known| known.place == *track) {
+            late.push(LateTrack { track: t.name.clone(), samples: *samples, files: Vec::new(), place: *track });
+        }
+    }
+}
+
 /// Audio that a render had to leave out because its file is missing: a clip's, or a plugin's sample.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MissingAudio {
@@ -133,6 +157,24 @@ pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[Fai
     };
     add_warning(reply, text);
     reply["failed_plugins"] = serde_json::json!(failed);
+}
+
+/// Puts `late` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_late_tracks(reply: &mut serde_json::Value, late: &[LateTrack]) {
+    let name = |l: &LateTrack| match l.files.as_slice() {
+        [] => format!("{} by {} samples", l.track, l.samples),
+        files => format!("{} by {} samples (in {})", l.track, l.samples, files.join(", ")),
+    };
+    let text = match late {
+        [] => return,
+        [one] => format!("the plugins of a track delay it by more than can be corrected, so it is late: {}", name(one)),
+        many => {
+            let names: Vec<String> = many.iter().map(name).collect();
+            format!("the plugins of {} tracks delay them by more than can be corrected, so they are late: {}", many.len(), names.join(", "))
+        }
+    };
+    add_warning(reply, text);
+    reply["late_tracks"] = serde_json::json!(late);
 }
 
 /// Refuses `cmd` when the audio of `c` is missing. It would render as silence, and that silence would
@@ -351,8 +393,8 @@ fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
 }
 
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
-/// render are added to `failed`.
-pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
+/// render are added to `failed`, and a track whose plugins delay it by more than can be corrected to `late_tracks`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, late_tracks: &mut Vec<LateTrack>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -385,14 +427,16 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Err(EngineError::BadParams("track.commit".into(), format!("a sample is unavailable for a plug-in on `{}`", tr.name)));
     }
     let mut late = Vec::new();
-    let mut slots = Vec::new();
+    let (mut slots, mut over_limit) = (Vec::new(), Vec::new());
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
         let render = soundcraft_mix::render_track_pre_fader(s, t, range);
         late = render.late;
         slots = render.failed;
+        over_limit = render.over_limit;
         render.audio
     })?;
     note_failed_plugins(failed, s, &slots);
+    note_late_tracks(late_tracks, s, &over_limit);
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }

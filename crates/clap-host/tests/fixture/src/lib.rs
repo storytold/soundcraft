@@ -220,7 +220,12 @@ unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32
 }
 
 fn latency_for(mode: f64) -> u32 {
-    if mode >= 2.0 { 16 } else { 3 }
+    match mode {
+        2.0.. => 16,
+        // Only a state can hold a mode between the steps: 30 s at 48 kHz, more than a host makes up for.
+        m if m > 1.0 => 1_440_000,
+        _ => 3,
+    }
 }
 
 unsafe extern "C" fn deactivate(p: *const clap_plugin) {

@@ -214,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning and failed_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins and late_tracks as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -2181,14 +2181,15 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    let (mut out, mut failed, mut late) = (Vec::new(), Vec::new(), Vec::new());
     for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
+        if let Some(id) = crate::io::commit_track(e, t, &mut failed, &mut late)? {
             out.push(id);
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
+    crate::io::report_late_tracks(&mut reply, &late);
     Ok(reply)
 }
 
