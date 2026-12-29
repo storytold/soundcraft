@@ -412,7 +412,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         };
         let mut nc = c.clone();
-        nc.id = s.new_clip_id();
+        nc.id = crate::clip_effects::id_for_copy(s, c.id);
         // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
         // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
         // start.)

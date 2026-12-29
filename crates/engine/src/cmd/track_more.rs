@@ -282,7 +282,7 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let mut clips = Vec::new();
         for mut c in midi {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             clips.push(c);
         }
         let n = clips.len();
@@ -815,6 +815,8 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.write_midi_rtp", p)?;
     let s = e.session_mut();
     let mut notes = 0;
+    // The clips as they were and as they are written, for what Step Swing remembers of their notes.
+    let mut written = Vec::new();
     for t in &tracks {
         let r = rtp_of(s, *t);
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -822,6 +824,7 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
         // The settings are the track's: they go away for all its playlists, so all get them written.
         for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
+            let was = (sequence.notes.clone(), sequence.ctrls.clone());
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
                 n.pitch = transposed(n.pitch);
@@ -839,10 +842,14 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
                     c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
                 }
             }
+            written.push((c.id, was, (sequence.notes.clone(), sequence.ctrls.clone())));
             super::midi::sort_tracked(sequence);
         }
         let pre = format!("rtp.{}.", t.0);
         s.edit.values.retain(|k, _| !k.starts_with(&pre));
+    }
+    for (id, was, now) in written {
+        crate::clip_effects::follow_swing(s, id, (&was.0, &now.0), (&was.1, &now.1));
     }
     Ok(json!({"notes": notes}))
 }

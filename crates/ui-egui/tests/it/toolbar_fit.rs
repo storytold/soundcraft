@@ -8,7 +8,6 @@ use soundcraft_ui_egui::{Services, SoundApp, theme::Tokens, toolbar};
 /// What the toolbar painted: its panel, the divider that ends each group, anything wide and thin (a scroll bar) and
 /// everything else it holds.
 struct Painted {
-    #[cfg_attr(not(target_os = "macos"), expect(dead_code, reason = "read by the macOS-only fit test"))]
     panel: Rect,
     groups: Vec<Rect>,
     bars: Vec<Rect>,
@@ -69,10 +68,7 @@ fn paint(width: f32) -> Painted {
     painted
 }
 
-/// The window of #704 is a Mac's, and the toolbar is drawn there in the Mac's UI font (Helvetica Neue). Other systems
-/// draw it in their own, wider on Linux (DejaVu Sans), where it may scroll at this width: the narrow-window test covers
-/// that on every system.
-#[cfg(target_os = "macos")]
+/// The window of #704: the toolbar draws in the same face, Inter, on every system.
 #[test]
 fn every_section_fits_a_1470_point_window_without_a_scroll_bar() {
     let p = paint(1470.0);
