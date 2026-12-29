@@ -46,12 +46,14 @@ use soundcraft_dsp::Transport;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+mod activation;
 mod bundle;
 mod events;
 mod gui;
+pub(crate) use gui::on_main_thread;
 mod host;
 mod instance;
 /// The timers and descriptors a plugin registered through `clap.timer-support` and
@@ -61,26 +63,30 @@ mod instance;
 /// at least every 30 ms while an editor is open).
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop;
+/// Negotiates embedded editors' host-window resizes with the plugin.
+mod sizer;
 
 pub(crate) use bundle::Bundle;
 pub(crate) use events::Event;
 #[cfg(test)]
 use events::transport_event;
 pub(crate) use gui::GuiLink;
-pub(crate) use instance::{Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam};
+pub(crate) use instance::{Hosted, Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam, release_dropped};
 
 /// Most plugins one factory may report (hostile-input cap).
 const MAX_PLUGINS_PER_FACTORY: u32 = 1024;
 /// Most parameters read from one plugin.
 pub(crate) const MAX_PARAMS: u32 = 4096;
 /// Most audio ports per direction we provide buffers for.
-pub(crate) const MAX_PORTS: u32 = 16;
+pub(crate) const MAX_PORTS: u32 = 64;
 /// Most channels per audio port.
 pub(crate) const MAX_PORT_CHANNELS: u32 = 64;
 /// Most feature strings read from a descriptor.
 const MAX_FEATURES: usize = 64;
 /// Capacity of the per-block event list (preallocated: `process` never allocates).
-pub(crate) const EVENT_CAP: usize = 1024;
+// A seek can restore 16 channels of CCs, bend, pressure, program and bank state
+// before current-block events arrive. Leave space for that chase and note-offs.
+pub(crate) const EVENT_CAP: usize = 8192;
 /// Largest plugin state we accept from `clap_plugin_state.save` (hostile-input cap).
 pub(crate) const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
