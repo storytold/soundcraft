@@ -5,6 +5,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
+use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
@@ -260,4 +261,38 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     if let Some(win) = unsafe { window.cast::<NSWindow>().as_ref() } {
         win.setContentSize(NSSize::new(w, h));
     }
+}
+
+/// What the system says this process has used so far.
+fn usage() -> Option<libc::rusage_info_v4> {
+    // SAFETY: a plain C struct of integers, for which all zeros is a value.
+    let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is writable and of the type that `RUSAGE_INFO_V4` names.
+    let failed = unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) };
+    (failed == 0).then_some(usage)
+}
+
+/// How many bytes this process has read from disks, on any thread. What the system still had in memory isn't counted.
+pub fn reads_of_process() -> Option<u64> {
+    usage().map(|usage| usage.ri_diskio_bytesread)
+}
+
+/// How many bytes of memory this process takes up now.
+pub fn memory_of_process() -> Option<u64> {
+    usage().map(|usage| usage.ri_phys_footprint)
+}
+
+/// The longest [`run_main_loop`] goes on to a next piece of work.
+const RUN_FOR: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Runs what waits for the main thread's run loop. Only on that thread, and only when the loop isn't running already:
+/// the app's own events come through it, and one handled here would be inside of whatever called this.
+pub fn run_main_loop() {
+    if !on_main_thread() || CFRunLoop::main().is_none_or(|main| main.current_mode().is_some()) {
+        return;
+    }
+    // SAFETY: a constant of the system.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    let started = std::time::Instant::now();
+    while CFRunLoop::run_in_mode(mode, 0.0, true) == CFRunLoopRunResult::HandledSource && started.elapsed() < RUN_FOR {}
 }

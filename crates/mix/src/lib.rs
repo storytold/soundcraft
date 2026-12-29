@@ -209,27 +209,40 @@ pub(crate) struct Wait {
     waited: std::time::Duration,
     /// Whether the log says that the limit was reached.
     warned: bool,
-    /// How often the process had read from files, and when that was last seen to go up.
+    /// How much the process had read from files, and when it was last seen to load something.
     reads: Option<u64>,
     read: Option<std::time::Instant>,
+    /// How much memory it took up at the last sign of loading, or the least since.
+    memory: Option<u64>,
 }
+
+/// How much more memory is a sign of loading: more than what drawing the window makes it go up and down by (some 6 MB).
+const LOADED_BYTES: u64 = 16 << 20;
 
 impl Wait {
     pub(crate) fn new(settle: std::time::Duration, quiet: std::time::Duration, limit: std::time::Duration) -> Self {
-        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None }
+        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None, memory: None }
     }
 
     /// Files read from now on count.
     pub(crate) fn watch_files(&mut self) {
         self.reads = soundcraft_vst3_host::reads_of_process();
+        self.memory = soundcraft_vst3_host::memory_of_process();
+        // Where memory is counted, a file that the system still had in it isn't, and a plugin's second copy may load into
+        // what the first let go of. So making the plugins counts as loading there, as it nearly always does on Windows.
+        self.read = self.memory.map(|_| std::time::Instant::now());
     }
 
     /// Whether a wait that began at `round` goes on.
     fn goes_on(&mut self, round: std::time::Instant) -> bool {
         let reads = soundcraft_vst3_host::reads_of_process();
-        if reads != self.reads {
+        let memory = soundcraft_vst3_host::memory_of_process();
+        let grew = memory.zip(self.memory).is_some_and(|(now, before)| now >= before.saturating_add(LOADED_BYTES));
+        if reads != self.reads || grew {
             (self.reads, self.read) = (reads, Some(std::time::Instant::now()));
+            self.memory = memory;
         }
+        self.memory = self.memory.min(memory);
         match self.read.filter(|_| self.for_files) {
             Some(read) => read.max(round).elapsed() < self.quiet,
             None => round.elapsed() < self.settle,
@@ -916,6 +929,7 @@ impl MixEngine {
     /// or while processing (VST3): it may only delay by it once prepared again. Offline only: it allocates
     /// and sleeps.
     pub(crate) fn continue_warm_up(&mut self, s: &Session, w: &mut WarmUp, wait: &mut Wait) -> Option<bool> {
+        soundcraft_vst3_host::run_main_loop();
         for id in &w.waiting {
             if self.strips.get_mut(id).is_some_and(idle_restarts) && !w.restarted.contains(id) {
                 w.restarted.push(*id);
@@ -982,6 +996,7 @@ impl MixEngine {
     /// aren't heard, and some would load their sounds in it. True when an insert's or an instrument's
     /// latency changed (both are delay-compensated).
     pub(crate) fn idle_plugins(&mut self) -> bool {
+        soundcraft_vst3_host::run_main_loop();
         let mut changed = false;
         for s in self.strips.values_mut().filter(|s| !s.plays_frozen) {
             for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {

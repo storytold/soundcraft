@@ -25,6 +25,7 @@
 //! - "Fixture Kit Synth" (`Instrument|Synth`): "Fixture Synth", but silent until it has loaded its
 //!   sounds. On Windows a thread reads them from a file piece by piece, and posts each piece to the
 //!   hidden window of the thread that made the plugin; it reads the next one once that arrived.
+//!   On macOS the thread takes memory for them and hands each piece to the main thread's queue.
 //! - "Fixture CC Synth" (`Instrument|Synth`): a single-component instrument that hosts MIDI
 //!   controllers the way JUCE does: 16 × 130 visible stand-in parameters (`IMidiMapping` on every
 //!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
@@ -2087,7 +2088,7 @@ mod messages {
         window::gone(_object);
     }
 
-    /// Sounds that load in pieces, each finished by a message. Elsewhere than on Windows they are there at once.
+    /// Sounds that load in pieces, each finished by a message. Elsewhere than on Windows and macOS they are there at once.
     pub struct Kit(Arc<AtomicU32>);
 
     /// How many pieces there are, and how long a thread is busy with each: more in all than a host that
@@ -2095,17 +2096,63 @@ mod messages {
     const PIECES: u32 = 6;
     #[cfg(windows)]
     const PIECE: std::time::Duration = std::time::Duration::from_millis(100);
+    /// More in all than a host waits for on macOS when it sees no loading (1 s).
+    #[cfg(target_os = "macos")]
+    const PIECE: std::time::Duration = std::time::Duration::from_millis(300);
 
     impl Kit {
         pub fn load() -> Kit {
-            let arrived = Arc::new(AtomicU32::new(if cfg!(windows) { 0 } else { PIECES }));
+            let arrived = Arc::new(AtomicU32::new(if cfg!(any(windows, target_os = "macos")) { 0 } else { PIECES }));
             #[cfg(windows)]
             window::load(&arrived);
+            #[cfg(target_os = "macos")]
+            queue::load(&arrived);
             Kit(arrived)
         }
 
         pub fn loaded(&self) -> bool {
             self.0.load(Ordering::SeqCst) >= PIECES
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod queue {
+        use super::{PIECE, PIECES};
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Weak};
+
+        unsafe extern "C" {
+            static _dispatch_main_q: c_void;
+            fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
+        }
+
+        unsafe extern "C" fn arrive(count: *mut c_void) {
+            // SAFETY: from `Weak::into_raw` in `load`, and each piece of work runs once.
+            if let Some(count) = unsafe { Weak::from_raw(count as *const AtomicU32) }.upgrade() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// Takes memory for the sounds, on a thread that ends early once the kit is gone.
+        pub fn load(arrived: &Arc<AtomicU32>) {
+            let arrived = Arc::downgrade(arrived);
+            std::thread::spawn(move || {
+                for piece in 0..PIECES {
+                    // Never given back: the next copy would get the same memory, and the process would not grow.
+                    std::mem::forget(std::hint::black_box(vec![1u8; 24 << 20]));
+                    std::thread::sleep(PIECE);
+                    if arrived.strong_count() == 0 {
+                        return;
+                    }
+                    // SAFETY: the system's main queue; the work owns this `Weak`, and `arrive` takes it back.
+                    unsafe { dispatch_async_f(&raw const _dispatch_main_q, Weak::into_raw(arrived.clone()) as *mut c_void, arrive) };
+                    // The next piece waits for this one, without holding on to the kit.
+                    while arrived.upgrade().is_some_and(|count| count.load(Ordering::SeqCst) <= piece) {
+                        std::thread::sleep(PIECE / 20);
+                    }
+                }
+            });
         }
     }
 
