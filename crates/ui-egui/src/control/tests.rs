@@ -73,15 +73,14 @@ fn implicit_plugin_automation_commands_wait_for_plugin_tries() {
         ("automation.write_to_all", json!({})),
         ("automation.write_to_all", json!({"track": 1})),
         ("mix.instrument_param", json!({"track": 1, "param": "cutoff", "value": 0.5})),
-        ("automation.write_range", json!({"track": 1, "param": "plugin:a:7", "start": 0, "end": 50, "value": 0.5})),
+        ("automation.set_point", json!({"track": 1, "param": "plugin:a:7", "at": 0, "value": 0.5})),
         ("mix.insert_params", json!({"track": 1, "slot": 0, "params": {}})),
     ] {
         assert!(control_command_waits_for_try(id, &params), "{id} {params}");
     }
-    for (id, params) in [
-        ("automation.write_range", json!({"track": 1, "param": "volume", "start": 0, "end": 50, "value": 0.0})),
-        ("mix.volume", json!({"track": 1, "db": -3.0})),
-    ] {
+    for (id, params) in
+        [("automation.set_point", json!({"track": 1, "param": "volume", "at": 0, "value": 0.0})), ("mix.volume", json!({"track": 1, "db": -3.0}))]
+    {
         assert!(!control_command_waits_for_try(id, &params), "{id} {params}");
     }
 }
