@@ -520,13 +520,11 @@ impl Skin {
         }
     }
 
-    /// The frame of a dark display in `rect`, and the glass in it.
-    pub fn frame(&self, p: &Painter, rect: Rect) -> Rect {
-        if self.flat {
-            return rect;
+    /// The frame of a dark display in `rect`, [`Look::frame`] wide.
+    pub fn frame(&self, p: &Painter, rect: Rect) {
+        if !self.flat {
+            rounded_vgradient(p, rect, 9.0, self.pick(0x08090aff, 0x6d7076ff), self.pick(0x3b3d41ff, 0xf3f4f6ff));
         }
-        rounded_vgradient(p, rect, 9.0, self.pick(0x08090aff, 0x6d7076ff), self.pick(0x3b3d41ff, 0xf3f4f6ff));
-        rect.shrink(3.0)
     }
 
     /// The reflection on a display's glass: once under what the display shows, and `over` it once more, fainter.

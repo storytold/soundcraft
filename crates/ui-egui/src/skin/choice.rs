@@ -35,6 +35,15 @@ impl Look {
         }
     }
 
+    /// How wide the frame round a dark display is. It is there from the start: a graph that gave way to it once the
+    /// pictures are ready would move under a drag.
+    pub const fn frame(self) -> f32 {
+        match self {
+            Self::Flat | Self::Stock => 0.0,
+            Self::Metal | Self::Hardware => 3.0,
+        }
+    }
+
     /// The name it has in commands and in the settings.
     pub const fn id(self) -> &'static str {
         match self {

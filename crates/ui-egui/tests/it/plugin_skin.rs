@@ -305,3 +305,23 @@ fn the_top_row_keeps_its_widths_in_every_look_and_language() {
     });
     assert!(widths.iter().all(|width| *width == widths[0]), "{widths:?}");
 }
+
+/// The pictures come in while the window is in use: a band's disc on the graph stays under the pointer then.
+#[test]
+fn the_graph_stays_in_place_as_the_pictures_come_in() {
+    let (mut h, _) = harness(Look::Stock);
+    h.state_mut().run("ui.plugin_skin", json!({"plugin": "eq_7band", "skin": "metal"})).unwrap();
+    h.run_steps(1);
+    let disc = |h: &Harness<'_, SoundApp>| h.get_by_label("LMF").rect();
+    let first = disc(&h);
+    for _ in 0..1200 {
+        if shows_pictures(&h) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.run_steps(1);
+    }
+    assert!(shows_pictures(&h));
+    h.run_steps(2);
+    assert_eq!(disc(&h), first);
+}

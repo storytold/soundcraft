@@ -82,7 +82,10 @@ pub(super) fn eq_view(
         let size = egui::vec2(ui.available_width(), super::eq_panel::graph_height(ui, ui.available_height()));
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let rims: Vec<Rim> = view.bands.iter().map(|band| Rim::under(ui, egui::Id::unique(("eq_rim", tid.0, slot, band.freq)))).collect();
-        let glass = skin.map_or(rect, |skin| skin.frame(ui.painter(), rect));
+        if let Some(skin) = skin {
+            skin.frame(ui.painter(), rect);
+        }
+        let glass = rect.shrink(if super::has_skins(info.id) { app.ui.plugin_skins.of(info.id).frame() } else { 0.0 });
         let graph = |ui: &mut Ui| {
             // The surface and the scales are drawn here, with the numbers beside the plot; the plot itself takes the hand, the
             // keyboard and the screen reader.
