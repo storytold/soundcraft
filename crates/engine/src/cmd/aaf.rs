@@ -4,7 +4,7 @@ use crate::cmd;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "file.preview_aaf", "Analyze AAF", [], None, "{path, media_dir, composition?} — read-only plan and source properties", always, |e,p| {
+        cmd!(query "file.preview_aaf", "Analyze AAF", [], None, "{path: .aaf or .omf, media_dir, composition?} — read-only plan and source properties", always, |e,p| {
             let path = str_param(p,"path").ok_or_else(|| bad("file.preview_aaf","path required"))?;
             let media = str_param(p,"media_dir").ok_or_else(|| bad("file.preview_aaf","media_dir required"))?;
             crate::aaf::preview(e,path,media,str_param(p,"composition"))
@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data (AAF)...",
             ["File", "Import"],
             None,
-            "{plan, media_dir, selected:[track indices], media?: copy, mapping?: absolute|relative, offset_samples?: 0} — new editable tracks; copies selected sources with all available handles, and plays MXF recordings from where they are; undoable",
+            "{plan: from file.preview_aaf (AAF or OMF), media_dir, selected:[track indices], media?: copy, mapping?: absolute|relative, offset_samples?: 0, markers?: true} — new editable tracks, and the markers of an AAF with embedded audio; copies selected sources with all available handles, and plays MXF recordings from where they are; undoable",
             stopped,
             |e, p| {
                 stopped(e).map_err(|why| bad("file.import_aaf", why))?;

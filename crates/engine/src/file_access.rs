@@ -46,6 +46,8 @@ pub struct AutomationRoots {
     write: Vec<Root>,
     /// Folders nothing may be written in, even inside a write root ([`AutomationRoots::denying_writes_in`]).
     no_write: Vec<PathBuf>,
+    /// [`AutomationRoots::local`]: no folders compared, only paths written as network or device paths refused.
+    local: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -119,13 +121,32 @@ impl AutomationRoots {
             }
             Ok(roots)
         };
-        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)?, no_write: Vec::new() })))
+        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)?, no_write: Vec::new(), local: false })))
     }
 
     /// Roots that grant nothing: every read and every write is refused. An agent whose folders
     /// couldn't be opened gets these, never no roots at all (which would grant everything).
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new() })
+        Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: false })
+    }
+
+    /// Every path on this computer, read and written alike; on Windows a network, device or
+    /// non-disk verbatim path, or a link whose text leads to one, is refused before anything looks
+    /// it up (looking it up would contact that host). What a request on the person's own control
+    /// channel (`--control`) runs under: unconfined. It judges how a path is written, not where the
+    /// file lives: redirection Windows does without a link showing it, such as a drive letter
+    /// mapped to a network folder, still reaches that folder (though not, through a link, another
+    /// share). A link the walk can't judge from its text (an unreadable target, too many links, a
+    /// name Windows trims, a folder it can't look into) is refused rather than followed; a link
+    /// whose target doesn't exist passes, and the read then fails as file not found.
+    pub fn local() -> Arc<Self> {
+        Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: true })
+    }
+
+    /// Whether these are [`AutomationRoots::local`]: no agent folders, only the person's own
+    /// channel's refusal of network and device paths by their text.
+    pub fn is_local(&self) -> bool {
+        self.local
     }
 
     /// These roots, with nothing writable inside `dir` (the app's settings folder: the agent
@@ -161,6 +182,9 @@ impl AutomationRoots {
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
+        if self.local {
+            return "anywhere on this computer".to_string();
+        }
         let list = |roots: &[Root]| {
             if roots.is_empty() {
                 return "none".to_string();
@@ -174,6 +198,26 @@ impl AutomationRoots {
     /// of that kind. `Err` says why not.
     pub fn check(&self, path: impl AsRef<Path>, access: Access) -> Result<(), String> {
         let path = path.as_ref();
+        if self.local {
+            refuse_network_and_device(path)?;
+            // As in `resolve`: a device name names no file, and a name Windows trims could hide a
+            // link from the walk below.
+            if cfg!(windows) && path.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
+                return Err(format!("automation path rejected: reserved device names are not allowed: {}", path.display()));
+            }
+            if cfg!(windows) && has_trimmed_name(path) {
+                return Err(format!("automation path rejected: a name Windows trims: {}", path.display()));
+            }
+            // A link whose text leads off this computer's disks is refused before it is followed,
+            // as `resolve` does for roots. Only Windows has such prefixes.
+            if cfg!(windows)
+                && let Ok(absolute) = std::path::absolute(path)
+                && let Some(why) = link_leads_to_refused_prefix(&absolute, &[])
+            {
+                return Err(format!("automation path rejected: {why}: {}", path.display()));
+            }
+            return Ok(());
+        }
         let shown_path = path.display();
         let roots = match access {
             Access::Read => &self.read,
@@ -200,6 +244,24 @@ impl AutomationRoots {
             (_, Access::Read) => Err(format!("automation path rejected: outside the read roots {}: {shown_path}", shown.join(", "))),
             (_, Access::Write) => Err(format!("automation path rejected: outside the write roots {}: {shown_path}", shown.join(", "))),
         }
+    }
+}
+
+impl AutomationRoots {
+    /// [`AutomationRoots::check`] for a path `std::fs::canonicalize` returned for a path that
+    /// passed it. On Windows a file on a mapped drive comes back as `\\?\UNC\host\share\…`: the
+    /// local scope lets that through (the person's mapped drive led there), roots compare it as
+    /// [`AutomationRoots::check`] does (a root on that drive stands on its share).
+    pub fn check_canonical(&self, path: impl AsRef<Path>, access: Access) -> Result<(), String> {
+        let path = path.as_ref();
+        if self.local && cfg!(windows) && path.to_string_lossy().starts_with(r"\\?\UNC\") {
+            // Its own share is allowed; a link below it that leads to another one isn't.
+            return match link_leads_to_refused_prefix(path, &[path]) {
+                Some(why) => Err(format!("automation path rejected: {why}: {}", path.display())),
+                None => Ok(()),
+            };
+        }
+        self.check(path, access)
     }
 }
 
@@ -282,9 +344,89 @@ pub fn check_read(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Read))
 }
 
+/// `Err` when `path`, read as text, starts with a Windows network, device or non-disk verbatim
+/// prefix (elsewhere such paths name local files), whether or not roots are in force. For paths
+/// taken from a file's contents, such as an AAF locator: refused before anything looks them up.
+pub fn refuse_network_and_device(path: &Path) -> Result<(), String> {
+    let refused = |p: &Path| refused_prefix(p, &[]).map_or(Ok(()), |why| Err(format!("automation path rejected: {why}: {}", path.display())));
+    refused(path)?;
+    // `absolute` reads `\\server` written with mixed separators as the share it names.
+    if let Ok(absolute) = std::path::absolute(path) {
+        refused(&absolute)?;
+    }
+    Ok(())
+}
+
+/// [`check_read`] for a path `std::fs::canonicalize` returned for a path that passed it
+/// ([`AutomationRoots::check_canonical`]). Always, without roots in force.
+pub fn check_read_canonical(path: impl AsRef<Path>) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_canonical(path.as_ref(), Access::Read))
+}
+
+/// Whether no link along `path` that can be read leads to a Windows network, device or non-disk
+/// verbatim prefix, judged from each link's own text, so following them can't contact another
+/// computer (other than the share or verbatim prefix one of `roots`, folders the person chose,
+/// stands on). Always elsewhere, where there are no such prefixes. For deciding whether to look up a
+/// path taken from a file's contents when no roots are in force to judge it. A link whose target
+/// can't be told apart from such a path (a name Windows trims, a target that can't be read, too many
+/// links) says no as well. A folder whose attributes can't be read, where no link is seen, can't be
+/// judged, and the lookup goes ahead as it would without this check.
+pub fn links_stay_on_disk(path: &Path, roots: &[&Path]) -> bool {
+    !cfg!(windows) || !std::path::absolute(path).is_ok_and(|absolute| leads_off_disk(link_leads_to_refused_prefix(&absolute, roots)))
+}
+
+/// Whether a refusal from [`link_leads_to_refused_prefix`] is for a link that leads, or may lead, off
+/// this computer's disks (another computer, a device or a non-disk verbatim path): every refusal for
+/// a link, also one whose target couldn't be judged, rather than one for a folder that couldn't be looked at.
+fn leads_off_disk(why: Option<&str>) -> bool {
+    why.is_some_and(|why| {
+        [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM, LINK_TO_DEVICE_NAME, LINK_TO_TRIMMED_NAME, LEADS_NOWHERE, TOO_MANY_LINKS].contains(&why)
+    })
+}
+
+/// The refusal for a link to a reserved device name (`NUL`, `COM1`).
+const LINK_TO_DEVICE_NAME: &str = "a link to a reserved device name";
+
+/// The refusal for a link to a name ending in a period or space, which Win32 lookups trim but the
+/// kernel follows as written.
+const LINK_TO_TRIMMED_NAME: &str = "a link to a name Windows trims";
+
+/// The refusal for a chain of links too long to follow to its end.
+const TOO_MANY_LINKS: &str = "too many links";
+
+/// Whether a single file `name` can name no file on this system: on Windows a device name
+/// (`CON.wav`), a name ending in a period or space, which Win32 trims, or a name holding a
+/// character Windows file names can't (`< > : " / \ | ? *` or a control character), such as a
+/// Mac's `Take 1?.wav`. Never elsewhere, where those are ordinary names.
+pub fn names_no_file(name: &std::ffi::OsStr) -> bool {
+    let text = name.to_string_lossy();
+    let unheld = |c: char| u32::from(c) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+    cfg!(windows) && (is_device_name(&text) || has_trimmed_name(Path::new(name)) || text.chars().any(unheld))
+}
+
+/// Whether `error`, from [`check_read`] or [`check_write`], says the path couldn't be looked up
+/// (a name the system refuses, a missing drive) or is a link that leads nowhere, rather than that
+/// it lies outside the roots: for a file named in a document, it names no file there.
+pub fn is_unresolvable(error: &str) -> bool {
+    [format!("automation path rejected: {CANNOT_RESOLVE} "), format!("automation path rejected: {LEADS_NOWHERE}: ")]
+        .iter()
+        .any(|p| error.starts_with(p))
+}
+
+/// The opening words of a refusal for a path the system couldn't look up, and of one for a link
+/// that leads nowhere: one wording for the messages and for [`is_unresolvable`].
+const CANNOT_RESOLVE: &str = "cannot resolve";
+const LEADS_NOWHERE: &str = "a link that leads nowhere";
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))
+}
+
+/// [`check_write`] for a path `std::fs::canonicalize` returned for a path that passed it
+/// ([`AutomationRoots::check_canonical`]). Always, without roots in force.
+pub fn check_write_canonical(path: impl AsRef<Path>) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_canonical(path.as_ref(), Access::Write))
 }
 
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
@@ -308,7 +450,7 @@ fn resolve(path: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
     if let Some(why) = refused_prefix(path, roots) {
         return Err(format!("automation path rejected: {why}: {}", path.display()));
     }
-    let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {}: {e}", path.display()))?;
+    let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display()))?;
     if let Some(why) = refused_prefix(&absolute, roots) {
         return Err(format!("automation path rejected: {why}: {}", path.display()));
     }
@@ -331,12 +473,12 @@ fn resolve(path: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
             }
             Err(e) => match std::fs::symlink_metadata(at) {
                 Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!("automation path rejected: a link that leads nowhere: {}", path.display()));
+                    return Err(format!("automation path rejected: {LEADS_NOWHERE}: {}", path.display()));
                 }
                 // There, yet its real path can't be had (no permission): nothing to compare.
-                Ok(_) => return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display())),
+                Ok(_) => return Err(format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display())),
+                Err(e) => return Err(format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display())),
             },
         }
         let parent = at.parent();
@@ -351,7 +493,7 @@ fn resolve(path: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
             // Down to the root (or drive) and it doesn't exist either.
             _ => {
                 let e = std::io::Error::from(std::io::ErrorKind::NotFound);
-                return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display()));
+                return Err(format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display()));
             }
         }
     }
@@ -489,7 +631,7 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
         return None;
     }
     if judged.len() > MAX_SPELLINGS {
-        return Some("too many links");
+        return Some(TOO_MANY_LINKS);
     }
     let mut ancestors: Vec<&Path> = path.ancestors().collect();
     ancestors.reverse();
@@ -511,22 +653,10 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
             continue;
         }
         if hops_left == 0 {
-            return Some("too many links");
+            return Some(TOO_MANY_LINKS);
         }
-        let Ok(target) = std::fs::read_link(prefix) else { return Some("a link that leads nowhere") };
-        if cfg!(windows) && is_native_name(&target) {
-            return Some("device paths are refused");
-        }
-        // A reserved device name in a target (`NUL`, `COM1`) names the device in a Win32 lookup, so the joined path would not be the link's.
-        if cfg!(windows) && target.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
-            return Some("a link to a reserved device name");
-        }
-        // Win32 lookups trim a trailing period or space, the kernel follows a link target as written: the two could name different things.
-        if cfg!(windows) && has_trimmed_name(&target) {
-            return Some("a link to a name Windows trims");
-        }
-        // Judged as written: joined onto the link's folder, a bare `\\server` would keep that folder's drive.
-        if let Some(why) = refused_prefix(&target, roots) {
+        let Ok(target) = std::fs::read_link(prefix) else { return Some(LEADS_NOWHERE) };
+        if let Some(why) = link_target_refusal(&target, roots) {
             return Some(why);
         }
         let joined = match prefix.parent() {
@@ -549,6 +679,27 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
             return Some(why);
         }
         return follow_links(&next, roots, judged, hops_left - 1);
+    }
+    None
+}
+
+/// Why a link to `target`, judged from its own text, must not be followed. Where it leads (another computer, a device, a
+/// non-disk verbatim path) is judged first, so a target that also has a name Windows trims is still refused as leading off disk.
+fn link_target_refusal(target: &Path, roots: &[&Path]) -> Option<&'static str> {
+    if cfg!(windows) && is_native_name(target) {
+        return Some(REFUSED_DEVICE);
+    }
+    // Judged as written: joined onto the link's folder, a bare `\\server` would keep that folder's drive.
+    if let Some(why) = refused_prefix(target, roots) {
+        return Some(why);
+    }
+    // A reserved device name in a target (`NUL`, `COM1`) names the device in a Win32 lookup, so the joined path would not be the link's.
+    if cfg!(windows) && target.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
+        return Some(LINK_TO_DEVICE_NAME);
+    }
+    // Win32 lookups trim a trailing period or space, the kernel follows a link target as written: the two could name different things.
+    if cfg!(windows) && has_trimmed_name(target) {
+        return Some(LINK_TO_TRIMMED_NAME);
     }
     None
 }
@@ -633,6 +784,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// The local scope grants every path on this computer and, on Windows, refuses paths on
+    /// another computer from their text; a mapped drive's real path passes only as one.
+    #[test]
+    fn the_local_scope_grants_local_paths_and_refuses_remote_ones() {
+        let local = AutomationRoots::local();
+        let here = std::env::temp_dir().join("anywhere.png");
+        for access in [Access::Read, Access::Write] {
+            assert_eq!(local.check(&here, access), Ok(()));
+            assert_eq!(local.check("relative.png", access), Ok(()));
+            let remote = local.check(r"\\127.0.0.1\share\shot.png", access);
+            assert_eq!(remote.is_err(), cfg!(windows), "{remote:?}");
+            // The real path of a file on a mapped drive, which `check` alone refuses. This
+            // computer's own administrative share stands in for one where it is there.
+            let temp = std::env::temp_dir().to_string_lossy().into_owned();
+            if cfg!(windows)
+                && let Ok(real) = std::fs::canonicalize(format!(r"\\localhost\{}$\{}", &temp[..1], &temp[3..]))
+            {
+                let real = real.join("shot.png");
+                assert!(local.check(&real, access).is_err(), "{}", real.display());
+                assert_eq!(local.check_canonical(&real, access), Ok(()));
+            }
+            assert_eq!(local.check_canonical(r"\\127.0.0.1\share\shot.png", access).is_err(), cfg!(windows));
+        }
+    }
+
+    /// The local scope refuses a link whose text leads to another computer before following it.
+    /// `127.0.0.1` is this computer: the test reaches no other host even where the check is missing.
+    #[cfg(windows)]
+    #[test]
+    fn the_local_scope_refuses_a_link_to_another_computer() {
+        let (base, _) = folders("local-link");
+        let alias = base.join("in/alias");
+        if std::os::windows::fs::symlink_dir(r"\\127.0.0.1\no-such-share", &alias).is_err() {
+            eprintln!("skipped: symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let local = AutomationRoots::local();
+        for access in [Access::Read, Access::Write] {
+            let e = local.check(s(alias.join("x.scraft")), access).unwrap_err();
+            assert!(e.contains("UNC paths are refused"), "{e}");
+            assert_eq!(local.check(s(base.join("in/a.scraft")), access), Ok(()));
+        }
+        // A name Windows trims is refused as written: it could hide such a link from the walk.
+        let e = local.check(s(base.join("in").join("remote ").join("x.scraft")), Access::Read).unwrap_err();
+        assert!(e.contains("a name Windows trims"), "{e}");
+        let _ = std::fs::remove_dir(&alias);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// A settings folder that is off this computer's disks and on no write root's share leaves the write roots as
     /// they are (a write there is refused anyway); one that can't be resolved for another reason grants no writes.
     #[test]
@@ -653,6 +854,32 @@ mod tests {
         ] {
             assert_eq!(settings_exclusion(Err(e.into())), SettingsExclusion::Unresolvable, "{e}");
         }
+    }
+
+    /// Only a link keeps a path from being looked up: one that leads off this computer's disks, or
+    /// one whose target can't be judged (a name Windows trims, a target that can't be read, too many
+    /// links). A folder whose attributes can't be read, where no link is seen, lets it go ahead.
+    #[test]
+    fn only_a_link_keeps_a_path_from_being_looked_up() {
+        for why in [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM, LINK_TO_DEVICE_NAME, LINK_TO_TRIMMED_NAME, LEADS_NOWHERE, TOO_MANY_LINKS] {
+            assert!(leads_off_disk(Some(why)), "{why}");
+        }
+        for why in [None, Some("a folder that can't be looked at")] {
+            assert!(!leads_off_disk(why), "{why:?}");
+        }
+    }
+
+    /// On Windows a link target is judged for where it leads before its names: a target on
+    /// another computer that also ends in a period is refused as leading to that computer.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_target_is_judged_for_where_it_leads_first() {
+        for target in [r"\\?\UNC\203.0.113.5\s\recording.", r"\\203.0.113.5\s\recording.", r"\\.\COM1\recording."] {
+            let why = link_target_refusal(Path::new(target), &[]);
+            assert!(why.is_some_and(|why| why != LINK_TO_TRIMMED_NAME) && leads_off_disk(why), "{target}: {why:?}");
+        }
+        assert_eq!(link_target_refusal(Path::new(r"C:\work\recording."), &[]), Some(LINK_TO_TRIMMED_NAME));
+        assert_eq!(link_target_refusal(Path::new(r"C:\work\recording.wav"), &[]), None);
     }
 
     /// On Windows, a settings folder on a share no write root is on keeps the write roots.

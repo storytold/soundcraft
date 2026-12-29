@@ -1,15 +1,18 @@
 //! Transport commands. They update the session's stopped playhead and queue requests for the
 //! host's audio engine (which may be absent when headless).
-use super::{CommandSpec, always, bad, f64_or, position_param};
+use super::{CommandSpec, always, bad, bool_or, f64_or, position_param};
 
-use crate::{Engine, Result, TransportRequest, cmd};
+use crate::{Engine, EngineError, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
 use soundcraft_time::{MAX_POSITION, TempoMap, TimeFormat};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position}", always, |e, p| {
+        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position} — with `from`, playback starts over there, so a recording has to be stopped first", always, |e, p| {
             if let Some(at) = position_param(e, "transport.play", p, "from")? {
+                if e.records_on() {
+                    return Err(EngineError::Disabled("transport.play".into(), "stop recording first".into()));
+                }
                 e.transport_requests.push(TransportRequest::PlayFrom(at.max(0)));
             } else {
                 e.transport_requests.push(TransportRequest::Play);
@@ -18,36 +21,71 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Record); Ok(json!({})) }),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Record); Ok(super::mix::with_refused_takes(e, json!({}))) }),
+        cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
-        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| locate(e, 0)),
-        cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
-        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, false)),
-        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, otherwise 1 second)", always, |e, p| step(e, p, true)),
-        cmd!(noundo "transport.locate", "Locate", [], None, "{at: position}", always, |e, p| {
-            let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?;
-            locate(e, at.max(0))
+        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| return_to_zero(e)),
+        cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); move_to(e, end, TransportRequest::GoToEnd(end)) }),
+        cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, false)),
+        cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, true)),
+        cmd!(noundo "transport.locate", "Locate", [], None, "{at: position, cue?: bool} — a locate during a record pass ends the pass there and the transport plays on from `at`. With cue, the move is a move of the selection that is played (as Tab's): during a pass the transport stays put and recording goes on, and the selection applies after Stop; otherwise it is a locate", always, |e, p| {
+            let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?.max(0);
+            if bool_or(p, "cue", false) { move_to(e, at, TransportRequest::Cue(at)) } else { locate(e, at) }
         }),
         cmd!(noundo "transport.status", "Transport Status", [], None, "{}", always, |e, _| Ok(json!(e.transport))),
     ]
 }
 
+/// A cancelled take is gone for good, and its files may lie outside the folders an agent may write to: only the person
+/// throws one away. An agent's request, input it queued included, runs with those folders in force.
+fn cancel_take(e: &mut Engine) -> Result<Value> {
+    if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
+        return Err(bad("transport.cancel_take", "it deletes the take for good, so only the person can do that; `transport.stop` keeps the take"));
+    }
+    e.transport_requests.push(TransportRequest::CancelTake);
+    Ok(json!({}))
+}
+
 fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
     let session = e.session();
-    let bars = params.get("seconds").is_none() && session.edit.main_counter == TimeFormat::BarsBeats;
-    let position = if bars && !e.transport.playing && e.stopped_bar_step_revision == Some(e.revision) { session.edit.playhead } else { cur(e) };
-    let at = if bars {
-        adjacent_bar(session, position.clamp(0, MAX_POSITION), forward)
-    } else {
-        let distance = session.sample_rate.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
-        if forward { position + distance } else { (position - distance).max(0) }
+    let counter = params.get("seconds").is_none().then_some(session.edit.main_counter);
+    let stopped_step = counter.is_some() && !e.transport.playing;
+    // An explicit duration still starts where Play would.
+    let position = if counter.is_none() && !e.transport.playing { crate::playback_range(session).start } else { e.counter_position() };
+    let sr = session.sample_rate;
+    let rate = session.frame_rate;
+    let at = match counter {
+        Some(TimeFormat::BarsBeats) => adjacent_bar(session, position.clamp(0, MAX_POSITION), forward),
+        Some(TimeFormat::FeetFrames) => {
+            // One foot is 16 frames. Preserve the sample offset up to the last sample
+            // of the target frame, which can be shorter at fractional rates.
+            let position = position.clamp(0, MAX_POSITION);
+            let frame = rate.frames_at(position, sr);
+            let offset = position - rate.samples_at_frame(frame, sr);
+            let target = if forward { frame + 16 } else { frame - 16 };
+            let at = (rate.samples_at_frame(target, sr) + offset).min(rate.samples_at_frame(target + 1, sr) - 1);
+            if at > MAX_POSITION { position } else { at.max(0) }
+        }
+        Some(TimeFormat::Timecode) => {
+            // Count a nominal second of frames, not a second of wall time. The
+            // timecode of sample zero may itself be partway through a frame.
+            let position = position.clamp(0, MAX_POSITION);
+            let frame = rate.frames_at(position.saturating_add(session.timecode_start), sr);
+            let target = if forward { frame + rate.nominal() } else { frame - rate.nominal() };
+            let at = rate.samples_at_frame(target, sr).saturating_sub(session.timecode_start);
+            if at > MAX_POSITION { position } else { at.max(0) }
+        }
+        _ => {
+            let distance = sr.samples(f64_or(params, "seconds", 1.0).clamp(0.0, 86_400.0));
+            if forward { position + distance } else { (position - distance).max(0) }
+        }
     };
-    let result = locate(e, at)?;
+    let result = move_to(e, at, TransportRequest::Step(at))?;
     // A stopped locate can move the playhead while retaining a containing selection.
     // Only continue that step until a new edit or transport action chooses an origin.
-    e.stopped_bar_step_revision = (bars && !e.transport.playing && !e.session().edit.selection.is_empty()).then_some(e.revision);
+    e.stopped_step_revision = (stopped_step && !crate::playback_range(e.session()).is_empty()).then_some(e.revision);
     Ok(result)
 }
 
@@ -85,24 +123,38 @@ fn bar_start(tempo: &TempoMap, tick: i64) -> i64 {
     tick - (beat.beat - 1) * tempo.meter_at_tick(tick).ticks_per_beat() - beat.tick
 }
 
-fn cur(e: &Engine) -> i64 {
-    if e.transport.playing { e.transport.position } else { e.session().edit.selection.start }
+fn locate(e: &mut Engine, at: i64) -> Result<Value> {
+    move_to(e, at, TransportRequest::Locate(at))
 }
 
-fn locate(e: &mut Engine, at: i64) -> Result<Value> {
-    let s = e.session_mut();
-    s.edit.playhead = at;
-    if s.edit.selection.is_empty() || !s.edit.selection.contains(at) {
-        s.edit.selection = soundcraft_time::Range::point(at);
+/// Return to Zero. A Record queued before it reads the selection that is played only when the host starts
+/// its pass: it keeps the selection it was asked with. The selection itself moves now, in order
+/// with the commands before and after (and into Restore Last Selection).
+fn return_to_zero(e: &mut Engine) -> Result<Value> {
+    let asked = crate::playback_range(e.session());
+    for r in e.transport_requests.iter_mut().filter(|r| **r == TransportRequest::Record) {
+        *r = TransportRequest::RecordInto(asked);
     }
-    e.transport_requests.push(TransportRequest::Locate(at));
+    move_to(e, 0, TransportRequest::ReturnToZero)
+}
+
+/// Move the stopped playhead (and the selection that is played, when it does not contain it) to `at`, and queue `request`
+/// for the host.
+fn move_to(e: &mut Engine, at: i64, request: TransportRequest) -> Result<Value> {
+    let edit = &mut e.session_mut().edit;
+    edit.playhead = at;
+    let played = if edit.link_timeline_edit { &mut edit.selection } else { &mut edit.timeline_selection };
+    if played.is_empty() || !played.contains(at) {
+        *played = soundcraft_time::Range::point(at);
+    }
+    e.transport_requests.push(request);
     Ok(json!({"at": at}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_time::Range;
+    use soundcraft_time::{FrameRate, Range};
 
     fn assert_step(e: &mut Engine, from: i64, command: &str, params: Value, to: i64) {
         e.execute("transport.locate", &json!({"at": from})).unwrap();
@@ -114,7 +166,7 @@ mod tests {
         assert_eq!(e.execute(command, &params).unwrap()["at"], to, "{command}");
         assert_eq!(e.session().edit.playhead, to);
         assert_eq!(e.session().edit.selection, selection);
-        assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Locate(at)] if *at == to));
+        assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Step(at)] if *at == to));
     }
 
     fn quarter_bar_selection() -> Engine {
@@ -125,6 +177,81 @@ mod tests {
         e.execute("edit.select", &json!({"start": 0, "end": 36_000})).unwrap();
         e.transport.position = 30_000;
         e
+    }
+
+    /// What moves the playhead takes along the selection that is played: the edit selection while the two are linked, else
+    /// the timeline selection alone (#1925).
+    #[test]
+    fn moving_the_playhead_moves_only_the_selection_that_is_played() {
+        let (selected, played) = (Range::new(10_000, 20_000), Range::new(48_000, 96_000));
+        let end = crate::demo::demo_engine().session().content_end();
+        for (id, params, at) in [
+            ("transport.locate", json!({"at": 60_000}), 60_000),
+            ("transport.locate", json!({"at": 5_000}), 5_000),
+            ("transport.rewind", json!({"seconds": 0.5}), 24_000),
+            ("transport.fast_forward", json!({"seconds": 1}), 96_000),
+            ("transport.rtz", json!({}), 0),
+            ("transport.go_to_end", json!({}), end),
+        ] {
+            for linked in [true, false] {
+                let mut e = crate::demo::demo_engine();
+                let edit = &mut e.session_mut().edit;
+                (edit.selection, edit.timeline_selection) = (if linked { played } else { selected }, played);
+                edit.link_timeline_edit = linked;
+                e.execute(id, &params).unwrap();
+                let edit = &e.session().edit;
+                let moved = if played.contains(at) { played } else { Range::point(at) };
+                assert_eq!((edit.playhead, edit.timeline_selection), (at, moved), "{id} to {at}, linked: {linked}");
+                assert_eq!(edit.selection, if linked { moved } else { selected }, "{id} to {at}, linked: {linked}");
+            }
+        }
+    }
+
+    /// An edit elsewhere can be undone while a place to play or record is marked. The edit selection goes back with the edit.
+    #[test]
+    fn undo_and_redo_leave_the_unlinked_timeline_selection() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        let (edited, selected) = (Range::new(1_000, 2_000), Range::new(5_000, 6_000));
+        e.execute("edit.select", &json!({"start": edited.start, "end": edited.end})).unwrap();
+        e.execute("track.rename", &json!({"track": "Kick", "name": "Bass drum"})).unwrap();
+        e.execute("edit.select", &json!({"start": selected.start, "end": selected.end})).unwrap();
+        for (id, selection, start) in [("edit.undo", edited, 480_000), ("edit.redo", selected, 500_000), ("edit.undo", edited, 520_000)] {
+            let marked = Range::new(start, 960_000);
+            e.execute("edit.select", &json!({"start": marked.start, "end": marked.end, "timeline": true})).unwrap();
+            e.execute(id, &json!({})).unwrap();
+            assert_eq!((crate::playback_range(e.session()), e.session().edit.selection), (marked, selection), "{id}");
+        }
+    }
+
+    /// Stop moved the unlinked timeline selection after a take. Undo takes that back with the take, and Redo does it again.
+    #[test]
+    fn undo_and_redo_of_a_take_go_between_its_range_and_where_stop_went() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        let (range, stopped) = (Range::new(48_000, 96_000), Range::point(72_000));
+        e.execute("edit.select", &json!({"start": range.start, "end": range.end, "timeline": true})).unwrap();
+        e.execute("track.rename", &json!({"track": "Kick", "name": "A step for the take"})).unwrap();
+        e.note_pass();
+        e.follow_playback(stopped.start);
+        for (id, played) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+            e.execute(id, &json!({})).unwrap();
+            assert_eq!(crate::playback_range(e.session()), played, "{id}");
+        }
+    }
+
+    #[test]
+    fn unlinked_counters_and_steps_go_on_inside_the_timeline_selection() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "min_secs"})).unwrap();
+        let (selected, played) = (Range::point(7), Range::new(48_000, 480_000));
+        let edit = &mut e.session_mut().edit;
+        (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (selected, played, false);
+        assert_eq!(e.counter_position(), 48_000);
+        for at in [96_000, 144_000] {
+            assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), at, selected);
+            assert_eq!((e.counter_position(), e.session().edit.timeline_selection), (at, played));
+        }
     }
 
     #[test]
@@ -216,16 +343,94 @@ mod tests {
     }
 
     #[test]
+    fn counters_show_a_stopped_step_inside_a_selection_until_the_origin_changes() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "feet_frames"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps24;
+        let select = json!({"start": 0, "end": 36_000});
+        e.execute("edit.select", &select).unwrap();
+        e.execute("transport.fast_forward", &json!({})).unwrap();
+        assert_eq!(e.session().edit.selection, Range::new(0, 36_000));
+        assert_eq!(e.counter_position(), 32_000);
+
+        e.execute("edit.select", &select).unwrap();
+        assert_eq!(e.counter_position(), 0);
+        e.execute("transport.fast_forward", &json!({"seconds": 0.25})).unwrap();
+        assert_eq!(e.session().edit.playhead, 12_000);
+        assert_eq!(e.counter_position(), 0);
+        e.transport.playing = true;
+        e.transport.position = 15_000;
+        assert_eq!(e.counter_position(), 15_000);
+    }
+
+    #[test]
+    fn feet_frames_moves_a_foot_from_the_current_offset() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "feet_frames"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps24;
+        for from in [64_000, 65_234, 96_000] {
+            assert_step(&mut e, from, "transport.rewind", json!({}), from - 32_000);
+            assert_step(&mut e, from, "transport.fast_forward", json!({}), from + 32_000);
+        }
+        assert_step(&mut e, 1_234, "transport.rewind", json!({}), 0);
+
+        // At 29.97 fps a foot is 25,625.6 samples. Three steps must reach
+        // frame 48, not three times the rounded length of the first foot.
+        e.session_mut().frame_rate = FrameRate::Fps29_97;
+        let selection = Range::new(0, 60_000);
+        e.execute("edit.select", &json!({"start": 0, "end": 60_000})).unwrap();
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 25_626, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 51_252, selection);
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 76_877, Range::point(76_877));
+        // The last sample of frame 1 must stay in frame 17, which is a sample shorter.
+        assert_step(&mut e, 3_203, "transport.fast_forward", json!({}), 28_828);
+        assert_step(&mut e, 76_877, "transport.rewind", json!({}), 51_252);
+    }
+
+    #[test]
+    fn timecode_steps_a_nominal_second_on_the_session_frame_grid() {
+        let mut e = Engine::default();
+        e.execute("view.main_counter", &json!({"format": "timecode"})).unwrap();
+        e.session_mut().frame_rate = FrameRate::Fps29_97Drop;
+        e.session_mut().timecode_start = 321;
+        // Sample 96,000 is inside frame 60. Frames 30 and 90 begin at
+        // absolute samples 48,048 and 144,144, before removing the start offset.
+        assert_step(&mut e, 96_000, "transport.rewind", json!({}), 48_048 - 321);
+        assert_step(&mut e, 96_000, "transport.fast_forward", json!({}), 144_144 - 321);
+        assert_step(&mut e, 96_000, "transport.fast_forward", json!({"seconds": 1}), 144_000);
+        assert_step(&mut e, 1_234, "transport.rewind", json!({}), 0);
+        e.transport.playing = true;
+        e.transport.position = 96_000;
+        assert_step_with_selection(&mut e, "transport.fast_forward", json!({}), 144_144 - 321, Range::point(144_144 - 321));
+    }
+
+    #[test]
     fn explicit_seconds_and_other_counters_keep_their_steps() {
         let mut e = Engine::default();
-        e.execute("view.main_counter", &json!({"format": "bars_beats"})).unwrap();
-        assert_step(&mut e, 96_000, "transport.rewind", json!({"seconds": 0.5}), 72_000);
-        assert_step(&mut e, 96_000, "transport.fast_forward", json!({"seconds": 1}), 144_000);
+        for format in ["bars_beats", "feet_frames", "timecode"] {
+            e.execute("view.main_counter", &json!({"format": format})).unwrap();
+            assert_step(&mut e, 96_000, "transport.rewind", json!({"seconds": 0.5}), 72_000);
+            assert_step(&mut e, 96_000, "transport.fast_forward", json!({"seconds": 1}), 144_000);
+        }
 
-        for format in ["min_secs", "timecode", "feet_frames", "samples"] {
+        for format in ["min_secs", "timecode", "samples"] {
             e.execute("view.main_counter", &json!({"format": format})).unwrap();
             assert_step(&mut e, 96_000, "transport.rewind", json!({}), 48_000);
             assert_step(&mut e, 96_000, "transport.fast_forward", json!({}), 144_000);
         }
+    }
+
+    /// An agent can stop a take, which keeps it, but not throw it away.
+    #[test]
+    fn an_agent_cannot_cancel_the_persons_take() {
+        use crate::file_access::{AutomationRoots, confine};
+        let mut e = Engine::default();
+        confine(Some(&AutomationRoots::none()), || {
+            assert!(e.execute("transport.cancel_take", &json!({})).is_err());
+            assert!(e.transport_requests.is_empty());
+            e.execute("transport.stop", &json!({})).unwrap();
+        });
+        e.execute("transport.cancel_take", &json!({})).unwrap();
+        assert_eq!(e.transport_requests, [TransportRequest::Stop, TransportRequest::CancelTake]);
     }
 }
