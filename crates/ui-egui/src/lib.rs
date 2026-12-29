@@ -469,9 +469,13 @@ pub struct SoundApp {
     /// Cleared when the transport starts or the devices reopen.
     record_ready_lost: Option<(f64, String)>,
     /// The output and input lost since the devices were last opened (what the status line said of
-    /// each): a pass that needs one is refused until Reconnect or a device change.
-    lost_output: Option<String>,
-    lost_input: Option<String>,
+    /// each, with the advice that came with it as `(cause, advice)`): a pass that needs one is
+    /// refused until Reconnect or a device change, or until the input opens again.
+    lost_output: Option<(String, String)>,
+    lost_input: Option<(String, String)>,
+    /// When the output was lost by a stall: the callback count then. The stall is over, and the
+    /// loss forgotten, once the output calls back again (the count has moved).
+    output_stalled_at: Option<u64>,
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,

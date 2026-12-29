@@ -121,12 +121,14 @@ fn record_while_playing_still_punches_in() {
 #[test]
 fn play_from_record_ready_honours_the_punch_range_and_pre_roll() {
     let mut h = armed();
+    click(&mut h, "transport.record_ready");
+    // Set after arming: the pass uses the configuration as it is at Play time.
     let app = h.state_mut();
     app.run("edit.select", json!({"start": 2 * RATE, "end": 3 * RATE})).unwrap();
     app.run("options.pre_post_roll", json!({"value": true})).unwrap();
     app.run("options.pre_roll", json!({"length": RATE / 2})).unwrap();
     h.run_steps(2);
-    click(&mut h, "transport.record_ready");
+    assert!(h.state().record_ready(), "still armed");
     click(&mut h, "transport.play");
     assert_eq!(state(&mut h), (false, true, true));
     let at = h.state().position();

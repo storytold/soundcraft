@@ -95,7 +95,9 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     if crate::bounce::refuses_session_switch(app) {
         return;
     }
-    let _ = app.run("transport.stop", json!({}));
+    // Stopped here, not by a queued request: that would run after a failed open and replace its
+    // error on the status line.
+    app.stop_play();
     app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.

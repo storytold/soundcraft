@@ -59,9 +59,15 @@ impl SoundApp {
 
     #[track_caller]
     pub(crate) fn stop_play(&mut self) {
-        // Stop in Record Ready disarms it, recording nothing.
+        self.stop_transport("Record Ready off: Stop was pressed.");
+    }
+
+    /// Stop the transport. In Record Ready this only disarms it, recording nothing, and the
+    /// status line says `why`.
+    #[track_caller]
+    fn stop_transport(&mut self, why: &'static str) {
         let armed = self.record_ready();
-        self.disarm_record_ready("Record Ready off: Stop was pressed.");
+        self.disarm_record_ready(why);
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);
@@ -136,6 +142,25 @@ impl SoundApp {
         log::info!("Record Ready off ({})", std::panic::Location::caller());
         if self.ui.status == crate::localization::text(RECORD_READY) {
             self.ui.status.clear();
+        }
+    }
+
+    /// The session was replaced, which ended Record Ready (`Engine::replace_session`) without
+    /// `leave_record_ready`: its status text goes too (a newer message stays), and the replaced
+    /// document's loss does not join a loss of the new one.
+    fn forget_record_ready(&mut self) {
+        self.record_ready_lost = None;
+        if self.ui.status == crate::localization::text(RECORD_READY) {
+            self.ui.status.clear();
+        }
+    }
+
+    /// Record Ready needs a record-enabled track: with the last one disarmed or deleted, the
+    /// button stops flashing and the hint says why.
+    fn end_record_ready_without_track(&mut self) {
+        if self.record_ready() && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm) {
+            self.leave_record_ready();
+            self.record_enabled_or_hint();
         }
     }
 
@@ -537,6 +562,7 @@ impl SoundApp {
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
                     self.recorder_failed = false;
+                    self.forget_record_ready();
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();
@@ -571,7 +597,8 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
+                TransportRequest::Stop => self.stop_play(),
+                TransportRequest::Pause => self.stop_transport("Record Ready off: Pause was pressed."),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();
@@ -596,10 +623,13 @@ impl SoundApp {
                     self.engine.transport.position = at;
                 }
                 TransportRequest::PlaySelection => {
+                    // This playback does not record: say that Record Ready is over.
+                    self.disarm_record_ready("Record Ready off: Play Edit does not record.");
                     let sel = self.engine.session().edit.selection;
                     self.start_play(sel.start, Some(sel.end.max(sel.start + 1)), None);
                 }
                 TransportRequest::HalfSpeed => {
+                    self.disarm_record_ready("Record Ready off: Half-Speed Playback does not record.");
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
                     }
@@ -609,6 +639,7 @@ impl SoundApp {
                 TransportRequest::AllNotesOff => {}
             }
         }
+        self.end_record_ready_without_track();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
@@ -743,7 +774,7 @@ mod tests {
         app
     }
 
-    const THEN: &str = "Reconnect it.";
+    const THEN: &str = "Reconnect it, then use Reconnect audio device in Setup.";
 
     /// Unplugging a device takes its input and output down a moment apart, in either order: the
     /// status line still says that Record Ready was cancelled, and names both.
@@ -873,18 +904,106 @@ mod tests {
         }
     }
 
-    /// Record again and Stop end Record Ready with a message, never an empty status line.
+    /// Record again, Stop, Pause and the playbacks that do not record end Record Ready with a
+    /// message, never an empty status line.
     #[test]
     fn leaving_record_ready_by_a_gesture_says_so() {
-        for (cmd, says) in [("transport.record_ready", "Record was pressed again"), ("transport.stop", "Stop was pressed")] {
+        for (cmd, says) in [
+            ("transport.record_ready", "Record was pressed again"),
+            ("transport.stop", "Stop was pressed"),
+            ("transport.pause", "Pause was pressed"),
+            ("transport.play_selection", "Play Edit"),
+            ("transport.half_speed", "Half-Speed Playback"),
+        ] {
             let mut app = armed("audio");
             app.run("transport.record_ready", json!({})).unwrap();
             app.handle_transport(1.0 / 60.0);
             assert!(app.record_ready());
             app.run(cmd, json!({})).unwrap();
             app.handle_transport(1.0 / 60.0);
-            assert!(!app.record_ready());
+            assert!(!app.record_ready() && !app.engine.transport.recording);
             assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains(says), "{cmd}: {:?}", app.ui.status);
         }
+    }
+
+    /// Replacing the session ends Record Ready: its text and a pending cancellation go with it.
+    #[test]
+    fn replacing_the_session_clears_the_record_ready_text() {
+        let mut app = armed("audio");
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.record_ready_lost = Some((app.uptime, "“Mic” is unavailable".into()));
+        app.run("session.new", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready());
+        assert!(!app.ui.status.starts_with("Record Ready"), "{:?}", app.ui.status);
+        assert!(app.record_ready_lost.is_none());
+    }
+
+    /// With the last record-enabled track disarmed, Record Ready ends and the hint says why.
+    #[test]
+    fn disarming_the_last_track_ends_record_ready() {
+        let mut app = armed("audio");
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.run("mix.record_arm", json!({"value": false})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready());
+        assert!(app.ui.status.contains("R button"), "{:?}", app.ui.status);
+    }
+
+    /// Each loss is refused with its own advice; with both lost, both are named and the output's
+    /// advice is given once.
+    #[test]
+    fn the_refusal_gives_the_advice_of_the_loss() {
+        let mut app = armed("audio");
+        app.device_gone(true, "the audio engine hit an internal error", "Restart SoundCraft.");
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.ui.status.contains("Restart SoundCraft.") && !app.ui.status.contains("Reconnect it"), "{:?}", app.ui.status);
+        app.device_gone(false, "“Mic” is unavailable", "Reconnect it.");
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let status = app.ui.status.clone();
+        assert!(status.contains("internal error") && status.contains("Mic") && status.contains("Restart SoundCraft."), "{status}");
+        assert_eq!(status.matches("Restart SoundCraft.").count() + status.matches("Reconnect it.").count(), 1, "{status}");
+    }
+
+    /// A stall ends once the output calls back again; a device that is gone stays lost.
+    #[test]
+    fn a_stalled_output_that_calls_back_again_is_no_longer_refused() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        let player = app.player.as_ref().unwrap();
+        let (calls, silent) = (player.health().callbacks, player.silent);
+        app.device_gone(true, "“Out” stopped asking for audio", THEN);
+        if silent {
+            // The silent clock has no callbacks, so none came since the stall (a real device keeps calling back).
+            app.output_stalled_at = Some(calls);
+            assert!(app.refuse_on_lost_device(true), "no callback since the stall");
+        }
+        app.output_stalled_at = Some(u64::MAX);
+        assert!(!app.refuse_on_lost_device(true), "the callback count moved");
+        assert!(app.lost_output.is_none());
+        app.device_gone(true, "“Out” is unavailable", THEN);
+        assert!(app.refuse_on_lost_device(true), "a device that is gone stays refused");
+    }
+
+    /// An input that opens again is no longer lost; one that does not open stays refused.
+    #[test]
+    fn a_reopened_input_is_no_longer_refused() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.device_gone(false, "“Mic” is unavailable", THEN);
+        app.ensure_input();
+        // Whether this machine has an input to open or not, the loss is kept exactly while the input is closed.
+        assert_eq!(app.lost_input.is_none(), app.recorder.is_some());
+        assert_eq!(app.refuse_on_lost_device(true), app.recorder.is_none());
     }
 }

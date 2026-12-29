@@ -29,6 +29,7 @@ impl SoundApp {
         self.recorder_failed = false;
         self.lost_output = None;
         self.lost_input = None;
+        self.output_stalled_at = None;
         self.record_ready_lost = None;
         let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
@@ -48,6 +49,8 @@ impl SoundApp {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
                 }
                 self.recorder = Some(r);
+                // The input is open again: a loss of it is over.
+                self.lost_input = None;
             }
             Err(e) => {
                 self.recorder_failed = true;
@@ -61,6 +64,7 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         let Some(trouble) = p.trouble() else { return };
         let name = p.device_name.clone();
+        let callbacks = p.health().callbacks;
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
@@ -86,7 +90,9 @@ impl SoundApp {
         } else {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
         };
-        if !self.device_gone(true, &cause, then) {
+        let cancelled = self.device_gone(true, &cause, then);
+        self.output_stalled_at = (trouble == OutputTrouble::Stalled).then_some(callbacks);
+        if !cancelled {
             self.ui.status = status;
         }
     }
@@ -98,7 +104,11 @@ impl SoundApp {
     /// between), the status line says Record Ready was cancelled and names everything lost, and this
     /// returns true.
     pub(super) fn device_gone(&mut self, output: bool, cause: &str, then: &str) -> bool {
-        *(if output { &mut self.lost_output } else { &mut self.lost_input }) = Some(cause.to_owned());
+        *(if output { &mut self.lost_output } else { &mut self.lost_input }) = Some((cause.to_owned(), then.to_owned()));
+        if output {
+            // A stall is told apart by the caller (`watch_output`), which notes the callback count.
+            self.output_stalled_at = None;
+        }
         let earlier = self.record_ready_lost.take().filter(|(at, _)| self.uptime - at < 2.0).map(|(_, lost)| lost);
         // A pass of MIDI and instrument tracks alone needs no audio input (as `refuse_on_lost_device`).
         let needed = output || self.records_audio();
@@ -119,14 +129,25 @@ impl SoundApp {
     /// When a device the pass needs is gone (the output; the input too for audio tracks), say so
     /// and return true: Record Ready and the record-now keys are refused until Reconnect.
     pub(super) fn refuse_on_lost_device(&mut self, audio_tracks: bool) -> bool {
-        let mut lost: Vec<&str> = [self.lost_output.as_deref(), self.lost_input.as_deref().filter(|_| audio_tracks)].into_iter().flatten().collect();
-        // One interface named the same on both sides is said once.
-        lost.dedup();
-        if lost.is_empty() {
-            return false;
+        // A stall is over once the output calls back again: its loss is forgotten. A device that
+        // is gone, or an engine error, does not recover without Reconnect.
+        if let (Some(at), Some(p)) = (self.output_stalled_at, &self.player)
+            && p.health().callbacks != at
+        {
+            self.lost_output = None;
+            self.output_stalled_at = None;
         }
-        let err =
-            format!("{} {}", lost.join("; "), crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."));
+        let output = self.lost_output.as_ref();
+        let input = self.lost_input.as_ref().filter(|_| audio_tracks);
+        // Each loss brings its own advice; with both lost, both causes are named and the output's
+        // advice is given once. One interface named the same on both sides is said once.
+        let (cause, advice) = match (output, input) {
+            (None, None) => return false,
+            (Some(l), None) | (None, Some(l)) => (l.0.clone(), l.1.clone()),
+            (Some(o), Some(i)) if o.0 == i.0 => (o.0.clone(), o.1.clone()),
+            (Some(o), Some(i)) => (format!("{}; {}", o.0, i.0), o.1.clone()),
+        };
+        let err = format!("{cause} {advice}");
         self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
         true
     }
@@ -178,6 +199,7 @@ impl SoundApp {
         self.recorder_failed = false;
         self.lost_output = None;
         self.lost_input = None;
+        self.output_stalled_at = None;
         self.record_ready_lost = None;
         let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
