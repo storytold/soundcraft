@@ -115,7 +115,7 @@ impl SoundApp {
         let s = self.engine.session();
         self.engine.transport.playing
             || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || (self.midi_connected() && s.tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(s, t)))
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the

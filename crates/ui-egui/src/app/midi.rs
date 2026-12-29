@@ -953,6 +953,7 @@ impl SoundApp {
                 status: if e.is_wrap() { MidiTakeEvent::WRAP } else { e.status },
                 data1: e.data1,
                 data2: e.data2,
+                echo: false,
             })
             .collect();
         let lo = events.iter().map(|e| e.at).min().unwrap_or(0);
@@ -1083,6 +1084,7 @@ fn take_events(recorded: &[RecordedMidi], devices: &[String]) -> Vec<MidiTakeEve
             },
             data1: e.data1,
             data2: e.data2,
+            echo: e.echo,
         })
         .collect()
 }
@@ -1277,7 +1279,7 @@ fn heard_at(pos: Samples, lag: Samples, looped: Option<Range>, rounds: u32, floo
 /// that starts to is listed from `now`, one that stops is dropped (its notes ended then), and
 /// one given another input notes it from `now` (the mixer lets go of the keys it does not take).
 fn track_sounding(sounding: &mut Vec<Sounding>, session: &soundcraft_model::Session, now: MidiTakePoint) {
-    let plays = |t: &soundcraft_model::Track| t.kind.is_midi() && soundcraft_mix::midi_thru(t);
+    let plays = |t: &soundcraft_model::Track| t.kind.is_midi() && soundcraft_mix::midi_thru(session, t);
     sounding.retain(|s| session.track(s.track).is_some_and(plays));
     for t in session.tracks.iter().filter(|t| plays(t)) {
         match sounding.iter_mut().find(|s| s.track == t.id) {
@@ -1338,7 +1340,7 @@ fn heard_before(events: &[MidiTakeEvent], span: &MidiTakeSpan, devices: &[String
 /// round with the next entry), the marks it lacks are added, so the keys still down end in the
 /// round the span ended in.
 fn loop_span_events(events: &[MidiTakeEvent], span: &MidiTakeSpan, devices: &[String]) -> Vec<MidiTakeEvent> {
-    let wrap = |at| MidiTakeEvent { at, device: u8::MAX, status: MidiTakeEvent::WRAP, data1: 0, data2: 0 };
+    let wrap = |at| MidiTakeEvent { at, device: u8::MAX, status: MidiTakeEvent::WRAP, data1: 0, data2: 0, echo: false };
     let (from, to) = (span.from.map_or(0, |p| p.entry), span.to.map_or(usize::MAX, |p| p.entry));
     let marker = |e: &MidiTakeEvent| matches!(e.status, MidiTakeEvent::WRAP | MidiTakeEvent::LOST);
     let mut kept: Vec<MidiTakeEvent> =
@@ -1568,7 +1570,7 @@ mod tests {
     }
 
     fn key(at: i64, port: u8, status: u8, pitch: u8) -> RecordedMidi {
-        RecordedMidi { at, port, status, data1: pitch, data2: if status == 0x90 { 100 } else { 0 }, arrived: 0 }
+        RecordedMidi { at, port, status, data1: pitch, data2: if status == 0x90 { 100 } else { 0 }, arrived: 0, echo: false }
     }
 
     /// What the preview shows of `track`: the notes that ended, the keys still down and the
@@ -1647,7 +1649,7 @@ mod tests {
         // end, 2 s (3840 ticks).
         app.midi_take.extend([
             key(24_000, 0, 0x90, 60),
-            RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0, arrived: 0 },
+            RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0, arrived: 0, echo: false },
         ]);
         app.update_midi_preview();
         assert_eq!(app.midi_preview.shown, Range::new(0, 96_000), "after a round the clip covers the loop");
@@ -1672,7 +1674,7 @@ mod tests {
         app.update_midi_preview();
         assert_eq!(app.midi_preview.shown, Range::new(96_000, 96_000), "nothing is drawn over the pre-roll");
         // A key late in the first round, then the loop goes round.
-        let wrap = RecordedMidi { at: 192_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0, arrived: 0 };
+        let wrap = RecordedMidi { at: 192_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0, arrived: 0, echo: false };
         app.midi_take.extend([key(168_000, 0, 0x90, 60), key(180_000, 0, 0x80, 60), wrap]);
         app.update_midi_preview();
         let drawn = (app.midi_preview.shown, notes(&preview(&app, all)));
@@ -1703,7 +1705,7 @@ mod tests {
         assert_eq!(app.midi_preview.shown, Range::new(72_000, now), "nothing before the punch-in was recorded");
         assert_eq!(app.midi_preview.start, 0, "the notes are placed from the start of the loop");
         // Once the loop went round the clip covers the loop.
-        app.midi_take.push(RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0, arrived: 0, echo: false });
         app.update_midi_preview();
         assert_eq!(app.midi_preview.shown, Range::new(0, 96_000));
     }
@@ -1748,6 +1750,7 @@ mod tests {
             data1: 1,
             data2: (i % 128) as u8,
             arrived: 0,
+            echo: false,
         }));
         app.midi_take.push(key(12_000, 0, 0x90, 60));
         app.update_midi_preview();
@@ -2422,7 +2425,7 @@ mod tests {
             app.engine.transport_requests.push(Record);
             app.handle_transport(0.0);
             app.midi_take = [(100_000, 0x90), (106_000, 0x80)]
-                .map(|(at, status)| RecordedMidi { at, port: 0, status, data1: 60, data2: 100, arrived: 0 })
+                .map(|(at, status)| RecordedMidi { at, port: 0, status, data1: 60, data2: 100, arrived: 0, echo: false })
                 .to_vec();
             app.engine.transport.position = 110_000;
             app.engine.transport_requests.push(Record);
@@ -2740,7 +2743,7 @@ mod tests {
 
     /// A recorded key at `at` (a note-on of middle C).
     fn note_on(at: Samples) -> MidiTakeEvent {
-        MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 }
+        MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100, echo: false }
     }
 
     #[test]
@@ -2798,7 +2801,7 @@ mod tests {
         let play = |app: &mut super::SoundApp, seconds: f32| app.handle_transport(seconds);
         let key = |app: &mut super::SoundApp, at: i64, on: bool| {
             let status = if on { 0x90 } else { 0x80 };
-            app.midi_take.push(RecordedMidi { at, port: 0, status, data1: 60, data2: if on { 100 } else { 0 }, arrived: 0 });
+            app.midi_take.push(RecordedMidi { at, port: 0, status, data1: 60, data2: if on { 100 } else { 0 }, arrived: 0, echo: false });
         };
         for punch_out in [false, true] {
             let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -2860,7 +2863,7 @@ mod tests {
             app.handle_transport(3.0);
             let stopped = app.engine.transport.position;
             assert!(punch.is_none_or(|p| stopped > p.start && stopped < p.end), "the pass ends inside the punch");
-            app.midi_take.push(RecordedMidi { at: stopped, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+            app.midi_take.push(RecordedMidi { at: stopped, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0, echo: false });
             app.run("transport.stop", serde_json::json!({})).unwrap();
             app.handle_transport(0.0);
             let notes = midi_notes(&app);
@@ -2898,7 +2901,15 @@ mod tests {
             app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["loopMIDI Port".into()]));
             let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
             let (window, device) = (feed.ports().assign(KEYBOARD_PORT), feed.ports().assign("loopMIDI Port"));
-            let entry = |at: super::Samples, port: u8, status: u8, data1: u8, data2: u8| RecordedMidi { at, port, status, data1, data2, arrived: 0 };
+            let entry = |at: super::Samples, port: u8, status: u8, data1: u8, data2: u8| RecordedMidi {
+                at,
+                port,
+                status,
+                data1,
+                data2,
+                arrived: 0,
+                echo: false,
+            };
             app.midi_take_inputs = soundcraft_engine::io::midi_record_inputs(&app.engine);
             app.midi_take = vec![
                 entry(0, window, 0x90, 60, 100),
@@ -2963,8 +2974,8 @@ mod tests {
     fn note(app: &mut super::SoundApp, at: i64, channel: u8) {
         use soundcraft_playback::midi::RecordedMidi;
         let arrived = clock(app);
-        app.midi_take.push(RecordedMidi { at, port: 0, status: 0x90 | channel, data1: 60, data2: 100, arrived });
-        app.midi_take.push(RecordedMidi { at: at + 2_400, port: 0, status: 0x80 | channel, data1: 60, data2: 0, arrived });
+        app.midi_take.push(RecordedMidi { at, port: 0, status: 0x90 | channel, data1: 60, data2: 100, arrived, echo: false });
+        app.midi_take.push(RecordedMidi { at: at + 2_400, port: 0, status: 0x80 | channel, data1: 60, data2: 0, arrived, echo: false });
     }
 
     /// Plays on to `to`, a frame at a time.
@@ -3118,7 +3129,7 @@ mod tests {
     /// One entry the audio engine writes into the take now, that arrived at `arrived`.
     fn written(app: &mut super::SoundApp, at: i64, status: u8, data1: u8, arrived: i64) {
         use soundcraft_playback::midi::RecordedMidi;
-        app.midi_take.push(RecordedMidi { at, port: 0, status, data1, data2: if status & 0xF0 == 0x90 { 100 } else { 0 }, arrived });
+        app.midi_take.push(RecordedMidi { at, port: 0, status, data1, data2: if status & 0xF0 == 0x90 { 100 } else { 0 }, arrived, echo: false });
     }
 
     /// Plays round the loop 0..96 000 into its next round, up to `to`.

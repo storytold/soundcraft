@@ -118,7 +118,7 @@ pub use instances::{
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
-    MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
+    MONITOR_ARMED_INPUT, MidiPorts, NO_MIDI_THRU, midi_port_bit, midi_thru, midi_thru_enabled, monitors_armed_input, own_echo,
 };
 pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
