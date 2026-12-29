@@ -91,6 +91,7 @@ mod tests {
             let (to_callback, rx) = channel();
             let callback = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, channel().0);
             let player = Player {
+                keeps_device_rate: false,
                 shared,
                 asked: Asked::new(&tx),
                 fault: Arc::default(),
@@ -100,14 +101,18 @@ mod tests {
                 plays: AtomicU64::new(0),
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
-                #[cfg(all(windows, feature = "asio"))]
-                asio_device: None,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 sync_output: Mutex::default(),
                 late: Mutex::new(None),
                 returned: channel().1,
                 clock: None,
                 held: Mutex::new(None),
+                #[cfg(all(windows, feature = "asio"))]
+                asio_recovery: None,
+                #[cfg(all(windows, feature = "asio"))]
+                asio_device: None,
+                #[cfg(all(windows, feature = "asio"))]
+                asio_watch: Mutex::new(None),
                 device_name: String::new(),
                 device_id: String::new(),
                 device_rate: 48_000,

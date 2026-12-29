@@ -937,6 +937,9 @@ impl Plugin for Vst3Plugin {
     }
 
     fn idle(&mut self) {
+        // No message loop runs between offline blocks either. What the plugin posted to itself comes
+        // first: it may send its other half something from there.
+        self.inst.deliver_own_messages();
         // Offline render blocks have no UI idle: deliver the conn proxy queues here (#1358).
         // `deliver_conn` runs the delivery on the main thread only — `IConnectionPoint::notify`
         // is a UI-thread call — so an offline render must be driven there.
