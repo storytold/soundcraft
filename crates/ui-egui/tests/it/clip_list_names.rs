@@ -64,6 +64,10 @@ fn rows(h: &Harness<'_, SoundApp>) -> (Vec<String>, Vec<String>) {
 /// The standalone panel paints its header in the app's bold font before it draws the rows.
 fn list_harness(s: Session) -> Harness<'static, SoundApp> {
     let app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
+    panel_harness(app)
+}
+
+fn panel_harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
         .with_context_setup(|ctx| {
             soundcraft_ui_egui::framework::install_headless(ctx);
@@ -144,4 +148,30 @@ fn the_files_and_clips_switches_narrow_the_list_and_nothing_else() {
     press(&mut h, CLIPS);
     assert_eq!(rows(&h), (vec![], vec![]));
     h.get_by_label("Nothing to show with this search and these switches.");
+}
+
+#[test]
+fn whole_recordings_stay_whole_when_session_import_rounds_their_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Donor.scraft").to_string_lossy().into_owned();
+    let mut donor = soundcraft_engine::Engine::default();
+    donor.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
+    let s = donor.session_mut();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 1_001]] };
+    let source = soundcraft_engine::io::add_source(s, "Take", audio, None, FileFormat::Wav);
+    // At 48 kHz these whole clips fall short of the scaled file by one, one and two samples.
+    for (index, stretch) in [(1, 1), (2, 2), (4, 4)] {
+        let mut clip = Clip::audio(s.new_clip_id(), &format!("Take {index}"), source, 0, index * 2_237, 1_001 * stretch);
+        clip.stretch = stretch as f64;
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    soundcraft_engine::io::save_session(&mut donor, &path).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("session.new", json!({"sample_rate": 48_000})).unwrap();
+    app.run("file.import_session_data", json!({"path": path})).unwrap();
+    let h = panel_harness(app);
+    let (_, mut clips) = rows(&h);
+    clips.sort();
+    assert_eq!(clips, ["Take 1", "Take 2", "Take 4"]);
 }
