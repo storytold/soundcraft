@@ -1,4 +1,4 @@
-//! SoundCraft / Setup › Preferences: working settings with optional disabled placeholders.
+//! SoundCraft settings: working settings with optional disabled placeholders.
 
 use crate::SoundApp;
 use crate::theme::{ThemeMode, Tokens};
@@ -925,7 +925,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         });
     }
 
-    let mut window = egui::Window::new(crate::localization::text("SoundCraft Preferences"))
+    let mut window = egui::Window::new(crate::localization::text("Settings"))
         .id(egui::Id::unique("preferences_window"))
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -2239,9 +2239,15 @@ mod tests {
     #[test]
     fn soundcraft_menu_opens_preferences_through_the_same_command() {
         let app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        let mut harness =
-            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut harness = Harness::builder()
+            .with_context_setup(|ctx| {
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                crate::framework::install_headless(ctx);
+            })
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
                 |ui, app: &mut SoundApp| {
+                    ui.ctx().set_os(egui::os::OperatingSystem::Mac);
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
                 },
@@ -2252,7 +2258,7 @@ mod tests {
         harness.run_steps(2);
         // A pointer press and release in frames of their own, as a mouse gives them; a picked menu row reaches the app
         // through the runtime's frame output, which `before_input` reads at the start of each frame, as the host does.
-        let at = harness.get_by_label("Preferences...").rect().center();
+        let at = harness.get_by_label("Settings...").rect().center();
         let pressed =
             |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let events = [vec![egui::Event::PointerMoved(at)], vec![pressed(true)], vec![pressed(false)], vec![], vec![], vec![], vec![]];
@@ -2273,9 +2279,15 @@ mod tests {
     fn soundcraft_menu_disables_preferences_during_playback() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.engine.transport.playing = true;
-        let mut harness =
-            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut harness = Harness::builder()
+            .with_context_setup(|ctx| {
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                crate::framework::install_headless(ctx);
+            })
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
                 |ui, app: &mut SoundApp| {
+                    ui.ctx().set_os(egui::os::OperatingSystem::Mac);
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
                 },
@@ -2284,7 +2296,7 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        assert!(harness.get_by_label_contains("Preferences...").accesskit_node().is_disabled());
+        assert!(harness.get_by_label("Settings...").accesskit_node().is_disabled());
     }
 
     /// Page declaration order remains identical to number-shortcut order.

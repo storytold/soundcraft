@@ -27,6 +27,9 @@ impl SoundApp {
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
+        // What was played belongs to the old session: its tracks and tempo, not the new one's.
+        self.collect_retro();
+        self.retro.clear();
         self.mix_find = crate::mix_window::MixFind::default();
         // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
         self.plugin_browser.forget_targets();
@@ -438,7 +441,7 @@ impl SoundApp {
                             name = left.name
                         ),
                         PlanKept::NotListed => crate::localized_format!(
-                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Preferences, then recover “{name}” again to place it.",
+                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Settings, then recover “{name}” again to place it.",
                             name = left.name
                         ),
                         PlanKept::Away => crate::localized_format!(

@@ -513,7 +513,7 @@ impl CopyStamp {
     /// Cleanup is allowed only while the file still matches the copy we wrote.
     fn remove_if_unchanged(&self, path: &Path) {
         if self.reads_same(path) {
-            let _ = std::fs::remove_file(path);
+            remove_file_logged(path);
         }
     }
 }
@@ -1139,7 +1139,7 @@ pub fn find(root: &Path) -> std::result::Result<Vec<(Leftover, bool)>, String> {
 // A scanner or a recovery claim must own the current lock, not a stale
 // handle from before publication or repair.
 fn lock_unheld(dir: &Path) -> Option<std::fs::File> {
-    let lock = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)).ok()?;
+    let lock = present(std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)), "opening a leftover autosave's lock file")?;
     #[cfg(unix)]
     std::fs::File::open(dir).ok()?.try_lock_shared().ok()?;
     lock.try_lock().ok()?;
@@ -1166,8 +1166,10 @@ fn unheld(dir: &Path) -> Option<Option<(Leftover, bool)>> {
     let lock = lock_unheld(dir)?;
     // Automation roots, when in force, keep the session file named here from being looked up
     // outside them: anyone may have written the folder.
-    let origin = std::fs::read_to_string(dir.join(ORIGIN)).ok().filter(|o| !o.is_empty() && crate::file_access::check_read(o).is_ok());
-    let origin_saved = origin.as_ref().and_then(|o| std::fs::metadata(o).and_then(|m| m.modified()).ok());
+    let origin = present(std::fs::read_to_string(dir.join(ORIGIN)), "reading where a leftover autosave's document was saved")
+        .filter(|o| !o.is_empty() && crate::file_access::check_read(o).is_ok());
+    let origin_saved =
+        origin.as_ref().and_then(|o| present(std::fs::metadata(o).and_then(|m| m.modified()), "reading when the original document was saved"));
     let saved = std::fs::metadata(dir.join(SESSION)).and_then(|m| m.modified());
     let plan = std::fs::metadata(dir.join(RECORDING));
     let recording = plan.as_ref().is_ok_and(|p| p.is_file());
@@ -1228,7 +1230,7 @@ fn saved_name(file: &Path) -> Option<String> {
         name: String,
     }
     let read = open_plain(file)?;
-    if read.metadata().ok()?.len() > crate::io::session_limit() {
+    if present(read.metadata(), "reading the size of an autosaved session")?.len() > crate::io::session_limit() {
         return None;
     }
     let read = read.take(crate::io::session_limit());
@@ -1248,7 +1250,7 @@ fn open_plain(file: &Path) -> Option<std::fs::File> {
 
 #[cfg(not(any(unix, windows)))]
 fn open_plain(file: &Path) -> Option<std::fs::File> {
-    std::fs::File::open(file).ok()
+    present(std::fs::File::open(file), "opening an autosaved session")
 }
 
 /// Open `left` as an unsaved version of the session it came from, with the takes of a recording
@@ -1397,7 +1399,10 @@ fn unfinished_takes(
         .sources
         .iter()
         .filter(|src| s.pool.get(src.id).is_some())
-        .filter_map(|src| std::fs::canonicalize(crate::io::stored_path(&src.path, links).unwrap_or_else(|_| PathBuf::from(&src.path))).ok())
+        .filter_map(|src| {
+            let path = crate::io::stored_path(&src.path, links).unwrap_or_else(|_| PathBuf::from(&src.path));
+            present(std::fs::canonicalize(path), "resolving the path of a source media file")
+        })
         .collect();
     let (folders, media) = (take_folders(left), media_folders(e));
     let (mut takes, mut placed) = (Vec::new(), Vec::new());
@@ -1615,7 +1620,10 @@ fn listed_take_folders(dir: &Path) -> Vec<PathBuf> {
 fn take_folders(left: &Leftover) -> Vec<PathBuf> {
     // Automation roots, when in force, hold for the folders of the list as for the origin (see `unheld`).
     let folders = named_take_folders(&left.dir, &left.name, left.origin.as_deref()).into_iter();
-    folders.filter(|d| crate::file_access::check_read(d).is_ok()).filter_map(|d| std::fs::canonicalize(d).ok()).collect()
+    folders
+        .filter(|d| crate::file_access::check_read(d).is_ok())
+        .filter_map(|d| present(std::fs::canonicalize(d), "resolving the path of a take folder"))
+        .collect()
 }
 
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
@@ -1632,7 +1640,7 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
     }
-    let folder = file.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    let folder = file.parent().and_then(|d| present(std::fs::canonicalize(d), "resolving the folder of a take"));
     if !folder.is_some_and(|d| folders.contains(&d)) {
         return Err(refuse("not in a folder SoundCraft records into"));
     }
@@ -1703,7 +1711,44 @@ fn is_take_header(head: &[u8], block: u64, header: impl Fn(u64) -> std::io::Resu
         Some(b"RF64") => head.get(28..36).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes),
         _ => None,
     };
-    data_len.filter(|n| block > 0 && n % block == 0).and_then(|n| header(n / block).ok()).is_some_and(|written| written == head)
+    data_len.filter(|n| block > 0 && n % block == 0).is_some_and(|n| match header(n / block) {
+        Ok(written) => written == head,
+        Err(err) => {
+            log::warn!("take header: {err}");
+            false
+        }
+    })
+}
+
+/// The kind of `err` and, when it has one, the OS error code: what a log line says about a failed
+/// file operation without the path, which can hold a user's name, project or share.
+fn os_error(err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(code) => format!("{:?} (os error {code})", err.kind()),
+        None => format!("{:?}", err.kind()),
+    }
+}
+
+/// The value of `result`, or None when `operation` failed; a failure other than a missing file is
+/// logged. A path under a plain file is missing too: a stray file in the autosave folder, such as a
+/// `.DS_Store`, has no `lock` inside it, and that isn't worth a warning on every scan.
+fn present<T>(result: std::io::Result<T>, operation: &str) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => None,
+        Err(err) => {
+            log::warn!("autosave: {operation} failed: {}", os_error(&err));
+            None
+        }
+    }
+}
+
+fn remove_file_logged(path: impl AsRef<Path>) {
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("autosave: removing an autosave file failed: {}", os_error(&err));
+    }
 }
 
 /// Delete a leftover autosave; `false` when some of it is still there, or another SoundCraft is
@@ -2116,7 +2161,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     write_synced(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
+        remove_file_logged(&tmp);
         io_error(path, err)
     })?;
     // The renames of files that belong together reach the disk in the order they were made, also

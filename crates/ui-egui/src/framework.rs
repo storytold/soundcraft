@@ -172,6 +172,10 @@ fn app_overrides() -> Overrides {
 /// palette shows the keys in force, and a runtime default yields to a command that was given its chord. Built again
 /// only when the changes are other ones.
 pub(crate) fn command_overrides(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
+    crate::keymap::on_platform(mac, || command_overrides_current(changed, mac))
+}
+
+fn command_overrides_current(changed: &crate::keymap::Rebinds, mac: bool) -> Arc<Overrides> {
     type Built = Option<(crate::keymap::Rebinds, bool, Arc<Overrides>)>;
     thread_local!(static BUILT: std::cell::RefCell<Built> = const { std::cell::RefCell::new(None) });
     BUILT.with_borrow_mut(|built| {
@@ -224,6 +228,8 @@ impl SoundApp {
     /// interface scale is the one SoundCraft applied last (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
     /// A modal dialog in a window of its own (`os_dialog`) blocks the app's other windows.
     fn frame_input(&mut self, output: FrameOutput, mac: bool, light: bool, modal: Option<egui::ViewportId>) -> FrameInput {
+        crate::keymap::set_platform(mac);
+        crate::keymap::sync(&self.ui.shortcuts);
         crate::menubar::take_fired(self, &output.fired);
         self.end_agent_input();
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };

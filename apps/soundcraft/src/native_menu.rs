@@ -256,7 +256,7 @@ impl NativeMenu {
         };
         let app_menu = Submenu::new("SoundCraft", true);
         native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
-        native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
+        native.add_item(app, &app_menu, menus::SETTINGS_MENU_LABEL, "", Some("setup.preferences".into()))?;
         native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
         native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
@@ -270,7 +270,7 @@ impl NativeMenu {
         native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
         native.menu.append(&app_menu)?;
         let aliases = menus::ui_aliases();
-        for root in menus::tree() {
+        for root in menus::menu_tree(true) {
             let submenu = native.add_branch(app, &root, &aliases)?;
             if root.path == "Window" {
                 // The check rows the in-window menu bar draws by hand below the tree's entries.
@@ -330,6 +330,7 @@ impl NativeMenu {
         let (enabled, checked) = menus::item_state(app, path, command.as_deref());
         // The shortcut the in-window menus show, where it can be a key equivalent.
         let (chord, accelerator) = key_equivalent(&self.shortcuts, command.as_deref()).unzip();
+        let label = if command.as_deref() == Some("setup.preferences") { app.ui.language.text(label) } else { label };
         let item = CheckMenuItem::new(label, enabled, checked, accelerator);
         parent.append(&item)?;
         let field_key = chord.is_some_and(field_key);

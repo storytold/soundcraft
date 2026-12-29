@@ -60,15 +60,13 @@ pub(crate) fn catalog(mac: bool) -> Option<AppCatalog> {
     static CATALOGS: [OnceLock<Option<AppCatalog>>; 2] = [OnceLock::new(), OnceLock::new()];
     CATALOGS[usize::from(mac)]
         .get_or_init(|| {
-            // The defaults of this platform: on macOS ⌘, is Preferences.
-            let defaults = crate::keymap::Rebinds::default();
             let defs = commands()
                 .into_iter()
                 .map(|c| {
                     let def = CommandDef::new(c.id, c.label, Scope::app())
                         .with_dispatch(Dispatch::App)
                         .with_path(c.path.iter().map(|p| p.to_string()).collect());
-                    let chord = defaults.shortcut_on(c.id, mac).map(|s| crate::shortcuts::shortcut_label(&s, mac)).filter(|s| !s.is_empty());
+                    let chord = crate::keymap::default_for(c.id, mac).map(|s| crate::shortcuts::shortcut_label(s, mac)).filter(|s| !s.is_empty());
                     match chord.and_then(|s| Binding::parse(&s).ok()) {
                         Some(binding) => def.with_default(binding),
                         None => def,
