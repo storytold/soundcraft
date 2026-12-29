@@ -474,21 +474,28 @@ pub struct PreFader {
     pub rung_out: bool,
 }
 
-/// How much more power a tail has than the steady sound it ends in.
-const LOUDER: f64 = 1.5;
+/// How much more power a tail has than the steady sound it ends in, or than itself ten seconds later. The Mod Delay's
+/// slowest echo, 99 % of itself every two seconds, comes to 1.106.
+const LOUDER: f64 = 1.1;
 
-/// Where a tail that starts at `from` ends in a steady sound, such as the noise of a plugin, if it does so ten seconds before
-/// the end of `audio`. A tail gets quieter from one five seconds to the next, a steady sound doesn't.
+/// Where a tail that starts at `from` ends in a steady sound, such as the noise of a plugin, if it does so twenty seconds
+/// before the end of `audio`. The loudest second of a tail gets quieter from one ten seconds to the next, that of a steady
+/// sound doesn't. The whole power would not tell them apart: of a slow echo, more repeats can fall in the later part.
 fn steady_from(audio: &[Vec<f32>], from: usize, second: usize) -> Option<usize> {
     let len = audio.first().map_or(0, Vec::len);
     let power = |start: usize, end: usize| {
         let samples = audio.iter().filter_map(|c| c.get(start..end)).flatten();
         samples.map(|x| f64::from(*x).powi(2)).sum::<f64>() / (end - start).max(1) as f64
     };
-    let last = len.checked_sub(second.saturating_mul(5))?;
-    let before = last.checked_sub(second.saturating_mul(5)).filter(|before| *before >= from)?;
-    let steady = LOUDER * power(last, len);
-    if power(before, last) > steady {
+    // In steps of half a second, so that a short echo is whole in one of them.
+    let loudest = |start: usize, end: usize| {
+        let seconds = (start..=end.saturating_sub(second)).step_by((second / 2).max(1));
+        seconds.map(|at| power(at, at + second)).fold(0.0, f64::max)
+    };
+    let last = len.checked_sub(second.saturating_mul(10))?;
+    let before = last.checked_sub(second.saturating_mul(10)).filter(|before| *before >= from)?;
+    let steady = LOUDER * loudest(last, len);
+    if loudest(before, last) > steady {
         return None;
     }
     // Back to the last second that is louder.
@@ -592,20 +599,36 @@ fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
 mod steady_tests {
     use super::steady_from;
 
-    /// Thirty seconds of 100 samples each: a tail that gets 60 dB quieter in `fall` seconds, and noise.
+    /// 32 seconds of 100 samples each: a tail that gets 60 dB quieter in `fall` seconds, and noise.
     fn sound(fall: f32, noise: f32) -> Vec<Vec<f32>> {
         let tail = |i: usize| 0.1 * 10f32.powf(-3.0 * i as f32 / 100.0 / fall);
-        vec![(0..3_000).map(|i| (tail(i) + noise * ((i * 7) % 11) as f32 / 10.0) * if i % 2 == 0 { 1.0 } else { -1.0 }).collect()]
+        vec![(0..3_200).map(|i| (tail(i) + noise * ((i * 7) % 11) as f32 / 10.0) * if i % 2 == 0 { 1.0 } else { -1.0 }).collect()]
     }
 
     #[test]
     fn a_tail_ends_where_it_sinks_into_a_steady_sound() {
         // What only gets quieter doesn't end in one.
         assert_eq!(steady_from(&sound(20.0, 0.0), 200, 100), None);
-        // After ten seconds this tail is as quiet as the noise.
-        let end = steady_from(&sound(10.0, 1e-4), 200, 100).unwrap();
+        // After six seconds this tail is as quiet as the noise.
+        let end = steady_from(&sound(6.0, 1e-4), 200, 100).unwrap();
         assert!((600..1_400).contains(&end), "{end}");
         // A tail that is over by then leaves the shortest length.
         assert_eq!(steady_from(&sound(0.1, 1e-4), 200, 100), Some(200));
+    }
+
+    #[test]
+    fn a_slow_echo_is_a_tail_wherever_its_repeats_fall() {
+        for feedback in [0.8_f32, 0.9, 0.95, 0.98, 0.99] {
+            for delay in [25, 70, 100, 130, 170, 200] {
+                for first in (0..delay).step_by(13) {
+                    let mut echo = vec![0.0_f32; 3_200];
+                    for (n, at) in (first..3_200).step_by(delay).enumerate() {
+                        let end = (at + 20).min(echo.len());
+                        echo[at..end].fill(feedback.powi(n as i32));
+                    }
+                    assert_eq!(steady_from(&[echo], 200, 100), None, "{feedback} every {delay}, from {first}");
+                }
+            }
+        }
     }
 }
