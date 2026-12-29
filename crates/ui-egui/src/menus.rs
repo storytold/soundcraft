@@ -814,6 +814,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
+    // Setup › MIDI › MIDI Studio opens the system's MIDI setup, as Pro Tools does (p.196).
+    if id == "setup.midi_studio" {
+        let _ = app.run(id, json!({"open": true}));
+        return;
+    }
     // Search lists this setting: picking it opens Preferences where it is set, when the
     // Preferences menu itself is enabled (not while playing or recording).
     if id == "ui.src_quality" {
@@ -1061,6 +1066,7 @@ fn midi_input_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     match id {
         // From what was played on the MIDI inputs, unless a script passes the notes.
         "event.retrospective_record" if p.get("notes").is_none() => Some(app.retro_record_command(p)),
+        "setup.midi_studio" => Some(crate::windows::midi_studio_command(app, p)),
         // The devices themselves, not only the session's list (#1753).
         "setup.midi_input_devices" => Some(app.midi_input_devices_command(p)),
         _ => None,
