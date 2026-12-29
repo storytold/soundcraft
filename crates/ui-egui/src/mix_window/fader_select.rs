@@ -52,12 +52,14 @@ fn at_button(ui: &Ui) -> Modifiers {
     })
 }
 
-/// The strip itself, under its controls: a click anywhere else on it selects it. By pointer alone, its name does the same for
-/// the keyboard.
+/// The strip itself, under its controls: a click anywhere else on it selects it, and a right-click opens its menu. By pointer
+/// alone, its name does the same for the keyboard.
 pub(super) fn body(app: &mut SoundApp, ui: &Ui, track: TrackId, column: Rect) {
-    if ui.interact(column, ui.scope_id().with(("strip_body", track.0)), Sense::CLICK).clicked() {
+    let resp = ui.interact(column, ui.scope_id().with(("strip_body", track.0)), Sense::CLICK);
+    if resp.clicked() {
         click(app, track, at_button(ui));
     }
+    resp.context_menu(|ui| super::strip_menu(app, ui, track, resp.id));
 }
 
 /// What a press on `track`'s fader, drawn as `fader`, does to the selection.
@@ -69,6 +71,7 @@ pub(super) fn follow_click(app: &mut SoundApp, ui: &Ui, track: TrackId, fader: e
     } else if (resp.clicked() || resp.drag_started()) && !contains(app, track) {
         click(app, track, Modifiers::NONE);
     }
+    resp.context_menu(|ui| super::strip_menu(app, ui, track, resp.id));
     let hint = crate::localization::text("Ctrl-click: select several strips to work on them together");
     if !resp.dragged() {
         resp.on_hover_text(hint);

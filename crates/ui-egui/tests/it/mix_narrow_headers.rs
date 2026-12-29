@@ -3,8 +3,8 @@ use serde_json::json;
 use soundcraft_ui_egui::mix_window::strip_width;
 use soundcraft_ui_egui::{Services, SoundApp};
 
-const FULL: [&str; 7] = ["INSERTS A-E", "INSERTS F-J", "SENDS A-E", "SENDS F-J", "INSTRUMENT", "comments", "no group"];
-const SHORT: [&str; 6] = ["I A-E", "I F-J", "S A-E", "S F-J", "INST", "nogrp"];
+const FULL: [&str; 5] = ["INSERTS", "SENDS", "INSTRUMENT", "comments", "no group"];
+const SHORT: [&str; 4] = ["INSERTS", "SENDS", "INST", "nogrp"];
 
 /// egui's built-in fonts only, as on a system with no fonts installed (the FreeBSD CI VM): the
 /// "bold" family is then the regular built-in face, narrower than any system bold.
@@ -69,7 +69,7 @@ fn narrow_strips_use_short_section_names_that_fit() {
     assert_narrow_labels(&painted_labels(true));
 }
 
-/// With a narrower font SENDS A-E fits a narrow strip, but narrow strips still use the short names
+/// With a narrower font INSTRUMENT fits a narrow strip, but narrow strips still use the short names
 /// (this failed on FreeBSD, whose CI VM has no fonts installed).
 #[test]
 fn narrow_strips_use_short_section_names_with_the_builtin_fonts() {

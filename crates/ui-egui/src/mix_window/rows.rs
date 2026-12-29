@@ -3,6 +3,7 @@
 //! faders stay level.
 
 use super::{SoundApp, StripCtx, inset};
+use crate::UiState;
 use crate::localization::text;
 use crate::theme::Tokens;
 use crate::widgets::icon_button;
@@ -15,20 +16,77 @@ pub(super) const TITLE_H: f32 = 16.0;
 /// How far around a section's bottom edge it is taken hold of.
 const EDGE: f32 = 4.0;
 
-/// The sections with a number of rows of their own, and how many they have.
-const SECTIONS: [(&str, usize); 5] = [("inserts_ae", 5), ("inserts_fj", 5), ("sends_ae", 5), ("sends_fj", 5), ("io", 3)];
+/// How many insert slots a track has, and how many sends.
+pub(super) const SLOTS: usize = 10;
+const _: () = assert!(soundcraft_model::INSERT_SLOTS == SLOTS && soundcraft_model::SEND_SLOTS == SLOTS);
 
-/// The rows of the sections that show fewer than they have.
+/// The sections with a number of rows of their own, and how many they have.
+const SECTIONS: [(&str, usize); 3] = [("inserts", SLOTS), ("sends", SLOTS), ("io", 3)];
+
+/// How many slots a section of inserts or sends shows by itself, when no track uses more.
+const AT_FIRST: usize = 5;
+
+/// The rows of the sections that were given a number of them.
 pub type Rows = BTreeMap<String, usize>;
 
 fn most(key: &str) -> Option<usize> {
     SECTIONS.iter().find(|(k, _)| *k == key).map(|(_, n)| *n)
 }
 
-/// How many rows the section `key` shows.
+/// How many rows the section `key` shows: as many as it was given, or, by itself, those in use on any track and some free.
 pub(super) fn shown(app: &SoundApp, key: &str) -> usize {
-    let most = most(key).unwrap_or(5);
-    app.ui.mix_rows.get(key).map_or(most, |n| (*n).min(most))
+    rows_of(&app.ui, key)
+}
+
+fn rows_of(ui: &UiState, key: &str) -> usize {
+    let most = most(key).unwrap_or(AT_FIRST);
+    let by_itself = match key {
+        "inserts" => ui.mix_rows_used[0].max(AT_FIRST),
+        "sends" => ui.mix_rows_used[1].max(AT_FIRST),
+        _ => most,
+    };
+    ui.mix_rows.get(key).copied().unwrap_or(by_itself).min(most)
+}
+
+/// Finds how many slots the tracks use, once for all the strips of a pass.
+pub(super) fn note_used(app: &mut SoundApp) {
+    let mut used = [0; 2];
+    for track in &app.engine.session().tracks {
+        let last = |in_use: Option<usize>| in_use.map_or(0, |k| k + 1);
+        used[0] = last(track.mixer.inserts.iter().rposition(Option::is_some)).max(used[0]);
+        used[1] = last(track.mixer.sends.iter().rposition(Option::is_some)).max(used[1]);
+    }
+    app.ui.mix_rows_used = used;
+}
+
+/// Makes room for the slot `slot` of the section `key`, where something was just put. A section folded to its title stays so.
+pub(crate) fn reveal(ui: &mut UiState, key: &str, slot: usize) {
+    if ui.mix_rows.get(key).is_some_and(|rows| *rows > 0 && *rows <= slot) {
+        ui.mix_rows.insert(key.into(), slot + 1);
+    }
+}
+
+/// The section `name` stands for: the inserts and the sends were two sections each.
+pub(crate) fn section_id(name: &str) -> &str {
+    match name {
+        "inserts_ae" | "inserts_fj" => "inserts",
+        "sends_ae" | "sends_fj" => "sends",
+        name => name,
+    }
+}
+
+/// Brings what was saved with two sections of inserts and two of sends to one of each.
+pub(crate) fn settle(ui: &mut UiState) {
+    if ui.mix_views.iter().any(|v| section_id(v) != v) {
+        let mut views: Vec<String> = Vec::new();
+        for v in ui.mix_views.iter().map(|v| section_id(v)) {
+            if !views.iter().any(|seen| seen == v) {
+                views.push(v.to_owned());
+            }
+        }
+        ui.mix_views = views;
+    }
+    ui.mix_rows.retain(|key, _| section_id(key) == key);
 }
 
 /// Whether every section shows only its title.
@@ -38,17 +96,17 @@ fn all_folded(app: &SoundApp) -> bool {
 
 fn set(app: &mut SoundApp, key: &str, rows: usize) {
     let Some(most) = most(key) else { return };
-    if rows >= most {
+    if rows == usize::MAX {
         app.ui.mix_rows.remove(key);
     } else {
-        app.ui.mix_rows.insert(key.into(), rows);
+        app.ui.mix_rows.insert(key.into(), rows.min(most));
     }
 }
 
 /// `view.mix_rows`: `{section, rows}` sizes one section, `{rows}` all of them. Without `rows` they fold to their titles, or
-/// open again.
+/// open again as they are by themselves.
 pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
-    let section = p.get("section").and_then(Value::as_str);
+    let section = p.get("section").and_then(Value::as_str).map(section_id);
     if let Some(s) = section
         && most(s).is_none()
     {
@@ -110,7 +168,7 @@ pub(super) fn section(
         head.on_hover_text(text("Click: fold or unfold. Drag the bottom edge to size"))
     };
     if head.clicked() {
-        set(app, key, if rows == heights.len() { 0 } else { usize::MAX });
+        set(app, key, if rows > 0 && used == 0 { 0 } else { usize::MAX });
     }
     let edge = Rect::from_min_max(pos2(sec.min.x, sec.max.y - 1.0), pos2(sec.max.x, sec.max.y + EDGE));
     let grip = ui

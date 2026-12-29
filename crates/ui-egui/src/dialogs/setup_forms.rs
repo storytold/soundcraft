@@ -5,6 +5,7 @@
 //! The dialog's values stay in [`Dialog`]: each pass copies the host's fields back into it, so automation, the tests and
 //! the rest of `dialogs` read them as before.
 
+use super::new_session::{self, Start};
 use super::value_forms::Outcome;
 use super::{Dialog, rename_forms};
 use crate::SoundApp;
@@ -18,8 +19,10 @@ use soundcraft_model::SESSION_EXTENSION;
 use std::sync::{Arc, OnceLock};
 
 /// New Session's choice of starting point: `blank`, `demo` or a template's path. Picking one sets the Template and demo
-/// fields ([`start_picked`]); editing those sets it back ([`start_follows`]).
+/// fields ([`start_picked`]); editing the template sets it back ([`start_follows`]).
 const START: &str = "start";
+/// Whether New Session starts from the demo.
+const DEMO: &str = "demo";
 
 /// The starting point the Template and demo fields name.
 fn start_of(template: &str, demo: bool) -> String {
@@ -39,24 +42,25 @@ fn start_picked(fields: &mut DialogFields) {
         None => return,
     };
     fields.set(TEMPLATE, FieldValue::Text(template));
-    fields.set("demo", FieldValue::Bool(demo));
+    fields.set(DEMO, FieldValue::Bool(demo));
 }
 
 /// The starting point follows a template typed or browsed, or the demo checked; a file not in the list picks none.
 fn start_follows(fields: &mut DialogFields) {
-    let start = start_of(fields.text(TEMPLATE).unwrap_or(""), fields.bool("demo").unwrap_or(false));
+    let start = start_of(fields.text(TEMPLATE).unwrap_or(""), fields.bool(DEMO).unwrap_or(false));
     fields.set(START, FieldValue::Text(start));
 }
 
 /// New Session's starting points: Blank, Demo and the templates `listed`, tempo first so a set reads at a glance, each
 /// with its tracks and meter, or why it can't be read. A radio group: the arrows move, Enter, Space or a click picks.
-fn start_row(listed: &[Value], start: &str) -> Param {
+/// `hint` stands under them while there are none.
+fn start_row(listed: &[Value], hint: Option<String>) -> Param {
     let text = |s: &str| crate::localization::text(s).to_owned();
-    let mut options = vec![
-        ("blank".to_owned(), text("Blank session"), text("No tracks, at the sample rate chosen below")),
-        ("demo".to_owned(), text("Demo session"), text("The demo song, at its own sample rate")),
+    let mut starts = vec![
+        Start { id: "blank".to_owned(), name: text("Blank session"), detail: text("Without any track") },
+        Start { id: "demo".to_owned(), name: text("Demo session"), detail: text("A song to try things on") },
     ];
-    options.extend(listed.iter().filter_map(|t| {
+    starts.extend(listed.iter().filter_map(|t| {
         let path = t["path"].as_str()?.to_owned();
         let name = t["name"].as_str().unwrap_or_default();
         let label = t["bpm"].as_f64().map_or_else(|| name.to_owned(), |bpm| format!("{:>3}  {name}", bpm.round()));
@@ -68,10 +72,17 @@ fn start_row(listed: &[Value], start: &str) -> Param {
                 meter = t["meter"].as_str().unwrap_or_default()
             ),
         };
-        Some((path, label, detail))
+        Some(Start { id: path, name: label, detail })
     }));
-    let options = options.into_iter().map(|(id, label, detail)| (id, label.into(), detail.into())).collect();
-    Param::new(START, text("Start from"), ParamKind::radio_with_details(options, Some(start.to_owned()))).on_change(start_picked)
+    Param::custom(START, "", move |ui, fields, _| {
+        let (resp, picked) = new_session::starts(ui, fields, START, &starts, hint.as_deref());
+        if picked {
+            start_picked(fields);
+        }
+        resp
+    })
+    .companions([DEMO])
+    .full_width()
 }
 
 /// The tracks and busses of the template New Session has chosen, under the starting points.
@@ -183,40 +194,36 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
             ),
             Param::new("show_track_names", text("Show track names"), ParamKind::bool(*show_track_names)),
         ],
-        Dialog::NewSession { name, sample_rate, demo, template } => {
+        Dialog::NewSession { name, sample_rate, template, .. } => {
             let rates = soundcraft_time::SampleRate::COMMON.iter().map(|r| (r.to_string(), format!("{r} Hz").into())).collect();
-            // A template keeps its own rate and content: the rate and the demo apply to a blank or demo session.
-            let mut rows = vec![Param::new("name", text("Name"), ParamKind::text(name.clone()))];
+            // A template and the demo keep their own rate: the one chosen is a blank session's.
+            let title = text("New Session");
+            let mut rows = vec![Param::custom("band", "", move |ui, _, _| new_session::band(ui, &title)).full_width()];
             // The user's templates folder: its templates as starting points beside Blank and Demo, and what the chosen one
             // starts. The Template row below stays for any other file.
-            if let Some(slot) = templates {
-                let reading = Listed::default();
-                let (listed, failed) = slot.get().unwrap_or(&reading);
-                rows.push(start_row(listed, &start_of(template, *demo)));
-                // Still reading the folder: Blank and Demo are there at once, the templates follow. A folder that could
-                // not be read says why, not that it is empty.
-                if slot.get().is_none() {
-                    rows.push(Param::read_only_text("templates_hint", "", text("Reading the templates folder…")).full_width());
-                } else if let Some(why) = failed {
-                    rows.push(Param::read_only_text("templates_hint", "", crate::localization::error_text(why)).full_width());
-                } else if listed.is_empty() {
-                    rows.push(
-                        Param::read_only_text("templates_hint", "", text("Templates you save with File › Save As Template are listed here."))
-                            .full_width(),
-                    );
-                }
-                if slot.get().is_some() {
-                    rows.push(template_preview_row(listed.clone()));
-                }
+            let reading = Listed::default();
+            let (listed, failed) = templates.as_ref().and_then(|slot| slot.get()).unwrap_or(&reading);
+            // Still reading the folder: Blank and Demo are there at once, the templates follow. A folder that could not be
+            // read says why, not that it is empty.
+            let hint = templates.as_ref().and_then(|slot| match (slot.get(), failed) {
+                (None, _) => Some(text("Reading the templates folder…")),
+                (_, Some(why)) => Some(crate::localization::error_text(why)),
+                _ => listed.is_empty().then(|| text("Templates you save with File › Save As Template are listed here.")),
+            });
+            rows.push(start_row(listed, hint));
+            if templates.as_ref().is_some_and(|slot| slot.get().is_some()) {
+                rows.push(template_preview_row(listed.clone()));
             }
             rows.extend([
+                Param::new("name", text("Name"), ParamKind::text(name.clone())),
                 Param::new("template", text("Template"), ParamKind::text(template.clone()))
                     .browse(PathKind::open_file(&[SESSION_EXTENSION]))
                     .browse_enabled(can_pick)
                     .hint(text("None (blank session)"))
                     .on_change(start_follows),
-                Param::new("sample_rate", text("Sample Rate"), ParamKind::choice(rates, Some(sample_rate.to_string()))).enabled_when(TEMPLATE, ""),
-                Param::new("demo", text("Start from the demo session"), ParamKind::bool(*demo)).enabled_when(TEMPLATE, "").on_change(start_follows),
+                Param::new("sample_rate", text("Sample Rate"), ParamKind::choice(rates, Some(sample_rate.to_string())))
+                    .enabled_when(TEMPLATE, "")
+                    .and_enabled_when_in(DEMO, [false]),
                 new_session_status_row(),
             ]);
             rows
@@ -250,7 +257,7 @@ fn fields(d: &Dialog) -> DialogFields {
             ("name", FieldValue::Text(name.clone())),
             (TEMPLATE, FieldValue::Text(template.clone())),
             ("sample_rate", FieldValue::Text(sample_rate.to_string())),
-            ("demo", FieldValue::Bool(*demo)),
+            (DEMO, FieldValue::Bool(*demo)),
             (START, FieldValue::Text(start_of(template, *demo))),
             (ERROR, FieldValue::Text(String::new())),
             (ERROR_FOR, FieldValue::Text(String::new())),
@@ -297,7 +304,7 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
             if let Some(r) = fields.text("sample_rate").and_then(|r| r.parse().ok()) {
                 *sample_rate = r;
             }
-            *demo = fields.bool("demo").unwrap_or(*demo);
+            *demo = fields.bool(DEMO).unwrap_or(*demo);
         }
         Dialog::Position(p) => p.store(fields),
         d => rename_forms::store(d, fields),
@@ -347,6 +354,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
     // Modal on purpose: craft-ui holds a key over (its repeats answer nothing) only when a modal layer opens, so a
     // modeless form would let the repeats of a held Enter that opened it press its OK. The host holds the form's values
     // until OK, so one Escape cancels it even from a text field.
+    let dashboard_look = matches!(d, Dialog::NewSession { .. });
     let form = HostedParamDialog::command(ctx, key, fields(d), move |values| {
         // The memory-location dialog's OK is off, with the reason, while the values are those its last pass found a
         // problem with. Values a host client changed since leave OK on, for `finish` to check exactly what OK filed; a
@@ -367,6 +375,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
             Some(reason) => form.ok_enabled(false).ok_reason(reason.into()),
             None => form,
         };
+        let form = if dashboard_look { form.shaped(|dialog| dialog.title_rule(false).theme(new_session::theme_scope())) } else { form };
         form.values(Bind::bound(values))
             .ok_label(ok.clone().into())
             .cancel_label(cancel.clone().into())
@@ -397,13 +406,13 @@ const ERROR: &str = "error";
 const ERROR_FOR: &str = "error_for";
 
 /// The line under New Session's choices: why the last Create failed, or what Create makes. Always present, so filling
-/// in or clearing the template, checking the demo, or a failed Create changes its words and a screen reader says them
+/// in or clearing the template, picking the demo, or a failed Create changes its words and a screen reader says them
 /// (a polite live region).
 fn new_session_status_row() -> Param {
     Param::custom(ERROR, "", |ui, fields, _| {
         let template = fields.text(TEMPLATE).map_or("", |t| t.trim());
         let error = fields.text(ERROR).filter(|e| !e.is_empty() && fields.text(ERROR_FOR).map(|t| t.trim()) == Some(template));
-        let what = new_session_status(error, !template.is_empty(), fields.bool("demo").unwrap_or(false));
+        let what = new_session_status(error, !template.is_empty(), fields.bool(DEMO).unwrap_or(false));
         let colour = if error.is_some() { Tokens::current().text } else { Tokens::current().text_dim };
         let said = ui.label(egui::RichText::new(&what).color(colour));
         ui.ctx().accesskit_node_builder(said.id, |node| {
@@ -411,6 +420,9 @@ fn new_session_status_row() -> Param {
             node.set_label(what.as_str());
             node.set_live(egui::accesskit::Live::Polite);
         });
+        // Clear of the foot, which is painted from here.
+        ui.add_space(12.0);
+        new_session::foot(ui, said.rect);
         said
     })
     .companions([ERROR_FOR])

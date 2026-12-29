@@ -61,10 +61,7 @@ fn shown(h: &Harness) -> Vec<usize> {
 
 #[test]
 fn the_insert_sections_show_every_slot_five_at_a_time() {
-    for (window, minimal, menu) in [
-        ("window.mix", "View > Mix Window Views > Minimal", "View > Mix Window Views"),
-        ("window.edit", "View > Edit Window Views > Minimal", "View > Edit Window Views"),
-    ] {
+    for (window, minimal, menu) in [("window.edit", "View > Edit Window Views > Minimal", "View > Edit Window Views")] {
         let mut app = full_track();
         app.run(window, json!({})).unwrap();
         let vox = app.engine.session().tracks[0].id.0;
@@ -115,7 +112,8 @@ fn a_plugin_in_a_hidden_section_shows_that_section() {
         let vox = app.engine.session().tracks[0].id.0;
         app.run("track.height", json!({"tracks": [vox], "height": "jumbo"})).unwrap();
         app.run(window, json!({})).unwrap();
-        if window == "window.edit" {
+        let edit = window == "window.edit";
+        if edit {
             app.run("view.edit_inserts_ae", json!({"value": true})).unwrap();
         }
         let mut h = harness(app);
@@ -123,34 +121,27 @@ fn a_plugin_in_a_hidden_section_shows_that_section() {
             assert_eq!(shown(&h).len(), 5, "{window}: only A-E before slot {slot}");
             let reply = h.state_mut().run("mix.insert", json!({"track": vox, "plugin": "gain"})).unwrap();
             assert_eq!(reply["slot"], slot);
-            assert_eq!(reply["shown_section"].is_string(), slot == 5, "{window}: only the sixth plugin opens a section");
+            assert_eq!(reply["shown_section"].is_string(), edit && slot == 5, "{window}: only the sixth plugin opens a section");
             h.run_steps(4);
         }
-        assert_eq!(shown(&h), (0..10).collect::<Vec<_>>(), "{window}: the sixth plugin shows F-J too");
+        let last = if edit { 10 } else { 6 };
+        assert_eq!(shown(&h), (0..last).collect::<Vec<_>>(), "{window}: the sixth plugin is in view");
         h.state_mut().run("edit.undo", json!({})).unwrap();
         let inserts = &h.state().engine.session().tracks[0].mixer.inserts;
         assert_eq!(inserts.iter().flatten().count(), 5, "{window}: one Undo takes back the plugin");
     }
 }
 
-/// The status line, which a screen reader hears, names the windows the section opened in.
+/// The status line, which a screen reader hears, names the window the section opened in.
 #[test]
-fn the_message_names_the_windows_a_section_opened_in() {
-    for (mix_shows_fj, edit_shows_ae, said) in [
-        (false, false, "Inserts F-J now shown in the Mix window"),
-        (true, true, "Inserts F-J now shown in the Edit window"),
-        (false, true, "Inserts F-J now shown in the Mix and Edit windows"),
-    ] {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        app.run("track.new", json!({"name": "Vox"})).unwrap();
-        if mix_shows_fj {
-            app.run("view.mix_section", json!({"section": "inserts_fj"})).unwrap();
-        }
-        app.run("view.edit_inserts_ae", json!({"value": edit_shows_ae})).unwrap();
-        app.run("mix.insert", json!({"track": "Vox", "slot": "f", "plugin": "gain"})).unwrap();
-        assert_eq!(app.ui.status, said);
-        assert!(harness(app).query_all_by_label(said).count() > 0, "{said}: not in the accessibility tree");
-    }
+fn the_message_names_the_window_a_section_opened_in() {
+    let said = "Inserts F-J now shown in the Edit window";
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Vox"})).unwrap();
+    app.run("view.edit_inserts_ae", json!({"value": true})).unwrap();
+    app.run("mix.insert", json!({"track": "Vox", "slot": "f", "plugin": "gain"})).unwrap();
+    assert_eq!(app.ui.status, said);
+    assert!(harness(app).query_all_by_label(said).count() > 0, "{said}: not in the accessibility tree");
 }
 
 /// With every insert section hidden, a plugin opens none: hiding them all was a choice.

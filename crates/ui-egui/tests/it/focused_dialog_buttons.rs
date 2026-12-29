@@ -623,9 +623,9 @@ fn the_new_session_status_gives_the_demo_its_own_rate() {
         all.into_iter().find(|l| l.contains("template") || l.contains("demo")).unwrap_or_default()
     };
     let blank = status(&h);
-    enter_on_widget(&mut h, Role::CheckBox, "Start from the demo session");
+    enter_on_widget(&mut h, Role::RadioButton, "Demo session");
     let demo = status(&h);
-    assert_ne!(demo, blank, "checking the demo changes what the status says");
+    assert_ne!(demo, blank, "picking the demo changes what the status says");
     let rate = soundcraft_engine::demo::SAMPLE_RATE.hz().to_string();
     assert!(demo.contains(&rate) && !demo.contains("chosen"), "the demo's own rate, not the one chosen: {demo}");
 }

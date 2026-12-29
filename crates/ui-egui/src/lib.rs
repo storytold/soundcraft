@@ -178,10 +178,13 @@ pub struct UiState {
     pub midi_window: bool,
     pub show_universe: bool,
     pub narrow_mix: bool,
-    /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color, mic_preamps.
+    /// Mix window sections: inserts, sends, io, comments, eq_curve, color, mic_preamps.
     pub mix_views: Vec<String>,
-    /// The rows of the Mix window sections that show fewer than they have (`view.mix_rows`).
+    /// The rows of the Mix window sections that were given a number of them (`view.mix_rows`).
     pub mix_rows: mix_window::rows::Rows,
+    /// How many insert and send slots the tracks use, as the Mix window last found.
+    #[serde(skip)]
+    pub mix_rows_used: [usize; 2],
     /// Settings saved before the strips had a preamp don't have this: the section is shown to them once.
     #[serde(default)]
     pub preamp_shown: bool,
@@ -421,7 +424,8 @@ impl Default for UiState {
             show_universe: false,
             narrow_mix: false,
             mix_rows: Default::default(),
-            mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "mic_preamps".into(), "color".into()],
+            mix_rows_used: [0; 2],
+            mix_views: vec!["inserts".into(), "sends".into(), "io".into(), "mic_preamps".into(), "color".into()],
             preamp_shown: true,
             edit_views: vec!["color".into()],
             track_tint: 0.5,
@@ -779,6 +783,8 @@ struct TakeEnd {
 }
 
 pub struct SoundApp {
+    /// Whether a session always has a Master track, the last of its tracks: the desktop app sets it.
+    pub keep_master: bool,
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
     pub plugin_manager: plugin_manager::PluginManager,

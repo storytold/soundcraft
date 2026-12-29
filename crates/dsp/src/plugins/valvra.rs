@@ -67,8 +67,8 @@ static PARAMS: [ParamInfo; 42] = [
 
 pub static INFO: PluginInfo = PluginInfo {
     id: ID,
-    name: "Valvra",
-    short_name: "Valvra",
+    name: "Preamp",
+    short_name: "Preamp",
     category: Category::Harmonic,
     params: &PARAMS,
     is_instrument: false,

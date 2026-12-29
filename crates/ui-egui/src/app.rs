@@ -192,6 +192,7 @@ impl SoundApp {
             frame_os_theme: None,
             docking_context: None,
             docks: crate::docking::LiveDocks::default(),
+            keep_master: false,
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
             framework_host: crate::framework::host(crate::localization::Language::default()),
             framework_language: crate::localization::Language::default(),
@@ -361,6 +362,10 @@ impl SoundApp {
         if !std::mem::replace(&mut self.ui.preamp_shown, true) {
             self.ui.mix_views.retain(|v| v != "console" && v != "mic_preamps");
             self.ui.mix_views.push("mic_preamps".into());
+        }
+        crate::mix_window::rows::settle(&mut self.ui);
+        if self.keep_master && !self.engine.blocked_while_recording("track.new") {
+            self.engine.keep_master();
         }
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.

@@ -21,8 +21,8 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
     // Hide Inserts A-E, so the only insert slots left are the Instrument section's own.
-    app.run("view.mix_section", json!({"section": "inserts_ae"})).unwrap();
-    assert!(!app.ui.mix_views.iter().any(|v| v == "inserts_ae"));
+    app.run("view.mix_section", json!({"section": "inserts"})).unwrap();
+    assert!(!app.ui.mix_views.iter().any(|v| v == "inserts"));
     let mut h = egui_kittest::Harness::builder()
         .with_context_setup(soundcraft_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))

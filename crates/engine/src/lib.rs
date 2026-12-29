@@ -1400,6 +1400,32 @@ impl Engine {
             self.revision = self.revision.wrapping_add(1);
         }
     }
+    /// Gives the session a Master track when it has none, and keeps it the last of the tracks, as its strip is on a console.
+    /// It is no edit: nothing to undo, and nothing to save by itself.
+    pub fn keep_master(&mut self) {
+        let is_main = |t: &Track| t.kind == soundcraft_model::TrackKind::Master && t.folder.is_none();
+        let tracks = &self.doc.tracks;
+        let first = tracks.iter().position(is_main);
+        let last = tracks.last().is_some_and(is_main);
+        if last || (first.is_none() && tracks.iter().any(|t| t.kind == soundcraft_model::TrackKind::Master)) {
+            return;
+        }
+        let clean = !self.is_dirty();
+        let selected = self.doc.edit.selected_tracks.clone();
+        let s = self.session_mut();
+        if let Some(at) = first {
+            let master = s.tracks.remove(at);
+            s.tracks.push(master);
+        } else {
+            let format = s.main_format();
+            s.add_track(soundcraft_model::TrackKind::Master, format, Some("Master"));
+            s.edit.selected_tracks = selected;
+        }
+        if clean {
+            self.mark_clean();
+        }
+    }
+
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.file_replaced = false;

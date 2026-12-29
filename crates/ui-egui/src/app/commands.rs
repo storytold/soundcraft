@@ -14,11 +14,7 @@ pub(crate) fn shown_section_text(inserted: &Value) -> Option<String> {
     let section = INSERT_SECTIONS.iter().find(|s| inserted["shown_section"] == s.id)?;
     let section = crate::localization::text(section.label);
     let windows: Vec<&str> = inserted["shown_in"].as_array()?.iter().filter_map(Value::as_str).collect();
-    Some(match windows.as_slice() {
-        ["mix"] => crate::localized_format!("{section} now shown in the Mix window", section = section),
-        ["edit"] => crate::localized_format!("{section} now shown in the Edit window", section = section),
-        _ => crate::localized_format!("{section} now shown in the Mix and Edit windows", section = section),
-    })
+    (!windows.is_empty()).then(|| crate::localized_format!("{section} now shown in the Edit window", section = section))
 }
 
 impl SoundApp {
@@ -84,12 +80,9 @@ impl SoundApp {
         let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
-        let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
+        // The Mix window has one section for all the slots: it grows to the plugin's.
+        crate::mix_window::rows::reveal(&mut self.ui, "inserts", slot);
         let mut windows = Vec::new();
-        if hidden(&mix) {
-            self.ui.mix_views.push(section.id.to_string());
-            windows.push("mix");
-        }
         let edit: Vec<&str> = crate::edit_window::edit_columns(self.engine.session()).iter().map(|c| c.0).collect();
         if hidden(&edit) {
             match self.engine.execute(&format!("view.edit_{}", section.id), &serde_json::json!({"value": true})) {

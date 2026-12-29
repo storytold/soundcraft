@@ -910,6 +910,10 @@ impl MixEngine {
                     _ => {}
                 }
                 if let (Some(slot), Some(i)) = (slot.as_mut(), ins) {
+                    // RELAY's window finds its levels by where it is, also once it was moved.
+                    if i.plugin == soundcraft_dsp::plugins::relay::ID {
+                        slot.plugin.set_place(t.id.0, idx);
+                    }
                     sync_impulse(slot, i, s, cx.external);
                 }
             }

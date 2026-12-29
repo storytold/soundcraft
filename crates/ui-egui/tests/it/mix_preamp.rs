@@ -67,7 +67,7 @@ fn every_track_with_a_sound_has_a_switch_and_no_value_in_db() {
 #[test]
 fn a_click_opens_valvra_on_that_track_without_turning_it_on() {
     let mut h = harness(MainWindow::Mix);
-    click(&mut h, "Valvra, preamp settings of Voice", Modifiers::NONE);
+    click(&mut h, "Preamp, preamp settings of Voice", Modifiers::NONE);
     let voice = h.state().engine.session().tracks.iter().find(|t| t.name == "Voice").unwrap().id;
     assert_eq!(h.state().ui.plugin_windows, [(voice, PREAMP_SLOT)]);
     assert_eq!(all(&h)[3], Some(false));

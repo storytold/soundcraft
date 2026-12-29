@@ -875,7 +875,7 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
         let label = if cmd == "track.make_inactive" {
             crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
         } else {
-            label
+            crate::localization::text(label)
         };
         let on = track_menu_item_enabled(app, cmd, &selection);
         if ui.add_enabled(on, egui::Button::new(label)).clicked() {

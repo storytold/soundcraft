@@ -8,7 +8,7 @@ use crate::SoundApp;
 use crate::localization::text as tr;
 use crate::relay::{Stage, State};
 use crate::theme::{Tokens, bold, mono};
-use egui::{RichText, Ui, vec2};
+use egui::{Align2, Rect, RichText, Ui, vec2};
 use serde_json::json;
 use soundcraft_dsp::PluginInfo;
 use soundcraft_dsp::plugins::relay::{Route, Wiring};
@@ -133,6 +133,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, i
         ui.label(RichText::new(warning).color(t.text).strong());
     }
     ui.add_space(4.0);
+    meters(ui, tid, slot, &route, width);
+    ui.add_space(4.0);
     egui::Grid::new(("relay_levels", tid.0, slot)).num_columns(3).show(ui, |ui| {
         let at = super::plugins::ParamAt { tid, slot, instrument: false, plugin: &ins.plugin };
         for p in info.params.iter().filter(|p| matches!(p.id, "send_gain" | "return_gain" | "mix")) {
@@ -150,6 +152,76 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, i
     round_trip(app, ui, (tid, slot), ins, &route);
     ui.separator();
     notes(app, ui, tid, slot, &unit);
+}
+
+/// One of the meters as it is shown: it rises at once and falls slowly, with its highest held.
+#[derive(Clone, Copy, Default)]
+struct Shown {
+    level: [f32; 2],
+    hold: [f32; 2],
+    most: f32,
+    over: bool,
+}
+
+impl Shown {
+    fn take(&mut self, now: [f32; 2], over: bool, dt: f32) {
+        // 24 dB a second, and the line at the highest at a quarter of that.
+        let (fall, slow) = (10f32.powf(-24.0 * dt / 20.0), 10f32.powf(-6.0 * dt / 20.0));
+        for c in 0..2 {
+            self.level[c] = now[c].max(self.level[c] * fall);
+            self.hold[c] = now[c].max(self.hold[c] * slow);
+        }
+        self.most = self.most.max(now[0]).max(now[1]);
+        self.over |= over;
+    }
+}
+
+/// The levels to set the unit by, side by side on one scale: what goes to it, what comes back, and the mix of both that goes
+/// on in the track. Over each its highest peak; its light stays lit once it was over: at the device's converters for the first
+/// two.
+fn meters(ui: &mut Ui, tid: TrackId, slot: usize, route: &Route, width: usize) {
+    const H: f32 = 168.0;
+    let t = Tokens::current();
+    let id = egui::Id::unique(("relay_meters", tid.0, slot));
+    let mut shown: [Shown; 3] = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let dt = ui.input(|i| i.stable_dt).min(0.25);
+    let live = soundcraft_dsp::plugins::relay::live(tid.0, slot);
+    let p = live.as_ref().map(|l| l.take()).unwrap_or_default();
+    let over = |v: [f32; 2]| v[0] >= 1.0 || v[1] >= 1.0;
+    for (s, (now, over)) in shown.iter_mut().zip([(p.send, over(p.send)), (p.ret, p.input >= 0.999), (p.out, over(p.out))]) {
+        s.take(now, over, dt);
+    }
+    if live.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(WIDTH - 24.0), H), egui::Sense::hover());
+    crate::widgets::inset(ui.painter(), r, t.strip_section);
+    let column = (r.width() - 12.0) / 3.0;
+    let columns = [("SEND", route.send_width(width)), ("RETURN", route.return_width(width)), ("MIX", width)];
+    for (k, ((title, n), s)) in columns.into_iter().zip(&mut shown).enumerate() {
+        let c = Rect::from_min_size(r.min + vec2(6.0 + column * k as f32, 5.0), vec2(column, r.height() - 10.0));
+        let n = n.clamp(1, 2);
+        let p = ui.painter().clone();
+        p.text(c.center_top(), Align2::CENTER_TOP, tr(title), bold(10.5), t.section_label);
+        let most = if s.most > 0.0 { format!("{:.1}", 20.0 * s.most.log10()) } else { "–".to_owned() };
+        let read = Rect::from_center_size(egui::pos2(c.center().x, c.min.y + 25.0), vec2(74.0, 16.0));
+        crate::widgets::inset(&p, read, t.counter_bg);
+        p.text(read.center(), Align2::CENTER_CENTER, format!("{most} dBFS"), bold(10.0), if s.over { t.meter_red } else { t.counter_text });
+        let bars = Rect::from_min_max(egui::pos2(c.center().x - 22.0, read.max.y + 5.0), egui::pos2(c.center().x + 26.0, c.max.y));
+        let one = (bars.width() - (n as f32 - 1.0)) / n as f32;
+        for b in 0..n {
+            let at = Rect::from_min_size(bars.min + vec2(b as f32 * (one + 1.0), 0.0), vec2(one, bars.height()));
+            crate::widgets::meter(ui, at, s.level[b], s.hold[b], s.over);
+        }
+        crate::widgets::meter_scale(&p, bars, bars.min.x - 1.0, t.text_dim);
+        let named = ui.interact(c, id.with(k), egui::Sense::click());
+        let said = format!("{}: {most} dBFS", tr(title));
+        named.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &said));
+        if named.on_hover_text(tr("The highest peak. Click: start again")).clicked() {
+            *s = Shown::default();
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, shown));
 }
 
 /// What keeps the insert from working as it is set, the first thing only.

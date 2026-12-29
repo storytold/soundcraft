@@ -1,6 +1,8 @@
 //! One or more independent New Tracks rows, submitted as a single engine command.
 
-use egui::{Event, Key, TextStyle, Ui, vec2};
+use crate::dashboard;
+use crate::theme::Tokens;
+use egui::{Color32, Event, Key, Rect, Sense, Stroke, TextStyle, Ui, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{ChannelFormat, TrackKind};
 
@@ -9,7 +11,12 @@ const NAME_WIDTH: f32 = 260.0;
 /// The narrowest the Name field gets to keep the row on a small screen.
 const MIN_NAME_WIDTH: f32 = 80.0;
 /// What the dialog window adds around a row, with a little air on both sides.
-const WINDOW_MARGIN: f32 = 40.0;
+const WINDOW_MARGIN: f32 = 64.0;
+/// The space around the rows inside the dialog, and inside the well they are in.
+const SIDE: f32 = 16.0;
+const WELL: f32 = 8.0;
+/// The height of the band with the logo.
+const BAND: f32 = 92.0;
 const ROW_BUTTON_WIDTH: f32 = 22.0;
 
 /// Track kinds in the order the picker lists them, one slice per separated group: folders,
@@ -26,6 +33,13 @@ fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
     let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
     let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
     listed.chain(rest)
+}
+
+/// The dialog's frame: its content paints its own band and foot to the edges.
+pub(super) fn frame() -> egui::Frame {
+    let t = Tokens::current();
+    let shadow = egui::Shadow { offset: [0, 10], blur: 32, spread: 2, color: Color32::from_black_alpha(150) };
+    egui::Frame::NONE.fill(t.panel_bg).stroke(Stroke::new(1.0, t.border_light)).corner_radius(dashboard::ROUND).shadow(shadow)
 }
 
 #[derive(Debug, Clone)]
@@ -170,11 +184,53 @@ impl NewTracks {
         row_action
     }
 
-    /// Draws every creation row and returns one atomic `track.new` request when submitted.
+    /// Draws the band, every creation row and the foot, and returns one atomic `track.new` request when submitted.
     pub(crate) fn show(&mut self, ui: &mut Ui, enter: bool) -> Option<Value> {
-        let shortcut_row_action = self.keys(ui.ctx());
+        let row_action = self.keys(ui.ctx());
+        ui.spacing_mut().interact_size.y = 24.0;
         let widths = RowWidths::new(ui);
-        ui.set_min_width(widths.total(ui));
+        let width = widths.total(ui) + 2.0 * (SIDE + WELL + 1.0);
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (band, _) = ui.allocate_exact_size(vec2(width, BAND), Sense::hover());
+        let row_action = egui::Frame::NONE.inner_margin(SIDE).show(ui, |ui| self.rows(ui, &widths) || row_action).inner;
+        let total = self.rows.iter().fold(0_u32, |total, row| total.saturating_add(row.count));
+        let can_create = !self.rows.is_empty() && total <= MAX_TRACKS as u32;
+        let t = Tokens::current();
+        let foot = egui::Frame::NONE
+            .fill(t.toolbar_bg)
+            .corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: dashboard::ROUND, se: dashboard::ROUND })
+            .inner_margin(egui::Margin::symmetric(SIDE as i8, 10));
+        let foot = foot.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal(|ui| {
+                if !can_create {
+                    ui.colored_label(ui.visuals().error_fg_color, crate::localization::text("Create up to 128 tracks at a time."));
+                }
+                // Enter on a focused row button changes that row only; it must not also submit the dialog.
+                crate::dialogs::foot_buttons(ui, "Create", enter && !row_action, can_create)
+            })
+            .inner
+        });
+        ui.painter().hline(foot.response.rect.x_range(), foot.response.rect.min.y, Stroke::new(1.0, t.border));
+        // As wide as the rows made the dialog.
+        self.band(ui, Rect::from_x_y_ranges(foot.response.rect.x_range(), band.y_range()));
+        (foot.inner && !row_action).then(|| json!({"rows": self.rows.iter().map(NewTrackRow::params).collect::<Vec<_>>()}))
+    }
+
+    /// The band with the logo and the title. Drawn after the rest, so that its cross is the last stop of the keyboard.
+    fn band(&self, ui: &mut Ui, band: Rect) {
+        let p = ui.painter().clone();
+        let at = dashboard::title_band(&p, band, crate::localization::text("New Tracks"));
+        let (resp, lit) = dashboard::button(ui, at, "cross", crate::localization::text("Close"), true);
+        dashboard::cross(&p, at, lit);
+        if resp.clicked() {
+            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
+        }
+    }
+
+    /// Draws the creation rows and says whether one was added or removed.
+    fn rows(&mut self, ui: &mut Ui, widths: &RowWidths) -> bool {
         // The old row must not consume text on the first frame after adding a new one.
         if self.focus_count && ui.is_enabled() && !ui.is_sizing_pass() {
             ui.memory_mut(|m| {
@@ -186,110 +242,126 @@ impl NewTracks {
         let mut insert = None;
         let mut remove = None;
         let len = self.rows.len();
-        egui::ScrollArea::vertical().id_salt("new_tracks_rows").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-            for (index, row) in self.rows.iter_mut().enumerate() {
-                // Explicit row IDs keep editing state with the row when rows above it are removed.
-                let id = egui::Id::unique(("new_tracks_row", row.key));
-                let rect = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, vec2(ui.available_width(), ui.spacing().interact_size.y));
-                ui.scope_builder(egui::UiBuilder::new().scope_id(id).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    let label = ui.label(crate::localization::text("Create"));
-                    let counter = ui
-                        .scope_builder(egui::UiBuilder::new().scope_id(id.with("count")), |ui| {
-                            ui.spacing_mut().interact_size.x = widths.count;
-                            if self.focus_count && index == self.active && ui.is_enabled() && !ui.is_sizing_pass() {
-                                ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
-                                self.focus_count = false;
+        let t = Tokens::current();
+        let well = egui::Frame::NONE.fill(t.playlist_bg).stroke(Stroke::new(1.0, t.border)).corner_radius(4).inner_margin(WELL);
+        well.show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            egui::ScrollArea::vertical().id_salt("new_tracks_rows").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (index, row) in self.rows.iter_mut().enumerate() {
+                    // Explicit row IDs keep editing state with the row when rows above it are removed.
+                    let id = egui::Id::unique(("new_tracks_row", row.key));
+                    let rect =
+                        egui::Rect::from_min_size(ui.available_rect_before_wrap().min, vec2(ui.available_width(), ui.spacing().interact_size.y));
+                    ui.scope_builder(
+                        egui::UiBuilder::new().scope_id(id).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            let label = ui.label(crate::localization::text("Create"));
+                            let counter = ui
+                                .scope_builder(egui::UiBuilder::new().scope_id(id.with("count")), |ui| {
+                                    ui.spacing_mut().interact_size.x = widths.count;
+                                    if self.focus_count && index == self.active && ui.is_enabled() && !ui.is_sizing_pass() {
+                                        ui.memory_mut(|m| m.request_focus(ui.next_auto_id()));
+                                        self.focus_count = false;
+                                    }
+                                    ui.add(egui::DragValue::new(&mut row.count).speed(1.0).range(1..=128)).labelled_by(label.id)
+                                })
+                                .inner;
+                            row.count = row.count.clamp(1, 128);
+                            if counter.has_focus() || counter.clicked() {
+                                self.active = index;
                             }
-                            ui.add(egui::DragValue::new(&mut row.count).speed(1.0).range(1..=128)).labelled_by(label.id)
-                        })
-                        .inner;
-                    row.count = row.count.clamp(1, 128);
-                    if counter.has_focus() || counter.clicked() {
-                        self.active = index;
-                    }
-                    if counter.gained_focus() {
-                        counter.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    ui.label(crate::localization::text("new"));
-                    let format = if has_format(&row.kind) {
-                        Some(
-                            egui::ComboBox::from_id_salt("nt_fmt")
-                                .width(widths.format)
-                                .selected_text(crate::localization::text(&row.format))
+                            if counter.gained_focus() {
+                                counter.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            ui.label(crate::localization::text("new"));
+                            let format = if has_format(&row.kind) {
+                                Some(
+                                    egui::ComboBox::from_id_salt("nt_fmt")
+                                        .width(widths.format)
+                                        .selected_text(crate::localization::text(&row.format))
+                                        .show_ui(ui, |ui| {
+                                            for f in ChannelFormat::ALL {
+                                                ui.selectable_value(&mut row.format, f.label().to_string(), crate::localization::text(f.label()));
+                                            }
+                                        })
+                                        .response
+                                        .accessible_name(crate::localization::text("Channel format")),
+                                )
+                            } else {
+                                ui.allocate_space(vec2(widths.format, ui.spacing().interact_size.y));
+                                None
+                            };
+                            let kind = egui::ComboBox::from_id_salt("nt_kind")
+                                .width(widths.kind)
+                                .selected_text(crate::localization::text(TrackKind::from_id(&row.kind).map_or("Audio Track", |k| k.label())))
                                 .show_ui(ui, |ui| {
-                                    for f in ChannelFormat::ALL {
-                                        ui.selectable_value(&mut row.format, f.label().to_string(), crate::localization::text(f.label()));
+                                    let mut previous = None;
+                                    for (group, k) in picker_kinds() {
+                                        if previous.is_some_and(|p| p != group) {
+                                            ui.separator();
+                                        }
+                                        previous = Some(group);
+                                        if ui.selectable_label(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
+                                            row.set_kind(k);
+                                        }
                                     }
                                 })
                                 .response
-                                .accessible_name(crate::localization::text("Channel format")),
-                        )
-                    } else {
-                        ui.allocate_space(vec2(widths.format, ui.spacing().interact_size.y));
-                        None
-                    };
-                    let kind = egui::ComboBox::from_id_salt("nt_kind")
-                        .width(widths.kind)
-                        .selected_text(crate::localization::text(TrackKind::from_id(&row.kind).map_or("Audio Track", |k| k.label())))
-                        .show_ui(ui, |ui| {
-                            let mut previous = None;
-                            for (group, k) in picker_kinds() {
-                                if previous.is_some_and(|p| p != group) {
-                                    ui.separator();
-                                }
-                                previous = Some(group);
-                                if ui.selectable_label(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
-                                    row.set_kind(k);
-                                }
+                                .accessible_name(crate::localization::text("Track kind"));
+                            let timebase = if has_timebase(&row.kind) {
+                                ui.label(crate::localization::text("in"));
+                                Some(
+                                    egui::ComboBox::from_id_salt("nt_tb")
+                                        .width(widths.timebase)
+                                        .selected_text(crate::localization::text(if row.timebase == "ticks" { "Ticks" } else { "Samples" }))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut row.timebase, "samples".to_string(), crate::localization::text("Samples"));
+                                            ui.selectable_value(&mut row.timebase, "ticks".to_string(), crate::localization::text("Ticks"));
+                                        })
+                                        .response
+                                        .accessible_name(crate::localization::text("Timebase")),
+                                )
+                            } else {
+                                ui.allocate_space(vec2(text_width(ui, crate::localization::text("in")), ui.spacing().interact_size.y));
+                                ui.allocate_space(vec2(widths.timebase, ui.spacing().interact_size.y));
+                                None
+                            };
+                            let label = ui.label(crate::localization::text("Name:"));
+                            let name = crate::widgets::named_text_field(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut row.name)
+                                        .id(id.with("name"))
+                                        .desired_width(widths.name)
+                                        .min_size(vec2(0.0, ui.spacing().interact_size.y))
+                                        .align(egui::Align2::LEFT_CENTER),
+                                )
+                                .labelled_by(label.id),
+                                crate::localization::text("Name:"),
+                            );
+                            if format.iter().chain(timebase.iter()).chain([&kind, &name]).any(|r| r.clicked() || r.has_focus()) {
+                                self.active = index;
                             }
-                        })
-                        .response
-                        .accessible_name(crate::localization::text("Track kind"));
-                    let timebase = if has_timebase(&row.kind) {
-                        ui.label(crate::localization::text("in"));
-                        Some(
-                            egui::ComboBox::from_id_salt("nt_tb")
-                                .width(widths.timebase)
-                                .selected_text(crate::localization::text(if row.timebase == "ticks" { "Ticks" } else { "Samples" }))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut row.timebase, "samples".to_string(), crate::localization::text("Samples"));
-                                    ui.selectable_value(&mut row.timebase, "ticks".to_string(), crate::localization::text("Ticks"));
-                                })
-                                .response
-                                .accessible_name(crate::localization::text("Timebase")),
-                        )
-                    } else {
-                        ui.allocate_space(vec2(text_width(ui, crate::localization::text("in")), ui.spacing().interact_size.y));
-                        ui.allocate_space(vec2(widths.timebase, ui.spacing().interact_size.y));
-                        None
-                    };
-                    let label = ui.label(crate::localization::text("Name:"));
-                    let name = crate::widgets::named_text_field(
-                        ui.add(egui::TextEdit::singleline(&mut row.name).id(id.with("name")).desired_width(widths.name)).labelled_by(label.id),
-                        crate::localization::text("Name:"),
+                            let size = vec2(ROW_BUTTON_WIDTH, ui.spacing().interact_size.y);
+                            if ui
+                                .add_enabled(len > 1, egui::Button::new(crate::localization::text("−")).min_size(size))
+                                .on_hover_text(crate::localization::text("Remove this row"))
+                                .clicked()
+                            {
+                                remove = Some(index);
+                            }
+                            if ui
+                                .add_enabled(len < MAX_TRACKS, egui::Button::new(crate::localization::text("+")).min_size(size))
+                                .on_hover_text(crate::localization::text("Add a row below"))
+                                .clicked()
+                            {
+                                insert = Some(index);
+                            }
+                        },
                     );
-                    if format.iter().chain(timebase.iter()).chain([&kind, &name]).any(|r| r.clicked() || r.has_focus()) {
-                        self.active = index;
-                    }
-                    let size = vec2(ROW_BUTTON_WIDTH, ui.spacing().interact_size.y);
-                    if ui
-                        .add_enabled(len > 1, egui::Button::new(crate::localization::text("−")).min_size(size))
-                        .on_hover_text(crate::localization::text("Remove this row"))
-                        .clicked()
-                    {
-                        remove = Some(index);
-                    }
-                    if ui
-                        .add_enabled(len < MAX_TRACKS, egui::Button::new(crate::localization::text("+")).min_size(size))
-                        .on_hover_text(crate::localization::text("Add a row below"))
-                        .clicked()
-                    {
-                        insert = Some(index);
-                    }
-                });
-            }
+                }
+            });
         });
-        let row_action = shortcut_row_action || remove.is_some() || insert.is_some();
+        let changed = remove.is_some() || insert.is_some();
         if let Some(index) = remove {
             self.active = index;
             self.remove(index);
@@ -298,17 +370,7 @@ impl NewTracks {
             self.insert_after(index);
             ui.ctx().request_repaint();
         }
-        let total = self.rows.iter().fold(0_u32, |total, row| total.saturating_add(row.count));
-        let can_create = !self.rows.is_empty() && total <= MAX_TRACKS as u32;
-        if !can_create {
-            ui.colored_label(ui.visuals().error_fg_color, crate::localization::text("Create up to 128 tracks at a time."));
-        }
-        // Enter on a focused row button changes that row only; it must not also submit the dialog.
-        if crate::dialogs::buttons_enabled(ui, "Create", enter && !row_action, can_create) && !row_action {
-            Some(json!({"rows": self.rows.iter().map(NewTrackRow::params).collect::<Vec<_>>()}))
-        } else {
-            None
-        }
+        changed
     }
 }
 

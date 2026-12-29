@@ -29,6 +29,7 @@ pub(crate) use files::{default_dir, opened};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
 pub use strip_silence::{StripRects, strip_silence_rectangles};
 
+mod new_session;
 pub mod new_tracks;
 pub mod ops_windows;
 pub mod plugin_crash;
@@ -742,7 +743,7 @@ impl Dialogs {
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
             "session.new" => {
                 self.template_roots = Some(soundcraft_engine::file_access::current());
-                Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() }
+                Dialog::NewSession { name: crate::localization::text("Untitled").into(), sample_rate: 48_000, demo: false, template: String::new() }
             }
             "file.bounce_mix" => {
                 let dir = e
@@ -1480,15 +1481,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         }
     }
     let mut hidden = false;
-    let window = egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
-        .id(egui::Id::unique(&title))
-        .collapsible(false)
-        .resizable(false);
-    let window = if d.floats() {
-        window.pivot(Align2::CENTER_CENTER).default_pos(ctx.content_rect().center() + vec2(0.0, -80.0))
-    } else {
-        window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
-    };
+    let window = window_of(ctx, &d, &title);
     let shown = window.hidden_when(shared, &mut hidden).show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
             if esc {
@@ -1796,7 +1789,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
             }
         });
-    hold_focus(ctx, &d, shown.as_ref().map(|r| &r.response));
+    hold_focus(ctx, &d, &title, shown.as_ref().map(|r| &r.response));
     app.dialogs.floating_layer = shown.filter(|_| d.floats()).map(|r| r.response.layer_id);
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
     match &d {
@@ -2295,13 +2288,41 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
     buttons_with_focus(ui, ok, enter, ready, DialogFocus::Ok)
 }
 
+/// The window of dialog `d`, titled `title`.
+fn window_of(ctx: &egui::Context, d: &Dialog, title: &str) -> egui::Window<'static> {
+    let window = egui::Window::new(egui::RichText::new(crate::localization::text(title)).font(bold(13.0)))
+        .id(egui::Id::unique(title))
+        .collapsible(false)
+        .resizable(false);
+    let window = if matches!(d, Dialog::NewTracks(_)) { window.title_bar(false).frame(new_tracks::frame()) } else { window };
+    if d.floats() {
+        window.pivot(Align2::CENTER_CENTER).default_pos(ctx.content_rect().center() + vec2(0.0, -80.0))
+    } else {
+        window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
+    }
+}
+
 /// Makes the window of dialog `d` modal (see `modal`), if `d` keeps the focus.
-fn hold_focus(ctx: &egui::Context, d: &Dialog, window: Option<&egui::Response>) {
+fn hold_focus(ctx: &egui::Context, d: &Dialog, title: &str, window: Option<&egui::Response>) {
+    if let (Dialog::NewTracks(_), Some(window)) = (d, window) {
+        // Its band says what it is in place of a title bar.
+        let _ = ctx.accesskit_node_builder(window.id, |node| node.set_label(crate::localization::text(title)));
+    }
     if let Some(window) = window.filter(|_| d.keeps_focus()) {
         // A question about the session's unsaved changes interrupts, so it is an alert; the rest are ordinary dialogs.
         let alert = matches!(d, Dialog::SaveChanges { .. });
         modal(ctx, window, if alert { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog });
     }
+}
+
+/// [`buttons_enabled`], for a dialog that looks like the Dashboard: at the end of the row, on `accent_dark`.
+pub(crate) fn foot_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
+    let focus = if ready { DialogFocus::Ok } else { DialogFocus::Cancel };
+    let focus = (!focus_is_in_dialog(ui.ctx(), ui.layer_id())).then_some(focus);
+    let name = egui::RichText::new(crate::localization::text(ok)).color(egui::Color32::WHITE);
+    let primary = egui::Button::new(name).fill(Tokens::current().accent_dark).min_size(vec2(92.0, 0.0));
+    ui.spacing_mut().button_padding = vec2(18.0, 6.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| button_pair(ui, (ok, primary), enter, ready, focus, true)).inner
 }
 
 /// Which of a dialog's buttons takes the focus while nothing in the dialog has it.
@@ -2331,9 +2352,22 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
 }
 
 fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Option<DialogFocus>, fresh_keys_only: bool) -> bool {
+    ui.separator();
+    let primary = crate::widgets::primary_button(crate::localization::text(ok));
+    button_pair(ui, (ok, primary), enter, ready, focus, fresh_keys_only)
+}
+
+/// Cancel and the default button `ok`, given with its English name, in the direction `ui` lays out.
+fn button_pair(
+    ui: &mut egui::Ui,
+    (ok, primary): (&str, egui::Button<'_>),
+    enter: bool,
+    ready: bool,
+    focus: Option<DialogFocus>,
+    fresh_keys_only: bool,
+) -> bool {
     let mut pressed = enter && ready;
     let mut canceled = false;
-    ui.separator();
     ui.horizontal(|ui| {
         let cancel = ui.button(crate::localization::text("Cancel"));
         if focus == Some(DialogFocus::Cancel) {
@@ -2350,9 +2384,8 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
             canceled = true;
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
-        let b = crate::widgets::primary_button(crate::localization::text(ok));
         // An OK that changes its meaning, as Bounce does to Replace, is another button: it doesn't keep the focus.
-        let r = ui.push_id(ok, |ui| ui.add_enabled(ready, b)).inner;
+        let r = ui.push_id(ok, |ui| ui.add_enabled(ready, primary)).inner;
         if focus == Some(DialogFocus::Ok) {
             r.request_focus();
         }

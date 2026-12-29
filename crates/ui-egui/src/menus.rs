@@ -178,10 +178,9 @@ const RULER_ITEMS: &[(&str, &str)] =
     &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
 /// The Mix Window Views leaves the Mix window implements.
-/// The insert sections come from [`INSERT_SECTIONS`]; [`mix_view_labels`] lists both.
 const MIX_VIEW_LABELS: &[&str] = &[
-    "Sends A-E",
-    "Sends F-J",
+    "Inserts",
+    "Sends",
     "I/O",
     "Track Color",
     "Comments",
@@ -196,7 +195,7 @@ const MIX_VIEW_LABELS: &[&str] = &[
 ];
 
 fn mix_view_labels() -> impl Iterator<Item = &'static str> {
-    INSERT_SECTIONS.iter().map(|s| s.label).chain(MIX_VIEW_LABELS.iter().copied())
+    MIX_VIEW_LABELS.iter().copied()
 }
 
 /// Mix-view menu paths, allocated once. Rebuilding them on every menu draw leaked a copy per frame.
@@ -443,7 +442,7 @@ pub fn tree() -> Vec<MenuNode> {
 /// The observed catalog ends at Inserts F-J: the sections for the slots after it follow that item, in each menu that
 /// lists the sections.
 fn add_insert_sections(roots: &mut [MenuNode]) {
-    for (menu, submenu) in [("View", "View > Mix Window Views"), ("View", "View > Edit Window Views"), ("Track", "Track > Bypass Inserts")] {
+    for (menu, submenu) in [("View", "View > Edit Window Views"), ("Track", "Track > Bypass Inserts")] {
         let Some(node) = roots.iter_mut().find(|n| n.path == menu).and_then(|n| n.children.iter_mut().find(|n| n.path == submenu)) else { continue };
         let mut at = node.children.len();
         for section in INSERT_SECTIONS {
@@ -807,12 +806,9 @@ fn ruler_id(label: &str) -> &'static str {
 }
 
 fn mix_section_id(label: &str) -> &'static str {
-    if let Some(section) = INSERT_SECTIONS.iter().find(|s| s.label == label) {
-        return section.id;
-    }
     match label {
-        "Sends A-E" => "sends_ae",
-        "Sends F-J" => "sends_fj",
+        "Inserts" => "inserts",
+        "Sends" => "sends",
         "I/O" => "io",
         "Track Color" => "color",
         "Comments" => "comments",
@@ -1489,7 +1485,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({})
         }
         "view.mix_section" => {
-            let sec = p.get("section").and_then(Value::as_str).unwrap_or("");
+            let sec = crate::mix_window::rows::section_id(p.get("section").and_then(Value::as_str).unwrap_or(""));
             match sec {
                 // Every view in the menu that is available; All and Minimal are actions, not views.
                 "all" => {
@@ -1860,7 +1856,7 @@ mod tests {
         let a = first.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         let b = second.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         assert!(std::ptr::eq(a, b));
-        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 13 + INSERT_SECTIONS.len(), "every Mix Window View");
+        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 13, "every Mix Window View");
     }
 
     #[test]

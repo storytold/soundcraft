@@ -120,10 +120,8 @@ Edit > Fades > Fade to Start
 Edit > Fades > Fade to End
 View > Mix Window Views > Mic Preamps
 View > Mix Window Views > Instruments
-View > Mix Window Views > Inserts A-E
-View > Mix Window Views > Inserts F-J
-View > Mix Window Views > Sends A-E
-View > Mix Window Views > Sends F-J
+View > Mix Window Views > Inserts
+View > Mix Window Views > Sends
 View > Mix Window Views > EQ Curve
 View > Mix Window Views > I/O
 View > Mix Window Views > Object

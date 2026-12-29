@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preamp",
             [],
             None,
-            "{track? | tracks?: [ids] (absent: the selected tracks), on?: bool (absent: flips it), copy_from?: track whose preamp settings they take, preset?: name of one of Valvra's own presets, remove?: true takes it off the tracks} — Valvra, tubes and transformers, ahead of the inserts of each track; its settings are those of slot \"preamp\" → {on, slot, tracks: [ids], skipped: [ids of tracks without a sound of their own]}",
+            "{track? | tracks?: [ids] (absent: the selected tracks), on?: bool (absent: flips it), copy_from?: track whose preamp settings they take, preset?: name of one of its own presets, remove?: true takes it off the tracks} — tubes and transformers, ahead of the inserts of each track; its settings are those of slot \"preamp\" → {on, slot, tracks: [ids], skipped: [ids of tracks without a sound of their own]}",
             always,
             preamp
         ),

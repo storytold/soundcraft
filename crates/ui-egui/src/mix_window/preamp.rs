@@ -60,7 +60,8 @@ pub(crate) fn controls(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) 
     let resp = ui.interact(face, ui.scope_id().with(("preamp", id.0)), Sense::click());
     let now = of(track);
     let mode = now.and_then(|i| i.params.get("mode")).map_or(0, |m| m.round().max(0.0) as usize);
-    let shown = if now.is_some() { MODES.get(mode).copied().unwrap_or("Valvra") } else { "Valvra" };
+    let shown = if now.is_some() { MODES.get(mode).copied().unwrap_or("Preamp") } else { "Preamp" };
+    let shown = text(shown);
     let label = crate::localized_format!("{circuit}, preamp settings of {track}", circuit = shown, track = track.name);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     inset(ui.painter(), face, t.counter_bg);

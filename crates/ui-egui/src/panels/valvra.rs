@@ -129,7 +129,7 @@ fn header(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, r: Rect) {
         }
     }
     let p = ui.painter();
-    p.text(r.min + vec2(44.0, 14.0), Align2::LEFT_CENTER, "VALVRA", bold(19.0), if on { GLOW } else { DIM });
+    p.text(r.min + vec2(44.0, 14.0), Align2::LEFT_CENTER, tr("PREAMP"), bold(19.0), if on { GLOW } else { DIM });
     let state = if on { track } else { format!("{track}  ·  {}", tr("off: the sound goes past it")) };
     p.text(r.min + vec2(44.0, 32.0), Align2::LEFT_CENTER, state, regular(11.0), DIM);
     let mut ui = within(ui, Rect::from_min_max(pos2(r.right() - 430.0, r.top() + 7.0), pos2(r.right(), r.top() + 33.0)));

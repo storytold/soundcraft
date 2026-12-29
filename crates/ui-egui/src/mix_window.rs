@@ -8,7 +8,6 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 mod delays;
@@ -298,8 +297,11 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
 /// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
-    let ids = find::update(app, ui.ctx());
+    let mut ids = find::update(app, ui.ctx());
     let s = app.engine.session();
+    // The Master is always in view: at the end of the strips, and at the window's edge where they go on past it.
+    let main = ids.iter().copied().rfind(|id| s.track(*id).is_some_and(|t| t.kind == TrackKind::Master && t.folder.is_none()));
+    ids.retain(|id| Some(*id) != main);
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
     let folders: Vec<bool> = ids.iter().map(|id| s.track(*id).is_some_and(Track::is_folder)).collect();
     // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded. A
@@ -339,8 +341,9 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
             let color = app.ui.mix_views.iter().any(|v| v == "color");
             let strip_w = strip_width(app.ui.narrow_mix) - 2.0 * STRIP_MARGIN;
-            let pan_h = ids.iter().filter_map(|id| tracks.get(id)).map(|t| pan_height(app, t, strip_w)).fold(PAN_KNOBS_H, f32::max);
-            let drawn: Vec<StripLayout> = ids
+            rows::note_used(app);
+            let pan_h = ids.iter().chain(&main).filter_map(|id| tracks.get(id)).map(|t| pan_height(app, t, strip_w)).fold(PAN_KNOBS_H, f32::max);
+            let mut drawn: Vec<StripLayout> = ids
                 .iter()
                 .zip(&chains)
                 .zip(&sides)
@@ -350,6 +353,25 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 })
                 .collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
+            if let Some(main) = main {
+                let wide = strip_width(app.ui.narrow_mix);
+                let (after, visible) = (ui.cursor().min, ui.clip_rect());
+                let x = after.x.min(visible.max.x - wide).max(visible.min.x);
+                // The strips' own room goes on under it, so that the last of them scrolls clear of it.
+                ui.allocate_space(vec2(wide, h));
+                let mut over = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, after.y), vec2(wide, h))));
+                if x < after.x {
+                    over.painter().rect_filled(Rect::from_min_size(pos2(x, after.y), vec2(wide, h)), 0.0, Tokens::current().window_bg);
+                }
+                let bands = color.then(|| tracks.get(&main).map(|track| band_colours(&tracks, track, &[]))).flatten();
+                drawn.push(strip(app, &mut over, main, StripPlace { chain: &[], frame_sides: (0.0, 0.0), bands, pan_h }, false, deep_top, h));
+                if x < after.x {
+                    for (k, alpha) in [70, 45, 25, 10].into_iter().enumerate() {
+                        let at = x - k as f32 - 0.5;
+                        ui.painter().vline(at, after.y..=after.y + h, Stroke::new(1.0, Color32::from_black_alpha(alpha * 2)));
+                    }
+                }
+            }
             let needed = drawn.iter().map(|d| d.needed).fold(0.0, f32::max);
             if measured.is_none_or(|m| (needed - m).abs() > 0.5) {
                 ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
@@ -607,6 +629,15 @@ fn output_format(app: &SoundApp, track: &Track) -> ChannelFormat {
     }
 }
 
+/// The menu of `id`'s strip, which is that of its track in the Edit window, for all the selected tracks when it is one.
+/// `opener` is the control it was opened from.
+fn strip_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
+    find::spill_item(app, ui, id);
+    let session = app.engine.session();
+    let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
+    crate::edit_window::track_context_menu_among(app, ui, id, opener, &selected);
+}
+
 /// Whether the strip pans a track with the surround panner, because its output is multichannel, instead of the stereo pans.
 pub(crate) fn surround_panned(app: &SoundApp, track: &Track) -> bool {
     let out_fmt = output_format(app, track);
@@ -629,12 +660,7 @@ fn panner_speakers(fmt: ChannelFormat) -> Vec<PannerSpeaker> {
 
 /// Pro Tools' names for sections in narrow strips, and in any strip too narrow for the full ones.
 fn short_label(text: &str) -> &str {
-    if let Some(section) = INSERT_SECTIONS.iter().find(|s| s.title == text) {
-        return section.short_title;
-    }
     match text {
-        "SENDS A-E" => "S A-E",
-        "SENDS F-J" => "S F-J",
         "INSTRUMENT" => "INST",
         _ => text,
     }
@@ -936,21 +962,20 @@ pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
 /// The insert and send sections.
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
-    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.title, s.first, false));
-    for (key, title, off, is_send) in inserts.chain([("sends_ae", "SENDS A-E", 0, true), ("sends_fj", "SENDS F-J", 5, true)]) {
+    for (key, title, is_send) in [("inserts", "INSERTS", false), ("sends", "SENDS", true)] {
         if !cx.shows(key) {
             continue;
         }
         // On every strip, so that the sections and the faders under them stay level.
-        let open: Vec<bool> = (0..5).map(|k| is_send && sends::expanded(app.engine.session(), off + k)).collect();
+        let open: Vec<bool> = (0..rows::SLOTS).map(|k| is_send && sends::expanded(app.engine.session(), k)).collect();
         let heights: Vec<f32> = open.iter().map(|o| if *o { 17.0 + sends::EXPANDED_H } else { 17.0 }).collect();
         let has_sends = soundcraft_mix::has_pan_and_sends(track.kind);
         let rows = rows::shown(app, key);
         let sec = rows::section(app, ui, cx, key, y, &heights, |k| {
             if is_send {
-                has_sends && track.mixer.sends.get(off + k).is_some_and(Option::is_some)
+                has_sends && track.mixer.sends.get(k).is_some_and(Option::is_some)
             } else {
-                track.mixer.inserts.get(off + k).is_some_and(Option::is_some)
+                track.mixer.inserts.get(k).is_some_and(Option::is_some)
             }
         });
         y = sec.max.y + 4.0;
@@ -964,14 +989,14 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
             let sr = Rect::from_min_size(pos2(x0 + 2.0, top), vec2(inner_w - 4.0, 15.0));
             top += 17.0;
             if is_send {
-                send_slot(app, ui, track, off + k, sr);
+                send_slot(app, ui, track, k, sr);
                 if open {
                     let controls = Rect::from_min_size(pos2(x0 + 4.0, top), vec2(inner_w - 8.0, sends::EXPANDED_H));
-                    sends::send_controls(app, ui, track, off + k, controls);
+                    sends::send_controls(app, ui, track, k, controls);
                     top += sends::EXPANDED_H;
                 }
             } else {
-                insert_slot(app, ui, track, off + k, sr);
+                insert_slot(app, ui, track, k, sr);
             }
         }
     }
@@ -1844,12 +1869,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| {
-        find::spill_item(app, ui, id);
-        let session = app.engine.session();
-        let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
-        crate::edit_window::track_context_menu_among(app, ui, id, nresp.id, &selected);
-    });
+    nresp.context_menu(|ui| strip_menu(app, ui, id, nresp.id));
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));

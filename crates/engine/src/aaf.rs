@@ -99,7 +99,7 @@ pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> 
 /// with `decode` and merges them into a copy of the destination.
 fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built: Imported, decode: Decode) -> Result<(Session, Value)> {
     let mut incoming = built.session;
-    let empty = destination.tracks.is_empty() && destination.sources.is_empty();
+    let empty = destination.tracks.iter().all(|t| t.kind == soundcraft_model::TrackKind::Master) && destination.sources.is_empty();
     if !empty && incoming.sample_rate != destination.sample_rate {
         return Err(bad("sample rates differ; sample-rate conversion is not implemented"));
     }

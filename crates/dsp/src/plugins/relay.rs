@@ -9,8 +9,8 @@
 use crate::params::{Params, choice, lin, param_plumbing, toggle};
 use crate::util::{DelayLine, Smoother, frames_in, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// The plugin id.
 pub const ID: &str = "relay";
@@ -245,6 +245,68 @@ impl Ping {
     }
 }
 
+/// The highest samples of one playing RELAY since its window last looked, linear, for its first two channels: what goes to
+/// the unit, what comes back at the return's level, and what goes on in the track.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Peaks {
+    pub send: [f32; 2],
+    pub ret: [f32; 2],
+    pub out: [f32; 2],
+    /// What the device's input took, before the return's level: at 1 the converter is over.
+    pub input: f32,
+}
+
+/// One playing instance as its window sees it.
+pub struct Live {
+    track: AtomicU64,
+    slot: AtomicUsize,
+    /// Positive numbers are in the order of their bits, so that the highest is that of the bits.
+    peaks: [AtomicU32; 7],
+}
+
+static PLAYING: Mutex<Vec<Weak<Live>>> = Mutex::new(Vec::new());
+
+/// The RELAY playing in the insert `slot` of a track, if one is.
+pub fn live(track: u64, slot: usize) -> Option<Arc<Live>> {
+    let all = PLAYING.lock().unwrap_or_else(PoisonError::into_inner);
+    let here = |l: &Arc<Live>| l.track.load(Ordering::Relaxed) == track && l.slot.load(Ordering::Relaxed) == slot;
+    all.iter().rev().filter_map(Weak::upgrade).find(here)
+}
+
+impl Live {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { track: AtomicU64::new(u64::MAX), slot: AtomicUsize::new(0), peaks: std::array::from_fn(|_| AtomicU32::new(0)) })
+    }
+
+    fn register(self: &Arc<Self>) {
+        let mut all = PLAYING.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|l| l.strong_count() > 0);
+        if !all.iter().any(|l| std::ptr::eq(l.as_ptr(), Arc::as_ptr(self))) {
+            all.push(Arc::downgrade(self));
+        }
+    }
+
+    fn put(&self, p: &Peaks) {
+        let all = [p.send[0], p.send[1], p.ret[0], p.ret[1], p.out[0], p.out[1], p.input];
+        for (to, v) in self.peaks.iter().zip(all) {
+            to.fetch_max(v.max(0.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// The peaks since the last call.
+    pub fn take(&self) -> Peaks {
+        let [a, b, c, d, e, f, input] = std::array::from_fn(|i| f32::from_bits(self.peaks[i].swap(0, Ordering::Relaxed)));
+        Peaks { send: [a, b], ret: [c, d], out: [e, f], input }
+    }
+}
+
+/// Raises `to` to the level of `x`, which may be no number.
+fn raise(to: Option<&mut f32>, x: f32) {
+    if let Some(to) = to {
+        *to = to.max(x.abs());
+    }
+}
+
 /// See the module.
 pub struct Relay {
     p: Params,
@@ -257,6 +319,7 @@ pub struct Relay {
     latency: usize,
     /// Offline there is no hardware: the track passes unchanged.
     offline: bool,
+    live: Arc<Live>,
 }
 
 impl Default for Relay {
@@ -283,6 +346,7 @@ impl Relay {
             mix: Smoother::new(1.0),
             latency: 0,
             offline: false,
+            live: Live::new(),
         }
     }
 
@@ -316,6 +380,14 @@ impl Plugin for Relay {
         }
         self.update();
         self.reset();
+        if !self.offline {
+            self.live.register();
+        }
+    }
+
+    fn set_place(&mut self, track: u64, slot: usize) {
+        self.live.track.store(track, Ordering::Relaxed);
+        self.live.slot.store(slot, Ordering::Relaxed);
     }
 
     fn set_offline(&mut self, offline: bool) {
@@ -343,6 +415,7 @@ impl Plugin for Relay {
             return;
         }
         let mut ended = false;
+        let mut peaks = Peaks::default();
         for n in 0..frames {
             let at = from + n;
             let (gs, gr, wet) = (self.send.next(), self.ret.next(), self.mix.next());
@@ -371,8 +444,12 @@ impl Plugin for Relay {
                         *s = x * gs;
                     }
                 }
+                for (c, s) in self.io.sends.iter().take(ch.min(2)).enumerate() {
+                    raise(peaks.send.get_mut(c), s.get(at).copied().unwrap_or(0.0));
+                }
             } else if let Some(s) = self.io.sends.first_mut().and_then(|s| s.get_mut(at)) {
                 *s = io.iter().take(ch).filter_map(|c| c.get(n)).sum::<f32>() / ch as f32 * gs;
+                peaks.send = [peaks.send[0].max(s.abs()); 2];
             }
             // And back, beside the track as it was a round trip ago.
             for (c, (buf, line)) in io.iter_mut().zip(&mut self.dry).take(ch).enumerate() {
@@ -386,8 +463,12 @@ impl Plugin for Relay {
                     Wiring::MonoToStereo => back(&self.io.returns, c % 2),
                 };
                 *x = if ret.is_some() { dry * (1.0 - wet) + returned * gr * wet } else { dry };
+                peaks.input = peaks.input.max(returned.abs());
+                raise(peaks.ret.get_mut(c), returned * gr);
+                raise(peaks.out.get_mut(c), *x);
             }
         }
+        self.live.put(&peaks);
         if ended && let Some(run) = self.io.ping.take() {
             // Whoever asked for it waits for this and lets go of it after, so it isn't freed here.
             run.ping.finished.store(true, Ordering::Release);
@@ -477,6 +558,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn its_window_sees_what_goes_out_what_comes_back_and_what_goes_on() {
+        let mut r = relay(2);
+        r.set_place(7, 3);
+        for (id, v) in [("latency", 256.0), ("send_gain", -6.0), ("return_gain", 6.0), ("mix", 50.0)] {
+            r.set_param(id, v);
+        }
+        r.reset();
+        let seen = live(7, 3).expect("it plays");
+        let mut hw = Loop::new(256, 0.25);
+        for _ in 0..4 {
+            let mut io = vec![vec![0.5; 256], vec![-0.25; 256]];
+            hw.run(&mut r, &mut io, 256);
+        }
+        let _ = seen.take();
+        let mut io = vec![vec![0.5; 256], vec![-0.25; 256]];
+        hw.run(&mut r, &mut io, 256);
+        let p = seen.take();
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} {b}: {p:?}");
+        near(p.send[0], 0.5 * db_to_gain(-6.0));
+        near(p.send[1], 0.25 * db_to_gain(-6.0));
+        near(p.input, 0.125 * db_to_gain(-6.0));
+        near(p.ret[0], 0.125);
+        near(p.out[0], 0.5 * 0.5 + 0.5 * 0.125);
+        assert_eq!(seen.take(), Peaks::default(), "each look starts afresh");
+        assert!(live(7, 2).is_none());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::localization::text;
 use crate::theme::{self, Tokens};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureId, Ui, pos2, vec2};
 
-const ROUND: u8 = 6;
+pub(crate) const ROUND: u8 = 6;
 /// Text and marks on `accent_dark`, which is dark in both themes.
 const ON_ACCENT: Color32 = Color32::WHITE;
 
@@ -74,7 +74,7 @@ fn paint_picture(p: &Painter, name: &'static str, file: &[u8], r: Rect, tint: Co
 }
 
 /// The drawings of the window, in lines, on a square of 24. `behind` is what they are drawn on.
-fn draw(p: &Painter, r: Rect, icon: Icon, color: Color32, behind: Color32) {
+pub(crate) fn draw(p: &Painter, r: Rect, icon: Icon, color: Color32, behind: Color32) {
     let k = r.width() / 24.0;
     let at = |x: f32, y: f32| r.min + vec2(x, y) * k;
     let stroke = Stroke::new((1.6 * k).max(1.2), color);
@@ -89,6 +89,12 @@ fn draw(p: &Painter, r: Rect, icon: Icon, color: Color32, behind: Color32) {
             let plus = Stroke::new((1.5 * k).max(1.2), behind);
             p.line_segment([at(15.0, 18.0), at(20.0, 18.0)], plus);
             p.line_segment([at(17.5, 15.5), at(17.5, 20.5)], plus);
+        }
+        Icon::Note => {
+            line(&[(9.0, 18.0), (9.0, 5.5), (19.0, 3.5), (19.0, 16.0)]);
+            line(&[(9.0, 9.0), (19.0, 7.0)]);
+            p.circle_filled(at(6.6, 18.0), 2.8 * k, color);
+            p.circle_filled(at(16.6, 16.0), 2.8 * k, color);
         }
         Icon::Folder => {
             line(&[(3.0, 9.0), (3.0, 5.0), (4.0, 4.0), (9.0, 4.0), (11.0, 6.5), (19.0, 6.5), (20.0, 7.5), (20.0, 9.0)]);
@@ -113,8 +119,9 @@ fn draw(p: &Painter, r: Rect, icon: Icon, color: Color32, behind: Color32) {
 }
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub(crate) enum Icon {
     New,
+    Note,
     Folder,
     Clock,
     Trash,
@@ -130,7 +137,7 @@ fn words(p: &Painter, at: Pos2, width: f32, words: &str, font: egui::FontId, col
 }
 
 /// A button at `r` that `label` names, and how brightly it is lit: 0 at rest, 1 under the pointer or with the keyboard.
-fn button(ui: &mut Ui, r: Rect, id: &str, label: &str, free: bool) -> (Response, f32) {
+pub(crate) fn button(ui: &mut Ui, r: Rect, id: &str, label: &str, free: bool) -> (Response, f32) {
     let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(r));
     if !free {
         ui.disable();
@@ -145,21 +152,62 @@ fn button(ui: &mut Ui, r: Rect, id: &str, label: &str, free: bool) -> (Response,
 /// One of the two large buttons. The `first` is the one that most will want.
 fn action(ui: &mut Ui, r: Rect, icon: Icon, [title, about]: [&'static str; 2], first: bool, free: bool) -> bool {
     let (resp, lit) = button(ui, r, title, text(title), free);
-    let p = &ui.painter().clone();
+    let p = ui.painter().clone();
+    let p = if free { p } else { with_opacity(p, 0.45) };
+    paint_card(&p, r, icon, [text(title), text(about)], first, lit);
+    resp.clicked()
+}
+
+fn with_opacity(mut p: Painter, opacity: f32) -> Painter {
+    p.multiply_opacity(opacity);
+    p
+}
+
+/// A large button's or a choice's face: a drawing, a name and what it is under it, on the accent when `on`. `lit` is as
+/// [`button`] gives it.
+pub(crate) fn paint_card(p: &Painter, r: Rect, icon: Icon, [title, about]: [&str; 2], on: bool, lit: f32) {
     let t = Tokens::current();
-    let fade = |c: Color32| if free { c } else { c.gamma_multiply(0.45) };
-    let (fill, ink, dim) = if first {
+    let (fill, ink, dim) = if on {
         (t.accent_dark.lerp_to_gamma(t.accent, 0.3 * lit), ON_ACCENT, ON_ACCENT)
     } else {
         (t.button.lerp_to_gamma(t.button_hi, lit), t.text, t.text_dim)
     };
-    p.rect(r, 4.0, fade(fill), Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-    draw(p, Rect::from_center_size(pos2(r.min.x + 36.0, r.center().y), vec2(30.0, 30.0)), icon, fade(ink), fill);
+    p.rect(r, 4.0, fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+    let side = (r.height() * 0.52).min(30.0);
+    draw(p, Rect::from_center_size(pos2(r.min.x + 36.0, r.center().y), vec2(side, side)), icon, ink, fill);
     let x = r.min.x + 70.0;
     let width = r.max.x - x - 8.0;
-    words(p, pos2(x, r.center().y - 9.0), width, text(title), theme::bold(15.0), fade(ink));
-    words(p, pos2(x, r.center().y + 11.0), width, text(about), theme::regular(11.5), fade(dim));
-    resp.clicked()
+    let (size, up, down) = if r.height() > 50.0 { (15.0, 9.0, 11.0) } else { (13.5, 8.0, 9.0) };
+    words(p, pos2(x, r.center().y - up), width, title, theme::bold(size), ink);
+    words(p, pos2(x, r.center().y + down), width, about, theme::regular(11.5), dim);
+}
+
+/// The band of a dialog that looks like the Dashboard: the logo, the name and the dialog's `title`. Gives where the cross
+/// goes that closes the dialog, which is for the dialog to draw.
+pub(crate) fn title_band(p: &Painter, band: Rect, title: &str) -> Rect {
+    let t = Tokens::current();
+    p.rect_filled(band, CornerRadius { nw: ROUND, ne: ROUND, sw: 0, se: 0 }, t.menu_bar);
+    p.hline(band.x_range(), band.max.y, Stroke::new(1.0, t.border));
+    let end = brand(p, band);
+    p.vline(end + 22.0, band.center().y - 20.0..=band.center().y + 20.0, Stroke::new(1.0, t.border_light));
+    p.text(pos2(end + 44.0, band.center().y), egui::Align2::LEFT_CENTER, title, theme::bold(18.0), t.text);
+    Rect::from_center_size(pos2(band.max.x - 20.0, band.min.y + 19.0), vec2(26.0, 26.0))
+}
+
+/// The cross in `r`, `lit` as [`button`] gives it.
+pub(crate) fn cross(p: &Painter, r: Rect, lit: f32) {
+    let t = Tokens::current();
+    p.rect_filled(r, 4.0, t.button.gamma_multiply(lit));
+    draw(p, r.shrink(6.0), Icon::Close, t.text, t.menu_bar);
+}
+
+/// The logo and the name at the start of the band `r`; gives where they end.
+pub(crate) fn brand(p: &Painter, r: Rect) -> f32 {
+    let logo = Rect::from_center_size(pos2(r.min.x + 58.0, r.center().y), vec2(76.0 * 513.0 / 505.0, 76.0));
+    paint_picture(p, "logo", include_bytes!("../../../assets/app-icon/orion-logo.png"), logo, Color32::WHITE);
+    let name = Rect::from_center_size(pos2(logo.max.x + 96.0, r.center().y), vec2(148.0, 148.0 * 106.0 / 358.0));
+    paint_picture(p, "name", include_bytes!("../../../assets/dashboard/name.png"), name, Tokens::current().text);
+    name.max.x
 }
 
 /// A recent session: its name, and under it the folder it is in.
@@ -231,14 +279,10 @@ fn backdrop(ui: &mut Ui, r: Rect, header: Rect, left: Rect, footer: Rect) -> boo
     p.hline(r.x_range(), footer.min.y, line);
     p.vline(left.max.x, left.y_range().shrink(12.0), Stroke::new(1.0, t.border_light));
     p.rect_stroke(r, ROUND, Stroke::new(1.0, t.border_light), StrokeKind::Inside);
-    let logo = Rect::from_center_size(pos2(header.min.x + 58.0, header.center().y), vec2(76.0 * 513.0 / 505.0, 76.0));
-    paint_picture(&p, "logo", include_bytes!("../../../assets/app-icon/orion-logo.png"), logo, Color32::WHITE);
-    let name = Rect::from_center_size(pos2(logo.max.x + 96.0, header.center().y), vec2(148.0, 148.0 * 106.0 / 358.0));
-    paint_picture(&p, "name", include_bytes!("../../../assets/dashboard/name.png"), name, t.text);
-    let cross = Rect::from_center_size(pos2(header.max.x - 21.0, header.min.y + 20.0), vec2(26.0, 26.0));
-    let (resp, lit) = button(ui, cross, "cross", text("Close"), true);
-    p.rect_filled(cross, 4.0, t.button.gamma_multiply(lit));
-    draw(&p, cross.shrink(6.0), Icon::Close, t.text, t.menu_bar);
+    brand(&p, header);
+    let at = Rect::from_center_size(pos2(header.max.x - 21.0, header.min.y + 20.0), vec2(26.0, 26.0));
+    let (resp, lit) = button(ui, at, "cross", text("Close"), true);
+    cross(&p, at, lit);
     resp.clicked()
 }
 

@@ -277,7 +277,7 @@ fn score_setup_opens_on_its_title_and_enter_applies_every_row() {
     assert_ne!(after["show_track_names"], before["show_track_names"], "Space toggled Show track names: {after}");
 }
 
-/// Opens New Session, types `name`, picks the rate under the shown one when `other_rate`, ticks the demo template when
+/// Opens New Session, types `name`, picks the rate under the shown one when `other_rate`, picks the demo when
 /// `demo`, all by keyboard, and presses Create. Returns the rate the dialog held when Create was pressed.
 fn new_session_by_keyboard(name: &str, other_rate: bool, demo: bool) -> (AppHarness, u32) {
     let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
@@ -296,7 +296,7 @@ fn new_session_by_keyboard(name: &str, other_rate: bool, demo: bool) -> (AppHarn
         assert_ne!(rate(&h), opened_at, "the arrow key and Enter picked another rate");
     }
     if demo {
-        tab_to(&mut h, "Start from the demo session");
+        tab_back_to(&mut h, "Demo session");
         press(&mut h, Key::Space);
     }
     let picked = rate(&h);
@@ -311,13 +311,14 @@ fn new_session_names_its_rows_and_starts_blank() {
     let h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
     assert_eq!(h.state().dialogs.open_name(), Some("new_session"));
     let names = names_under(&h, "New Session");
-    for (role, label) in
-        [(Role::TextInput, "Name"), (Role::ComboBox, "Sample Rate"), (Role::CheckBox, "Start from the demo session"), (Role::Button, "Create")]
-    {
+    for (role, label) in [(Role::RadioButton, "Demo session"), (Role::TextInput, "Name"), (Role::ComboBox, "Sample Rate"), (Role::Button, "Create")] {
         assert!(names.iter().any(|(r, name)| *r == role && name.starts_with(label)), "{label} is a {role:?} named by its label: {names:?}");
     }
-    let demo = h.get_by_role_and_label(Role::CheckBox, "Start from the demo session");
-    assert_eq!(demo.accesskit_node().toggled(), Some(Toggled::False), "a new session starts blank unless asked");
+    for (start, picked) in [("Blank session", Toggled::True), ("Demo session", Toggled::False)] {
+        let card = h.get_by_role_and_label(Role::RadioButton, start);
+        assert_eq!(card.accesskit_node().toggled(), Some(picked), "a new session starts blank unless asked");
+    }
+    assert!(!names.iter().any(|(_, name)| name.contains("Start from the demo")), "the demo is asked for once");
 }
 
 #[test]
@@ -330,7 +331,7 @@ fn new_session_makes_a_blank_session_at_the_rate_picked_by_keyboard() {
 }
 
 #[test]
-fn new_session_starts_from_the_demo_when_its_box_is_ticked_by_keyboard() {
+fn new_session_starts_from_the_demo_when_its_card_is_picked_by_keyboard() {
     // The demo template is a whole session of its own: the engine keeps the demo's rate, so only the template is checked.
     let blank = new_session_by_keyboard("Blank", false, false).0.state().engine.session().tracks.len();
     let (h, _) = new_session_by_keyboard("From the demo", false, true);
@@ -480,15 +481,13 @@ fn a_setup_form_opened_after_a_host_cancel_of_another_stays_open() {
 }
 
 #[test]
-fn a_template_of_spaces_leaves_the_rate_and_demo_rows_enabled() {
+fn a_template_of_spaces_leaves_the_rate_enabled() {
     let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
     tab_to(&mut h, "Template");
     type_over(&mut h, "   ");
     h.run_steps(2);
-    for (role, label) in [(Role::ComboBox, "Sample Rate"), (Role::CheckBox, "Start from the demo session")] {
-        let row = h.query_by(|n| n.role() == role && n.label().is_some_and(|l| l.starts_with(label))).expect("the row");
-        assert!(!row.accesskit_node().is_disabled(), "{label} stays enabled: Create reads spaces as no template");
-    }
+    let row = h.query_by(|n| n.role() == Role::ComboBox && n.label().is_some_and(|l| l.starts_with("Sample Rate"))).expect("the row");
+    assert!(!row.accesskit_node().is_disabled(), "the rate stays enabled: Create reads spaces as no template");
 }
 
 #[test]
