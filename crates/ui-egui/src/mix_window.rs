@@ -1589,7 +1589,7 @@ fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
 
 /// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
 /// own is ridden.
-fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+pub(crate) fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
     use soundcraft_model::AutomationMode as M;
     let s = app.engine.session();
     soundcraft_engine::cmd::group_members(s, lead, send)
@@ -1624,7 +1624,7 @@ fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationM
     grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
 }
 
-/// Both Mix displays follow playback while running and the edit insertion while stopped.
+/// Both Mix displays follow playback while running, and show the level where Play starts while stopped.
 pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
     displayed_volume_db(
         track,

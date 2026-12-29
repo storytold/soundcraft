@@ -31,7 +31,7 @@ mod instrument;
 #[cfg(any(unix, windows))]
 mod media;
 mod merge_strip;
-mod midi;
+pub(crate) mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
 mod midi_range;

@@ -59,6 +59,7 @@ mod record_safe;
 mod recording;
 mod recovery;
 mod selection_repeat;
+mod session_copy;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;
