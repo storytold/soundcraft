@@ -1,7 +1,7 @@
 //! The Edit window toolbar.
 
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
-use crate::theme::{Tokens, bold, mono, regular};
+use crate::theme::{Tokens, bold, paint_numerals, regular};
 use crate::widgets::show_focus;
 use crate::{SoundApp, icons};
 use craft_ui::buttons::ButtonOutput;
@@ -396,9 +396,10 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         // The readouts keep their places; the clear-solos key takes a column at the right edge.
         let r = Rect::from_min_max(whole.min, pos2(whole.max.x - SOLO_COLUMN, whole.max.y));
         clear_solos_key(app, ui, Rect::from_min_size(pos2(r.max.x, whole.min.y + 6.0), vec2(SOLO_COLUMN - 6.0, SMALL[1])));
-        let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 178.0, r.min.y + 35.0));
+        // Down to the rule above the sub counter, so the counter is centred in its space.
+        let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 178.0, r.max.y - 23.0));
         let txt = fmt_pos(app, pos, main_fmt);
-        ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
+        paint_numerals(ui.painter(), pos2(main_r.max.x - 18.0, main_r.center().y), txt, 24.0, t.counter_text);
         let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
         icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
         show_focus(ui.painter(), main_r, &resp);
@@ -414,13 +415,13 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         for (i, (label, val)) in rows.iter().enumerate() {
             let y = r.min.y + 12.5 + i as f32 * 12.0;
             ui.painter().text(pos2(r.min.x + 219.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
-            ui.painter().text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, val, mono(11.0), t.counter_text);
+            paint_numerals(ui.painter(), pos2(r.max.x - 8.0, y), val, 10.5, t.counter_text);
         }
         // Sub counter row.
         let y = r.max.y - 12.0;
         ui.painter().line_segment([pos2(r.min.x + 6.0, r.max.y - 22.0), pos2(r.max.x - 6.0, r.max.y - 22.0)], Stroke::new(1.0, t.counter_rule));
         ui.painter().text(pos2(r.min.x + 10.0, y), Align2::LEFT_CENTER, crate::localization::text("Sub"), regular(11.0), t.counter_label);
-        ui.painter().text(pos2(r.min.x + 150.0, y), Align2::RIGHT_CENTER, fmt_pos(app, pos, sub_fmt), mono(11.0), t.counter_text);
+        paint_numerals(ui.painter(), pos2(r.min.x + 150.0, y), fmt_pos(app, pos, sub_fmt), 11.0, t.counter_text);
         let sub_r = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 21.0), pos2(r.min.x + 164.0, r.max.y - 3.0));
         let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
         icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
@@ -528,13 +529,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         if !clips_markers {
             draw_compact_note_icon(ui.painter(), gr, grid, t.counter_text);
         }
-        ui.painter().text(
-            pos2(gr.max.x - 14.0, gr.center().y),
-            Align2::RIGHT_CENTER,
-            crate::localization::text(&grid_label),
-            mono(11.0),
-            t.counter_text,
-        );
+        paint_numerals(ui.painter(), pos2(gr.max.x - 14.0, gr.center().y), crate::localization::text(&grid_label), 11.0, t.counter_text);
         let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
         show_focus(ui.painter(), gr, &gresp);
         value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
@@ -547,13 +542,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         );
         let nr = Rect::from_min_max(pos2(r.min.x + 50.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
         draw_compact_note_icon(ui.painter(), nr, nudge, t.counter_text);
-        ui.painter().text(
-            pos2(nr.max.x - 14.0, nr.center().y),
-            Align2::RIGHT_CENTER,
-            compact_grid_label(app.engine.session(), nudge),
-            mono(11.0),
-            t.counter_text,
-        );
+        paint_numerals(ui.painter(), pos2(nr.max.x - 14.0, nr.center().y), compact_grid_label(app.engine.session(), nudge), 11.0, t.counter_text);
         ui.painter().hline(r.min.x + 6.0..=r.max.x - 6.0, r.min.y + 22.5, Stroke::new(1.0, t.counter_rule));
         let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
         show_focus(ui.painter(), nr, &nresp);
@@ -959,13 +948,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         if readout_key(ui, button, co.expand(NEAR), co, name, 10.0, countoff).clicked() {
             let _ = app.run("options.countoff", json!({}));
         }
-        ui.painter().text(
-            pos2(r.max.x - 8.0, co.center().y),
-            Align2::RIGHT_CENTER,
-            crate::localized_format!("{bars} bars", bars = bars),
-            mono(11.0),
-            t.counter_text,
-        );
+        paint_numerals(ui.painter(), pos2(r.max.x - 8.0, co.center().y), crate::localized_format!("{bars} bars", bars = bars), 11.0, t.counter_text);
         ui.painter().text(
             pos2(r.min.x + 60.0, r.min.y + 23.0),
             Align2::RIGHT_CENTER,
@@ -973,7 +956,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
             regular(11.0),
             t.counter_label,
         );
-        ui.painter().text(pos2(r.max.x - 8.0, r.min.y + 23.0), Align2::RIGHT_CENTER, meter, mono(11.0), t.counter_text);
+        paint_numerals(ui.painter(), pos2(r.max.x - 8.0, r.min.y + 23.0), meter, 11.0, t.counter_text);
         ui.painter().text(
             pos2(r.min.x + 60.0, r.min.y + 35.0),
             Align2::RIGHT_CENTER,
@@ -995,12 +978,17 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
 /// or click and type.
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
-    let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), mono(11.0), t.counter_text).size().x;
+    // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
+    let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
+    let w = ui.painter().layout_no_wrap(widest, regular(11.0), t.counter_text).size().x;
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 10.0), pos2(right + 8.0, y + 10.0));
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    c.style_mut().override_font_id = Some(mono(11.0));
+    // The value fills the box and ends at `right`, under the numbers above it, however narrow its digits are.
+    let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_align(egui::Align::Max);
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    c.spacing_mut().button_padding.x = 8.0;
+    c.style_mut().override_font_id = Some(regular(11.0));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.counter_text);
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
@@ -1010,7 +998,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.counter_border);
     let mut value = bpm;
     let resp = c
-        .add_sized(rect.size(), egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
+        .add(egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
         .accessible_name(crate::localization::text("Tempo (BPM)"));
     let step = "toolbar_tempo";
     if resp.changed() {

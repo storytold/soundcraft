@@ -142,6 +142,7 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
 pub use routing::{hears_audio_input, midi_output_muted, plays_live_input, reads_bus, returns_behind, solo_mutes};
+pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -151,6 +152,19 @@ pub use stream::{
     set_stream_cache_limit, source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures,
     whole,
 };
+
+/// What went wrong in playing and reading files from disk in the whole run ([`disk_trouble`]).
+/// Neither count ever goes down, so what two readings differ by happened between them, whichever
+/// files were opened, released or removed from a session meanwhile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskTrouble {
+    /// Samples the audio thread wanted before they were read, each played as silence: the
+    /// [`StreamedAudio::misses`] of every stream, and the [`registry_misses`].
+    pub late_samples: u64,
+    /// Failed reads: every stream's [`StreamedAudio::background_failures`] and
+    /// [`StreamedAudio::read_failures`] (none on the web, where nothing streams).
+    pub failed_reads: u64,
+}
 #[cfg(target_arch = "wasm32")]
 pub use stream::{RecordedOverview, forget_recorded};
 use strip::{

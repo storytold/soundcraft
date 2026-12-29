@@ -28,6 +28,16 @@ pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
 
+/// Input width at the selected rate without opening a recording stream: the width the
+/// recorder would open, for the routing menus and new-track defaults.
+pub fn input_channels(cfg: &AudioConfig) -> usize {
+    devices::candidates(cfg, false)
+        .0
+        .into_iter()
+        .find_map(|device| record::input_config(&device, cfg).ok())
+        .map_or(0, |config| usize::from(config.channels()))
+}
+
 mod asked;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod sync_clock;
@@ -305,6 +315,8 @@ enum Cmd {
     /// The range a recording punches into ([`Player::set_punch`]).
     Punch(Option<Range>),
     Play {
+        /// The number of this Play ([`Player::play`]), handed on to Retrospective Record.
+        id: u64,
         from: Samples,
         end: Option<Samples>,
         looped: Option<Range>,
@@ -384,6 +396,8 @@ pub struct Player {
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
+    /// Play commands sent so far: the number of the last one ([`Player::play`]).
+    plays: AtomicU64,
     side: Arc<Mutex<Side>>,
     _stream: Option<Held>,
     /// The output device's answer when it had not come within [`OPEN_LIMIT`] (see
@@ -413,7 +427,8 @@ pub struct Player {
     /// (0 for the silent clock).
     pub device_channels: u16,
     /// The buffer in frames the device was opened with when one was chosen, which is longer than a
-    /// choice too short to run (`None`: the device default).
+    /// choice too short to run (`None`: the device default, also when the chosen size was refused or
+    /// the default had to be asked for by size).
     pub device_buffer: Option<u32>,
     /// The buffer range the output device's driver reports, when it reports one.
     pub device_buffer_range: Option<(u32, u32)>,
@@ -549,11 +564,7 @@ impl Player {
     /// Input width at the selected rate without opening a recording stream: the width the
     /// recorder would open, for the routing menus.
     pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
-        devices::candidates(cfg, false)
-            .0
-            .into_iter()
-            .find_map(|device| record::input_config(&device, cfg).ok())
-            .map_or(0, |config| usize::from(config.channels()))
+        input_channels(cfg)
     }
 
     /// The further output devices ([`AudioConfig::extra_outputs`]) and how each is doing.
@@ -848,6 +859,7 @@ impl Player {
                     #[cfg(not(target_arch = "wasm32"))]
                     watch: Mutex::new(None),
                     tx,
+                    plays: AtomicU64::new(0),
                     side: Arc::new(Mutex::new(new_side(grx).with_device_channels(usize::from(config.channels)))),
                     _stream: Some(stream),
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -947,6 +959,7 @@ impl Player {
             load: Arc::default(),
             watch: Mutex::new(None),
             tx,
+            plays: AtomicU64::new(0),
             side,
             _stream: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -983,6 +996,7 @@ impl Player {
             fault: Arc::default(),
             load: Arc::default(),
             tx,
+            plays: AtomicU64::new(0),
             side,
             _stream: None,
             clock: None,
@@ -1377,15 +1391,23 @@ impl Player {
     /// Returns false, and does nothing, while the output is [lost](Player::lost): nothing would
     /// advance the playhead.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> bool {
+        self.play_numbered(from, end, looped).is_some()
+    }
+
+    /// [`Player::play`], returning the number of this Play: once the audio thread has applied it,
+    /// a mark with that number follows what was played before it in the queue for Retrospective
+    /// Record ([`midi::RetroMidi::PLAY`]). None, and nothing done, while the output is lost.
+    pub fn play_numbered(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> Option<u64> {
         if self.lost() {
-            return false;
+            return None;
         }
         self.stop_preview();
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped }));
-        true
+        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { id, from, end, looped }));
+        Some(id)
     }
 
     /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
@@ -1735,8 +1757,9 @@ impl LivePlugins for PlayerLive {
     }
 }
 
-/// Open the output device `cfg` chooses for `session`, trying the requested buffer size before the
-/// device default, and start its stream. When the system default device cannot open or start, the
+/// Open the output device `cfg` chooses for `session`, trying the requested buffer size, then the
+/// device default by size when it is known, then cpal's default (`devices::buffer_attempts`), and
+/// start its stream. When the system default device cannot open or start, the
 /// fallback outputs are tried (see [`devices::fallback_devices`]).
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let want = session.sample_rate.hz();
@@ -1754,11 +1777,15 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
         },
         |device, (config, format, ..)| {
             let extras = extra::Extras::new(host_name, cfg, usize::from(config.channels));
-            // The chosen buffer size first; if the device refuses it, its default.
-            let mut attempts = vec![*config];
-            if config.buffer_size != cpal::BufferSize::Default {
-                attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..*config });
-            }
+            // Buffer sizes in order: the chosen fixed size, the device's remembered default, then
+            // cpal's default (`devices::buffer_attempts`).
+            let asked = config.buffer_size;
+            let default = devices::default_buffer(device, asked, {
+                let device = device.clone();
+                let (config, format) = (*config, *format);
+                move || stream::buffer_now(&device, config, format)
+            });
+            let attempts = devices::buffer_attempts(asked, default).into_iter().map(|buffer_size| cpal::StreamConfig { buffer_size, ..*config });
             first_started(
                 attempts,
                 |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
@@ -1791,7 +1818,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
             .map(|(config, opened)| (config, opened, extras))
         },
     );
-    let (i, device, (_, format, name, buffer_range), (config, opened, mut extras)) = match opened {
+    let (i, device, (asked, format, name, buffer_range), (config, opened, mut extras)) = match opened {
         Ok(found) => found,
         Err(none) => {
             if let Some(e) = &none.first_error {
@@ -1808,6 +1835,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     if i >= expected && is_default {
         log::warn!("the default audio output did not open; playing through {name} instead");
     }
+    // The default stays reported as the default when it was asked for by size.
+    let config =
+        if config.buffer_size == asked.buffer_size { config } else { cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config } };
     let running = running_buffer(&opened.stream);
     log::info!(
         "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{}",
