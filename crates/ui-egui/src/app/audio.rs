@@ -257,6 +257,11 @@ impl SoundApp {
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };
         let Some(trouble) = p.trouble() else {
+            // An output runs again: the line stops saying that it doesn't, unless it says something else by now, such as
+            // what became of a take.
+            if !p.silent && p.output_works() && self.loss_said.take().is_some_and(|said| said == self.ui.status) {
+                self.ui.status.clear();
+            }
             // Once the main output is lost, that is what the status line says.
             if p.output_works()
                 && let Some(silent) = crate::panels::more_outputs::trouble(&p.extra_trouble())
@@ -306,9 +311,13 @@ impl SoundApp {
             let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
             self.with_stop_note(stopped)
         } else if playing {
-            self.with_shown_stop_note(crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then))
+            let stopped = crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then);
+            self.loss_said = Some(stopped.clone());
+            self.with_shown_stop_note(stopped)
         } else {
-            self.with_shown_stop_note(self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)))
+            let lost = crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then);
+            self.loss_said = Some(lost.clone());
+            self.with_shown_stop_note(self.after_take_notice(lost))
         };
         self.say_audio_problem(said, recording);
     }
