@@ -752,14 +752,14 @@ fn continuous_scrolling_resumes_when_the_playhead_catches_up_with_the_middle() {
     let mut h = harness(2);
     h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
     h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    // Freeze before playback so rendering the setup frames cannot move the playhead during the pan.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
     h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
     h.run_steps(4);
     let tl = timeline(&h);
     let x_of_playhead = |h: &Harness<SoundApp>| x_of(h.state().engine.session(), tl, h.state().position());
     let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
     let held = |h: &Harness<SoundApp>| h.state().edit_layout.follow_hold;
-    // The playhead moves with the app clock: freeze it, then one 60 Hz frame at a time.
-    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
     let tick = |h: &mut Harness<SoundApp>| {
         h.state_mut().advance_test_clock(std::time::Duration::from_micros(16_667));
         h.step();
