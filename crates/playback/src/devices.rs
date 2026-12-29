@@ -170,16 +170,34 @@ fn opens_first<I: PartialEq>(host: &str, ids: impl FnOnce() -> (Option<I>, Optio
     }
 }
 
-/// Whether the input device `cfg` chooses opens before the output when the devices open (see
+/// Whether the input device `cfg` chooses may open before the output when the devices open (see
 /// [`opens_first`] and [`crate::Player::with_input`]): the audio system calls a device's callbacks
-/// in open order and the output and the input are one device. Looks the devices up, so call it on
-/// the UI thread, not every frame.
+/// in open order and the output and the input are one device. The caller reopens the devices on
+/// the strength of it, and [`crate::Player::with_input`] decides again once the old streams are
+/// closed. Looks the devices up (not on ASIO), so call it on the UI thread, not every frame.
+///
+/// On ASIO it does not look them up: an open stream keeps its driver loaded, and while one driver
+/// is loaded cpal 0.18's ASIO host lists no other (see [`open_in_order`]), so with the output
+/// open a lookup can miss the very device that is open. The devices the choice names are
+/// compared instead, and a default one is taken to be the same: a wrong guess costs one reopen.
 pub fn input_opens_first(cfg: &AudioConfig) -> bool {
     let host = host(cfg);
+    if host.id().name() == "ASIO" {
+        return asio_may_open_first(cfg);
+    }
     opens_first(host.id().name(), || {
         let id = |output: bool| device(&host, if output { cfg.output.as_deref() } else { cfg.input.as_deref() }, output).and_then(|d| d.id().ok());
         (id(true), id(false))
     })
+}
+
+/// [`input_opens_first`] on ASIO, from the choice alone: two drivers chosen by name that differ
+/// are two devices; anything else may be one.
+fn asio_may_open_first(cfg: &AudioConfig) -> bool {
+    match (&cfg.output, &cfg.input) {
+        (Some(output), Some(input)) => output == input,
+        _ => true,
+    }
 }
 
 /// Open the input and the output under audio system `host`, the input first where
@@ -401,6 +419,22 @@ mod tests {
             let names = || (output.map(str::to_owned), input.map(str::to_owned));
             assert_eq!(opens_first(host, names), first, "{host}: {output:?} / {input:?}");
         }
+    }
+
+    /// On ASIO the output holds its driver while the input is asked for, so the devices are not
+    /// looked up: a lookup could miss the open one, and the first arm would then never reopen the
+    /// devices input first. The choice says whether they may be one device.
+    #[test]
+    fn on_asio_the_choice_alone_says_whether_the_devices_may_be_one() {
+        let cfg = |output: Option<&str>, input: Option<&str>| AudioConfig {
+            output: output.map(str::to_owned),
+            input: input.map(str::to_owned),
+            ..AudioConfig::default()
+        };
+        assert!(asio_may_open_first(&cfg(None, None)), "both default");
+        assert!(asio_may_open_first(&cfg(Some("RME Fireface UFX"), None)));
+        assert!(asio_may_open_first(&cfg(Some("RME Fireface UFX"), Some("RME Fireface UFX"))));
+        assert!(!asio_may_open_first(&cfg(Some("RME Fireface UFX"), Some("ASIO4ALL v2"))), "two drivers");
     }
 
     #[test]

@@ -98,6 +98,8 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
+        // Decided from the choice on ASIO, where a lookup with the output open can miss the
+        // device (see `devices::input_opens_first`).
         if !self.input_first_tried
             && !self.engine.transport.playing
             && !self.engine.transport.recording
