@@ -145,8 +145,15 @@ fn save_as_cannot_publish_a_live_link_on_an_unavailable_share() {
     // Model the stored UNC spelling, without contacting any network file.
     e.session_mut().sources[0].path = r"\\studio.invalid\recordings\picked.wav".into();
     let dest = f.path("Copy.scraft");
-    let failure = io::save_session_copy(&mut e, dest.to_str().unwrap()).unwrap_err();
-    assert!(failure.to_string().contains("cannot reopen this link"), "{failure}");
-    assert!(!dest.exists());
+    let (written, warnings) = io::save_session_copy(&mut e, dest.to_str().unwrap()).unwrap();
+    assert_eq!(written, 1);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(dest.is_file());
     assert!(e.session().pool.contains(id));
+    let mut reopened = Engine::default();
+    assert!(io::open_session(&mut reopened, &dest).unwrap().is_empty());
+    let src = &reopened.session().sources[0];
+    assert!(!src.reference.external, "copy must not publish an unreachable external link");
+    assert!(src.path.starts_with("Audio Files/"), "got {}", src.path);
+    assert!(reopened.session().pool.contains(id));
 }

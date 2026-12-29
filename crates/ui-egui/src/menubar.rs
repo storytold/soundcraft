@@ -248,8 +248,8 @@ fn app_menu(app: &SoundApp, mac: bool) -> Menu {
     let on = !app.ui.show_preferences;
     let mut rows = vec![Node::Item(Item::new(app_row("about", Value::Null), text("About SoundCraft")).enabled(on))];
     if mac {
-        let mut item = Item::new(app_row("preferences", Value::Null), text(menus::SETTINGS_MENU_LABEL))
-            .enabled(on && menus::preferences_menu_enabled(app));
+        let mut item =
+            Item::new(app_row("preferences", Value::Null), text(menus::SETTINGS_MENU_LABEL)).enabled(on && menus::preferences_menu_enabled(app));
         if let Some(c) = chord("setup.preferences", true) {
             item = item.shortcut(c);
         }
