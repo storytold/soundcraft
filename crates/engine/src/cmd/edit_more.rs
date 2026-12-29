@@ -128,8 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_to_current_automation
         ),
         cmd!(noundo "edit.play_timeline", "Play Timeline", ["Edit", "Selection"], None, "{} — plays the timeline selection", always, |e, _| {
-            let edit = &e.session().edit;
-            let r = if edit.link_timeline_edit { edit.selection } else { edit.timeline_selection };
+            let r = crate::playback_range(e.session());
             e.transport_requests.push(TransportRequest::Locate(r.start));
             e.transport_requests.push(TransportRequest::PlayRange(r));
             Ok(json!({"start": r.start, "end": r.end}))
@@ -165,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — moves each clip so its end meets the start of the next clip",
             has_selection,
-            |e, p| snap(e, p, true)
+            |e, p| snap(e, "edit.snap_next", p, true)
         ),
         cmd!(
             "edit.snap_previous",
@@ -174,7 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — moves each clip so its start meets the end of the previous clip",
             has_selection,
-            |e, p| snap(e, p, false)
+            |e, p| snap(e, "edit.snap_previous", p, false)
         ),
         cmd!(
             "edit.copy_to_target_playlist",
@@ -447,7 +446,7 @@ fn fx_prefix(c: ClipId) -> String {
 }
 
 fn clip_effects(e: &mut Engine, p: &Value, copy: bool, remove: bool, id: &str) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let first = *ids.first().ok_or_else(|| bad(id, "select a clip"))?;
     if copy {
         let pre = fx_prefix(first);
@@ -473,7 +472,7 @@ fn clip_effects(e: &mut Engine, p: &Value, copy: bool, remove: bool, id: &str) -
 }
 
 fn paste_clip_effects(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.paste_clip_effects", p)?;
     if ids.is_empty() {
         return Err(bad("edit.paste_clip_effects", "select a clip"));
     }
@@ -652,8 +651,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         && let Some(h) = s.find_clip_mut(first)
                     {
                         h.trim_start_to(pos);
-                        ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
+                        let cut = ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
                         let earlier = tempo.samples_to_ticks(first_start, sr) - tempo.samples_to_ticks(h.start, sr);
+                        crate::clip_effects::cut_swing_start(s, first, cut);
                         // Restore Performance counts from the clip's start as well.
                         if let Some(kept) = s.midi_originals.get_mut(&first.0) {
                             kept.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(earlier));
@@ -687,8 +687,12 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         let longer = !muted && part.end > h.end();
                         // Notes an earlier trim hid past the clip's end stay silent when it gets longer.
                         let old_end = first_tick_from(&tempo, sr, h.end()).saturating_sub(host_tick);
+                        // The notes that stay, as they were and as they are cut at the old end.
+                        let (mut was, mut now) = (Vec::new(), Vec::new());
                         if longer && let ClipContent::Midi { sequence } = &mut h.content {
+                            was.extend(sequence.notes.iter().filter(|n| n.start < old_end).copied());
                             retain_midi_window(sequence, i64::MIN..old_end);
+                            now.clone_from(&sequence.notes);
                         }
                         if let ClipContent::Midi { sequence } = &mut h.content {
                             sequence.notes.extend(held.iter().filter(|(to, _)| *to == i).map(|(_, note)| {
@@ -701,6 +705,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         if longer {
                             h.trim_end_to(part.end);
                         }
+                        crate::clip_effects::follow_swing(s, hid, (&was, &now), (&[], &[]));
                     }
                     for (range, window) in beside {
                         let from = tempo.samples_to_ticks(range.start, sr);
@@ -870,8 +875,8 @@ fn marker_lane(e: &mut Engine, dir: i64, extend: bool) -> Result<Value> {
 
 fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.space_clips";
-    let ids = clip_ids_param(e, p);
-    let gap = position_param(e, id, p, "gap")?.unwrap_or(0);
+    let ids = clip_ids_param(e, id, p)?;
+    let gap = super::sample_amount_param(e, id, p, "gap")?.unwrap_or(0);
     let s2s = match str_param(p, "mode") {
         None | Some("end_to_start") => false,
         Some("start_to_start") => true,
@@ -905,8 +910,8 @@ fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": moved, "gap": gap}))
 }
 
-fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn snap(e: &mut Engine, cmd: &str, p: &Value, next: bool) -> Result<Value> {
+    let ids = clip_ids_param(e, cmd, p)?;
     let s = e.session_mut();
     let mut order: Vec<(ClipId, Samples)> = ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, c.start))).collect();
     // Snap the clip nearest the destination first so neighbours stay put.
@@ -974,7 +979,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(placed));
+        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed), r.start);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }
@@ -999,7 +1004,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     if target.is_empty() || target.start < 0 {
         return Err(bad(id, "make a timeline selection first"));
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let Some((t, c)) = ids.iter().find_map(|cid| e.session().find_clip(*cid).filter(|(_, c)| c.is_audio()).map(|(t, c)| (t, c.clone()))) else {
         return Err(bad(id, "select an audio clip"));
     };
@@ -1021,6 +1026,9 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     nc.fade_out.len = scale(c.fade_out.len).clamp(0, nc.length);
     nc.sync_point = scale(c.sync_point).clamp(0, nc.length);
     replace_clip(s, t, c.id, nc);
+    super::more_util::audio_rendered(s, &c, target.len());
+    // A warped clip's points stay on its sound, which is now `ratio` times as long in the new file.
+    super::clip::rendered_anew(s, &c, ratio);
     s.edit.selected_clips = vec![c.id];
     Ok(json!({"clip": c.id, "source": src, "ratio": ratio}))
 }
@@ -1034,7 +1042,11 @@ fn volume_at(lane: Option<&AutomationLane>, fader: f32, at: Samples) -> f32 {
 
 fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_volume_to_clip_gain", p)?;
+    let all_time = Range::new(Samples::MIN, Samples::MAX);
+    super::mix::refuse_unheard_volume(e.session(), "edit.automation_coalesce_volume_to_clip_gain", &tracks, all_time, |_| 0.0)?;
     let s = e.session_mut();
+    let bypassed = crate::clip_effects::bypassed_gains(s);
+    let mut heard = Vec::new();
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -1045,6 +1057,15 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         let fader = tr.mixer.volume_db;
         let Some(pl) = tr.playlist_mut() else { continue };
         for c in pl.clips.iter_mut().filter(|c| c.is_audio()) {
+            // The volume has to be heard, so a gain that wasn't makes way for it. With none to move, it stays.
+            if bypassed.contains(&c.id) {
+                if !super::mix::moves_volume(Some(c.range()), lane.as_ref(), fader, 0.0) {
+                    continue;
+                }
+                c.gain_db = 0.0;
+                c.gain_env.clear();
+                heard.push(c.id);
+            }
             let mut offs: Vec<Samples> = vec![0, c.length];
             offs.extend(c.gain_env.iter().map(|x| x.0));
             if let Some(l) = &lane {
@@ -1063,6 +1084,9 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.automation.retain(|l| l.param != AutoParam::Volume);
         tr.mixer.volume_db = 0.0;
     }
+    for clip in heard {
+        crate::clip_effects::bypass_gain(s, clip, false);
+    }
     Ok(json!({"clips": n}))
 }
 
@@ -1074,17 +1098,21 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let all_time = Range::new(Samples::MIN, Samples::MAX);
     super::mix::require_volume_line_plays(e.session(), "edit.automation_coalesce_clip_gain_to_volume", &tracks, all_time)?;
     let s = e.session_mut();
+    // A bypassed gain isn't heard, so it stays with its clip.
+    let bypassed = crate::clip_effects::bypassed_gains(s);
     let mut n = 0;
     for t in &tracks {
         let Some(stage) = s.track(*t).map(|tr| super::mix::FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
+        let lifted = crate::clip_effects::lift_bypassed_gains(tr, &bypassed);
         let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
-        let kept = super::mix::share_gain_in_overlaps(&mut all, all_time, &stage);
+        let kept = super::mix::share_gain_in_overlaps(&mut all, |c| !bypassed.contains(&c.id), &stage);
         // Every audio clip anchors the lane at its own level, so unity clips outside the
         // boosted ones don't inherit the value the lane holds before/after its end points.
         let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
         let clips: Vec<Clip> = audio.iter().filter(|c| c.gain_db != 0.0 || !c.gain_env.is_empty()).cloned().collect();
         if clips.is_empty() {
+            crate::clip_effects::put_back_gains(tr, lifted);
             continue;
         }
         let lane = tr.lane(&AutoParam::Volume).cloned();
@@ -1130,6 +1158,7 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
         super::mix::keep_gain_in_overlaps(tr, kept);
+        crate::clip_effects::put_back_gains(tr, lifted);
     }
     Ok(json!({"clips": n}))
 }
@@ -1154,9 +1183,9 @@ fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
     params
 }
 
-/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
-fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) {
-    let cur = super::mix::current_value(tr, param);
+/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane
+/// to `cur`, the parameter's current value.
+fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, cur: f32, r: Range, glide: bool) {
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
@@ -1187,54 +1216,81 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
     }
 }
 
-fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+/// Trims or glides the lanes `params` picks on each track.
+fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: impl Fn(&soundcraft_model::Track) -> Vec<AutoParam>) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
+    // A plugin parameter the insert doesn't store has no current value to go to (see
+    // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
+    let (mut lanes, mut skipped) = (Vec::new(), 0);
     for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        for param in trim_params(tr, pan_only) {
-            trim_lane(tr, &param, r, glide);
-            lanes += 1;
+        let Some(tr) = e.session().track(*t) else { continue };
+        for param in params(tr) {
+            match super::mix::stored_current(tr, &param) {
+                Some(cur) => lanes.push((*t, cur, param)),
+                None => skipped += 1,
+            }
         }
     }
-    Ok(json!({"lanes": lanes}))
+    if !lanes.is_empty() {
+        let s = e.session_mut();
+        for (t, cur, param) in &lanes {
+            if let Some(tr) = s.track_mut(*t) {
+                trim_lane(tr, param, *cur, r, glide);
+            }
+        }
+    }
+    Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
+}
+
+fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+    trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, pan_only))
 }
 
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
 fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
-    let tracks = tracks_required(e, id, p)?;
-    let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
-    for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
-        if trim_params(tr, false).contains(&shown) {
-            trim_lane(tr, &shown, r, glide);
-            lanes += 1;
-        }
-    }
-    Ok(json!({"lanes": lanes}))
+    trim_glide_lanes(e, p, glide, id, |tr| {
+        let shown = soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
+        trim_params(tr, false).into_iter().filter(|param| *param == shown).collect()
+    })
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {
-    if e.clipboard.markers.is_empty() { Err("no markers on the clipboard".into()) } else { Ok(()) }
+    if e.clipboard.markers.is_empty() && e.clipboard.dropped_markers == 0 { Err("no markers on the clipboard".into()) } else { Ok(()) }
 }
 
 fn paste_merge_markers(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.paste_merge_markers";
-    if e.clipboard.markers.is_empty() {
+    if e.clipboard.markers.is_empty() && e.clipboard.dropped_markers == 0 {
         return Err(bad(id, "no markers on the clipboard (copy a range that contains markers)"));
     }
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let copied = e.clipboard.markers.clone();
+    let mut skipped = e.clipboard.dropped_markers;
+    // A track marker cannot be placed if its track was deleted after copying.
+    let gone = e.clipboard.gone_tracks.clone();
+    let missing_track =
+        |s: &Session, m: &soundcraft_model::MemoryLocation| m.track.is_some_and(|track| gone.contains(&track) || s.track(track).is_none());
+    let present = |s: &Session, m: &soundcraft_model::MemoryLocation, start| {
+        s.markers
+            .iter()
+            .any(|x| x.start == start && x.kind == m.kind && x.name == m.name && x.track == m.track && (m.track.is_some() || x.ruler == m.ruler))
+    };
+    let doc = e.session();
+    if !copied.iter().any(|m| !missing_track(doc, m) && !present(doc, m, at.saturating_add(m.start))) {
+        // Nothing to place: leave the document, its history and Redo alone.
+        skipped += copied.iter().filter(|m| missing_track(doc, m)).count();
+        return Ok(json!({"added": 0, "skipped": skipped}));
+    }
     let s = e.session_mut();
     let mut added = 0;
     for m in copied {
         let start = at.saturating_add(m.start);
-        if s.markers.iter().any(|x| x.start == start && x.name == m.name && x.ruler == m.ruler) {
+        if missing_track(s, &m) {
+            skipped += 1;
+            continue;
+        }
+        if present(s, &m, start) {
             continue;
         }
         let new = s.add_marker(&m.name, m.kind, start, start.saturating_add(m.end - m.start));
@@ -1242,10 +1298,11 @@ fn paste_merge_markers(e: &mut Engine, p: &Value) -> Result<Value> {
             x.comments = m.comments;
             x.color = m.color;
             x.ruler = m.ruler;
+            x.track = m.track;
         }
         added += 1;
     }
-    Ok(json!({"added": added}))
+    Ok(json!({"added": added, "skipped": skipped}))
 }
 
 #[cfg(test)]
@@ -1268,6 +1325,142 @@ mod tests {
         assert!(e.session().markers.iter().any(|m| m.name == first.name && m.start == at + first.start - r["start"].as_i64().unwrap()));
         // Pasting again at the same place adds nothing.
         assert_eq!(e.execute("edit.paste_merge_markers", &json!({"at": at})).unwrap()["added"], 0);
+    }
+
+    #[test]
+    fn merge_markers_preserves_selected_track_lanes_and_the_global_ruler() {
+        let mut s = Session::default();
+        let selected = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let unselected = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Cue", "at": 10, "track": selected.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Cue", "at": 10})).unwrap();
+        e.execute("markers.add", &json!({"name": "Other", "at": 10, "track": unselected.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [selected.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        let copied: Vec<_> = e.session().markers.iter().filter(|m| m.start == 110).collect();
+        assert_eq!(copied.len(), 2);
+        assert!(copied.iter().any(|m| m.name == "Cue" && m.track == Some(selected)));
+        assert!(copied.iter().any(|m| m.name == "Cue" && m.track.is_none()));
+        assert_eq!(e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap()["added"], 0);
+    }
+
+    #[test]
+    fn merge_markers_reports_lane_markers_it_cannot_place() {
+        let mut s = Session::default();
+        let lane = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Ruler", "at": 10})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.session_mut().tracks.retain(|t| t.id != lane);
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(1)));
+        assert!(e.session().markers.iter().all(|m| m.start != 110 || m.track.is_none()));
+    }
+
+    #[test]
+    fn a_replaced_session_keeps_only_ruler_markers_on_the_clipboard() {
+        let mut s = Session::default();
+        let lane = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Ruler", "at": 10})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        let mut other = Session::default();
+        let unrelated = other.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        assert_eq!(unrelated, lane, "ids restart in every session");
+        e.replace_session(other);
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(1)));
+        assert!(e.session().markers.iter().all(|m| m.track.is_none()));
+    }
+
+    #[test]
+    fn merge_markers_reports_when_only_lane_markers_were_copied_and_left() {
+        let mut s = Session::default();
+        let lane = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.replace_session(Session::default());
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn a_merge_markers_that_places_nothing_keeps_redo() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let lane = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        while e.session().track(lane).is_some() {
+            assert!(e.undo());
+        }
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+        assert!(e.redo(), "the redo branch survives a paste that placed nothing");
+    }
+
+    #[test]
+    fn a_track_made_after_an_undo_does_not_take_the_copied_lane_marker() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let first = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": first.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [first.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        while e.session().track(first).is_some() {
+            assert!(e.undo());
+        }
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        assert_eq!(e.session().tracks[0].id, first, "the new track reuses the undone track's ID");
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+        assert!(e.session().markers.is_empty());
+    }
+
+    #[test]
+    fn an_undone_track_delete_gives_the_copied_lane_marker_its_track_back() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let lane = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("track.delete", &json!({"tracks": [lane.0]})).unwrap();
+        assert!(e.session().track(lane).is_none());
+        assert!(e.undo());
+        assert!(e.session().track(lane).is_some(), "undo brought the track back");
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
+        assert!(e.session().markers.iter().any(|m| m.start == 110 && m.track == Some(lane)));
+    }
+
+    #[test]
+    fn a_redone_track_make_gives_the_copied_lane_marker_its_track_back() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let lane = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        while e.session().track(lane).is_some() {
+            assert!(e.undo());
+        }
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)), "no track while it is undone");
+        while e.session().track(lane).is_none() {
+            assert!(e.redo());
+        }
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
     }
 
     fn session_with_clips(starts: &[(Samples, Samples)]) -> (Engine, soundcraft_model::TrackId, Vec<ClipId>) {

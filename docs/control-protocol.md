@@ -9,14 +9,14 @@ input), and every command is reachable from:
 | Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the run's token file as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`; see [Signing in](#signing-in)) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
-| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
+| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Settings › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
 | MCP (headless, confined) | Your MCP client starts `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` (installed with `cargo install --path apps/soundcraft-cli --locked`, or the built binary's absolute path): headless, files confined to those folders ([mcp.md](mcp.md)) |
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 
 ## The agents channel
 
-While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
+While SoundCraft lets agents in (*Let AI agents use this window* on *Settings › AI Agents*; with the suite's
 `AI-MCP` flag, the ArtCraft Launcher's switch instead), the open window serves a second control channel for agents
 (loopback only, `agent-connection.json` in the settings folder, a challenge handshake with the
 token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
@@ -53,15 +53,24 @@ A request that gets no reply in time (90 s with `--control`, 60 s on the agents 
 `timeout`. `timeout: not run` means the request was still waiting for the app: it was dropped, will not run later, and is safe to
 send again. Any other `timeout` means it had started and may still apply, so inspect the session before sending it again.
 
+`file.bounce_stems` renders over many frames behind the bounce progress window and is answered when its last file is written.
+Requests behind it wait. If it is cancelled or fails, the stems already written stay.
+
 ### Signing in
 
 Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
 your user account can read: `control-<port>.token` in the settings folder (see
 `SOUNDCRAFT_CONFIG_DIR` above), or `soundcraft-control-<port>.token` in the temp folder when the
 run has no settings folder. The app prints the file's path as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`;
-the token itself is never printed or logged. If the token can't be made, no control server starts.
-The file is removed when the app quits; one a crash left behind is replaced by the next run on that
-port.
+the token itself is never printed or logged. The token is made on the control thread of the app, so
+the window doesn't wait for it: the app tries up to four times, waiting 1 s, 2 s and 4 s between
+tries (the owner-only helper of a loaded Windows machine can take up to 10 s a try), so
+`SOUNDCRAFT_CONTROL_PORT=…` can come about 47 s after launch. A failure that trying again can't
+fix (the settings folder can't be made, or the old token file can't be replaced) ends the tries at
+once. If the token can't be made, no control
+server starts: the app logs the reason and prints it on one line as `SOUNDCRAFT_CONTROL_ERROR=<why>`
+instead of the port. The file is removed when the app quits; one a crash left behind is replaced by
+the next run on that port.
 
 A connection must sign in before its first request. Either send the token in one line:
 
@@ -123,15 +132,16 @@ computer's own disks:
 | `engine.commands` | `{filter?}` | Every command: id, label, menu path, shortcut, params doc, enabled + reason. Includes UI-layer commands (`window.*`). |
 | `engine.parity` | `{}` | Parity report against the incumbent's menu catalog. |
 | `session.inspect` | `{detail?: "summary"|"full"}` | The document: tracks, clips (with times), inserts (+params when full), sends, routing, automation, markers, groups, busses, sources (`loaded` true when decoded audio is in the pool), selection, zoom (`samples_per_px`, `scroll`), transport, undo and redo labels (each null when there is no step), and `autosave_error` (why a headless session's newest changes aren't autosaved; null when they are, and in the window, whose status line says it). Unsaved work a crash left behind: `session.recovery.list`, `.open` and `.discard` ([mcp.md](mcp.md#unsaved-work)). |
-| `ui.inspect` | `{}` | UI state (`window`, panels, dialogs), window size, playing/position, audio device, MIDI inputs (`midi_inputs`: name, enabled, open; `midi_events`: messages received so far; `midi_events_dropped`: messages a full input queue dropped), `opening` (null, or the session the window is reading before it opens it: `path`, `phase` `session` then `audio`, then `save_question` while the read session waits for the person to answer about changes to the open one, `files_done` of `files` (both null outside `audio`), `progress` 0–1; `session.open.cancel` stops it. Until `opening` is null again, edits and Record are refused for control requests and for the input they queue, and a control request can't open another session; while the session is being read, Save and opening another session are refused too; `ui.menu.invoke` can answer while the session is still being read, `engine.execute` with `session.open` or `session.revert` answers once it is open), and `edit_layout` (timeline rect and every track row's rect, for clicking). |
-| `audio.health` | `{reset?: bool}` | How the realtime audio path keeps up since the output opened (or the last reset): `health` holds `callbacks`, `xruns` (underruns the device reported), `late_callbacks` (callbacks that overran their buffer period; not every one is audible, and the device may report the same overrun as an xrun) and `worst_load` (slowest callback as a share of its buffer period, to 0.001; 1.0 = it overran). Also `device`, `silent`, `pending` (true while the output device's answer is outstanding or not yet taken up: it has not answered within the time limit, or it has not been asked yet because four earlier opens that ran past the limit are still running (it is asked when one of them ends), or it has and a take in progress is finished first. The silent clock runs meanwhile. Only a device that opened is taken up; when the answer is that it cannot be opened, `pending` goes false and the silent clock stays), `sample_rate`, `buffer_frames` (the buffer in use: the size the device was opened with, which is longer than a chosen one too short to run, or on the device default the size the stream runs at; `null` when the device reports none; the `buffer_note` of `ui.audio_device` says when it is not the chosen size) and `buffer_default` (true when a non-silent output is open in Device default mode, that is with no fixed size chosen; on Core Audio the size it runs at can still be an earlier fixed size, #1779). `input` (`null` while no input is open) reports `signal` (`"waiting"`, `"heard"` or `"silent"`: whether any of its channels delivered a sample that is not exactly zero since it opened; `"silent"` after 1 s of exact zeros on every channel), `callbacks` and `frames` (input callbacks and frames since it opened, never counted afresh: compare them with the output's to tell an input that stopped calling back from one that calls back with zeros), `channels`, `recorded` (while a take records, each input it records, as `{input: "In 5", silent_ms}`: the duration of the frames it has delivered since its last other sample (or since the recording started) that held only exact zeros; it counts delivered frames, so it stops advancing while the input does not call back and can then be more than one callback short of the time since that sample; a take records from the record start until it is finished, which after a punch-out is the end of the punch's tail, so the list can outlast the transport's recording by that tail; empty otherwise) and `silent_inputs` (the recorded inputs at 1000 ms or more; the status line names them only once the input has delivered a signal since it opened (`signal` `"heard"`): before that, a silent input is reported as a whole (`"silent"`), not by channel). Only the channels a take records are looked at, so an unused input that delivers exact zeros by design is never listed. The first blocks create plugins and may read late, so a stress run resets once playback is under way. `reset: true` returns the reading and counts afresh from it; no event falls between the two. |
+| `ui.inspect` | `{}` | UI state (`window`, panels, dialogs), window size, playing/position, audio device, MIDI inputs (`midi_inputs`: name, enabled, open; `midi_events`: messages received so far; `midi_events_dropped`: messages a full input queue dropped), MIDI outputs (see [MIDI output](#midi-output)), `opening` (null, or the session the window is reading before it opens it: `path`, `phase` `session` then `audio`, then `save_question` while the read session waits for the person to answer about changes to the open one, `files_done` of `files` (both null outside `audio`), `progress` 0–1; `session.open.cancel` stops it. Until `opening` is null again, edits and Record are refused for control requests and for the input they queue, and a control request can't open another session; while the session is being read, Save and opening another session are refused too; `ui.menu.invoke` can answer while the session is still being read, `engine.execute` with `session.open` or `session.revert` answers once it is open), and `edit_layout` (timeline rect and every track row's rect, for clicking). |
+| `audio.health` | `{reset?: bool}` | How the realtime audio path keeps up since the output opened (or the last reset): `health` holds `callbacks`, `xruns` (underruns the device reported), `late_callbacks` (callbacks that overran their buffer period; not every one is audible, and the device may report the same overrun as an xrun) and `worst_load` (slowest callback as a share of its buffer period, to 0.001; 1.0 = it overran). Also `device`, `silent`, `lost` (true once the output cannot play until it is reopened: its stream was lost, the device stopped asking for audio, or the audio engine hit an internal error; `device`, `sample_rate` and `buffer_frames` then still name what was open, and `ui.audio_device` returns the same `lost` in `device`, `setup.playback_engine` beside `applied`, which is then false), `pending` (true while the output device's answer is outstanding or not yet taken up: it has not answered within the time limit, or it has not been asked yet because four earlier opens that ran past the limit are still running (it is asked when one of them ends), or it has and a take in progress is finished first. The silent clock runs meanwhile. Only a device that opened is taken up; when the answer is that it cannot be opened, `pending` goes false and the silent clock stays), `sample_rate`, `buffer_frames` (the buffer in use: the size the device was opened with, which is longer than a chosen one too short to run, or on the device default the size the stream runs at; `null` when the device reports none; the `buffer_note` of `ui.audio_device` says when it is not the chosen size) and `buffer_default` (true when a non-silent output is open in Device default mode, that is with no fixed size chosen; on Core Audio the size it runs at can still be an earlier fixed size, #1779). `input` (`null` while no input is open) reports `signal` (`"waiting"`, `"heard"` or `"silent"`: whether any of its channels delivered a sample that is not exactly zero since it opened; `"silent"` after 1 s of exact zeros on every channel), `callbacks` and `frames` (input callbacks and frames since it opened, never counted afresh: compare them with the output's to tell an input that stopped calling back from one that calls back with zeros), `channels`, `recorded` (while a take records, each input it records, as `{input: "In 5", silent_ms}`: the duration of the frames it has delivered since its last other sample (or since the recording started) that held only exact zeros; it counts delivered frames, so it stops advancing while the input does not call back and can then be more than one callback short of the time since that sample; a take records from the record start until it is finished, which after a punch-out is the end of the punch's tail, so the list can outlast the transport's recording by that tail; empty otherwise) and `silent_inputs` (the recorded inputs at 1000 ms or more; the status line names them only once the input has delivered a signal since it opened (`signal` `"heard"`): before that, a silent input is reported as a whole (`"silent"`), not by channel). Only the channels a take records are looked at, so an unused input that delivers exact zeros by design is never listed. The first blocks create plugins and may read late, so a stress run resets once playback is under way. `reset: true` returns the reading and counts afresh from it; no event falls between the two. |
+| `ui.system_usage` | — | What Window › System Usage shows for memory and disk: `process_bytes` (the process's resident memory, `null` where the system does not say, before the first reading, and when the last one is more than 10 s old because the system's tool did not answer in time; a tool that has not answered after 5 s is stopped and asked again. After the sampler has paused for want of requests, the first request still gets the last reading, however old, and it counts as 10 s old only from that request, so a non-null value can be older than 10 s while the sampler takes a new one), `audio_bytes` (decoded audio of the session's sources held in memory; audio only the undo history still holds counts in `process_bytes`), `disk_cache_bytes` (what the files played from disk hold in memory: read-ahead caches and overviews), `streamed_files`, `late_samples` (samples the audio thread wanted from disk before they were read, each played as silence) and `failed_reads` (failed reads of files played from disk, both read-ahead for playback, where a block that stays unreadable is counted once and not on each retry, and reads for exports). Both count from when the session was opened or started, and removing a file from the session, for example with `clip.clear`, takes nothing off them. A file that several sources share counts once in every figure. |
 | `ui.set` | any `UiState` fields | e.g. `{"window": "Mix", "narrow_mix": true}`. `{"show_unavailable_preferences": true}` reveals disabled Preferences controls. Available to the person's control channel; refused for agents because UI paths can affect later reads outside their folders. |
 | `engine.execute {command: "ui.shortcut"}` | `{command?, shortcut?, reset?: bool}` | A command's keyboard shortcut. Available to the person's control channel; refused for agents. `command` in the params is the one the shortcut runs, e.g. `{"command": "ui.shortcut", "params": {"command": "edit.undo", "shortcut": "Cmd+Shift+X"}}`. `{command}` alone reads it. With `shortcut` it is set: a chord written as the registry writes them (`"Cmd+Shift+X"`; `Cmd` is Ctrl off macOS, and `Ctrl`, the Mac's Control key, is refused there unless it is the command's own default or with `Up` or `Down`, where it is the Ctrl key too), or `null` for none. Keys another command has go to this one, and that command has none until it is reset. A command given other keys, or none, no longer runs by the second keys it has beside its default either (F12 records, for one); Delete and the single keys of Commands Keyboard Focus have a meaning of their own and stay. While the Clip List or the Groups list has the Keyboard Focus, a letter or digit alone goes to that list, also one that was given to a command. A command that needs a choice one shortcut cannot make is refused and keeps its keys: one whose default is a family of keys (`edit.tool`, `clip.rating`, `view.zoom_preset`) or whose menu items each run it with their own choice (`view.ruler`, `options.scrolling`). So is one that needs a value and has no menu item or dialog (`view.zoom_by`), the twin of a window command whose menu item opens the window (`setup.hardware`, `event.time_ops_window`, `event.beat_detective`; give the keys to the `window.*` command), and one whose feature is not available yet (`options.midi_live_mode`, listed in `menus::NOT_IMPLEMENTED`). One key of a family (`F8`) can still be given to another command; the family's command is then read without it, and has it back once the other command lets it go or it is reset itself. `{command, reset: true}` gives one command its default back, also from a command that was given those keys, `{reset: true}` every command. Returns `{command, shortcut, default, changed, replaced}`: `replaced` is the command that had the keys. The changes are the `shortcuts` field of the UI state (command id → chords), saved with the preferences; `ui.set` takes them in the same form and refuses the ones refused here, and the same keys given to two commands. |
 | `ui.menu.list` | `{}` | Every catalog menu path and the command that implements it (or null). |
 | `ui.menu.invoke` | `{path}` or `{id}` | Like clicking the menu item: may open its dialog (e.g. `"Track > New..."`). A command that waits for Stop while a take records (New Session, Open Session, the Track commands that add or delete tracks, Play Edit, Play Timeline, choosing another playlist, Toggle Recent Playlist and Show Target Playlist, and an Undo or Redo that would take a track away or change a track's playlist) fails with `stop recording first`. A request sent after one that ends the take, such as `transport.stop`, runs once the take has ended, so it need not be sent again. That does not promise the take is on the timeline: one whose file can't be read then (its Media Folder went away) is kept for recovery, as after any Stop. |
 | `ui.click` | `{x, y, button?, count?, cmd?, shift?, alt?, ctrl?}` | Synthetic click (window points). The modifiers are held from the press until the release is applied. On macOS `ctrl` without `alt` or `cmd` makes it a right-click, as with a mouse. The reply is sent only after a UI pass has applied the press/release. |
 | `ui.drag` | `{x, y, to_x, to_y, steps?, cmd?, shift?, alt?, ctrl?}` | Synthetic drag with the primary button, holding the modifiers as `ui.click` does; on macOS `ctrl` makes it a right-button drag in the same way. |
-| `ui.scroll` | `{x, y, dx?, dy?, unit?: "point"\|"line", steps?, cmd?, shift?, alt?, ctrl?}` | A two-finger trackpad swipe over `(x, y)`: `dx`/`dy` points spread over `steps` frames (default 8). Positive values move the content right/down (natural scrolling). `unit: "line"` sends mouse-wheel notches instead. With `cmd` it zooms; with `shift` it scrolls sideways. Point scrolling is trackpad-like: egui 0.37 scroll areas may rubber-band at an edge and spring back after the gesture, so a script that needs an exact final offset should use `unit: "line"` or drive the target with a command. |
+| `ui.scroll` | `{x, y, dx?, dy?, unit?: "point"\|"line", steps?, cmd?, shift?, alt?, ctrl?}` | A two-finger trackpad swipe over `(x, y)`: `dx`/`dy` points spread over `steps` frames (default 8). Positive values move the content right/down (natural scrolling). `unit: "line"` sends mouse-wheel notches instead: without `steps`, one notch event per line (`ceil(max(|dx|, |dy|))` events, at most 200), with `steps` the movement is spread over that many events. With `cmd` it zooms; with `shift` it scrolls sideways. Point scrolling is trackpad-like: egui 0.37 scroll areas may rubber-band at an edge and spring back after the gesture, so a script that needs an exact final offset should use `unit: "line"` or drive the target with a command. |
 | `ui.zoom` | `{x, y, factor, steps?}` | A trackpad pinch around `(x, y)`: `factor` > 1 spreads the fingers (zooms in). |
 | `ui.move` | `{x, y}` | Move the pointer. |
 | `ui.key` | `{key, cmd?, shift?, alt?, ctrl?}` | Key press (`Space`, `Enter`, `A`, `F7`, `=`…). |
@@ -139,11 +149,15 @@ computer's own disks:
 | `ui.screenshot` | `{path?}` | PNG of the window (base64 in `png_base64` when no path). The file is written as exports are: checked against the agent folders on the agents channel, and never through a link that leads nowhere, into something that isn't a regular file, or into a hard-linked file. Exactly one reply per request. A request is bound to the window geometry, focus state and open session it was admitted for. A geometry or DPI change is retried within its 8 s deadline, then fails `screenshot stale`; a change of focused window or of the open document cancels it (`screenshot canceled: focus changed` / `... the session changed`) because those pixels must not be reported as a capture of the new state. It can also fail `screenshot queue full` (8 pending, 4 in flight), `screenshot too large` (64 MiB per image, 192 MiB aggregate **encoding peak**), `screenshot path longer than 4096 bytes`, or `screenshot unavailable: the window has no capturable size yet` (a first request before any window geometry is known, e.g. minimised before the first paint). Each request reserves its own worst-case encode peak — the captured RGBA image plus the raw copy, PNG buffer and base64 text built during encoding — so several small captures cannot retain or encode full-size images past the aggregate. The callback never writes a file: encoding and writing happen after collection, and a result arriving after the deadline returns `screenshot timed out` without creating the file. A native hidden/minimised window is asked for an explicit paint; browser hidden tabs cannot paint on request and time out. |
 | `app.quit` | `{discard?}` | Quit without asking to save. Unsaved work stays in the autosave, and the next launch offers to recover it; `unsaved_work_kept` in the reply says whether there is any and it could be written. With `discard: true` it is dropped, except a take still recording or not placed yet, and recovered work not saved since, which always stay. The command of the same name does the same through `engine.execute`, except that it is refused while a take is recording. An accepted quit during cancellable bounce rendering cancels the render without changing the destination. Refused while a bounce is publishing; inspect status and explicitly retry after publication finishes. |
 | `agent.folders` | `{}` | The folders an agent request may open (`read_folder`) and save (`write_folder`) files in; on `--control`, `unrestricted: true`. |
-| `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Preferences › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
+| `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Settings › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
 
 Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection.
 
 A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_template`) asks every hosted plugin for its current settings first. When one can't give them, the file is written with the settings the session last had for it, and the reply names it in `unread_plugins` (`[{plugin, track}]`) with a sentence in `warning`; the status line says the same.
+
+`transport.cancel_take` (Cmd+.) is only for the person: the agents channel is refused it. On `--control`, when no other transport request is waiting, the cancel runs at once and the `engine.execute` reply says what it did, in English whatever the interface's language: `{"result": "cancelled", status, problems}` when the take was thrown away, or `refused`, `stopped` (only playing: it was Stop) or `nothing` (stopped), each with a `reason`. `problems` is null when no deletion and no autosave update reported a failure, and otherwise names the files that couldn't be deleted and an autosave that couldn't be updated. A take file named by the session (such as a finished part of a long take linked into it) or by a state Undo or Redo can bring back stays on disk, as after Stop, and is not listed in `problems`: a null `problems` doesn't mean every take file was deleted. The deletion keeps this channel's path check ([above](#what-the-token-does-and-what-it-doesnt)): a take on a path the check refuses, such as a network share written as `\\server\share\...` on Windows, is left on disk and named in `problems`, while Cmd+. (Ctrl+.) pressed in the app deletes it.
+
+When other transport requests are waiting (a `transport.play` sent just before, say), the reply is `{"result": "queued", reason}`: the cancel runs after them, its outcome is not reported, and its deletion does not make that path check, just as when the key is pressed in the app.
 
 A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the IR Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used: the plugin loads without that audio, with `unverified_sample: true`.
 
@@ -159,12 +173,42 @@ The `setup.current_timecode` command refuses a `timecode` the session's timecode
 
 - Tracks: id (number) or name (`"Kick"`).
 - Clips: id (from `session.inspect`).
-- Positions: samples (`96000`), seconds (`{"seconds": 2.5}`), or a time string in any timebase,
+- `tracks` and `clips` take a list, also for a single one (`["Kick"]`); `track` and `clip` take one. A value of another
+  type is refused, except `"selected"` and `"all"` as the `tracks` of `mix.insert` and `mix.insert_bypass`.
+- Timeline positions: samples (`96000`), seconds (`{"seconds": 2.5}`), or a time string in any timebase,
   optionally prefixed: `"bars_beats:5|1|000"`, `"min_secs:0:12.500"`, `"timecode:00:00:10:00"`,
-  `"samples:48000"`.
+  `"samples:48000"`. Timeline commands using the shared position parser also accept
+  `{"beats": 8}` (quarter notes from session start) and `{"bars": "5:1"}` (displayed bar and
+  one-based beat in that bar's meter). The session tempo map resolves both. Use one unit per object.
 - MIDI ticks (`start_ticks`, `length_ticks`, and wherever a command's parameters say ticks): 960 per
   quarter note, so a 4/4 bar is 3840.
-- Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
+- Ranges: supply `start` and `end`, or `start` and `length`. For a shared range length,
+  `{"beats": 2}` counts quarter notes from `start`, or from the edit selection start if omitted.
+  The tempo map measures this length from the nearest tick to that start, with the amount
+  rounded to whole ticks. The resulting sample length is added to the original sample start.
+  For a range boundary at a displayed bar and beat, use `end: {"bars": "5:1"}`. Standalone clip
+  lengths and gaps, fixed offsets, and pre/post-roll still use their existing sample or time
+  inputs. Omit range fields to use the current edit selection.
+
+## Route names and bus creation
+
+`track.input` and `track.output` accept only routing choices the session or the built-in input
+picker exposes: the `none` and `main` aliases, an existing bus, a numbered input or contiguous input
+range (`In 1`, `In 9`, `In 1-12`, … — the picker lists the first eight, but any channel the open
+device provides can be named), an output path configured in I/O Setup, or a MIDI input in the
+`MIDI:<channel 1-16 or *>:<device or *>` form. The MIDI device part is not connection-checked, so a
+session can keep a device that is temporarily unplugged. Unless bus creation is explicitly
+requested, an unknown or malformed name is an error and leaves the track unchanged. With
+`"hardware": true` the name is taken as an input even when a bus has it; it must still be a
+numbered input or MIDI selector, and it never becomes a bus. A name that reads as a hardware input
+or MIDI selector (`in 9x`, `MIDI:99:*`) never becomes a bus either, even with `create_bus`.
+
+Automation compatibility: before the #1859 fix, an unknown name silently created a bus because
+`create_bus` defaulted to true. That made a typo take a track off the main mix without an error,
+so the default is deliberately false now. Scripts that intend the old creation behavior must pass
+`"create_bus": true`; the unknown name then becomes a bus and the reply includes `created_bus`.
+There is no compatibility alias: callers that omit the parameter fail loudly instead of being routed
+through an unintended bus.
 
 ## Examples
 
@@ -200,6 +244,10 @@ Scroll Into View in the track name menu. A window not on screen catches up when 
 shown first (`track.reveal`), as the Groups list's Tracks submenu does. `track.scroll_to {"track":"Bass"}`
 selects the track and then does the same with `"reveal":true`, so showing a hidden track adds an undo step.
 A track nested in 64 or more folders can't be shown: `track.scroll_to` refuses it and leaves the selection as it was.
+
+`view.clip_list_files` and `view.clip_list_clips` turn the Clip List's Files and Clips switches on or off (`{"value":false}` sets
+one, without `value` it flips; a `value` that is not `true` or `false` is refused) and return `{"value"}`. They change only which rows the list shows, together with its search. The
+switches are saved with the window's state, as `clip_list_files` and `clip_list_clips` in `ui.set` and `ui.inspect`.
 
 `view.mix_find {"text":"pad, keys"}` keeps only the Mix window strips whose names contain one of the
 words between the commas; `null` or an empty text ends it, and without `text` the Find strips field in
@@ -262,6 +310,34 @@ turns out not to be audio, or damaged, the preview ends and the status line says
 online (OneDrive, iCloud) is downloaded by playing it; with `"download": false` (true or false, nothing else) it is left alone instead,
 as Auto Play does.
 
+## MIDI output
+
+MIDI and instrument tracks play their clips to one MIDI output port and channel each
+([midi-output.md](midi-output.md)). The choice is saved in the session and is undoable:
+
+```json
+{"id": 7, "method": "engine.execute", "params": {"command": "track.midi_output", "params": {"tracks": ["Synth"], "output": "MIDI:1:UM-ONE"}}}
+{"id": 7, "ok": true, "result": {"outputs": [{"track": 3, "output": "MIDI:1:UM-ONE"}]}}
+```
+
+`output` is `MIDI:<channel 1-16>:<port>` or `none`. A missing `output`, channel 0 or 17, `*`, an
+empty port name, or a track that is not a MIDI or instrument track is an error that names the
+value, and nothing changes. A port that is unavailable (not listed) is accepted: the track keeps it and
+the selector reads "(unavailable)". Port names are the labels `ui.inspect` lists in
+`midi_output_ports`; two ports with one name are "DIN" and "DIN (2)".
+
+- `ui.midi_output_compensation {value?: bool}` reads or sets the app preference that delays the
+  output by the audio output latency and the mixer's plug-in delay (on by default).
+- `event.all_notes_off` also releases every sounding note on the MIDI output ports, then sends
+  sustain pedal up, All Notes Off and All Sound Off on all 16 channels.
+- `event.midi_track_offsets` moves the external output as it moves the instrument.
+- `ui.inspect` adds `midi_output_ports` (`{"Ok": [labels]}`, or `{"Err": why}` where there is no
+  MIDI output), `midi_outputs` (each routed track: `track`, `name`, `output`, `connected`, null
+  while the port list is unknown), `midi_output_error` (every failing port, joined with "; ") and
+  `midi_output_status` (the output worker's diagnostics: messages `sent`, lateness percentiles in
+  microseconds, the output lead and, per port, `connected`, `notes_enabled` and
+  `notes_total_us`, the delay applied).
+
 Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
 instrument track's instrument, as pressing a piano key, a fret or a note in the MIDI Editor does; the
 track needs no record-enable or input monitor. `note` is 0-127 and `velocity` 1-127 (default
@@ -289,7 +365,7 @@ The Edit window starts with Tracks and Groups in a 168-point column in a dock at
 
 Panel IDs: `tracks`, `clips`, `midi`, `memory`, `history`. The protected center is `canvas`.
 
-`ui.dock` accepts `operation` and `panel`. Operations are `open`, `close`, `activate`, `float` (with finite positive `rect: [x, y, width, height]`), or `move` (with `target` and `zone: tab|center|left|right|top|bottom|above|below`; PascalCase names such as `Left` also parse). `open` and `activate` show a hidden panel at its saved location and bring a visible panel to the front. A panel with no saved location, or whose saved anchor cannot be restored, opens at its default place: Tracks and Groups and Clips join their dock's first group, or make that dock again at its default width when it is gone; the MIDI Editor opens under the session view; Memory Locations and Undo History float at their default rectangles. Center and `tab` group with the target; side zones split beside it; `above` and `below` stack the panel in a new group above or below a floating target's group. `ui.dock.reset` restores the default arrangement. Invalid moves return an error without changing the layout.
+`ui.dock` accepts `operation` and `panel`. Operations are `open`, `close`, `activate`, `float` (with finite positive `rect: [x, y, width, height]`), or `move` (with `target` and `zone: tab|center|left|right|top|bottom|above|below`; PascalCase names such as `Left` also parse). `open` and `activate` show a hidden panel at its saved location and bring a visible panel to the front. A panel with no saved location, or whose saved anchor cannot be restored, opens at its default place: Tracks and Groups and Clips join their dock's first group, or make that dock again at its default width when it is gone; the MIDI Editor opens under the session view; Memory Locations and Undo History float at their default rectangles. Center and `tab` group with the target; side zones split beside it; `above` and `below` stack the panel in a new group above or below a floating target's group. `ui.dock.reset` restores the default arrangement. Invalid moves return an error without changing the layout. In a browser, where a separate Mix window floats over the main one, the Plugin Browser (`pluginBrowser`) and the Plugin Manager (`plugins`) are only in the main window: a command for one of them goes to that window, also while Mix is active.
 
 Invoke these UI commands through `engine.execute`, for example `{"command":"ui.dock","params":{"operation":"float","panel":"tracks","rect":[100,100,320,440]}}`.
 
@@ -301,6 +377,20 @@ A center `move` can include `before` (panel ID or null to append) for tab order.
 The equivalent `{"action": ...}` form accepts a serialized shared docking action;
 this is also the form emitted by the renderer. Protected-canvas and app-specific panel
 rules apply equally to both forms.
+
+### MIDI Editor view
+
+The MIDI Editor's zoom and scroll are UI state of the window, not of the session. These UI commands act on the clip the editor shows (the first selected MIDI clip, else a MIDI clip on a selected MIDI track) and fail when there is none. Each returns the view: `x_zoom` (1 shows the whole clip, 2 half of it), `max_x_zoom` (a quarter note 2048 points wide), `row_height` in points (4–40), `left_tick` (the first tick on screen, from the clip's start), `scroll` (points down from pitch 127's row) and `top_pitch`. Numbers must be finite, and factors and sizes positive; otherwise the command fails and the view is unchanged. Values out of range are clamped.
+
+| Command | Params |
+|---|---|
+| `ui.midi_view` | `{x_zoom?, row_height?, left_tick?, scroll?, top_pitch?}`; a new zoom keeps the middle of the view in place; with no params it only reports the view |
+| `ui.midi_zoom` | `{x?: factor, y?: factor, anchor_px?, anchor_y_px?}`; a factor above 1 zooms in (taller rows for `y`), around the point that many points from the roll's left and top edges (the middle by default) |
+| `ui.midi_fit` | `{}`: show the whole clip, with the rows centred on its notes |
+| `ui.midi_zoom_in`, `ui.midi_zoom_out` | `{}`: zoom time in or out by 2 |
+| `ui.midi_zoom_in_vertical`, `ui.midi_zoom_out_vertical` | `{}`: make the rows taller or shorter by a quarter |
+
+With the pointer over the MIDI Editor in its piano roll view, and no other window in front of it there, the keys of the Edit window's zoom commands run these instead, whatever keys those commands have (Keyboard Shortcuts, `ui.shortcut`). By default Cmd+] / Cmd+[ and T / R zoom time, Cmd+Alt+] / Cmd+Alt+[ change the row height, and Alt+A fits the clip (Ctrl for Cmd off macOS). Over the roll, Cmd/Ctrl+wheel and pinch zoom time and Alt+wheel zooms pitch, both around the pointer; Shift+wheel or a sideways swipe moves along a zoomed clip. The editor also has a Fit button in its toolbar, a vertical zoom slider right of the roll, and a time scroll bar and horizontal zoom slider under the velocity lane.
 
 The saved UI preferences and window configurations carry `docking_version`. Settings with no
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the

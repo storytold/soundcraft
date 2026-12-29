@@ -138,7 +138,7 @@ fn the_toggle_and_the_controls_after_it_stay_whole_at_every_editor_width() {
         );
         h.run_steps(4);
         let toggle = h.get_by_label("Snap to Scale").rect();
-        let last = h.get_by_label("Quantize options").rect();
+        let last = h.get_by_label("Humanize…").rect();
         for (name, r) in [("toggle", toggle), ("last control", last)] {
             assert!(editor.contains_rect(r), "{width}: the {name} lies inside the editor: {r:?}");
         }

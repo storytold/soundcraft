@@ -73,21 +73,26 @@ use std::sync::Arc;
 
 mod automation;
 mod clips;
+mod freeze;
 mod instances;
 mod lfe;
 mod live_midi;
 mod meter;
 mod midi;
+pub use midi::{GLOBAL_MIDI_OFFSET, GLOBAL_MIDI_OFFSET_LIMIT};
 mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 mod overview;
 mod pan;
 mod param_steps;
 mod parts;
+mod path_pdc;
+pub use path_pdc::PreparedPathPdc;
 #[cfg(target_os = "linux")]
 mod priority;
 mod routing;
 mod send_automation;
+pub use send_automation::PreparedSendSession;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
 #[cfg(target_arch = "wasm32")]
@@ -100,9 +105,14 @@ use automation::{
     Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_fader, send_gain, send_ramp, transport_at, volume_level,
     with_level,
 };
+pub use clips::{clip_gain_bypassed, without_bypassed_gain};
+pub use freeze::{
+    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
+    set_frozen_source,
+};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
-    instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
+    instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings, start_instance,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
@@ -110,14 +120,14 @@ pub use live_midi::{
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{Late, Loudness, StripMeter};
-pub use midi::{delayed_tick, midi_offset, rtp_delay};
+pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
-    MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
-    source_channels,
+    Alignment, MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range,
+    render_track_pre_fader, source_channels,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use overview::{BuiltOverview, Keep, OverviewStore};
+pub use overview::{BuiltOverview, Keep, OverviewStore, RecordedOverview, forget_recorded};
 use pan::{PanSpec, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
 use param_steps::run_plugin;
@@ -125,28 +135,107 @@ pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
-use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
+use routing::{FolderSolo, active_vca, any_solo, processing_order, solo_muted_tracks};
+pub use routing::{
+    can_play_bus, feeds_itself, hears_audio_input, midi_output_muted, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes,
+};
+pub use stream::disk_trouble;
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, open_streamed,
     open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
     set_stream_cache_limit, source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures,
     whole,
 };
+
+/// What went wrong in playing and reading files from disk in the whole run ([`disk_trouble`]).
+/// Neither count ever goes down, so what two readings differ by happened between them, whichever
+/// files were opened, released or removed from a session meanwhile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskTrouble {
+    /// Samples the audio thread wanted before they were read, each played as silence: the
+    /// [`StreamedAudio::misses`] of every stream, and the [`registry_misses`].
+    pub late_samples: u64,
+    /// Failed reads: every stream's [`StreamedAudio::background_failures`] and
+    /// [`StreamedAudio::read_failures`] (none on the web, where nothing streams).
+    pub failed_reads: u64,
+}
+#[cfg(target_arch = "wasm32")]
+pub use stream::{RecordedOverview, forget_recorded};
 use strip::{
-    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
-    strip_format,
+    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, hears_bus, note_insert_latency, process_strip,
+    strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
 use threads::run_strips;
 pub use threads::{mark_audio_thread, on_audio_thread};
 
-/// How many times [`MixEngine::warm_up_instruments`] waits for an instrument that keeps restarting.
+/// How many times [`MixEngine::continue_warm_up`] waits for an instrument that keeps restarting.
 const WARM_UP_ROUNDS: usize = 3;
+
+/// How long [`MixEngine::continue_warm_up`] sleeps before it looks after the instruments again.
+const WARM_UP_STEP: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Hosted instruments that warm up before a render, see [`MixEngine::start_warm_up`].
+pub(crate) struct WarmUp {
+    pos: Samples,
+    /// How much silence they run on at a time.
+    frames: usize,
+    /// All of them, with the latency each had before.
+    warmed: Vec<(TrackId, Option<usize>)>,
+    /// Those that are still waited for.
+    waiting: Vec<TrackId>,
+    /// Those that were restarted during this wait.
+    restarted: Vec<TrackId>,
+    /// How many waits are over.
+    rounds: usize,
+    /// When this wait began.
+    round: std::time::Instant,
+}
+
+/// How long the warm-ups of one render may wait for hosted instruments, see [`MixEngine::continue_warm_up`].
+pub(crate) struct Wait {
+    /// How long each wait is at least, and how long once the process has read a file.
+    settle: std::time::Duration,
+    quiet: std::time::Duration,
+    /// Whether to wait longer while files are being read.
+    pub(crate) for_files: bool,
+    /// How long all of them may take together, and how long those that are over took, without the
+    /// processing in between. A start that is tried again goes on with what is left.
+    limit: std::time::Duration,
+    waited: std::time::Duration,
+    /// Whether the log says that the limit was reached.
+    warned: bool,
+    /// How often the process had read from files, and when that was last seen to go up.
+    reads: Option<u64>,
+    read: Option<std::time::Instant>,
+}
+
+impl Wait {
+    pub(crate) fn new(settle: std::time::Duration, quiet: std::time::Duration, limit: std::time::Duration) -> Self {
+        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None }
+    }
+
+    /// Files read from now on count.
+    pub(crate) fn watch_files(&mut self) {
+        self.reads = soundcraft_vst3_host::reads_of_process();
+    }
+
+    /// Whether a wait that began at `round` goes on.
+    fn goes_on(&mut self, round: std::time::Instant) -> bool {
+        let reads = soundcraft_vst3_host::reads_of_process();
+        if reads != self.reads {
+            (self.reads, self.read) = (reads, Some(std::time::Instant::now()));
+        }
+        match self.read.filter(|_| self.for_files) {
+            Some(read) => read.max(round).elapsed() < self.quiet,
+            None => round.elapsed() < self.settle,
+        }
+    }
+}
 
 /// Top of the clip effects gain slider; a stored or wired gain is clamped to it (#884).
 pub const CLIP_FX_MAX_GAIN_DB: f32 = 24.0;
@@ -159,14 +248,18 @@ pub const FADER_MAX_DB: f32 = 12.0;
 /// Default (stereo) main mix width. The actual width is [`main_channels`].
 pub const MAIN_CHANNELS: usize = 2;
 
-/// Widest strip, bus or main mix (9.1.6 / 3rd-order Ambisonics). Wider formats are truncated.
-pub const MAX_CHANNELS: usize = 16;
+/// Widest strip, bus or output path: 7th-order Ambisonics, the widest [`ChannelFormat`].
+pub const MAX_CHANNELS: usize = 64;
+/// Widest main mix: [`Session::main_format`] reads a wider one as stereo.
+pub const MAX_MAIN_CHANNELS: usize = 16;
+/// Channels of the widest speaker layout (9.1.6), and so the most that are panned. See `pan::Matrix`.
+pub(crate) const PANNED_CHANNELS: usize = 16;
 /// Bound realtime routing buffers and the session's physical channel addresses.
 pub const MAX_HARDWARE_CHANNELS: usize = 1024;
 
 /// Number of channels of a session's main mix.
 pub fn main_channels(s: &Session) -> usize {
-    s.main_format().channels().clamp(MAIN_CHANNELS, MAX_CHANNELS)
+    s.main_format().channels().clamp(MAIN_CHANNELS, MAX_MAIN_CHANNELS)
 }
 
 /// The device channel the main mix starts on in a stream of `channels`: its path's first channel,
@@ -216,6 +309,9 @@ pub struct MixEngine {
     physical: Vec<Vec<f32>>,
     /// The device's output channels ([`MixEngine::set_hardware_channels`]); 0 for offline rendering.
     device_channels: usize,
+    /// How many of them, from the first on, are of the device the main mix plays on
+    /// ([`MixEngine::set_main_device_outputs`]); 0 for all.
+    main_device_channels: usize,
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
     pub main_meter: StripMeter,
@@ -234,7 +330,11 @@ pub struct MixEngine {
     moved_to: Samples,
     /// Snapshot key of the session the strips/order were synced to.
     synced: (usize, usize, usize),
+    /// Structure key the frozen tracks' [`freeze::feeds`] are for.
+    fed: (usize, usize, usize),
     order: Vec<usize>,
+    /// The tracks a soloed folder holds, worked out again for each block.
+    folder_solo: FolderSolo,
     /// Snapshot key of the session `order` was worked out for. Every edit sent to playback re-syncs
     /// (see [`MixEngine::adopt`]), on the audio thread: one that leaves the session's structure
     /// alone (a fader or a knob) keeps the order it has instead of allocating a new one.
@@ -242,7 +342,8 @@ pub struct MixEngine {
     /// Whether the solo mutes each track of the session in this block.
     solo_muted: Vec<bool>,
     /// Current total compensation delay (samples) of the main mix: the slowest track and aux
-    /// returns, and the master faders' inserts.
+    /// returns, and the master faders' inserts. With no Main route, take placement
+    /// also accounts for the latest named output on the device.
     pub latency: usize,
     /// Delay already applied to audio written onto busses: the slowest track insert.
     /// A bus render drops this so the bus lines up with the timeline. The extra delay
@@ -262,9 +363,20 @@ pub struct MixEngine {
     main_outputs: Vec<usize>,
     /// Scratch space for the two closures above.
     overlaps: Overlaps,
+    /// Per track (by index): when its live input reaches the main mix's sum, if it plays there,
+    /// directly or through busses and auxes ([`MixEngine::find_on_main`]). Sized by `sync`, so
+    /// filling it takes no memory.
+    on_main: Vec<Option<usize>>,
     /// Latency of the master faders' inserts.
     master_latency: usize,
     aux_latency: usize,
+    path_pdc: Option<PreparedPathPdc>,
+    path_pdc_controlled: bool,
+    path_pdc_active: bool,
+    /// The path plan took over from the strip delay lines in this block (or started with them holding audio).
+    path_entering: bool,
+    /// Delay compensation waits at least this long (see [`RangeRender::set_alignment`]).
+    least: Alignment,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
     /// The live input is captured on the interface that also plays, so Low Latency Monitoring can leave it to the interface.
@@ -360,6 +472,44 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
+/// Room for the delays that line this strip up with the others, before a plugin asks for
+/// any: the session's latency can then change in a playing block without allocating, and
+/// so can delay compensation and a send's pre-fader switch. A track that is left out of
+/// the blocks forgets what it played before.
+fn reserve_delays(strip: &mut Strip, t: &Track, ch: usize, mb: usize) {
+    if !is_live(t) {
+        strip.forget_all_delay();
+    } else {
+        strip.align.reserve(ch);
+        strip.pre.resize_with(ch, || Vec::with_capacity(mb));
+        // Made with the track, needed yet or not: the first aux, or a send added to every
+        // track at once, would otherwise make them for the whole session in one block.
+        if !is_aux(t) {
+            strip.align_pre.reserve(ch);
+            strip.out_extra.reserve(ch);
+            strip.out_kept.reserve(ch);
+            strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+        } else if t.frozen {
+            // Its frozen audio waits here for the bus it reads.
+            strip.align_pre.reserve(ch);
+        }
+    }
+}
+
+/// Gives the strip's instrument main-thread time. True when it was restarted in it.
+fn idle_restarts(strip: &mut Strip) -> bool {
+    strip.instrument.as_mut().is_some_and(|inst| {
+        let restarts = inst.plugin.restarts();
+        inst.plugin.idle();
+        inst.plugin.restarts() != restarts
+    })
+}
+
+struct SendPlan<'a> {
+    plan: Option<&'a mut PreparedPathPdc>,
+    validity: Option<&'a send_automation::TrackValidity>,
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -372,6 +522,7 @@ impl MixEngine {
             main: vec![vec![0.0; max_block]; MAIN_CHANNELS],
             physical: Vec::new(),
             device_channels: 0,
+            main_device_channels: 0,
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
             main_meter: StripMeter::with_channels(0),
@@ -382,7 +533,9 @@ impl MixEngine {
             last_end: 0,
             moved_to: 0,
             synced: (0, 0, 0),
+            fed: (usize::MAX, usize::MAX, usize::MAX),
             order: Vec::new(),
+            folder_solo: FolderSolo::default(),
             ordered: (usize::MAX, usize::MAX, usize::MAX),
             solo_muted: Vec::new(),
             latency: 0,
@@ -391,8 +544,14 @@ impl MixEngine {
             aux_fed_outputs: Vec::new(),
             main_outputs: Vec::new(),
             overlaps: Overlaps::default(),
+            on_main: Vec::new(),
             master_latency: 0,
             aux_latency: 0,
+            path_pdc: None,
+            path_pdc_controlled: false,
+            path_pdc_active: false,
+            path_entering: false,
+            least: Alignment::default(),
             input: Vec::new(),
             direct_monitor_available: false,
             midi: Vec::new(),
@@ -483,9 +642,7 @@ impl MixEngine {
             (t.mixer.inserts.get(slot).and_then(Option::as_ref), strip.plugins.get_mut(slot).and_then(Option::as_mut))
         };
         let (Some(ins), Some(live)) = (ins, live) else { return };
-        if ins.params.contains_key(id) {
-            live.send_again(id);
-        }
+        live.send_again(ins, id);
     }
 
     /// Instances taken out of service since the last call (drop them off the audio thread).
@@ -530,6 +687,7 @@ impl MixEngine {
     /// own. Allocates and frees nothing.
     pub fn take_hardware_channels(&mut self, old: &mut MixEngine) {
         std::mem::swap(&mut self.device_channels, &mut old.device_channels);
+        std::mem::swap(&mut self.main_device_channels, &mut old.main_device_channels);
         std::mem::swap(&mut self.physical, &mut old.physical);
         self.clear_hardware_output(self.max_block);
     }
@@ -537,6 +695,17 @@ impl MixEngine {
     /// The device's output channels, as given to [`MixEngine::set_hardware_channels`].
     pub fn hardware_channels(&self) -> usize {
         self.device_channels
+    }
+
+    /// Keep the main mix on the first `channels` hardware outputs, those of the main device: outputs
+    /// that other devices add neither move nor widen it.
+    pub fn set_main_device_outputs(&mut self, channels: usize) {
+        self.main_device_channels = channels;
+    }
+
+    /// The hardware outputs the main mix may play on, of `channels` there are.
+    pub fn main_device_outputs(&self, channels: usize) -> usize {
+        if self.main_device_channels == 0 { channels } else { self.main_device_channels.min(channels) }
     }
 
     pub fn hardware_output(&self) -> &[Vec<f32>] {
@@ -559,11 +728,38 @@ impl MixEngine {
         self.main.len()
     }
 
+    /// Select host-provided plans: never allocate a path graph in realtime render.
+    pub fn set_path_pdc_controlled(&mut self) {
+        self.path_pdc_controlled = true;
+    }
+
+    /// Adopt a control-prepared graph, returning retired memory for the caller to
+    /// destroy away from the callback. Compatible rings move with their history.
+    pub fn replace_path_pdc(&mut self, mut next: Option<PreparedPathPdc>) -> Option<PreparedPathPdc> {
+        if let (Some(next), Some(old)) = (&mut next, &mut self.path_pdc) {
+            next.inherit(old);
+        }
+        std::mem::replace(&mut self.path_pdc, next)
+    }
+
+    /// A transport which already has audio should not emit a zero-filled block
+    /// when it adopts its first graph part way through playback.
+    pub fn warm_path_pdc_on_edit(&mut self) {
+        if let Some(p) = &mut self.path_pdc {
+            p.warm_on_edit();
+        }
+    }
+
     /// Reset all plugin state (on stop / seek).
     pub fn reset(&mut self) {
+        self.path_pdc_active = false;
+        if let Some(path) = &mut self.path_pdc {
+            path.reset();
+        }
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten() {
                 p.plugin.reset();
+                p.starting = true;
                 if p.failed && !p.retried {
                     p.failed = false;
                     p.retried = true;
@@ -572,17 +768,20 @@ impl MixEngine {
             if let Some(i) = &mut s.instrument {
                 i.plugin.all_notes_off();
                 i.plugin.reset();
+                i.starting = true;
                 if i.failed && !i.retried {
                     i.failed = false;
                     i.retried = true;
                 }
             }
-            s.held.clear();
+            s.held.fill(0);
             s.chase = true;
             s.forget_faders();
             s.live.clear();
-            s.forget_delay();
+            (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
+            s.forget_all_delay();
             s.lfe.reset();
+            s.started = false;
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -595,11 +794,32 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
+    /// a reset stopped it or it hasn't played yet,
+    /// so that the first block of the next pass does not have to start them all. One per call,
+    /// as each may take a good part of a block. Only those the next block runs: not a bypassed or
+    /// inactive insert, nor anything on an inactive track, nor anything on a VCA track (none of its
+    /// plugins runs), nor an instrument on a track that renders none (only Instrument and MIDI
+    /// tracks do). The caller leaves it out when [`MixEngine::flush_edits`] started one in the
+    /// same callback: this adds at most one start to a callback, on top of the instruments whose
+    /// pending edits the flush starts (each as in a block). No allocation.
+    pub fn start_one_ahead(&mut self, s: &Session) {
+        for t in s.tracks.iter().filter(|t| !t.inactive && t.kind != TrackKind::Vca) {
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let inserts = t.mixer.inserts.iter().zip(&mut strip.plugins);
+            let playing = inserts.filter(|(ins, _)| ins.as_ref().is_some_and(|i| i.active && !i.bypass)).filter_map(|(_, p)| p.as_mut());
+            let instrument = if matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) { strip.instrument.as_mut() } else { None };
+            if playing.chain(instrument).any(|p| !p.failed && p.plugin.start_ahead()) {
+                return;
+            }
+        }
+    }
+
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
     /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
     /// The meter has room for every main format, so a later format change allocates nothing.
     pub fn measure_loudness(&mut self, on: bool) {
-        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_CHANNELS));
+        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_MAIN_CHANNELS));
         self.weigh_loudness();
         self.main_loudness = Loudness::default();
     }
@@ -617,7 +837,7 @@ impl MixEngine {
     fn weigh_loudness(&mut self) {
         let Some(m) = &mut self.loudness else { return };
         let speakers = self.main_fmt.speakers();
-        for c in 0..MAX_CHANNELS {
+        for c in 0..MAX_MAIN_CHANNELS {
             m.set_channel_weight(c, speakers.get(c).map_or(1.0, |sp| loudness_weight(*sp)));
         }
     }
@@ -627,7 +847,7 @@ impl MixEngine {
     /// replay it. Only those tracks: the rest keep their state. No allocation.
     pub fn forget_live_input(&mut self) {
         for s in self.strips.values_mut().filter(|s| s.listening) {
-            s.forget_delay();
+            s.forget_all_delay();
             // The LFE low-pass heard that input too, and would ring it out when monitoring starts again.
             s.lfe.reset();
             s.listening = false;
@@ -651,77 +871,119 @@ impl MixEngine {
         }
     }
 
-    /// Runs the hosted instruments on `seconds` of silence before a render that starts at `pos`
-    /// (see [`strip::warm_up_instrument`]), waits until `settle` has passed, once for all of them,
-    /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
-    /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
-    /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
-    ///
-    /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
-    /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
-    /// True when an instrument's latency changed meanwhile, in `idle` or while processing (VST3):
-    /// it may only delay by it once prepared again.
-    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) -> bool {
+    /// Warms the hosted instruments up before a render that starts at `pos`: they run on `seconds` of
+    /// silence (see [`strip::warm_up_instrument`]), and [`MixEngine::continue_warm_up`] does the rest.
+    /// Some (MODO BASS 2) finish setting up in the background once they process audio, and then cut off
+    /// every note that sounds. A render is far ahead by then, so silence alone doesn't cover it, and they
+    /// are waited for, once for all of them. What they processed before that doesn't warm them up either
+    /// (Ample Guitar VC), so they run on silence once more after the wait. `None` without such an
+    /// instrument: that of a frozen track isn't played. Offline only: it allocates.
+    pub(crate) fn start_warm_up(&mut self, s: &Session, pos: Samples, seconds: f64) -> Option<WarmUp> {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
         let mut warmed = Vec::new();
         for t in s.tracks.iter().filter(|t| is_live(t)) {
-            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let Some(strip) = self.strips.get_mut(&t.id).filter(|st| !st.plays_frozen) else { continue };
             let before = strip.instrument.as_ref().map(|i| i.plugin.latency());
             if strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block) {
                 warmed.push((t.id, before));
             }
         }
         if warmed.is_empty() {
-            return false;
+            return None;
         }
-        let mut waiting: Vec<TrackId> = warmed.iter().map(|(id, _)| *id).collect();
-        for _ in 0..WARM_UP_ROUNDS {
-            if waiting.is_empty() {
-                break;
+        Some(WarmUp {
+            pos,
+            frames,
+            waiting: warmed.iter().map(|(id, _)| *id).collect(),
+            warmed,
+            restarted: Vec::new(),
+            rounds: 0,
+            round: std::time::Instant::now(),
+        })
+    }
+
+    /// Waits a moment for the instruments of `w` and gives them main-thread time, where some load their
+    /// sounds. `None` while that goes on, so a window can draw in between: call it again. The wait is over
+    /// after `wait.settle`, or once the process has read a file, after `wait.quiet` without another read;
+    /// and always once the waits of the render took `wait.limit` together. No plugin says when it has
+    /// loaded, and EZdrummer reads its kit for seconds; what is still missing at the first block is missing
+    /// from the render.
+    ///
+    /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
+    /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
+    /// In the end they are reset, and it's true when an instrument's latency changed meanwhile, in `idle`
+    /// or while processing (VST3): it may only delay by it once prepared again. Offline only: it allocates
+    /// and sleeps.
+    pub(crate) fn continue_warm_up(&mut self, s: &Session, w: &mut WarmUp, wait: &mut Wait) -> Option<bool> {
+        for id in &w.waiting {
+            if self.strips.get_mut(id).is_some_and(idle_restarts) && !w.restarted.contains(id) {
+                w.restarted.push(*id);
             }
-            std::thread::sleep(settle);
-            waiting.retain(|id| {
-                let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
-                let Some(inst) = &mut strip.instrument else { return false };
-                let restarts = inst.plugin.restarts();
-                inst.plugin.idle();
-                inst.plugin.restarts() != restarts && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
-            });
+        }
+        let goes_on = wait.goes_on(w.round);
+        let waited = w.round.elapsed();
+        if goes_on {
+            if wait.waited.saturating_add(waited) < wait.limit {
+                std::thread::sleep(WARM_UP_STEP);
+                return None;
+            }
+            if !std::mem::replace(&mut wait.warned, true) {
+                log::warn!("hosted instruments had {} s to load: one may miss sounds at the start of the render", wait.limit.as_secs());
+            }
+        }
+        wait.waited = wait.waited.saturating_add(waited);
+        let WarmUp { pos, frames, ref restarted, .. } = *w;
+        w.waiting.retain(|id| {
+            let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
+            let warm = strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+            // It may only ask for a restart now that it has loaded.
+            let again = warm && idle_restarts(strip);
+            if again {
+                strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+            }
+            warm && (again || restarted.contains(id))
+        });
+        w.restarted.clear();
+        w.rounds += 1;
+        w.round = std::time::Instant::now();
+        if !w.waiting.is_empty() && w.rounds < WARM_UP_ROUNDS {
+            return None;
         }
         let mut changed = false;
-        for (id, before) in warmed {
-            if let Some(inst) = self.strips.get_mut(&id).and_then(|strip| strip.instrument.as_mut()) {
-                changed |= Some(inst.plugin.latency()) != before;
+        for (id, before) in &w.warmed {
+            if let Some(inst) = self.strips.get_mut(id).and_then(|strip| strip.instrument.as_mut()) {
+                changed |= Some(inst.plugin.latency()) != *before;
                 inst.plugin.reset();
             }
         }
-        changed
+        Some(changed)
     }
 
-    /// Runs the hosted inserts the session moves knobs of on `seconds` of silence before a render of
-    /// `range`, in the main mix or in `bus`, and resets them (see [`strip::settle_inserts`]). Only on
-    /// the tracks heard there. True when that changed a latency. Offline only, on the thread that owns
+    /// Runs the hosted inserts the session moves knobs of on `seconds` of silence before a render that
+    /// starts at `pos`, and resets them (see [`strip::settle_inserts`]). Only on the tracks `heard` in it
+    /// that don't play their frozen audio. True when that changed a latency. Offline only, on the thread that owns
     /// the plugins: it allocates and gives them main-thread time.
-    pub(crate) fn settle_inserts(&mut self, s: &Session, bus: Option<BusId>, range: Range, seconds: f64) -> bool {
+    pub(crate) fn settle_inserts(&mut self, s: &Session, heard: &HashSet<TrackId>, pos: Samples, seconds: f64) -> bool {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
-        let heard = self.tracks_heard(s, bus, range);
+        let solo = any_solo(s);
         let mut changed = false;
         for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
-            if let Some(strip) = self.strips.get_mut(&t.id) {
-                changed |= strip::settle_inserts(s, t, strip, range.start, frames, self.max_block);
+            if let Some(strip) = self.strips.get_mut(&t.id).filter(|st| !freeze::plays_frozen(s, t, st, false, solo)) {
+                changed |= strip::settle_inserts(s, t, strip, pos, frames, self.max_block);
             }
         }
         changed
     }
 
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
-    /// blocks, the audio thread never does. True when an insert's or an instrument's latency
-    /// changed (both are delay-compensated).
+    /// blocks, the audio thread never does. Not for those of a track that plays its frozen audio: they
+    /// aren't heard, and some would load their sounds in it. True when an insert's or an instrument's
+    /// latency changed (both are delay-compensated).
     pub(crate) fn idle_plugins(&mut self) -> bool {
         let mut changed = false;
-        for s in self.strips.values_mut() {
+        for s in self.strips.values_mut().filter(|s| !s.plays_frozen) {
             for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
                 let before = p.plugin.latency();
                 p.plugin.idle();
@@ -756,8 +1018,15 @@ impl MixEngine {
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
+        let key = structure_key(s);
+        // An edit that keeps the structure comes without parts: what each frozen track hears stays too.
+        let same_feeds = key == self.fed;
+        self.fed = key;
         self.start_values = true;
+        self.on_main.resize(s.tracks.len(), None);
         let mb = self.max_block;
+        // Here, so that soloing a folder later does not allocate while rendering.
+        self.folder_solo.reserve(s.tracks.len());
         let main_ch = main_channels(s);
         if self.external && self.main.len() != main_ch && !self.offered.has_main(main_ch) {
             self.offered.made_here();
@@ -773,7 +1042,7 @@ impl MixEngine {
             retired: &mut self.retired,
             offered: &mut self.offered,
         };
-        for (id, mut st) in self.strips.extract_if(|id, _| s.track(*id).is_none()) {
+        for (id, mut st) in self.strips.extract_if(|id, _| !s.track(*id).is_some_and(has_strip)) {
             if let Some(m) = self.meters.remove(&id) {
                 cx.offered.hand_back_meter(m);
             }
@@ -784,7 +1053,7 @@ impl MixEngine {
             cx.offered.hand_back_strip(st);
         }
         let lfe_hz = lfe_lowpass_hz(s);
-        for t in &s.tracks {
+        for t in s.tracks.iter().filter(|t| has_strip(t)) {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(|| {
                 if let Some((strip, meter)) = cx.offered.strip(t.id) {
@@ -794,6 +1063,7 @@ impl MixEngine {
                 cx.offered.made_here();
                 Strip::new()
             });
+            strip.started &= strip.buf.len() == ch;
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 if let Some(mut room) = cx.offered.width(t.id, ch) {
                     strip.move_to(&mut room);
@@ -820,23 +1090,7 @@ impl MixEngine {
             } else if lfe_hz > 0.0 {
                 cx.offered.lfe(t.id, &mut strip.lfe, t.mixer.sends.len(), mb);
             }
-            // Room for the delays that line this strip up with the others, before a plugin asks for
-            // any: the session's latency can then change in a playing block without allocating, and
-            // so can delay compensation and a send's pre-fader switch. A track that is left out of
-            // the blocks forgets what it played before.
-            if !is_live(t) {
-                strip.forget_delay();
-            } else {
-                strip.align.reserve(ch);
-                strip.pre.resize_with(ch, || Vec::with_capacity(mb));
-                // Made with the track, needed yet or not: the first aux, or a send added to every
-                // track at once, would otherwise make them for the whole session in one block.
-                if !is_aux(t) {
-                    strip.align_pre.reserve(ch);
-                    strip.out_extra.reserve(ch);
-                    strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
-                }
-            }
+            reserve_delays(strip, t, ch, mb);
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
                 cx.retire(p);
@@ -848,6 +1102,10 @@ impl MixEngine {
                         let old = slot.take();
                         cx.retire(old);
                         *slot = cx.make(t.id, idx, i, ch);
+                        // Put in while the track plays, it glides in from its defaults.
+                        if let Some(p) = slot.as_mut() {
+                            p.starting = !strip.started;
+                        }
                     }
                     None => {
                         let old = slot.take();
@@ -866,15 +1124,29 @@ impl MixEngine {
             {
                 let old = strip.instrument.take();
                 cx.retire(old);
+                // Unlike an insert it starts with its settings also while the track plays: nothing of it
+                // sounded yet, so there is no level to step from.
                 strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
                 cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
-                strip.held.clear();
+                strip.held.fill(0);
                 strip.chase = true;
             }
             sync_sample(t.id, strip, want, s, cx.offered);
+            strip.frozen = freeze::frozen_audio(s, t, ch);
+            strip.frozen_age = freeze::frozen_age(s, t.id);
+            if strip.frozen.is_none() || !same_feeds {
+                let feeds = match strip.frozen {
+                    Some(_) => cx.offered.frozen_feeds(t.id).unwrap_or_else(|| {
+                        cx.offered.made_here();
+                        freeze::feeds(s, t.id)
+                    }),
+                    None => Vec::new(),
+                };
+                cx.offered.hand_back_feeds(std::mem::replace(&mut strip.frozen_feeds, feeds));
+            }
         }
         // Instances nobody claimed (the session changed again before they arrived).
         for (_, p) in cx.adopt.drain() {
@@ -910,6 +1182,16 @@ impl MixEngine {
         self.auditions
     }
 
+    /// While nothing is rendered: instruments take in what was edited in their own windows
+    /// ([`Plugin::flush_edits`]). True when that had to start an instrument.
+    pub fn flush_edits(&mut self) -> bool {
+        let mut started = false;
+        for i in self.strips.values_mut().filter_map(|s| s.instrument.as_mut()).filter(|i| !i.failed) {
+            started |= i.plugin.flush_edits();
+        }
+        started
+    }
+
     /// Hold `a` over the instances it names until the next call. No allocation.
     pub fn set_auditions(&mut self, a: Auditions) {
         self.auditions = a;
@@ -939,11 +1221,18 @@ impl MixEngine {
             if key != self.ordered {
                 if !self.offered.order(key, &mut self.order) {
                     self.offered.made_here();
-                    self.order = processing_order(s);
+                    processing_order(s, &mut self.order);
+                    // An audio track that starts or stops hearing its bus goes over to the other phase: neither list grows then.
+                    self.work.reserve(s.tracks.len());
+                    self.aux_fed.reserve(s.busses.len());
                 }
                 self.ordered = key;
             }
             self.synced = key;
+            if !self.path_pdc_controlled {
+                let next = PreparedPathPdc::prepare(s, self.max_block);
+                self.replace_path_pdc(next);
+            }
         }
         self.offered.place_lfe(&mut self.strips);
         self.offered.place_clip_fx(s, &mut self.strips);
@@ -956,11 +1245,15 @@ impl MixEngine {
         }
     }
 
-    /// The tracks of `s` that are heard over `range` in the main mix, or in `bus` when one is
-    /// named, muted as in the last block played.
+    /// The tracks of `s` whose clips and plugins are heard over `range` in the main mix, or in `bus` when
+    /// one is named, muted as in the last block played. A frozen track plays its render: neither its own
+    /// nor those of what feeds it are heard through it.
     pub fn tracks_heard(&self, s: &Session, bus: Option<BusId>, range: Range) -> HashSet<TrackId> {
         let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
-        routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted)
+        let frozen = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.plays_frozen);
+        let mut heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted, frozen);
+        heard.retain(|id| !self.strips.get(id).is_some_and(|strip| strip.plays_frozen));
+        heard
     }
 
     /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
@@ -990,20 +1283,36 @@ impl MixEngine {
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_inner(s, pos, frames, out, None);
+    }
+
+    /// The same render with send-lane validity prepared outside the callback. A refused
+    /// preparation uses the original reader on the same document, not a stale index.
+    pub fn render_prepared(&mut self, prepared: &PreparedSendSession, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_inner(prepared.source(), pos, frames, out, prepared.tracks.as_deref());
+    }
+
+    fn render_inner(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>], prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
         let start = (!self.monitor_only).then_some(self.moved_to);
+        let mut folders = std::mem::take(&mut self.folder_solo);
+        folders.update(s);
         let blk = Block { pos, start, frames, soloed_out: false };
-        solo_muted_tracks(s, &mut self.solo_muted);
+        solo_muted_tracks(s, &folders, &mut self.solo_muted);
+        self.folder_solo = folders;
         let armed_input = self.armed_input(pos, frames);
+        self.pick_frozen(s, any_solo(s), pos);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
-        for &i in &order {
-            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !is_aux(t)) else { continue };
+        for (i, t) in s.tracks.iter().enumerate() {
+            if !is_live(t) || self.plays_bus(s, t) {
+                continue;
+            }
             if let Some(st) = self.strips.remove(&t.id) {
                 work.push((i, st));
             }
@@ -1018,11 +1327,23 @@ impl MixEngine {
                 self.offered.lfe(t.id, &mut st.lfe, t.mixer.sends.len(), self.max_block);
             }
         }
+        let mut plan = self.path_pdc.take();
         let busses = std::mem::take(&mut self.busses);
         let first = std::mem::take(&mut self.start_values);
-        let live_in = self.live_input(armed_input);
+        let live_in = self.live_input(armed_input, pos);
+        if let Some(p) = &mut plan {
+            for (i, st) in &work {
+                if let Some(t) = s.tracks.get(*i)
+                    && st.listening
+                    && !strip::listens(s, t, live_in.monitor_only || live_in.recording)
+                {
+                    p.forget_track(t.id);
+                }
+            }
+        }
         let solo_muted = &self.solo_muted;
-        let here = |(i, _): &(usize, Strip)| s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
+        // A frozen track plays its render: its plugins get nothing.
+        let here = |(i, st): &(usize, Strip)| !st.plays_frozen && s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
         run_strips(&mut work, here, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
                 let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
@@ -1034,12 +1355,42 @@ impl MixEngine {
         // heard without waiting. Direct-to-main outputs also wait for the slowest aux return. Aux
         // latency has to be read before those outputs are routed, or the first block (and a
         // one-block bounce probe) still sees zero.
-        self.compensate_delay(s, &mut work, blk);
+        let was_path_active = self.path_pdc_active;
+        self.path_pdc_active = plan.as_mut().is_some_and(|p| self.path_latencies(s, &work, blk, p));
+        self.path_entering = self.path_pdc_active && !was_path_active;
+        if was_path_active
+            && !self.path_pdc_active
+            && let Some(p) = &mut plan
+        {
+            p.reset();
+            if self.path_pdc_controlled {
+                p.warm_on_edit();
+            }
+        }
+        if self.path_pdc_active {
+            let mut path = plan.as_mut();
+            for (i, mut strip) in work.drain(..) {
+                if let Some(t) = s.tracks.get(i) {
+                    self.route_strip(s, t, &mut strip, blk, path.as_deref_mut(), prepared.and_then(|p| p.get(i)));
+                    self.strips.insert(t.id, strip);
+                }
+            }
+            self.render_auxes(s, &order, blk, path, prepared);
+        } else {
+            self.compensate_delay(s, &mut work, blk, prepared);
+            self.render_auxes(s, &order, blk, None, prepared);
+        }
+        self.path_pdc = plan;
+
         self.work = work;
-        self.render_auxes(s, &order, blk);
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+        // From here on, settings glide. Also those of a bypassed plugin, which had no part in this block.
+        for st in self.strips.values_mut() {
+            st.started = true;
+            st.plugins.iter_mut().flatten().chain(&mut st.instrument).for_each(|p| p.starting = false);
+        }
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
             let peak = strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames));
@@ -1053,7 +1404,33 @@ impl MixEngine {
         self.strips.values().any(|s| s.live.auditioning())
     }
 
-    /// A track that renders nothing in this block (inactive, removed, or without a working
+    /// Decides which strips play their frozen audio in this block.
+    fn pick_frozen(&mut self, s: &Session, any_solo: bool, pos: Samples) {
+        for t in &s.tracks {
+            let Some(st) = self.strips.get_mut(&t.id) else { continue };
+            let frozen = freeze::plays_frozen(s, t, st, self.monitor_only, any_solo);
+            if frozen && !st.plays_frozen {
+                st.joins_frozen = st.running;
+                st.held_latency = if st.running { st.latency } else { 0 };
+                st.rest_plugins();
+            }
+            if !frozen {
+                st.held_latency = 0;
+                // It may play again in any block, when a solo or its live input ends.
+                if let Some(audio) = &st.frozen {
+                    stream::hint_audio(audio, pos);
+                    // Then its delays are filled with what came before, as far back as they are long.
+                    let behind = st.bus_latency.saturating_add(st.latency).saturating_add(st.align.len);
+                    if behind > stream::STREAM_BLOCK {
+                        stream::hint_audio(audio, pos.saturating_sub_unsigned(behind as u64));
+                    }
+                }
+            }
+            st.plays_frozen = frozen;
+        }
+    }
+
+    /// A track that renders nothing in this block (inactive, removed, frozen, or without a working
     /// instrument) would never see its auditions' releases: forget what they hold, or the engine
     /// would go on rendering for them and the instrument would keep the note for when it plays
     /// again.
@@ -1063,7 +1440,7 @@ impl MixEngine {
                 continue;
             }
             let instrument = st.instrument.as_mut().filter(|i| !i.failed);
-            if instrument.is_some() && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
+            if instrument.is_some() && !st.plays_frozen && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
                 continue;
             }
             let reset = match instrument {
@@ -1074,8 +1451,14 @@ impl MixEngine {
         }
     }
 
+    /// Whether `t` plays a bus in this block, and so comes after the tracks that fill it: an aux or folder, or an audio
+    /// track that hears a bus as its input.
+    fn plays_bus(&self, s: &Session, t: &Track) -> bool {
+        is_aux(t) || hears_bus(s, t, &self.live_input(ArmedInput::Clips, 0))
+    }
+
     /// The live audio and MIDI input of the block.
-    fn live_input(&self, armed_input: ArmedInput) -> LiveInput<'_> {
+    fn live_input(&self, armed_input: ArmedInput, bus_pos: Samples) -> LiveInput<'_> {
         LiveInput {
             input: &self.input,
             midi: &self.midi,
@@ -1087,6 +1470,7 @@ impl MixEngine {
             monitor_only: self.monitor_only,
             recording: self.recording,
             armed_input,
+            bus_pos,
         }
     }
 
@@ -1103,7 +1487,7 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
-                    st.held.clear();
+                    st.held.fill(0);
                     st.chase = true;
                     st.live.clear();
                     st.forget_faders();
@@ -1133,12 +1517,82 @@ impl MixEngine {
         }
     }
 
+    fn path_latencies(&mut self, s: &Session, work: &[(usize, Strip)], blk: Block, plan: &mut PreparedPathPdc) -> bool {
+        if self.monitor_only || !plan.matches(self.synced.0, s.sample_rate.hz(), self.max_block) {
+            return false;
+        }
+        if !s.edit.delay_compensation {
+            // A bypassed block still contributes to future delay reads.
+            plan.bypass();
+            self.track_latency = 0;
+            self.aux_latency = 0;
+            self.master_latency = 0;
+            self.latency = 0;
+            return true;
+        }
+        // Stems of a session that used the legacy alignment also use it, even if removing
+        // unused sends makes their smaller route graph fit the independent-path solver.
+        if self.least.path.is_none() && (self.least.tracks != 0 || self.least.auxes != 0) {
+            return false;
+        }
+        // A monitored input that is heard on a path sharing the main mix's channels waits there
+        // as its copy on the main mix does, which only the strip delay lines can do.
+        if self.monitored_input_shares_main(s) {
+            return false;
+        }
+        for (i, st) in work {
+            if let Some(t) = s.tracks.get(*i) {
+                let latency = self.least.path_latency(t, self.solo_muted.get(*i).copied().unwrap_or(false), st.latency);
+                plan.set_hears_bus(t.id, false);
+                plan.set_latency(t.id, latency);
+                plan.set_held(t.id, st.held_latency);
+            }
+        }
+        for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| is_live(t)) {
+            if !self.plays_bus(s, t) {
+                continue;
+            }
+            if !is_aux(t) && !plan.set_hears_bus(t.id, true) {
+                return false;
+            }
+            if let Some(st) = self.strips.get_mut(&t.id) {
+                note_insert_latency(t, st, blk, st.input_age);
+                let latency = self.least.path_latency(t, self.solo_muted.get(i).copied().unwrap_or(false), st.latency);
+                plan.set_latency(t.id, latency);
+                plan.set_held(t.id, st.held_latency);
+            }
+        }
+        if !plan.propagate(self.least.path.as_deref()) {
+            return false;
+        }
+        let mut latency = plan.main;
+        for t in s.tracks.iter().filter(|t| !t.inactive && t.kind == TrackKind::Master) {
+            if let Some(st) = self.strips.get_mut(&t.id) {
+                note_insert_latency(t, st, blk, send_automation::SignalAge::Known(0).delayed(latency));
+                latency = latency.saturating_add(st.latency);
+            }
+        }
+        let master = latency - plan.main;
+        let main_device = self.main_device_outputs(self.device_channels);
+        if latency > strip::MAX_LATENCY || !plan.solve(s, self.device_channels, main_device, master) {
+            return false;
+        }
+        self.track_latency = plan.main;
+        self.aux_latency = 0;
+        self.master_latency = master;
+        self.latency = plan.main + master;
+        true
+    }
+
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
-    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block) {
+    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block, prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = blk.frames;
         let pdc = s.edit.delay_compensation;
         if pdc {
-            for t in s.tracks.iter().filter(|t| is_aux(t) && !t.inactive) {
+            for t in s.tracks.iter().filter(|t| !t.inactive) {
+                if !self.plays_bus(s, t) {
+                    continue;
+                }
                 if let Some(st) = self.strips.get_mut(&t.id) {
                     // The buses of this block are not mixed yet: they are as late as in the last one.
                     let age = st.input_age;
@@ -1146,9 +1600,10 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.tracks) } else { 0 };
+        // An inactive return isn't rendered: its strip keeps the latency it had last, which nothing waits for.
+        let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| is_live(t) && self.plays_bus(s, t)));
+        let lmax_a = if pdc { returns.map(|(_, st)| st.latency.max(st.held_latency)).max().unwrap_or(0).max(self.least.auxes) } else { 0 };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
@@ -1170,15 +1625,20 @@ impl MixEngine {
         self.aux_fed_outputs.clear();
         self.main_outputs.clear();
         if pdc {
-            // The first path is the main mix's, where playback puts it.
-            let main_first = main_first_channel(s, self.device_channels);
+            // The first path is the main mix's, where playback puts it: on the main device only.
+            let main_device = self.main_device_outputs(self.device_channels);
+            let main_first = main_first_channel(s, main_device);
+            let main = main_first..(main_first + main_channels(s)).min(main_device);
             if !s.outputs.is_empty() {
                 self.main_outputs.push(0);
-                close_overlaps(s, main_first, self.device_channels, &mut self.main_outputs, &mut self.overlaps);
+                close_overlaps(s, main.clone(), self.device_channels, &mut self.main_outputs, &mut self.overlaps);
                 self.main_outputs.retain(|&i| i != 0);
                 self.aux_fed_outputs.push(0);
             }
-            for t in s.tracks.iter().filter(|t| is_aux(t) && is_live(t)) {
+            for t in s.tracks.iter().filter(|t| is_live(t)) {
+                if !self.plays_bus(s, t) {
+                    continue;
+                }
                 match &t.mixer.output {
                     Route::Bus(b) if !self.aux_fed.contains(b) => self.aux_fed.push(*b),
                     Route::Hardware(name) => {
@@ -1193,7 +1653,10 @@ impl MixEngine {
             }
             // Paths that share a physical channel sum there, so a path overlapping a waiting one
             // waits as well.
-            close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
+            close_overlaps(s, main, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
+        }
+        if pdc && !self.main_outputs.is_empty() && s.tracks.iter().any(|t| strip::may_hear_input(s, t)) {
+            self.find_on_main(s);
         }
         // A monitored input is heard as soon as its own inserts let it, not lined up with the
         // slowest track: delay compensation is suspended on record-enabled, TrackInput and
@@ -1209,19 +1672,25 @@ impl MixEngine {
             let ch = st.buf.len();
             let skip = st.heard_whole_block();
             let align = if skip { 0 } else { lmax_t.saturating_sub(st.latency) };
+            let sends_pre = t.mixer.sends.iter().flatten().any(|x| x.pre_fader);
             st.align.set(align, ch);
+            if sends_pre {
+                st.align_pre.set(align, ch);
+            }
+            strip::refill_alignment(s, t, st, blk);
             st.align.process_around(&mut st.buf, frames, st.heard.clone());
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
-                st.align_pre.set(align, ch);
+            if sends_pre {
                 st.align_pre.process_around(&mut st.pre, frames, st.heard.clone());
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             } else {
                 // Nothing goes in: what it holds is no longer the audio just before.
                 st.align_pre.clear();
             }
-            // A monitored input does not wait on a named output path or beside an aux return either.
-            st.out_extra.set(if skip { 0 } else { self.route_wait(s, t, &t.mixer.output) }, ch);
+            // A monitored input does not wait on a named output path or beside an aux return either,
+            // but for what lines it up with its own copy on the main mix (`kept_wait`); its outputs
+            // and sends do that in `route_strip_feeds`.
+            st.on_main = if strip::may_hear_input(s, t) { self.on_main.get(*i).copied().flatten() } else { None };
             if skip {
                 // What it played was heard without waiting: once it waits again, it starts from
                 // silence rather than play that a second time.
@@ -1231,7 +1700,7 @@ impl MixEngine {
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
-                self.route_strip(s, t, st, blk);
+                self.route_strip(s, t, st, blk, None, prepared.and_then(|p| p.get(*i)));
             }
         }
         for (i, st) in work.drain(..) {
@@ -1241,13 +1710,22 @@ impl MixEngine {
         }
     }
 
-    /// Phase 2: auxes in dependency order (they read busses).
-    fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block) {
+    /// Phase 2: auxes, and audio tracks that hear a bus, in dependency order (they read busses).
+    fn render_auxes(
+        &mut self,
+        s: &Session,
+        order: &[usize],
+        blk: Block,
+        mut plan: Option<&mut PreparedPathPdc>,
+        prepared: Option<&[send_automation::TrackValidity]>,
+    ) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
-        let armed_input = self.armed_input(pos, frames);
-        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t) && is_aux(t)) {
+        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t)) {
+            if !self.plays_bus(s, t) {
+                continue;
+            }
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
             let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), ..blk };
             if st.scratch.len() < self.max_block {
@@ -1256,14 +1734,26 @@ impl MixEngine {
             if self.lfe_lowpass_hz > 0.0 {
                 self.offered.lfe(t.id, &mut st.lfe, t.mixer.sends.len(), self.max_block);
             }
-            let live_in = self.live_input(armed_input);
+            // Leave an empty bus empty. The strip retains the clock of
+            // its last actual feed for tails, and forgets it on reset.
+            // Only a frozen aux or folder waits for the bus. An audio track rejoins its render as a clip.
+            st.bus_latency = if is_aux(t) { self.input_wait(t) } else { 0 };
+            let late = match &t.mixer.input {
+                Route::Bus(b) => plan.as_deref().and_then(|p| p.bus(*b)).unwrap_or_else(|| self.bus_latency(*b)),
+                _ => 0,
+            };
+            let bus_pos = pos.saturating_sub(i64::try_from(late).unwrap_or(i64::MAX));
+            let live_in = self.live_input(self.armed_input(bus_pos, frames), bus_pos);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
-            st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
-            st.align.process(&mut st.buf, frames);
-            st.send_post_age = st.send_post_age.delayed(st.align.len);
-            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
-            self.route_strip(s, t, &mut st, blk);
+            if plan.is_none() {
+                st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+                strip::refill_alignment(s, t, &mut st, blk);
+                st.align.process(&mut st.buf, frames);
+                st.send_post_age = st.send_post_age.delayed(st.align.len);
+                st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
+            }
+            self.route_strip(s, t, &mut st, blk, plan.as_deref_mut(), prepared.and_then(|p| p.get(i)));
             self.strips.insert(t.id, st);
         }
     }
@@ -1354,9 +1844,53 @@ impl MixEngine {
     }
 
     /// The delay-compensation latency written onto `bus`: the slowest track insert, plus the
-    /// slowest aux return when an aux returns onto this bus.
-    fn bus_latency(&self, bus: BusId) -> usize {
+    /// slowest aux return when an aux returns onto this bus. What the bus holds after a block is
+    /// that much behind the block's position.
+    pub fn bus_latency(&self, bus: BusId) -> usize {
+        if self.path_pdc_active
+            && let Some(latency) = self.path_pdc.as_ref().and_then(|p| p.bus(bus))
+        {
+            return latency;
+        }
         self.track_latency + if self.aux_fed.contains(&bus) { self.aux_latency } else { 0 }
+    }
+
+    /// What a track of `format` hears of `bus` in the block just rendered, in the first `frames` of `out` (its channels).
+    /// Silence when there is no such bus. Never allocates.
+    pub fn read_bus(&self, bus: BusId, format: ChannelFormat, frames: usize, out: &mut [Vec<f32>]) {
+        match self.busses.get(&bus) {
+            Some(src) => src.write_to(out, format, 0..frames),
+            None => out.iter_mut().for_each(|channel| channel.iter_mut().take(frames).for_each(|x| *x = 0.0)),
+        }
+    }
+
+    /// How late what `track` plays before its fader is: its own latency, after that of the bus an aux
+    /// reads.
+    fn pre_fader_latency(&self, s: &Session, track: TrackId) -> usize {
+        if !s.edit.delay_compensation {
+            return 0;
+        }
+        let own = self.strips.get(&track).map_or(0, |st| st.latency);
+        own + s.track(track).filter(|t| is_aux(t)).map_or(0, |t| self.input_wait(t))
+    }
+
+    /// How late the bus an aux reads is: the sound of a return on the bus is as late as that. In
+    /// independent paths each bus has its own wait, otherwise it is the slowest track's.
+    fn input_wait(&self, t: &Track) -> usize {
+        match &t.mixer.input {
+            Route::Bus(bus) if self.path_pdc_active => self.bus_latency(*bus),
+            _ => self.track_latency,
+        }
+    }
+
+    /// Copy what `track` played before its fader in the last block into `out`.
+    fn copy_pre_fader(&self, track: TrackId, frames: usize, out: &mut [Vec<f32>]) {
+        for (c, o) in out.iter_mut().enumerate() {
+            let src = self.strips.get(&track).and_then(|st| st.pre.get(c)).map_or(&[][..], Vec::as_slice);
+            for (i, x) in o.iter_mut().take(frames).enumerate() {
+                *x = src.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            }
+        }
     }
 
     /// Copy one rendered block of `bus` into `out`. A missing bus stays silent.
@@ -1383,11 +1917,17 @@ impl MixEngine {
     /// (an aux is aligned with the other auxes already), and the master faders' inserts on a path
     /// that shares the main mix's channels.
     fn route_wait(&self, s: &Session, t: &Track, route: &Route) -> usize {
+        let (aux, master) = self.wait_parts(s, t, route);
+        aux + master
+    }
+
+    /// [`MixEngine::route_wait`] in its two parts: for the aux returns, and for the master inserts.
+    fn wait_parts(&self, s: &Session, t: &Track, route: &Route) -> (usize, usize) {
         let path = match route {
             Route::Hardware(name) => output_index(s, name),
             _ => None,
         };
-        let aux_wait = !is_aux(t)
+        let aux_wait = !self.plays_bus(s, t)
             && match route {
                 Route::Main => true,
                 Route::Bus(b) => self.aux_fed.contains(b),
@@ -1395,17 +1935,303 @@ impl MixEngine {
                 _ => false,
             };
         let master_wait = path.is_some_and(|path| self.main_outputs.contains(&path));
-        (if aux_wait { self.aux_latency } else { 0 }) + if master_wait { self.master_latency } else { 0 }
+        (if aux_wait { self.aux_latency } else { 0 }, if master_wait { self.master_latency } else { 0 })
     }
 
-    /// Send, meter and pan a processed strip into the busses, the main mix and the output paths.
-    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    /// The part of [`MixEngine::route_wait`] that live input heard at once keeps on `route`, a path
+    /// that shares the main mix's channels (directly, or through paths the track itself plays on,
+    /// see [`MixEngine::links_to_main_by`]), when the track also plays on the main mix: its copy
+    /// there reaches the main mix's sum `on_main` frames after the input (through the auxes on the
+    /// way, see [`MixEngine::find_on_main`]) and then goes through the master inserts, which it
+    /// cannot skip. The path's copy waits as long, so the input is heard once on those channels;
+    /// never longer than the route's whole wait, which lines up playback. The rest only lines it
+    /// up with other tracks and aux returns, which a monitored input does not wait for: the return
+    /// of an aux it feeds comes later by the slowest aux return's latency. Only for a track that
+    /// may hear its input (`on_main` is `None` for any other), and the same while it plays its
+    /// clips, so its lines do not jump at a punch edge.
+    fn kept_wait(&self, s: &Session, t: &Track, silenced: bool, on_main: Option<usize>, route: &Route) -> usize {
+        let shares_main = match route {
+            // The main mix's own path, by name, is the main mix as `Route::Main` is: its copy
+            // there is the one that waits for nothing here.
+            Route::Hardware(name) => output_index(s, name).is_some_and(|i| i != 0 && self.links_to_main_by(s, t, silenced, i)),
+            _ => false,
+        };
+        match on_main {
+            Some(at) if shares_main && !is_aux(t) => (at + self.master_latency).min(self.route_wait(s, t, route)),
+            _ => 0,
+        }
+    }
+
+    /// The physical channels the main mix plays on: where its path puts it, on the main device only.
+    fn main_channels_on_device(&self, s: &Session) -> std::ops::Range<usize> {
+        let main_device = self.main_device_outputs(self.device_channels);
+        let main_first = main_first_channel(s, main_device);
+        main_first..(main_first + main_channels(s)).min(main_device)
+    }
+
+    /// Whether a track may hear its input while a named output path other than the main mix's own
+    /// shares its channels, directly or through other such paths. Then the strip delay lines line
+    /// the session up, as they keep the input heard once there ([`MixEngine::kept_wait`]); the
+    /// independent-path plan has no such wait. No allocation.
+    fn monitored_input_shares_main(&mut self, s: &Session) -> bool {
+        if s.outputs.len() < 2 || !s.tracks.iter().any(|t| strip::may_hear_input(s, t)) {
+            return false;
+        }
+        let main = self.main_channels_on_device(s);
+        self.main_outputs.clear();
+        self.main_outputs.push(0);
+        close_overlaps(s, main, self.device_channels, &mut self.main_outputs, &mut self.overlaps);
+        let shares = self.main_outputs.iter().any(|&i| i != 0);
+        self.main_outputs.clear();
+        shares
+    }
+
+    /// Whether output path `path` shares a physical channel with the main mix's, directly or
+    /// through paths `t` itself plays on (its output and audible sends): only then does a copy of
+    /// its input from the main mix reach the path's channels. A path that links to the main mix
+    /// only through paths the track does not play on gets no such copy. The channels that the main
+    /// mix and the paths the track plays on that overlap it cover are one run, so it is kept as a
+    /// range; no allocation.
+    fn links_to_main_by(&self, s: &Session, t: &Track, silenced: bool, path: usize) -> bool {
+        let channels = self.device_channels;
+        let main = self.main_channels_on_device(s);
+        let Some(mut run) = path_channels(s, 0, &main, channels) else { return false };
+        let range = |route: &Route| match route {
+            Route::Hardware(name) => output_index(s, name).and_then(|i| path_channels(s, i, &main, channels)),
+            _ => None,
+        };
+        let touches = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| a.start < b.end && b.start < a.end;
+        // Each pass takes in the played paths that touch the run; at most one pass per route.
+        for _ in 0..=t.mixer.sends.len() {
+            let mut grown = false;
+            for r in audible_routes(s, t, silenced).filter_map(|(r, _)| range(r)) {
+                if !r.is_empty() && touches(&r, &run) && (r.start < run.start || r.end > run.end) {
+                    run = run.start.min(r.start)..run.end.max(r.end);
+                    grown = true;
+                }
+            }
+            if !grown {
+                break;
+            }
+        }
+        path_channels(s, path, &main, channels).is_some_and(|own| !own.is_empty() && touches(&own, &run))
+    }
+
+    /// Fill `on_main`: for each track that plays on the main mix, how many frames after its live
+    /// input (heard without a wait) that reaches the main mix's sum. By its output or an audible
+    /// send (see [`audible_routes`]) at once; only without such a way, through a bus to a live
+    /// aux, the earliest of those. Each aux on the way adds the aux's alignment with the other
+    /// auxes for what it plays after its fader (its output and post-fader sends), but only its own
+    /// latency for a pre-fader send, which is tapped before the alignment. A way through an aux
+    /// returns a different (wet) signal later, so it never moves the dry copy. Passes until
+    /// nothing changes, at most one per track; no allocation.
+    fn find_on_main(&mut self, s: &Session) {
+        let main_like = |r: &Route| match r {
+            Route::Main => true,
+            Route::Hardware(name) => output_index(s, name) == Some(0),
+            _ => false,
+        };
+        // What an aux adds on the way: its own latency and its alignment with the other auxes
+        // for what it plays after its fader; a pre-fader send is tapped before the alignment, so
+        // it has only the aux's own latency.
+        let own = |t: &Track, pre_fader: bool| match (is_aux(t), pre_fader) {
+            (false, _) => 0,
+            (true, false) => self.aux_latency,
+            (true, true) => self.strips.get(&t.id).map_or(0, |st| st.latency),
+        };
+        // Whether nothing of the track plays after its fader: its mute, its VCA master's, or the solo.
+        let silenced = |i: usize, t: &Track| {
+            t.mixer.mute || self.solo_muted.get(i).copied().unwrap_or(false) || active_vca(s, t).is_some_and(|vca| vca.mixer.mute)
+        };
+        let mut at = std::mem::take(&mut self.on_main);
+        for (i, (at, t)) in at.iter_mut().zip(&s.tracks).enumerate() {
+            *at =
+                if is_live(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
+        }
+        for _ in 0..s.tracks.len() {
+            let mut changed = false;
+            for i in 0..at.len().min(s.tracks.len()) {
+                // A track that plays on the main mix directly keeps its own time.
+                let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
+                    continue;
+                };
+                let via = audible_routes(s, t, silenced(i, t))
+                    .filter_map(|(r, pre)| match r {
+                        Route::Bus(b) => Some((*b, pre)),
+                        _ => None,
+                    })
+                    .flat_map(|(b, pre)| {
+                        s.tracks
+                            .iter()
+                            .zip(&at)
+                            .filter(move |(a, _)| is_aux(a) && is_live(a) && a.mixer.input == Route::Bus(b))
+                            .filter_map(move |(_, x)| x.map(|x| x + own(t, pre)))
+                    })
+                    .min();
+                let Some(via) = via else { continue };
+                if let Some(slot) = at.get_mut(i)
+                    && slot.is_none_or(|x| x > via)
+                {
+                    *slot = Some(via);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.on_main = at;
+    }
+
+    /// Send, meter and pan a processed strip into the busses / main mix.
+    fn route_strip(
+        &mut self,
+        s: &Session,
+        t: &Track,
+        strip: &mut Strip,
+        blk: Block,
+        mut plan: Option<&mut PreparedPathPdc>,
+        validity: Option<&send_automation::TrackValidity>,
+    ) {
+        if let Some(p) = plan.as_deref_mut() {
+            if strip.direct_monitor {
+                // The interface owns this input. Keep metering it, but discard queued
+                // disk audio and keep the meter signal out of both delay histories.
+                p.forget_track(t.id);
+            } else {
+                let rejoins = strip.joins_frozen && strip.frozen.is_some();
+                if rejoins {
+                    // Its routes held the live audio, as late as the plugins made it. They start
+                    // again from the frozen audio, put in the strip's delay lines for them to take.
+                    let pre_fader = |i: usize| t.mixer.sends.get(i).and_then(Option::as_ref).is_some_and(|send| send.pre_fader);
+                    let (post, pre) = p.rejoin_track(t.id, pre_fader);
+                    let ch = strip.buf.len();
+                    strip.align.set(post, ch);
+                    if !reads_bus(t) {
+                        strip.align_pre.set(pre, ch);
+                    }
+                }
+                strip::refill_alignment(s, t, strip, blk);
+                self.prime_cold_edges(t, strip, blk, p, rejoins);
+                // Keep the preallocated legacy lines current even when path edges supply
+                // the delay. A later fallback must never read pre-edit or empty history.
+                strip.align.set(0, strip.buf.len());
+                strip.align.process_around(&mut strip.buf, blk.frames, strip.heard.clone());
+                strip.out_extra.len = 0;
+                if !is_aux(t) && t.mixer.sends.iter().flatten().any(|send| send.pre_fader) {
+                    strip.align_pre.set(0, strip.pre.len());
+                    strip.align_pre.process_around(&mut strip.pre, blk.frames, strip.heard.clone());
+                } else if !reads_bus(t) {
+                    // A frozen return reading a bus keeps its wait for it in this line.
+                    strip.align_pre.clear();
+                }
+            }
+        }
         strip.lfe.mutes.mark(strip.muted);
-        self.route_strip_feeds(s, t, strip, blk);
+        self.route_strip_feeds(s, t, strip, blk, plan, validity);
         strip.lfe.settle(blk.frames);
     }
 
-    fn route_strip_feeds(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    /// Routes that wait and lack history take the strip's own recent audio from its delay lines,
+    /// which the path plan keeps feeding: an output newly routed or moved to another destination,
+    /// every route when the plan takes over from the strip delay lines, and a route that kept only
+    /// part of its history (a ring that came over from a smaller plan, or a delay that grew). The
+    /// strip's audio goes in before what the route holds. Without it they would play their first
+    /// frames early and again when the delay is over, or stay silent for as long. A send that is
+    /// new in a live edit has no earlier contribution and waits. What the strip cannot give stays
+    /// silent.
+    fn prime_cold_edges(&mut self, t: &Track, strip: &mut Strip, blk: Block, plan: &mut PreparedPathPdc, rejoins: bool) {
+        let channels = strip.buf.len();
+        if channels == 0 || strip.align.bufs.len() != channels {
+            // No history to take. The output's gap stays silent.
+            if let Some(edge) = plan.edge(t.id, 0)
+                && plan.cold_delay(edge).is_some()
+            {
+                plan.leave_gap(edge);
+            }
+            return;
+        }
+        let src_fmt = strip_format(t, channels);
+        let clock = blk.clock(strip.send_post_age);
+        if let Some(edge) = plan.edge(t.id, 0)
+            && let Some(missing) = Self::missing_history(strip, plan, edge, false)
+        {
+            let dst_fmt = plan.format(edge);
+            let spec = PanSpec { stereo: pan_pair(t, channels, clock.at(0)), surround: t.mixer.surround.as_ref() };
+            let front = front_feed(t, channels, dst_fmt);
+            self.prime_edge(strip, plan, edge, Feed { pre_fader: false, src_fmt, dst_fmt, gain: 1.0, front }, &spec, missing);
+        }
+        for (i, snd) in t.mixer.sends.iter().enumerate() {
+            let Some(snd) = snd else { continue };
+            let Some(edge) = plan.edge(t.id, i + 1) else { continue };
+            if snd.mute || (strip.muted && !snd.pre_fader) {
+                continue;
+            }
+            let Some(missing) = Self::missing_history(strip, plan, edge, snd.pre_fader) else { continue };
+            // A send with no history at all is new, unless the plan has just taken over, or the
+            // strip started to play its frozen audio.
+            if missing.have == 0 && !self.path_entering && !rejoins {
+                continue;
+            }
+            let (gain, _) =
+                send_gain(t, i, snd.level_db, None, blk.clock(if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age }), 0..1);
+            let stereo = if channels == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
+            let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
+            let spec = PanSpec { stereo, surround };
+            let feed = Feed { pre_fader: snd.pre_fader, src_fmt, dst_fmt: plan.format(edge), gain, front: false };
+            self.prime_edge(strip, plan, edge, feed, &spec, missing);
+        }
+    }
+
+    /// What the strip's delay line can add to a route's history, if anything. A route whose delay
+    /// is longer than the line holds keeps a gap, and plays it silent.
+    fn missing_history(strip: &Strip, plan: &mut PreparedPathPdc, edge: usize, pre_fader: bool) -> Option<Missing> {
+        let (have, wanted) = plan.cold_delay(edge)?;
+        let held = (if pre_fader { &strip.align_pre } else { &strip.align }).held();
+        if held < wanted {
+            plan.leave_gap(edge);
+        }
+        let frames = wanted.min(held).saturating_sub(have);
+        (frames > 0).then_some(Missing { have, frames })
+    }
+
+    fn prime_edge(&self, strip: &mut Strip, plan: &mut PreparedPathPdc, edge: usize, feed: Feed, spec: &PanSpec<'_>, missing: Missing) {
+        let Feed { pre_fader, src_fmt, dst_fmt, gain, front } = feed;
+        let line = if pre_fader { &strip.align_pre } else { &strip.align };
+        let channels = line.bufs.len();
+        if channels == 0 || channels != strip.buf.len() || gain <= 0.0 {
+            return;
+        }
+        if strip.outbuf.len() != channels {
+            strip.outbuf.clear();
+            strip.outbuf.resize_with(channels, || Vec::with_capacity(self.max_block));
+        }
+        let lfe = (self.lfe_lowpass_hz > 0.0).then(|| lfe::split(src_fmt, channels, dst_fmt, dst_fmt.channels(), spec, self.pan_law)).flatten();
+        let m = match lfe {
+            Some(split) => split.rest,
+            None => build_matrix(src_fmt, channels, dst_fmt, dst_fmt.channels(), spec, self.pan_law),
+        };
+        // The newest missing frames go in first, each block before the last.
+        let mut done = 0;
+        while done < missing.frames {
+            let frames = (missing.frames - done).min(self.max_block);
+            line.read_back(&mut strip.outbuf, missing.have + done + frames, frames);
+            let dst = plan.scratch(edge, frames, front);
+            apply_matrix_span(&strip.outbuf, 0..frames, dst, &m, gain);
+            plan.prime(edge, frames);
+            done += frames;
+        }
+    }
+
+    fn route_strip_feeds(
+        &mut self,
+        s: &Session,
+        t: &Track,
+        strip: &mut Strip,
+        blk: Block,
+        mut plan: Option<&mut PreparedPathPdc>,
+        validity: Option<&send_automation::TrackValidity>,
+    ) {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
@@ -1436,46 +2262,86 @@ impl MixEngine {
         // rest of the block at the lined-up time.
         let heard = if strip.heard_whole_block() { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
         let spans = [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)];
-        self.route_sends(s, t, strip, blk, &spans);
-        let out_delay = match &t.mixer.output {
-            Route::Main | Route::Bus(_) | Route::Hardware(_) => strip.out_extra.len,
-            _ => 0,
+        // A track that may hear its input goes through its written-ahead lines, which a change of
+        // its waits or of what it hears never makes play anything twice; any other through the
+        // plain ones. Switching hands over what they hold. Only the strip delay lines wait: the
+        // path plan has no wait here.
+        let legacy = plan.is_none();
+        let hears = legacy && strip::may_hear_input(s, t);
+        self.route_sends(s, t, strip, blk, &spans, SendPlan { plan: plan.as_deref_mut(), validity });
+        let routed = matches!(t.mixer.output, Route::Main | Route::Bus(_) | Route::Hardware(_));
+        let (wait, kept) = if routed && legacy {
+            (self.route_wait(s, t, &t.mixer.output), if hears { self.kept_wait(s, t, strip.muted, strip.on_main, &t.mixer.output) } else { 0 })
+        } else {
+            (0, 0)
         };
-        let src: &[Vec<f32>] = match &t.mixer.output {
-            Route::Main | Route::Bus(_) | Route::Hardware(_) if strip.out_extra.len > 0 => {
+        if hears != strip.hears {
+            if hears {
+                strip.out_kept.take_from(&mut strip.out_extra);
+            } else {
+                strip.out_kept.hand_to(&mut strip.out_extra, wait);
+            }
+        }
+        strip.hears = hears;
+        let whole = strip.heard_whole_block();
+        // How long the frames outside the input wait (all of a block heard whole wait as the input),
+        // and the input frames.
+        let (out_delay, live_delay) = match (routed, hears) {
+            (false, _) => (0, 0),
+            (true, true) => (if whole { kept } else { wait }, kept),
+            // An aux or folder is aligned by `render_auxes` even when it plays a hardware input,
+            // so its output keeps the whole wait.
+            (true, false) => (if whole && !is_aux(t) { 0 } else { wait }, 0),
+        };
+        let src: &[Vec<f32>] = match (routed, hears) {
+            (true, true) if wait > 0 || kept > 0 || !strip.out_kept.is_empty() => {
                 fill_from(&mut strip.outbuf, &strip.buf, frames);
-                strip.out_extra.process_around(&mut strip.outbuf, frames, strip.heard.clone());
+                strip.out_kept.process(&mut strip.outbuf, frames, strip.heard.clone(), wait, kept);
                 &strip.outbuf
             }
-            Route::Main | Route::Bus(_) | Route::Hardware(_) => {
-                // No delay: this only takes the block in, and forgets its input frames.
-                strip.out_extra.process_around(&mut strip.buf, frames, strip.heard.clone());
-                &strip.buf
+            (true, true) => &strip.buf,
+            (true, false) => {
+                strip.out_extra.set(out_delay, strip.buf.len());
+                if out_delay > 0 {
+                    fill_from(&mut strip.outbuf, &strip.buf, frames);
+                    strip.out_extra.process_around(&mut strip.outbuf, frames, strip.heard.clone());
+                    &strip.outbuf
+                } else {
+                    // No delay: this only takes the block in, and forgets its input frames.
+                    strip.out_extra.process_around(&mut strip.buf, frames, strip.heard.clone());
+                    &strip.buf
+                }
             }
-            _ => {
+            (false, _) => {
                 strip.out_extra.clear();
+                strip.out_kept.clear();
                 &strip.buf
             }
         };
         let out_to = route_number(&t.mixer.output);
-        // As for the sends above.
+        // As for the sends above: what it skipped of the bus's latency.
         let skipped = match &t.mixer.output {
-            Route::Bus(b) if strip.heard_whole_block() => self.bus_latency(*b).saturating_sub(strip.latency),
+            Route::Bus(b) if strip.heard_whole_block() => self.bus_latency(*b).saturating_sub(strip.latency + out_delay),
             _ => 0,
         };
-        let Some((dst, dst_fmt, dst_age)) = destination(s, &t.mixer.output, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
+        let Some((target, dst_fmt, dst_age)) = destination(s, &t.mixer.output, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
         else {
             return;
         };
-        if let Some(mut dst_age) = dst_age {
-            // Silenced for the whole block by the track's mute lane, nothing goes in that the bus could play later.
-            let open = nonempty(&spans)
-                .any(|(span, live)| !muted_at(if live { 0 } else { strip.align.len + out_delay }).is_some_and(|muted| span.clone().all(muted)));
-            dst_age.include(strip.send_post_age.delayed(out_delay + skipped), strip.resting, open);
-        }
+        let edge = plan.as_ref().and_then(|p| p.edge(t.id, 0));
+        let path_active = plan.is_some();
+        let dst = match (&mut plan, edge) {
+            (Some(p), Some(edge)) => {
+                // Without surround pan, mono/stereo feeds only L/R in a speaker
+                // layout. Use the same stereo coefficients and keep the rest zero.
+                let front = front_feed(t, src.len(), dst_fmt);
+                p.scratch(edge, frames, front)
+            }
+            _ => &mut *target,
+        };
         let lined_up = blk.clock(strip.send_post_age.delayed(out_delay));
-        // The input frames of a split block passed both delays.
-        let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len));
+        // The input frames of a split block skipped the alignment and waited what they keep.
+        let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len).delayed(live_delay));
         for (span, live) in nonempty(&spans) {
             let clock = if live { heard_clock } else { lined_up };
             let mut start = span.start;
@@ -1492,7 +2358,13 @@ impl MixEngine {
                         // A strip is silent from the block that muted it to the block that unmuted it,
                         // and its output that many frames later as its alignment delays are long: the
                         // feed follows it.
-                        let delay = if live { 0 } else { strip.align.len + out_delay };
+                        let delay = if path_active {
+                            0
+                        } else if live {
+                            live_delay
+                        } else {
+                            strip.align.len + out_delay
+                        };
                         let automated = muted_at(delay);
                         if strip.lfe.mutes.any() || automated.is_some() {
                             let mutes = &strip.lfe.mutes;
@@ -1509,11 +2381,52 @@ impl MixEngine {
                 start = end;
             }
         }
+        let age = if let (Some(p), Some(edge)) = (plan, edge) {
+            p.add(edge, target, frames, strip.send_post_age, !strip.muted, strip.heard.clone())
+        } else {
+            strip.send_post_age.delayed(out_delay + skipped)
+        };
+        if let Some(mut dst_age) = dst_age {
+            let open = nonempty(&spans).any(|(span, live)| {
+                !muted_at(if live { live_delay } else { strip.align.len + out_delay }).is_some_and(|muted| span.clone().all(muted))
+            });
+            dst_age.include(age, strip.resting, open);
+        }
+    }
+
+    /// Only the fallback lines need an extra output wait here: how long a send to `target` waits,
+    /// what of that a monitored input that `hears` keeps (see [`MixEngine::kept_wait`]), and what
+    /// a monitored input skips, but the Aux clock still follows aligned playback.
+    fn send_waits(&self, s: &Session, t: &Track, strip: &Strip, target: &Route, hears: bool, prepared: bool) -> (usize, usize, usize) {
+        if prepared {
+            return (0, 0, 0);
+        }
+        // A monitored input did not wait, but the aux on its bus goes by the tracks that did. A
+        // split block is already lined up by its age.
+        let skipped = if strip.heard_whole_block() { self.track_latency.saturating_sub(strip.latency) } else { 0 };
+        // A send to the main mix or an output path waits as a track output there does, so it
+        // stays in step with the aux returns and master inserts that reach those channels.
+        match target {
+            Route::Main | Route::Hardware(_) => {
+                (self.route_wait(s, t, target), if hears { self.kept_wait(s, t, strip.muted, strip.on_main, target) } else { 0 }, skipped)
+            }
+            _ => (0, 0, skipped),
+        }
     }
 
     /// The strip's sends, for [`MixEngine::route_strip_feeds`]: each of the block's `spans` is
     /// read at its own time (`true` for the input frames of a block a punch edge splits).
-    fn route_sends(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, spans: &[(std::ops::Range<usize>, bool); 3]) {
+    fn route_sends(
+        &mut self,
+        s: &Session,
+        t: &Track,
+        strip: &mut Strip,
+        blk: Block,
+        spans: &[(std::ops::Range<usize>, bool); 3],
+        SendPlan { mut plan, validity }: SendPlan<'_>,
+    ) {
+        // As for the track output: only the strip delay lines have the written-ahead ones.
+        let hears = plan.is_none() && strip::may_hear_input(s, t);
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
@@ -1532,45 +2445,72 @@ impl MixEngine {
             let fader = send_fader(t, i, blk.clock(age), frames);
             let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, fader, frames));
             let Some(snd) = snd else {
-                if let Some(line) = strip.send_extra.get_mut(i) {
-                    line.clear();
-                }
+                strip.send_extra.get_mut(i).into_iter().for_each(strip::DelayLine::clear);
+                strip.send_kept.get_mut(i).into_iter().for_each(strip::AheadLine::clear);
                 continue;
             };
-            // A send to the main mix or an output path waits as a track output there does, so it
-            // stays in step with the aux returns and master inserts that reach those channels. An
-            // input heard without a wait does not wait here either. The line is fed while the send
-            // is silent too, so it never plays out older audio. The copy goes through `outbuf`,
-            // which the track output below refills.
-            let wait = match &snd.target {
-                Route::Main | Route::Hardware(_) if !strip.heard_whole_block() => self.route_wait(s, t, &snd.target),
-                _ => 0,
-            };
-            // A monitored input did not wait, but the aux on its bus goes by the tracks that did. A
-            // split block is already lined up by its age.
-            let skipped = if strip.heard_whole_block() { self.track_latency.saturating_sub(strip.latency) } else { 0 };
+            // An input heard without a wait does not wait here either, but for what lines it up with
+            // its own copy on the main mix (`kept`, see `kept_wait`). The lines are fed while the
+            // send is silent too, so they never play out older audio. The copy goes through
+            // `outbuf`, which the track output below refills.
+            let (wait, kept, skipped) = self.send_waits(s, t, strip, &snd.target, hears, plan.is_some());
+            let whole = strip.heard_whole_block();
             let tap = if snd.pre_fader { &mut strip.pre } else { &mut strip.buf };
             let heard = strip.heard.clone();
-            let delayed = strip.send_extra.get_mut(i).is_some_and(|line| delay_send(line, wait, tap, &mut strip.outbuf, frames, heard));
+            let lines = strip.send_extra.get_mut(i).zip(strip.send_kept.get_mut(i));
+            let delayed = lines.is_some_and(|(line, ahead)| {
+                if hears != strip.hears {
+                    if hears {
+                        ahead.take_from(line);
+                    } else {
+                        ahead.hand_to(line, wait);
+                    }
+                }
+                if hears {
+                    if wait == 0 && kept == 0 && ahead.is_empty() {
+                        return false;
+                    }
+                    fill_from(&mut strip.outbuf, tap, frames);
+                    ahead.process(&mut strip.outbuf, frames, heard, wait, kept);
+                    return true;
+                }
+                delay_send(line, if whole { 0 } else { wait }, tap, &mut strip.outbuf, frames, heard)
+            });
             // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
             // pre-fader send taps the signal before them and keeps sending.
-            if strip.muted && !snd.pre_fader {
-                continue;
-            }
             let tap: &[Vec<f32>] = if delayed { &strip.outbuf } else { tap };
             let aligned_by = if snd.pre_fader { strip.align_pre.len } else { strip.align.len };
-            let waited = age.delayed(if delayed { wait } else { 0 });
+            // How long the frames outside the input wait (all of a block heard whole wait as the
+            // input), and the input frames.
+            let (wait, kept) = match (delayed, hears) {
+                (false, _) => (0, 0),
+                (true, true) => (if whole { kept } else { wait }, kept),
+                (true, false) => (wait, 0),
+            };
+            let waited = age.delayed(wait);
             // A send goes to a bus or to an output path, in that path's width.
-            let Some((dst, dst_fmt, mut dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
+            let Some((target, dst_fmt, dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
             else {
                 continue;
             };
             // Send pan and mute automation is read on bus sends (docs/send-automation.md); a send
             // to an output path keeps its static controls.
             let ordinary = dst_age.is_some() && !src_fmt.is_ambisonic() && !dst_fmt.is_ambisonic();
+            let edge = plan.as_ref().and_then(|p| p.edge(t.id, i + 1));
+            let dst = match (&mut plan, edge) {
+                (Some(p), Some(edge)) => p.scratch(edge, frames, false),
+                _ => &mut *target,
+            };
+            let mut aged = false;
+            let mut opened = false;
             for (span, live) in nonempty(spans) {
-                let clock = blk.clock(if live { age.sooner(aligned_by) } else { waited });
-                let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))).flatten();
+                // Even a muted tap drains the contribution already in flight.
+                if strip.muted && !snd.pre_fader {
+                    continue;
+                }
+                let clock = blk.clock(if live { age.sooner(aligned_by).delayed(kept) } else { waited });
+                let mute =
+                    ordinary.then(|| send_automation::Reader::for_send_prepared(t, AutoParam::SendMute, i, clock.at(span.start), validity)).flatten();
                 if mute.is_none() && snd.mute {
                     continue;
                 }
@@ -1580,15 +2520,12 @@ impl MixEngine {
                 }
                 // Held shut for the whole span by its mute lane, or after the fader by the track's, nothing goes in
                 // that the return could play later. A pre-fader send taps the strip before the track's mute lane.
-                if let Some(dst_age) = &mut dst_age {
-                    let track_delay = if live { 0 } else { strip.align.len + if delayed { wait } else { 0 } };
-                    let open =
-                        mute.as_ref().is_none_or(|mute| mute.opens(clock, span.clone())) && (snd.pre_fader || !shut_by_lane(&span, track_delay));
-                    dst_age.include(waited.delayed(skipped), strip.resting, open);
-                }
+                aged = true;
+                let track_delay = if live { kept } else { strip.align.len + wait };
+                opened |= mute.as_ref().is_none_or(|mute| mute.opens(clock, span.clone())) && (snd.pre_fader || !shut_by_lane(&span, track_delay));
                 let src = with_level(moving, clock, span.clone(), tap, &mut self.send_buf);
                 let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
-                    .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(span.start)))
+                    .then(|| send_automation::Reader::for_send_prepared(t, AutoParam::SendPan, i, clock.at(span.start), validity))
                     .flatten();
                 if let Some(pan) = pan {
                     send_automation::apply_mono_stereo(src, span, &mut *dst, gain, law, clock, pan, mute);
@@ -1612,7 +2549,7 @@ impl MixEngine {
                         apply_gain_span(moving.as_slice().as_flattened(), clock, span.clone(), SEND_LEVEL_MAX_DB, &mut feed.buf);
                         // A pre-fader send taps the strip before the mute and keeps sending.
                         if !snd.pre_fader
-                            && let Some(muted) = muted_at(if live { 0 } else { strip.align.len + wait })
+                            && let Some(muted) = muted_at(if live { kept } else { strip.align.len + wait })
                         {
                             feed.gate(span.clone(), muted);
                         }
@@ -1623,7 +2560,7 @@ impl MixEngine {
                 if let Some(mute) = mute {
                     // The filtered send is gated by the same mute, read with a cursor of its own.
                     if let Some((feed, onto)) = filtered
-                        && let Some(mute) = send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))
+                        && let Some(mute) = send_automation::Reader::for_send_prepared(t, AutoParam::SendMute, i, clock.at(span.start), validity)
                     {
                         send_automation::apply_gated(feed, span.clone(), &mut *dst, &onto, gain, clock, mute);
                     }
@@ -1635,6 +2572,15 @@ impl MixEngine {
                     apply_matrix_span(src, span, &mut *dst, &m, gain);
                 }
             }
+            if let (Some(p), Some(edge)) = (&mut plan, edge) {
+                let tap_age = if p.bypassed() && !aged { send_automation::SignalAge::Empty } else { age };
+                let shifted = p.add(edge, target, frames, tap_age, aged, strip.heard.clone());
+                if let Some(mut dst_age) = dst_age {
+                    dst_age.include(shifted, strip.resting, opened);
+                }
+            } else if aged && let Some(mut dst_age) = dst_age {
+                dst_age.include(waited.delayed(skipped), strip.resting, opened);
+            }
         }
     }
 }
@@ -1644,14 +2590,43 @@ fn nonempty(spans: &[(std::ops::Range<usize>, bool); 3]) -> impl Iterator<Item =
     spans.iter().filter(|(span, _)| !span.is_empty()).map(|(span, live)| (span.clone(), *live))
 }
 
+/// One route's tap and format, for priming its history from a strip's delay line.
+struct Feed {
+    pre_fader: bool,
+    src_fmt: ChannelFormat,
+    dst_fmt: ChannelFormat,
+    gain: f32,
+    front: bool,
+}
+
+/// The history a route lacks that a strip's delay line can give: the frames the route holds, and how
+/// many older ones to add before them.
+#[derive(Clone, Copy)]
+struct Missing {
+    have: usize,
+    frames: usize,
+}
+
+/// Without surround pan, a mono or stereo output feeds only L/R of a speaker layout: the rest stays zero.
+fn front_feed(t: &Track, src_channels: usize, dst_fmt: ChannelFormat) -> bool {
+    src_channels <= 2 && t.mixer.surround.is_none() && matches!(dst_fmt.speakers(), [Speaker::L, Speaker::R, _, ..])
+}
+
 std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is, and a VCA
-/// passes no audio at all.
+/// Tracks the engine keeps a strip for (buffers, meters, plugin instances). A basic folder only
+/// groups tracks and has no audio path: it gets none, and its members play through their own
+/// outputs.
+pub(crate) fn has_strip(t: &Track) -> bool {
+    t.kind != TrackKind::BasicFolder
+}
+
+/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is; a VCA and a
+/// basic folder pass no audio at all.
 pub fn has_pan_and_sends(kind: TrackKind) -> bool {
-    !matches!(kind, TrackKind::Master | TrackKind::Vca)
+    !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder)
 }
 
 /// Whether a send waits as a track output to the main mix or an output path does.
@@ -1659,8 +2634,22 @@ fn waits_as_output(send: &soundcraft_model::SendSlot) -> bool {
     matches!(send.target, Route::Main | Route::Hardware(_))
 }
 
+/// Which delay lines a send slot of `t` needs room in before playback: its plain line where the send may wait
+/// ([`waits_as_output`]), and its written-ahead line ([`strip::AheadLine`]) for any send of a track that may come to
+/// hear its input, a bus send too.
+fn send_room(t: &Track, send: &Option<soundcraft_model::SendSlot>) -> (bool, bool) {
+    let live = is_live(t);
+    (live && send.as_ref().is_some_and(waits_as_output), live && !is_aux(t) && send.is_some())
+}
+
+/// Tracks whose strip renders this block.
 fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
+}
+
+/// Whether a track hears its audio input while the transport is stopped: a bus, or a device's when that is open.
+pub fn monitors_audio_input(s: &Session, device_open: bool) -> bool {
+    s.tracks.iter().any(|t| is_live(t) && (device_open || matches!(t.mixer.input, Route::Bus(_))) && strip::listens(s, t, true))
 }
 
 /// The buffers a track output or send to `route` mixes into, their format, and for a bus its
@@ -1756,18 +2745,18 @@ fn fitted_channels(path: &soundcraft_model::OutputPath, channels: usize) -> Opti
 }
 
 /// Physical channels of output path `i` on a device of `channels` outputs; the main mix's (the
-/// first) starts at `main_first` ([`main_first_channel`]), as playback puts it. `None` for a path
+/// first) are `main`. `None` for a path
 /// that does not fit the device ([`fitted_channels`]), as nothing is played on it.
-fn path_channels(s: &Session, i: usize, main_first: usize, channels: usize) -> Option<std::ops::Range<usize>> {
+fn path_channels(s: &Session, i: usize, main: &std::ops::Range<usize>, channels: usize) -> Option<std::ops::Range<usize>> {
     let path = s.outputs.get(i)?;
-    if i == 0 { Some(main_first..main_first + main_channels(s)) } else { fitted_channels(path, channels) }
+    if i == 0 { Some(main.clone()) } else { fitted_channels(path, channels) }
 }
 
 /// Add to `paths` (indices into `Session::outputs`) every path that shares a physical channel
 /// with one of them on a device of `channels` outputs, directly or through a chain of such paths:
 /// they sum there. A path that does not fit the device plays nothing, so it links no others.
-fn close_overlaps(s: &Session, main_first: usize, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
-    scratch.close(s.outputs.len(), |i| path_channels(s, i, main_first, channels), paths);
+fn close_overlaps(s: &Session, main: std::ops::Range<usize>, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
+    scratch.close(s.outputs.len(), |i| path_channels(s, i, &main, channels), paths);
 }
 
 /// Scratch space for [`close_overlaps`], kept between blocks so it does not allocate once grown.
@@ -1796,29 +2785,54 @@ impl Overlaps {
                 *m = true;
             }
         }
-        let mut run = 0;
-        while run < self.spans.len() {
-            // The run that starts here, and whether one of its paths is in `paths`.
-            let (mut end, mut joined, mut next) = (0, false, run);
-            while let Some(&(start, stop, i)) = self.spans.get(next) {
-                if next > run && start >= end {
-                    break;
-                }
-                end = end.max(stop);
-                joined |= self.member.get(i).copied().unwrap_or(false);
-                next += 1;
-            }
-            if joined {
-                for &(_, _, i) in self.spans.get(run..next).unwrap_or(&[]) {
-                    if let Some(m) = self.member.get_mut(i).filter(|m| !**m) {
-                        *m = true;
+        overlap_groups(&self.spans, |group| {
+            if group.iter().any(|&(_, _, i)| self.member[i]) {
+                for &(_, _, i) in group {
+                    if !self.member[i] {
+                        self.member[i] = true;
                         paths.push(i);
                     }
                 }
             }
-            run = next;
-        }
+        });
     }
+}
+
+/// Sorted device spans form a join wherever their channels overlap, even transitively.
+fn overlap_groups(mut spans: &[(usize, usize, usize)], mut visit: impl FnMut(&[(usize, usize, usize)])) {
+    while let Some(&(_, mut end, _)) = spans.first() {
+        let mut count = 1;
+        for &(start, stop, _) in &spans[1..] {
+            if start >= end {
+                break;
+            }
+            end = end.max(stop);
+            count += 1;
+        }
+        let (group, rest) = spans.split_at(count);
+        visit(group);
+        spans = rest;
+    }
+}
+
+/// Where track `t` plays, each with whether it is a pre-fader send: its output, and each send its
+/// static controls do not keep silent. A muted send plays only where its mute automation is read
+/// (bus sends, as `route_sends` reads it), and one at the silent floor only with level automation
+/// read. A `silenced` track (its own mute, its active VCA master's, or the solo; automation only
+/// adds mutes) plays nowhere but by its pre-fader sends.
+fn audible_routes<'a>(s: &'a Session, t: &'a Track, silenced: bool) -> impl Iterator<Item = (&'a Route, bool)> {
+    let sends = t.mixer.sends.iter().enumerate().filter_map(move |(i, snd)| {
+        let snd = snd.as_ref().filter(|snd| !silenced || snd.pre_fader)?;
+        let ordinary = match &snd.target {
+            Route::Bus(b) => !t.format.is_ambisonic() && !s.busses.iter().any(|x| x.id == *b && x.format.is_ambisonic()),
+            _ => false,
+        };
+        let unmutes = ordinary && send_automation::Reader::for_send(t, AutoParam::SendMute, i, 0).is_some();
+        let automated =
+            t.mixer.automation_mode.reads() && t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).is_some_and(|l| !l.points.is_empty());
+        ((!snd.mute || unmutes) && (automated || snd.level_db > soundcraft_dsp::MIN_DB)).then_some((&snd.target, snd.pre_fader))
+    });
+    (!silenced).then_some((&t.mixer.output, false)).into_iter().chain(sends)
 }
 
 fn is_aux(t: &Track) -> bool {
@@ -1837,3 +2851,6 @@ mod tests;
 
 #[cfg(test)]
 mod send_age_tests;
+
+#[cfg(test)]
+mod bus_input_tests;

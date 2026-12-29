@@ -72,10 +72,13 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
         let offset = soundcraft_mix::midi_offset(s, t);
         let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
         let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
-        // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
-        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        // A track that monitors the bus that is its input plays that instead of its clips (`tracks_heard_in`).
+        let on_bus = soundcraft_mix::can_play_bus(t) && t.mixer.input_monitor;
+        // A plugin's sample is heard only while its track plays something; a track without a playlist, or one on a bus, is
+        // fed by others.
+        let sounding = on_bus || !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
         let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
-        let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
+        let clips = t.clips().iter().filter(|c| !on_bus && plays(c)).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
             let place = (t.id, source);
             if seen.insert(place) {
@@ -244,10 +247,12 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
 
 /// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
 /// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+/// A bypassed clip gain isn't heard, so it stays on the clip, bypassed.
 pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
-    if !c.is_audio() {
+    let bypassed = soundcraft_mix::clip_gain_bypassed(s, id);
+    if !c.is_audio() || (bypassed && !effects) {
         return Ok(false);
     }
     refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
@@ -271,12 +276,15 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     let src = add_rendered(s, folder.as_ref(), &format!("{}_gain", c.name), buf);
     if let Some(cl) = s.find_clip_mut(id) {
         cl.content = ClipContent::Audio { source: src, offset: 0 };
-        cl.gain_db = 0.0;
-        cl.gain_env.clear();
+        if !bypassed {
+            cl.gain_db = 0.0;
+            cl.gain_env.clear();
+        }
         // The new source is the clip as it already sounds, stretch included.
         // Keeping the old ratio would play that audio through the stretch again.
         cl.stretch = 1.0;
     }
+    crate::cmd::more_util::audio_rendered(s, &c, c.length);
     Ok(true)
 }
 
@@ -359,12 +367,6 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Ok(None);
     }
     let fmt = tr.format;
-    if fmt.channels() > soundcraft_mix::MAX_CHANNELS {
-        return Err(EngineError::BadParams(
-            "track.commit".into(),
-            format!("track commit supports at most {} channels; cannot render {}", soundcraft_mix::MAX_CHANNELS, fmt.label()),
-        ));
-    }
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
     let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
     let frames = usize::try_from(end).map_err(|_| too_long())?;

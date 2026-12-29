@@ -14,6 +14,11 @@ fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     .clear();
 }
 
+/// What the piano keys, the vertical zoom slider and the margin take beside the roll.
+const BESIDE_ROLL: f32 = 70.0;
+/// The time scroll bar and horizontal zoom slider under the velocity lane.
+const FOOTER: f32 = 20.0;
+
 /// The MIDI editor's last laid-out body rectangle, stored by the dock.
 fn panel(ctx: &egui::Context) -> Rect {
     ctx.data(|data| data.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap()
@@ -43,6 +48,44 @@ fn a_selected_video_clip_is_not_a_midi_target() {
     assert!(matches!(clip.content, ClipContent::Midi { .. }));
 }
 
+/// With the selections unlinked, a key of the MIDI Keyboard window still enters its note behind the one before it, in the
+/// selected clip, also past its end: the edit insertion moves on, and the timeline selection stays (#1925).
+#[test]
+fn unlinked_step_entry_moves_only_the_edit_insertion() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let [_, clip] = [(0, 96_000), (96_000, 1_000)].map(|(start, length)| {
+        app.run("midi.new_clip", json!({"track": "Keys", "start": start, "length": length})).unwrap()["clip"].as_u64().unwrap()
+    });
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    // The keys are painted right above the hint.
+    let hint = h.get_by_label(
+        "Click and hold keys to play the record-enabled or monitored instruments; while stopped, a click also step-enters the note into the selected MIDI clip at the insertion point.",
+    ).rect();
+    let key = pos2(hint.min.x + 3.0, hint.min.y - 10.0);
+    for _ in 0..2 {
+        h.hover_at(key);
+        h.drag_at(key);
+        h.drop_at(key);
+        h.run_steps(2);
+    }
+    let s = h.state().engine.session();
+    let ClipContent::Midi { sequence } = &s.find_clip(ClipId(clip)).unwrap().1.content else { panic!("not a MIDI clip") };
+    let starts: Vec<_> = sequence.notes.iter().map(|n| n.start).collect();
+    assert_eq!(starts, [0, soundcraft_time::TICKS_PER_QUARTER / 2]);
+    assert_eq!(s.edit.timeline_selection, soundcraft_time::Range::new(96_000, 97_000));
+}
+
 #[test]
 fn only_pencil_inserts_notes_in_the_midi_roll() {
     use soundcraft_model::Tool;
@@ -61,7 +104,7 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
     let point = pos2(body.left() + 200.0, body.top() + 60.0);
     for tool in Tool::ALL.into_iter().filter(|tool| *tool != Tool::Pencil).chain([Tool::Pencil]) {
         app.run("edit.tool", json!({"tool": tool.id()})).unwrap();
-        let before = app.engine.session().clone();
+        let mut before = app.engine.session().clone();
         frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
         frame(&ctx, &mut app, vec![button(point, true)]);
         frame(&ctx, &mut app, vec![button(point, false)]);
@@ -70,6 +113,15 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
         if tool == Tool::Pencil {
             assert_eq!(sequence.notes.len(), 1);
             app.run("edit.undo", json!({})).unwrap();
+        } else {
+            // An empty click may move the insertion point without editing notes or clips.
+            let edit = &app.engine.session().edit;
+            assert!(edit.selection.is_empty());
+            before.edit.selection = edit.selection;
+            if before.edit.link_timeline_edit {
+                assert_eq!(edit.timeline_selection, edit.selection);
+                before.edit.timeline_selection = edit.timeline_selection;
+            }
         }
         assert!(*app.engine.session() == before, "{tool:?} click must not change the session");
     }
@@ -107,8 +159,8 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
 
 fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
     let rect = panel(&h.ctx);
-    let x = rect.left() + 48.0 + (start + 70) as f32 / 1920.0 * (rect.width() - 52.0);
-    let y = rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
+    let x = rect.left() + 48.0 + (start + 70) as f32 / 1920.0 * (rect.width() - BESIDE_ROLL);
+    let y = rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.view.scroll + 4.5;
     let point = pos2(x, y);
     h.event(Event::PointerMoved(point));
     h.event(button(point, true));
@@ -168,6 +220,238 @@ fn selected_notes(app: &SoundApp, clip: ClipId) -> Vec<(u8, i64)> {
 
 const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
 
+fn click_roll_at(h: &mut Harness<'_, SoundApp>, tick: f32, pitch: u8) {
+    let rect = panel(&h.ctx);
+    let point = pos2(
+        rect.left() + 48.0 + tick / 1920.0 * (rect.width() - BESIDE_ROLL),
+        rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.view.scroll + 4.5,
+    );
+    h.event(Event::PointerMoved(point));
+    h.event(button(point, true));
+    h.step();
+    h.event(button(point, false));
+    h.step();
+}
+
+#[test]
+fn clicking_empty_roll_places_the_edit_cursor() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().run("edit.mode", json!({"mode": "grid"})).unwrap();
+    click_note(&mut h, 62, 300);
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
+    let before = notes(h.state(), clip).to_vec();
+
+    click_roll_at(&mut h, 980.0, 62);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection.start, s.tempo.tick_to_samples(960, s.sample_rate), "the cursor snaps to the grid");
+    assert!(s.edit.selection.is_empty());
+    assert!(s.edit.selected_clips.contains(&clip), "the edited clip stays selected");
+    assert_eq!(midi_editor::target_clip(h.state()), Some(clip));
+    assert_eq!(notes(h.state(), clip), before, "the click leaves notes unchanged");
+}
+
+#[test]
+fn the_edit_cursor_is_visible_only_within_the_actual_clip_bounds() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+
+    for start in [1200, 1013] {
+        let end = start + 48_000;
+        let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":start, "end":end})).unwrap()["clip"].as_u64().unwrap();
+        app.run("edit.select", json!({"clips":[clip]})).unwrap();
+        for (sample, expected_fraction) in [(start - 1, None), (start, Some(0.0)), (start + 24_000, Some(0.5)), (end, Some(1.0)), (end + 1, None)] {
+            app.run("edit.select", json!({"start":sample, "keep_clips":true})).unwrap();
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            let body = panel(&ctx);
+            let roll_left = body.left() + 48.0;
+            let roll_right = roll_left + body.width() - BESIDE_ROLL;
+            let cursor = drawn_midi_cursor(&ctx, &mut app, body);
+            match expected_fraction {
+                Some(fraction) => {
+                    let cursor = cursor.unwrap_or_else(|| panic!("cursor at sample {sample} in clip {start}..{end}"));
+                    let expected_x = egui::lerp(roll_left..=roll_right, fraction);
+                    assert!((cursor - expected_x).abs() < 0.02, "cursor at sample {sample}: {cursor} vs {expected_x}");
+                }
+                None => assert!(cursor.is_none(), "cursor outside clip at sample {sample}"),
+            }
+        }
+    }
+}
+
+fn drawn_midi_cursor(ctx: &egui::Context, app: &mut SoundApp, body: Rect) -> Option<f32> {
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
+    let mut output = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+    output.textures_delta.clear();
+    let cursors: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if stroke.color == soundcraft_ui_egui::theme::Tokens::current().insertion
+                    && points[0].y == body.top() + 22.0
+                    && points[0].x == points[1].x =>
+            {
+                Some(points[0].x)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(cursors.len() <= 1, "the roll has at most one edit cursor");
+    cursors.first().copied()
+}
+
+#[test]
+fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":1013, "end":1063})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips":[clip]})).unwrap();
+    app.run("edit.mode", json!({"mode":"slip", "snap_to_grid":false})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = panel(&ctx);
+    let left = body.left() + 48.0;
+    let width = body.width() - BESIDE_ROLL;
+    let point = pos2(left + width * 0.25, body.top() + 60.0);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
+    frame(&ctx, &mut app, vec![button(point, true)]);
+    frame(&ctx, &mut app, vec![button(point, false)]);
+    let sample = app.engine.session().edit.selection.start;
+    let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+    assert!((sample - 1026).abs() <= 1, "quarter-width click selected sample {sample}");
+    assert!((cursor - point.x).abs() <= width / 100.0 + 0.02, "cursor {cursor} should be near click {}", point.x);
+
+    app.run("event.tempo", json!({"at":1050, "bpm":60.0})).unwrap();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let point = pos2(left + width * 0.9, body.top() + 60.0);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
+    frame(&ctx, &mut app, vec![button(point, true)]);
+    frame(&ctx, &mut app, vec![button(point, false)]);
+    let sample = app.engine.session().edit.selection.start;
+    let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+    assert!((sample - 1054).abs() <= 1, "click after the tempo change selected sample {sample}");
+    assert!((cursor - point.x).abs() <= width / 80.0 + 0.02, "cursor after the tempo change should be near the click");
+}
+
+#[test]
+fn a_snapped_roll_click_can_reach_the_clip_end() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
+    let clip = ClipId(app.run("midi.new_clip", json!({"track":"Keys", "start":0, "end":48000})).unwrap()["clip"].as_u64().unwrap());
+    app.run("view.grid", json!({"value":"1/16"})).unwrap();
+    app.run("edit.select", json!({"tracks":["Keys"], "start":0})).unwrap();
+    let tracks = app.engine.session().edit.selected_tracks.clone();
+    let history = app.engine.undo_history().len();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = panel(&ctx);
+    let left = body.left() + 48.0;
+    let width = body.width() - BESIDE_ROLL;
+    for (mode, snap) in [("grid", false), ("slip", true)] {
+        app.run("edit.mode", json!({"mode":mode, "snap_to_grid":snap})).unwrap();
+        for (tick, expected_sample, expected_fraction) in [(970.0, 24000, 0.5), (1900.0, 48000, 1.0)] {
+            let point = pos2(left + width * tick / 1920.0, body.top() + 60.0);
+            frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
+            frame(&ctx, &mut app, vec![button(point, true)]);
+            frame(&ctx, &mut app, vec![button(point, false)]);
+            let sample = app.engine.session().edit.selection.start;
+            let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+            assert_eq!(sample, expected_sample, "{mode} click at tick {tick}");
+            assert!((cursor - (left + width * expected_fraction)).abs() < 0.02, "cursor shows the snapped position");
+            assert_eq!(midi_editor::target_clip(&app), Some(clip));
+            assert_eq!(app.engine.session().edit.selected_tracks, tracks);
+            assert_eq!(app.engine.undo_history().len(), history);
+        }
+        app.run("edit.restore_last_selection", json!({})).unwrap();
+        assert_eq!(app.engine.session().edit.selection.start, 24000);
+        assert_eq!(app.engine.session().edit.selected_tracks, tracks);
+    }
+}
+
+#[test]
+fn an_empty_roll_click_in_slip_mode_keeps_the_chosen_position() {
+    use soundcraft_time::TICKS_PER_QUARTER;
+
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().run("edit.mode", json!({"mode": "slip"})).unwrap();
+    let before = notes(h.state(), clip).to_vec();
+    click_roll_at(&mut h, 1234.5, 62);
+    let s = h.state().engine.session();
+    let left = s.tempo.tick_to_samples(1234, s.sample_rate);
+    let right = s.tempo.tick_to_samples(1235, s.sample_rate);
+    let midpoint = left + (right - left) / 2;
+    assert!((s.edit.selection.start - midpoint).abs() <= 2, "Slip keeps the position between ticks");
+    assert_eq!(midi_editor::target_clip(h.state()), Some(clip));
+    assert_eq!(notes(h.state(), clip), before);
+
+    h.state_mut().run("event.tempo", json!({"at": 24000, "bpm": 60.0})).unwrap();
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    let (_, c) = s.find_clip(clip).unwrap();
+    let len = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
+    let boundary = s.tempo.tick_to_samples(TICKS_PER_QUARTER, s.sample_rate);
+    let rate = s.sample_rate.as_f64();
+    for (delta, bpm) in [(-0.5_f64, 120.0), (0.0, 60.0), (0.5, 60.0)] {
+        let tick = TICKS_PER_QUARTER as f64 + delta;
+        click_roll_at(&mut h, (tick / len as f64 * 1920.0) as f32, 62);
+        let actual = h.state().engine.session().edit.selection.start;
+        let expected = boundary + (delta * rate * 60.0 / (bpm * TICKS_PER_QUARTER as f64)).round() as i64;
+        assert!((actual - expected).abs() <= 2, "at {tick} ticks: {actual} vs {expected}");
+    }
+    assert_eq!(notes(h.state(), clip), before);
+}
+
+#[test]
+fn moving_the_cursor_keeps_a_track_selected_midi_target() {
+    use soundcraft_model::{ChannelFormat, Clip, SourceId, Track, TrackKind};
+
+    let (mut h, _) = midi_history_harness();
+    let app = h.state_mut();
+    app.run("track.new", json!({"name":"Other", "kind":"midi"})).unwrap();
+    let clip = ClipId(app.run("midi.new_clip", json!({"track":"Other", "start":24000, "end":72000})).unwrap()["clip"].as_u64().unwrap());
+    let s = app.engine.session_mut();
+    let video_track = s.add_track(TrackKind::Video, ChannelFormat::Mono, None);
+    let video = s.new_clip_id();
+    let source = SourceId(s.alloc());
+    s.track_mut(video_track).and_then(Track::playlist_mut).unwrap().clips.push(Clip::video(video, "picture", source, 0, 0, 48000));
+    app.run("edit.select", json!({"clips":[video.0]})).unwrap();
+    app.run("edit.select", json!({"tracks":["Keys", "Other"], "start":60000, "keep_clips":true})).unwrap();
+    assert_eq!(midi_editor::target_clip(app), Some(clip));
+    let tracks = app.engine.session().edit.selected_tracks.clone();
+    let selection = app.engine.session().edit.selection;
+    let history = app.engine.undo_history().len();
+    h.run_steps(3);
+
+    // This position overlaps the clip on the earlier selected track.
+    click_roll_at(&mut h, 480.0, 62);
+    assert_eq!(midi_editor::target_clip(h.state()), Some(clip));
+    assert_eq!(h.state().engine.session().edit.selected_tracks, tracks);
+    assert_eq!(h.state().engine.session().edit.selected_clips, [video, clip]);
+    assert_eq!(h.state().engine.undo_history().len(), history);
+    h.state_mut().run("edit.restore_last_selection", json!({})).unwrap();
+    let edit = &h.state().engine.session().edit;
+    assert_eq!(edit.selection, selection, "restoring selection returns to before the click");
+    assert_eq!(edit.selected_tracks, tracks, "restoring selection preserves the original tracks");
+}
+
 #[test]
 fn reorder_does_not_select_a_different_note_on_undo_history_or_redo() {
     let (mut h, clip) = midi_history_harness();
@@ -180,11 +464,11 @@ fn reorder_does_not_select_a_different_note_on_undo_history_or_redo() {
     assert_eq!(note_order(h.state(), clip), after);
     assert_eq!(selected_notes(h.state(), clip), [(62, 540)]);
 
-    let scroll = h.state().midi.scroll;
+    let scroll = h.state().midi.view.scroll;
     history_key(&mut h, Key::Z, CTRL);
     assert_eq!(note_order(h.state(), clip), before);
     assert!(selected_notes(h.state(), clip).is_empty());
-    assert_eq!((h.state().midi.clip, h.state().midi.scroll), (Some(clip), scroll));
+    assert_eq!((h.state().midi.clip, h.state().midi.view.scroll), (Some(clip), scroll));
 
     click_note(&mut h, 62, 300);
     assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
@@ -200,7 +484,7 @@ fn reorder_does_not_select_a_different_note_on_undo_history_or_redo() {
     h.run_steps(3);
     assert_eq!(note_order(h.state(), clip), before);
     assert!(selected_notes(h.state(), clip).is_empty());
-    assert_eq!((h.state().midi.clip, h.state().midi.scroll), (Some(clip), scroll));
+    assert_eq!((h.state().midi.clip, h.state().midi.view.scroll), (Some(clip), scroll));
 }
 
 #[test]
@@ -326,8 +610,8 @@ fn shift_at_the_velocity_press_adds_the_stem_even_if_released_before_the_drag() 
     h.step();
     let rect = panel(&h.ctx);
     // The second note's stem (start 300) in the velocity lane along the panel's bottom edge.
-    let x = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
-    let press = pos2(x, rect.bottom() - 20.0);
+    let x = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0;
+    let press = pos2(x, rect.bottom() - FOOTER - 20.0);
     let shift = Modifiers::SHIFT;
     h.event(Event::ModifiersChanged(shift));
     h.event(Event::PointerMoved(press));
@@ -351,8 +635,8 @@ fn a_velocity_click_picks_the_stem_and_reads_shift_where_the_button_went_down() 
     h.state_mut().midi.selected = vec![0];
     h.step();
     let rect = panel(&h.ctx);
-    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0) + 1.0;
-    let y = rect.bottom() - 20.0;
+    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0;
+    let y = rect.bottom() - FOOTER - 20.0;
     // A click that drifts off the stem before the button comes up (still a click, not a drag)
     // picks the stem it went down on, not what lies where it came up.
     let press = pos2(stem(300.0) - 5.0, y);
@@ -391,8 +675,8 @@ fn a_velocity_click_that_drifts_up_selects_without_changing_velocity() {
     h.state_mut().midi.selected = vec![0];
     h.step();
     let rect = panel(&h.ctx);
-    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
-    let press = pos2(stem, rect.bottom() - 20.0);
+    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0;
+    let press = pos2(stem, rect.bottom() - FOOTER - 20.0);
     let velocities = |h: &Harness<'_, SoundApp>| notes(h.state(), clip).iter().map(|n| n.velocity).collect::<Vec<_>>();
     let (before, history) = (velocities(&h), h.state().engine.undo_history());
     // The pointer drifts up a little between the button going down and coming up: still a click.
@@ -415,8 +699,8 @@ fn a_one_frame_velocity_click_takes_place_and_shift_from_its_press_event() {
     h.state_mut().midi.selected = vec![0];
     h.step();
     let rect = panel(&h.ctx);
-    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0) + 1.0;
-    let y = rect.bottom() - 20.0;
+    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0;
+    let y = rect.bottom() - FOOTER - 20.0;
     // `frame_mods` are the modifiers the frame reports; the press and release carry their own.
     let click = |h: &mut Harness<'_, SoundApp>, at: Pos2, up: Pos2, frame_mods: Modifiers, down_mods: Modifiers, up_mods: Modifiers| {
         one_frame(
@@ -459,9 +743,9 @@ fn a_velocity_click_that_drifts_off_the_top_of_the_lane_changes_no_velocity() {
     h.state_mut().midi.selected = vec![0];
     h.step();
     let rect = panel(&h.ctx);
-    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0;
     // Pressed just inside the lane's top edge, then drifting up out of it by less than a drag.
-    let press = pos2(stem, rect.bottom() - 63.0);
+    let press = pos2(stem, rect.bottom() - FOOTER - 63.0);
     let before = velocities_and_history(&h, clip);
     h.event(Event::PointerMoved(press));
     h.event(button(press, true));
@@ -480,7 +764,7 @@ fn a_velocity_click_uses_up_its_press() {
     h.state_mut().midi.selected = vec![0];
     h.step();
     let rect = panel(&h.ctx);
-    let at = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let at = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0, rect.bottom() - FOOTER - 20.0);
     h.event(Event::PointerMoved(at));
     h.event(button(at, true));
     h.step();
@@ -498,7 +782,7 @@ fn a_secondary_button_drag_on_the_velocity_lane_changes_nothing() {
     h.state_mut().midi.selected = vec![1];
     h.step();
     let rect = panel(&h.ctx);
-    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0, rect.bottom() - FOOTER - 20.0);
     let before = velocities_and_history(&h, clip);
     let right = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
     h.event(Event::PointerMoved(press));
@@ -519,7 +803,7 @@ fn a_slow_velocity_drag_that_ends_where_it_began_restores_the_velocity() {
     h.state_mut().midi.selected = vec![1];
     h.step();
     let rect = panel(&h.ctx);
-    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0, rect.bottom() - FOOTER - 20.0);
     let (before, history) = velocities_and_history(&h, clip);
     h.event(Event::PointerMoved(press));
     h.event(button(press, true));
@@ -639,9 +923,9 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
 #[test]
 fn a_box_whose_finger_the_system_takes_back_adds_no_notes_to_the_next_drag() {
     let (mut h, clip) = midi_history_harness();
-    let (rect, scroll) = (panel(&h.ctx), h.state().midi.scroll);
+    let (rect, scroll) = (panel(&h.ctx), h.state().midi.view.scroll);
     let at = |pitch: u8, tick: f32| {
-        pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0), rect.top() + 26.5 + f32::from(127 - pitch) * 9.0 - scroll)
+        pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - BESIDE_ROLL), rect.top() + 26.5 + f32::from(127 - pitch) * 9.0 - scroll)
     };
     let (above_the_last, below_the_second) = (at(68, 700.0), at(60, 250.0));
     for (phase, pos) in [(TouchPhase::Start, above_the_last), (TouchPhase::Move, below_the_second), (TouchPhase::Cancel, below_the_second)] {
@@ -704,8 +988,8 @@ fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
     let (mut h, clip) = midi_history_harness();
     let rect = panel(&h.ctx);
     let of = |h: &Harness<'_, SoundApp>, pitch: u8, start: f32| {
-        let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0);
-        pos2(x, rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
+        let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - BESIDE_ROLL);
+        pos2(x, rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.view.scroll)
     };
     // Around the last two of the three notes.
     let (from, to) = (of(&h, 68, 250.0), of(&h, 60, 700.0));
@@ -724,7 +1008,7 @@ fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
 /// leaving the button down. Returns where the pointer ended.
 fn drag_stem_up(h: &mut Harness<'_, SoundApp>, start: i64) -> Pos2 {
     let rect = panel(&h.ctx);
-    let press = pos2(rect.left() + 48.0 + start as f32 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let press = pos2(rect.left() + 48.0 + start as f32 / 1920.0 * (rect.width() - BESIDE_ROLL) + 1.0, rect.bottom() - FOOTER - 20.0);
     h.event(Event::PointerMoved(press));
     h.event(button(press, true));
     for dy in [10.0, 20.0, 30.0] {
