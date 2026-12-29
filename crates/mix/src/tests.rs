@@ -1903,6 +1903,15 @@ fn a_lowered_offset_lifts_the_pedal_whose_end_it_skips() {
     assert_eq!(heard, [(3 * 512, [0xB0, 64, 0])]);
 }
 
+/// The notes whose end is skipped end before the pedal of the new place goes down, or it would hold them.
+#[test]
+fn a_moved_offset_ends_the_notes_before_the_pedal_of_the_new_place_goes_down() {
+    // 60 ends at sample 2000, and the pedal goes down at 2250. The change at 1536 goes on from 3584.
+    let s = one_midi_clip(&[(60, 0, 80)], &[(90, CtrlKind::Cc(64), 127), (300, CtrlKind::Cc(64), 0)]);
+    let heard = heard_after_a_change(s, "clap:test.wire", 3 * 512, |s| set_offset(s, -2048.0));
+    assert_eq!(heard, [(3 * 512, [0x80, 60, 0]), (3 * 512, [0xB0, 64, 127]), (7500 - 2048, [0xB0, 64, 0])]);
+}
+
 /// Raising it over the first pedal-down and bend takes them back until they come again, on their own channel.
 #[test]
 fn a_raised_offset_takes_back_the_controllers_that_are_ahead_again() {
