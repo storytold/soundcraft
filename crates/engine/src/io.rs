@@ -7244,7 +7244,7 @@ mod export_replacement_tests {
     }
 
     /// On Linux a preset's access control list survives a save. The test adds an entry for the
-    /// preset's own owner, which grants nothing new. Where `setfacl` or ACL support is missing it
+    /// preset's own owner, which grants nothing new. Where ACL support is missing it
     /// is skipped with the reason printed, except under CI (`CI` set), where that fails it.
     #[cfg(target_os = "linux")]
     #[test]
@@ -7258,15 +7258,24 @@ mod export_replacement_tests {
             let mut buf = vec![0u8; 64 * 1024];
             rustix::fs::getxattr(file, "system.posix_acl_access", &mut buf[..]).map(|n| buf[..n].to_vec())
         };
-        let entry = format!("u:{}:r", std::fs::metadata(&file).unwrap().uid());
-        match std::process::Command::new("setfacl").args(["-m", &entry]).arg(&file).output() {
-            Ok(out) if out.status.success() => {}
-            other => {
-                assert!(std::env::var_os("CI").is_none(), "setfacl is missing or this filesystem has no ACLs ({other:?})");
-                eprintln!("skipped: setfacl is missing or this filesystem has no ACLs ({other:?})");
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
+        // The list is written straight into the kernel's attribute, so the test needs no `setfacl`
+        // binary on the runner: version 2, then entries sorted as the kernel requires (owner, the
+        // named user, group, mask, other), each a tag, permission bits and an id.
+        let meta = std::fs::metadata(&file).unwrap();
+        let (mode, uid) = (meta.mode(), meta.uid());
+        let (owner, group, other) = (((mode >> 6) & 7) as u16, ((mode >> 3) & 7) as u16, (mode & 7) as u16);
+        let none = u32::MAX;
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(0x01u16, owner, none), (0x02, 4, uid), (0x04, group, none), (0x10, group | 4, none), (0x20, other, none)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        if let Err(err) = rustix::fs::setxattr(&file, "system.posix_acl_access", &acl, rustix::fs::XattrFlags::empty()) {
+            assert!(std::env::var_os("CI").is_none(), "this filesystem has no ACLs ({err:?})");
+            eprintln!("skipped: this filesystem has no ACLs ({err:?})");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         }
         let set = access_list(&file).unwrap();
         write_file_replacing(path, b"new").unwrap();
