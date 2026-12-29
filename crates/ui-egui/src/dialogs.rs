@@ -650,6 +650,26 @@ impl Dialogs {
         self.duplicate_of = None;
     }
 
+    /// Clears focus from the previous window on opening. The caller ignores Enter on that first
+    /// frame because it may be the press that opened the dialog from a menu or the command palette.
+    fn begin_frame(&mut self, ctx: &egui::Context, d: &Dialog) -> bool {
+        let first_frame = !std::mem::replace(&mut self.shown, true);
+        if first_frame || !matches!(d, Dialog::Bounce { .. }) {
+            self.bounce_replace_announced = None;
+        }
+        if first_frame {
+            self.remember_focus(ctx, d);
+            ctx.memory_mut(|m| {
+                m.stop_text_input();
+                m.data.remove::<bool>(name_field_focused_id());
+                // A preset save's outcome belongs to the dialog that made it, however that one closed
+                // (Cancel, OK, or a replaced session).
+                m.data.remove::<String>(attribute_preset_outcome_key());
+            });
+        }
+        first_frame
+    }
+
     /// Remembers the widget that has the keyboard focus as `d` opens, unless `d` took the place of a dialog that did.
     fn remember_focus(&mut self, ctx: &egui::Context, d: &Dialog) {
         if d.keeps_focus() && self.focused_at_open.is_none() {
@@ -1513,22 +1533,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         no_dialog_open(app, ctx);
         return;
     };
-    // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
-    // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
-    let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
-    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
-        app.dialogs.bounce_replace_announced = None;
-    }
-    if first_frame {
-        app.dialogs.remember_focus(ctx, &d);
-        ctx.memory_mut(|m| {
-            m.stop_text_input();
-            m.data.remove::<bool>(name_field_focused_id());
-            // A preset save's outcome belongs to the dialog that made it, however that one closed
-            // (Cancel, OK, or a replaced session).
-            m.data.remove::<String>(attribute_preset_outcome_key());
-        });
-    }
+    let first_frame = app.dialogs.begin_frame(ctx, &d);
     if let Dialog::BatchRenameTracks(dialog) = d {
         show_batch_rename(app, ctx, dialog, first_frame);
         return;
