@@ -605,6 +605,13 @@ pub enum Gesture {
         fade_in: bool,
         to: Samples,
     },
+    /// A crossfade pulled out from the boundary between two clips that touch.
+    Crossfade {
+        track: TrackId,
+        /// The clips before and after the boundary.
+        clips: (soundcraft_model::ClipId, soundcraft_model::ClipId),
+        to: Samples,
+    },
     FadeCurve {
         clip: soundcraft_model::ClipId,
         fade_in: bool,

@@ -2894,6 +2894,67 @@ pub struct FadesMade {
     pub skipped: usize,
 }
 
+/// How far each clip of a pair reaches past the boundary between them in a crossfade, and how far was asked for.
+struct CrossfadeReach {
+    /// Samples the earlier clip is extended by after the boundary.
+    ext_a: Samples,
+    /// Samples the later clip is extended by before the boundary.
+    ext_b: Samples,
+    before: Samples,
+    after: Samples,
+}
+
+/// The crossfade over `range` at the boundary between `a` and the clip `b` that starts where it ends, held to the
+/// audio in their files (`frames`: their lengths, if they have one).
+fn crossfade_reach(a: &Clip, b: &Clip, range: Range, frames: (Option<Samples>, Option<Samples>)) -> CrossfadeReach {
+    // Whether `c`, extended from `was`, still plays every sample from inside its file. Extending
+    // a stretched clip's start rounds its offset, so a whole handle can shift the end past the
+    // file by a frame; a clip that already read past it may not read further.
+    let inside = |c: &Clip, was: &Clip, frames: Option<Samples>| {
+        frames.is_none_or(|n| c.source_offset() >= was.source_offset().min(0) && last_frame(c) <= last_frame(was).max(n - 1))
+    };
+    let boundary = a.end();
+    // `b` keeps starting after `a`: clips with the same start have no order between them, and
+    // the crossfade could then be taken for its reverse.
+    let before = boundary - range.start.max(a.start + 1);
+    let after = range.end.min(b.end()) - boundary;
+    // Handles in timeline samples: the mixer plays a stretched clip from `offset + rel / stretch`,
+    // so each file sample spans `stretch` timeline samples.
+    let a_handle = frames.0.map_or(0, |n| playable_len(n.saturating_sub(a.source_offset()), a.stretch).saturating_sub(a.length)).max(0);
+    let b_handle = timeline_len(b.source_offset(), b.stretch).max(0);
+    // Extend each clip into the other's territory using its handles, as far as it stays
+    // inside its file.
+    let ext_a = (0..=after.min(a_handle).max(0))
+        .rev()
+        .find(|&e| {
+            let mut t = a.clone();
+            t.length += e;
+            inside(&t, a, frames.0)
+        })
+        .unwrap_or(0);
+    let ext_b = (0..=before.min(b_handle).max(0))
+        .rev()
+        .find(|&e| {
+            let mut t = b.clone();
+            trim_start(&mut t, b.start - e);
+            inside(&t, b, frames.1)
+        })
+        .unwrap_or(0);
+    CrossfadeReach { ext_a, ext_b, before, after }
+}
+
+/// The overlap [`create_fades`] over `range` leaves at the boundary between `a` and `b`, or `None` when it makes no
+/// crossfade there.
+pub fn crossfade_span(s: &Session, a: &Clip, b: &Clip, range: Range) -> Option<Range> {
+    let boundary = a.end();
+    if b.start != boundary || range.start >= boundary || range.end <= boundary {
+        return None;
+    }
+    let reach = crossfade_reach(a, b, range, (material_len(s, a), material_len(s, b)));
+    let span = Range::new(boundary - reach.ext_b, boundary + reach.ext_a);
+    (!span.is_empty()).then_some(span)
+}
+
 /// Create fades from a selection (the incumbent's Edit › Fades › Create semantics):
 /// a range across a clip boundary makes a crossfade; at a clip start a fade-in; at its end a fade-out.
 ///
@@ -2912,20 +2973,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         let Some(tr) = s.track(track) else { return out };
         tr.clips().iter().map(|c| (c.id, material_len(s, c))).collect()
     };
-    // Handles in timeline samples, (after the end, before the start): the mixer plays a stretched
-    // clip from `offset + rel / stretch`, so each file sample spans `stretch` timeline samples.
-    let handles = |c: &Clip| {
-        let n = material.iter().find(|m| m.0 == c.id).and_then(|m| m.1);
-        let after = n.map_or(0, |n| playable_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
-        (after.max(0), timeline_len(c.source_offset(), c.stretch).max(0))
-    };
-    // Whether `c`, extended from `was`, still plays every sample from inside its file. Extending
-    // a stretched clip's start rounds its offset, so a whole handle can shift the end past the
-    // file by a frame; a clip that already read past it may not read further.
-    let inside = |c: &Clip, was: &Clip| {
-        let Some(n) = material.iter().find(|m| m.0 == c.id).and_then(|m| m.1) else { return true };
-        c.source_offset() >= was.source_offset().min(0) && last_frame(c) <= last_frame(was).max(n - 1)
-    };
+    let frames = |c: &Clip| material.iter().find(|m| m.0 == c.id).and_then(|m| m.1);
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return out };
     pl.sort();
     let mut xfaded: Vec<ClipId> = Vec::new();
@@ -2935,30 +2983,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
         let boundary = a.end();
         if b.start == boundary && range.start < boundary && range.end > boundary {
-            // `b` keeps starting after `a`: clips with the same start have no order between them, and
-            // the crossfade could then be taken for its reverse.
-            let before = boundary - range.start.max(a.start + 1);
-            let after = range.end.min(b.end()) - boundary;
-            let a_handle = handles(&a).0;
-            let b_handle = handles(&b).1;
-            // Extend each clip into the other's territory using its handles, as far as it stays
-            // inside its file.
-            let ext_a = (0..=after.min(a_handle).max(0))
-                .rev()
-                .find(|&e| {
-                    let mut t = a.clone();
-                    t.length += e;
-                    inside(&t, &a)
-                })
-                .unwrap_or(0);
-            let ext_b = (0..=before.min(b_handle).max(0))
-                .rev()
-                .find(|&e| {
-                    let mut t = b.clone();
-                    trim_start(&mut t, b.start - e);
-                    inside(&t, &b)
-                })
-                .unwrap_or(0);
+            let CrossfadeReach { ext_a, ext_b, before, after } = crossfade_reach(&a, &b, range, (frames(&a), frames(&b)));
             // Neither clip gets a plain fade at this boundary either: that would dip there.
             xfaded.push(a.id);
             xfaded.push(b.id);
