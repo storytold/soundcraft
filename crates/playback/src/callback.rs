@@ -57,6 +57,12 @@ impl Fault {
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
     }
 
+    /// Let the next trouble be reported again: the UI has taken a stall as over and keeps the
+    /// player. A trouble that is still there (a device that is gone) is reported afresh.
+    pub(crate) fn rearm(&self) {
+        self.reported.store(false, Ordering::Relaxed);
+    }
+
     /// A device callback rendered `frames` at `rate` in `took`. Lock-free and allocation-free.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn note_callback(&self, took: std::time::Duration, frames: usize, rate: f64) {

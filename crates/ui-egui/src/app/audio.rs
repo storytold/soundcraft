@@ -61,10 +61,11 @@ impl SoundApp {
 
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
+        self.forget_recovered_stall();
         let Some(p) = &self.player else { return };
         let Some(trouble) = p.trouble() else { return };
         let name = p.device_name.clone();
-        let callbacks = p.health().callbacks;
+        let blocks = p.blocks();
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
@@ -91,7 +92,7 @@ impl SoundApp {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
         };
         let cancelled = self.device_gone(true, &cause, then);
-        self.output_stalled_at = (trouble == OutputTrouble::Stalled).then_some(callbacks);
+        self.output_stalled_at = (trouble == OutputTrouble::Stalled).then_some(blocks);
         if !cancelled {
             self.ui.status = status;
         }
@@ -126,17 +127,24 @@ impl SoundApp {
         true
     }
 
-    /// When a device the pass needs is gone (the output; the input too for audio tracks), say so
-    /// and return true: Record Ready and the record-now keys are refused until Reconnect.
-    pub(super) fn refuse_on_lost_device(&mut self, audio_tracks: bool) -> bool {
-        // A stall is over once the output calls back again: its loss is forgotten. A device that
-        // is gone, or an engine error, does not recover without Reconnect.
+    /// A stall is over once the output calls back again (its block count has moved, which no
+    /// diagnostic reset of the health counters can fake): the loss is forgotten, and the player
+    /// reports its next trouble again, which it otherwise does only once. A device that is gone,
+    /// or an engine error, does not recover without Reconnect.
+    fn forget_recovered_stall(&mut self) {
         if let (Some(at), Some(p)) = (self.output_stalled_at, &self.player)
-            && p.health().callbacks != at
+            && p.blocks() != at
         {
+            p.rearm_trouble();
             self.lost_output = None;
             self.output_stalled_at = None;
         }
+    }
+
+    /// When a device the pass needs is gone (the output; the input too for audio tracks), say so
+    /// and return true: Record Ready and the record-now keys are refused until Reconnect.
+    pub(super) fn refuse_on_lost_device(&mut self, audio_tracks: bool) -> bool {
+        self.forget_recovered_stall();
         let output = self.lost_output.as_ref();
         let input = self.lost_input.as_ref().filter(|_| audio_tracks);
         // Each loss brings its own advice; with both lost, both causes are named and the output's

@@ -290,6 +290,26 @@ fn a_lost_or_stalled_device_is_reported_once() {
 }
 
 #[test]
+fn a_stall_taken_as_over_lets_the_next_trouble_be_reported() {
+    let fault = Fault::default();
+    assert_eq!((fault.trouble(true), fault.trouble(true)), (Some(OutputTrouble::Stalled), None));
+    fault.rearm();
+    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled), "a later stall is reported");
+    fault.gone.store(true, Ordering::Relaxed);
+    fault.rearm();
+    assert_eq!(fault.trouble(false), Some(OutputTrouble::Gone), "a device that is gone is reported afresh");
+}
+
+#[test]
+fn the_block_count_is_not_restarted_by_taking_health() {
+    let fault = Fault::default();
+    fault.beats.fetch_add(3, Ordering::Relaxed);
+    fault.note_callback(std::time::Duration::from_millis(1), 512, 48_000.0);
+    assert_eq!(fault.take_health().callbacks, 1);
+    assert_eq!(fault.beats.load(Ordering::Relaxed), 3, "the stall check compares blocks, which a health reset leaves alone");
+}
+
+#[test]
 fn underruns_and_late_callbacks_are_counted_until_taken() {
     use std::time::Duration;
     let f = Fault::default();

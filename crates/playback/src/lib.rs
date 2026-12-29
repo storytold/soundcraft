@@ -222,6 +222,19 @@ impl Player {
         self.fault.trouble(stalled)
     }
 
+    /// The blocks the output has asked for since it opened. Unlike [`Player::health`], no
+    /// [`Player::take_health`] restarts it, so a count that has moved means the output called back.
+    pub fn blocks(&self) -> u64 {
+        self.fault.beats.load(Ordering::Relaxed)
+    }
+
+    /// After the output was reported as stalled and has called back since (see
+    /// [`Player::blocks`]): report the next trouble again, which [`Player::trouble`] otherwise
+    /// does only once per stream. A trouble still there, a device that is gone, is reported afresh.
+    pub fn rearm_trouble(&self) {
+        self.fault.rearm();
+    }
+
     /// How the realtime path has kept up since the output opened or the last
     /// [`Player::take_health`]: callbacks, device-reported underruns, late callbacks and the
     /// worst callback load.

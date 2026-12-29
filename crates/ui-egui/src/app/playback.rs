@@ -979,16 +979,11 @@ mod tests {
         let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
         app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
         app.run("mix.record_arm", json!({"value": true})).unwrap();
-        let player = app.player.as_ref().unwrap();
-        let (calls, silent) = (player.health().callbacks, player.silent);
         app.device_gone(true, "“Out” stopped asking for audio", THEN);
-        if silent {
-            // The silent clock has no callbacks, so none came since the stall (a real device keeps calling back).
-            app.output_stalled_at = Some(calls);
-            assert!(app.refuse_on_lost_device(true), "no callback since the stall");
-        }
+        assert!(app.refuse_on_lost_device(true), "refused while the stall lasts");
+        // A block count that differs from the one at the stall: the output asked for audio again.
         app.output_stalled_at = Some(u64::MAX);
-        assert!(!app.refuse_on_lost_device(true), "the callback count moved");
+        assert!(!app.refuse_on_lost_device(true), "the block count moved");
         assert!(app.lost_output.is_none());
         app.device_gone(true, "“Out” is unavailable", THEN);
         assert!(app.refuse_on_lost_device(true), "a device that is gone stays refused");

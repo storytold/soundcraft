@@ -473,8 +473,8 @@ pub struct SoundApp {
     /// refused until Reconnect or a device change, or until the input opens again.
     lost_output: Option<(String, String)>,
     lost_input: Option<(String, String)>,
-    /// When the output was lost by a stall: the callback count then. The stall is over, and the
-    /// loss forgotten, once the output calls back again (the count has moved).
+    /// When the output was lost by a stall: the player's block count then (`Player::blocks`). The
+    /// stall is over, and the loss forgotten, once the output calls back again (the count moved).
     output_stalled_at: Option<u64>,
     pub quit_requested: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
