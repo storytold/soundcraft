@@ -9,6 +9,7 @@ impl SoundApp {
         self.recovery_retention = RecoveryRetention::Normal;
         self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        self.settle_try_notes("");
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
         // The marker a command went to was the old session's.
@@ -38,6 +39,10 @@ impl SoundApp {
         self.plugin_slot.forget_target();
         self.extra.insert_reveals.forget();
         self.pending_open = None;
+        self.loading_plugins = None;
+        if let Some(p) = &self.player {
+            p.session_replaced();
+        }
         // Another session was opened while files waited for a crash notice: that later choice stands.
         self.open_after_crash_notice.clear();
         self.reopening.clear();

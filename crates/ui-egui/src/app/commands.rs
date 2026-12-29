@@ -590,6 +590,11 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        self.finish_picks_for(id)?;
+        // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
+        // window's own picks come here only after it (`pick_tried`).
+        let names_one = command_names_hosted_plugin(id, &params);
+        let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
             && bounce::refuses_session_switch(self)
@@ -693,6 +698,7 @@ impl SoundApp {
                     self.queue_restored_send_pre_fader(&before);
                     self.show_restored_params(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.drop_picks_of_undone_tracks(id, &before);
                     self.end_undone_rides();
                     crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
@@ -800,6 +806,7 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.follow_record_changes(id, &v);
                 self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
@@ -809,6 +816,20 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// After command `id` answered `v`: say why a record enable left audio tracks as they were,
+    /// and, during a record pass, let the MIDI takes follow the tracks put in or out of record (or
+    /// given another input) from now, not from the next frame.
+    fn follow_record_changes(&mut self, id: &str, v: &Value) {
+        if id == "mix.record_arm" && v["unchanged"].as_array().is_some_and(|left| !left.is_empty()) {
+            // Other tracks changed, but not every audio track: say why, as a refusal does.
+            let why = soundcraft_engine::EngineError::audio_record_arm_locked();
+            self.ui.status = crate::localization::error_text(&why.to_string());
+        }
+        if self.engine.transport.recording && !id.starts_with("transport.") {
+            self.follow_midi_record_changes(false);
         }
     }
 
@@ -1042,5 +1063,32 @@ fn left_out_automation(v: &Value) -> Option<String> {
         0 => None,
         1 => Some(crate::localized_format!("1 automation lane left out: its parameter can't be automated on that plugin")),
         n => Some(crate::localized_format!("{n} automation lanes left out: their parameters can't be automated on those plugins", n = n)),
+    }
+}
+
+fn command_names_hosted_plugin(id: &str, params: &Value) -> bool {
+    let hosted = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).is_some_and(soundcraft_mix::is_third_party);
+    let row_instrument =
+        id == "track.new" && params.get("rows").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|row| hosted(row, "instrument")));
+    hosted(params, "plugin") || hosted(params, "instrument") || row_instrument
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_names_hosted_plugin;
+    use serde_json::json;
+
+    #[test]
+    fn command_waiting_guard_checks_top_level_and_track_new_row_plugins() {
+        assert!(command_names_hosted_plugin("mix.insert", &json!({"plugin": "clap:test.fx"})));
+        assert!(command_names_hosted_plugin("mix.instrument", &json!({"instrument": "vst3:test.synth"})));
+        assert!(!command_names_hosted_plugin("mix.insert", &json!({"plugin": "eq_7band"})));
+        assert!(command_names_hosted_plugin(
+            "track.new",
+            &json!({"rows": [{"kind": "audio"}, {"kind": "instrument", "instrument": "clap:test.synth"}]})
+        ));
+        assert!(command_names_hosted_plugin("track.new", &json!({"rows": [{"kind": "instrument", "instrument": "vst3:test.synth"}]})));
+        assert!(!command_names_hosted_plugin("track.new", &json!({"rows": [{"kind": "instrument", "instrument": "subtractive_synth"}]})));
+        assert!(!command_names_hosted_plugin("other.cmd", &json!({"rows": [{"kind": "instrument", "instrument": "clap:test.synth"}]})));
     }
 }
