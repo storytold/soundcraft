@@ -106,9 +106,25 @@ Record-enable one or more MIDI or instrument tracks and record as usual (**Recor
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
-program changes. What a pass records is settled when it starts: a track put in record while it
-runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+program changes. During the pass, a MIDI or instrument track put in record starts recording at
+that moment, and one taken out of record ends its take there (a key still held then ends
+there). A key pressed before the change counts as played before it, also when the audio engine
+takes it in only afterwards. A key or controller played just after a track was put in record
+counts as played at the start of its take even when the audio engine placed it a little before
+(up to one audio buffer), so a short note there is not lost. When the take started in the pre-roll of
+a punch pass, that is before the punch range: what is played there stays in the pre-roll, so a note
+played and released before the range leaves nothing, and a track put in record there that played nothing in the range gets no clip.
+While the audio engine has not yet answered an earlier pass (it may be stalled), a track put in record waits
+for it, the status line says so, and its take starts when the answer comes. A key already held when a track is put in record is recorded from that moment only
+when the track was playing it then (input monitoring on, and its MIDI input took the key from when it was pressed);
+otherwise the track was not sounding it (taking a track out of record ends the notes it plays, and an input that
+does not take a key ends it or never plays it), and it is not recorded. Taking a track out of record and putting it
+back within one screen refresh does not end its notes: the audio engine never heard the track out of record. Each such part is a clip of its own, and the pass stays one undo step. In a loop pass
+every part covers the loop, so the parts of one track are one clip with what each part recorded. Changing a recording track's MIDI input during the pass
+ends its take at that moment (the transport plays on); it records again once taken out of record
+and put back. No audio track's record enable changes until the pass stops (the R button says so),
+and a record-enabled audio track keeps its input (the input selector refuses the change, and Undo
+and Redo leave it as it is). A track that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded

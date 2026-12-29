@@ -490,6 +490,8 @@ pub struct Recorder {
     /// The bus it records, as a track of this format hears it, instead of a device's input.
     bus: Option<(BusId, ChannelFormat)>,
     pub device_name: String,
+    /// The audio system (cpal host name) the device was opened on.
+    pub audio_system: Option<String>,
     /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
     pub device_id: String,
     /// True when the chosen input isn't there, or the system default would not open or the host
@@ -822,6 +824,8 @@ impl Recorder {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
         };
+        crate::devices::keep_opened(&device, false, is_default && i < expected);
+        let audio_system = crate::devices::system_of(&device);
         let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
         Ok(Recorder {
             monitor,
@@ -832,6 +836,7 @@ impl Recorder {
             _stream: Some(stream),
             bus: None,
             device_name: name,
+            audio_system,
             device_id,
             fell_back,
             sample_rate: config.sample_rate,
@@ -854,6 +859,7 @@ impl Recorder {
             _stream: None,
             bus: Some((bus, format)),
             device_name: String::new(),
+            audio_system: None,
             device_id: String::new(),
             fell_back: false,
             sample_rate,
@@ -910,6 +916,8 @@ impl Recorder {
             _ => build_input::<f32>(device, config, &shared, &monitor),
         };
         let stream = start_capture(config, true, build, StreamTrait::play)?;
+        crate::devices::keep_opened(device, false, false);
+        let audio_system = crate::devices::system_of(device);
         let (device_id, seen) = (crate::devices::device_id(device), (0, Instant::now()));
         Ok(Recorder {
             monitor,
@@ -923,6 +931,7 @@ impl Recorder {
             _stream: Some(stream),
             bus: None,
             device_name: name,
+            audio_system,
             device_id,
             fell_back: false,
             sample_rate: config.sample_rate,
@@ -1110,6 +1119,7 @@ impl Recorder {
             _stream: None,
             bus: None,
             device_name: device_name.into(),
+            audio_system: None,
             device_id: String::new(),
             fell_back: false,
             buffer: None,
@@ -1195,6 +1205,7 @@ impl Recorder {
             _stream: None,
             bus: None,
             device_name: "No input device".into(),
+            audio_system: None,
             device_id: String::new(),
             fell_back: false,
             buffer: None,
@@ -1851,6 +1862,7 @@ mod tests {
             _stream: None,
             bus: None,
             device_name: "Mic In".into(),
+            audio_system: None,
             device_id: "mic".into(),
             fell_back: false,
             sample_rate: 48_000,
