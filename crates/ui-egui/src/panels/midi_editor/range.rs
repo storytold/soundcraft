@@ -85,13 +85,14 @@ pub(super) fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: RangeAc
             }
         }
         (RangeAction::TrimClip, Some((a, b))) => {
-            // This clip only: trimming to the selection would also cut its neighbours.
+            // This clip only: trimming to the selection would also cut its neighbours, and an Edit
+            // group's members' clips, which the editor doesn't show, stay as they are.
             let s = app.engine.session();
             if let Some((_, c)) = s.find_clip(cid) {
                 let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
                 let sample = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate).clamp(c.start, c.end());
                 let (start, end) = (sample(a), sample(b));
-                if start < end && app.run("edit.trim_clip", json!({"clip": clip, "start": start, "end": end})).is_ok() {
+                if start < end && app.run("edit.trim_clip", json!({"clip": clip, "start": start, "end": end, "exact": true})).is_ok() {
                     app.midi.selected.clear();
                 }
             }

@@ -91,6 +91,15 @@ impl SoundApp {
             return;
         }
         let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        if self.ui.insert_slots == crate::mix_window::InsertLayout::List {
+            // The lists have every slot: they only have to scroll to it.
+            let one = inserted["track"].as_u64();
+            let many = inserted["inserted"].as_array().into_iter().flatten().filter_map(|t| t["track"].as_u64());
+            for track in one.into_iter().chain(many) {
+                self.extra.insert_reveals.ask(TrackId(track), slot);
+            }
+            return;
+        }
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
         let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
@@ -310,11 +319,32 @@ impl SoundApp {
     /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
         let refused = matches!(e, soundcraft_engine::EngineError::Disabled(_, why) if why == soundcraft_engine::record_safe::REFUSAL);
-        self.ui.say(if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) });
+        let text = if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) };
+        self.show_command_error_text(id, text);
         // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
+    }
+
+    /// Shows `text`, why the command `id` failed, in the status line, where screen readers hear it, until another
+    /// message replaces it or `id` next succeeds: an error that outlived the cause would say the command still fails.
+    pub(crate) fn show_command_error_text(&mut self, id: &str, text: String) {
+        self.ui.say(text.clone());
+        self.ui.status_error = Some((id.to_owned(), text));
+    }
+
+    /// The command `id` succeeded: takes its error off the status line if the line still shows it.
+    /// Any other message stays.
+    fn clear_command_error(&mut self, id: &str) {
+        if let Some((failed, text)) = &self.ui.status_error
+            && failed == id
+        {
+            if *text == self.ui.status {
+                self.ui.status.clear();
+            }
+            self.ui.status_error = None;
+        }
     }
 
     /// Why `id` can't run while a session is being opened, if it can't.
@@ -399,6 +429,25 @@ impl SoundApp {
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let revision = self.engine.revision;
         let result = self.run_following(id, params, true);
+        let result = match result {
+            Ok(result) => {
+                // A control request is told what Cancel Take did, not only that it was queued: with
+                // nothing else waiting for the transport, it is carried out here (a keypress waits for the
+                // frame's transport pass as before). Behind other requests it waits for that pass too, and
+                // the reply says so.
+                if id == "transport.cancel_take" && self.remote_request {
+                    if self.engine.transport_requests == [soundcraft_engine::TransportRequest::CancelTake] {
+                        self.engine.transport_requests.clear();
+                        Ok(self.cancel_take_requested())
+                    } else {
+                        Ok(serde_json::json!({"result": "queued", "reason": "other transport requests were waiting; the cancel runs with them"}))
+                    }
+                } else {
+                    Ok(result)
+                }
+            }
+            err => err,
+        };
         if revision != self.engine.revision {
             self.audio_health_report = None;
         }
@@ -406,7 +455,8 @@ impl SoundApp {
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
-    /// notes and moves its selection itself, so [`Self::run`]'s general follow-up is left out.
+    /// notes and moves its selection itself, so [`Self::run`]'s follow-up of the selection is left out; the note the
+    /// piano roll's keyboard is on follows either way.
     /// An Erase drag still ends when the edit changed the notes: an arrow key pressed during the
     /// drag could otherwise put a note in its path (#2919).
     pub(crate) fn run_note_edit(&mut self, id: &str, params: Value) -> Result<Value, String> {
@@ -418,10 +468,34 @@ impl SoundApp {
         result
     }
 
+    /// A freeze from a script or an agent, while the window renders another: it would read the
+    /// plugins' states, which the running one no longer compares with.
+    fn refuse_second_freeze(&mut self, id: &str) -> Result<(), String> {
+        if id != "track.freeze" || self.freeze.is_none() || self.freeze_storing {
+            return Ok(());
+        }
+        let refused = crate::localization::text("Finish or cancel the freeze first").to_string();
+        self.ui.say(refused.clone());
+        Err(refused)
+    }
+
+    /// Before a freeze: `params` with the value it sets, and the plugins' states taken.
+    fn ready_to_freeze(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if id != "track.freeze" || self.freeze_storing {
+            return Ok(params);
+        }
+        let params = soundcraft_engine::freeze::with_value(&self.engine, params);
+        if let Err(e) = self.capture_plugin_states_to_freeze(&params) {
+            self.ui.say(e.clone());
+            return Err(e);
+        }
+        Ok(params)
+    }
+
     /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
     /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
     /// be read or stored, as those made for the new width would go back to older settings.
-    fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+    pub(crate) fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
         // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
         // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
         if id == "edit.undo" {
@@ -441,6 +515,50 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Say that a Merge Markers left copied track markers out, on the status line and to screen
+    /// readers, and take that warning back when a later paste skips none. It is its own function so
+    /// the command dispatcher stays within its complexity budget.
+    fn report_merge_marker_skips(&mut self, id: &str, v: &Value) {
+        if id != "edit.paste_merge_markers" {
+            return;
+        }
+        let skipped = v["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            let warning = if skipped == 1 {
+                crate::localized_format!("1 copied track marker was skipped: its track is gone")
+            } else {
+                crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
+            };
+            self.ui.status = warning.clone();
+            self.ui.announcement = warning.clone();
+            self.ui.announcements += 1;
+            self.ui.merge_markers_warning = warning;
+        } else {
+            // A later paste that skips nothing takes back its own warning, not another message.
+            if self.ui.status == self.ui.merge_markers_warning {
+                self.ui.status.clear();
+            }
+            self.ui.merge_markers_warning.clear();
+        }
+    }
+
+    /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
+    /// The count is the open input's, or a cached answer probed off the UI thread (`input_width`): the audio driver
+    /// is never asked synchronously on startup, device changes, or during an edit, as it can stall. While neither is
+    /// known, a background probe starts and the command counts as without a device. Only audio tracks take a
+    /// hardware input, so no other kind is told.
+    fn count_device_inputs(&mut self, id: &str, params: &Value) {
+        let audio = |row: &Value| {
+            row.get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| soundcraft_model::TrackKind::from_id(kind) == Some(soundcraft_model::TrackKind::Audio))
+        };
+        if id == "track.new" && params.get("rows").and_then(Value::as_array).map_or_else(|| audio(params), |rows| rows.iter().any(audio)) {
+            let channels = self.probe_input_width();
+            self.engine.device_inputs = (channels > 0).then_some(channels);
+        }
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -457,6 +575,7 @@ impl SoundApp {
         {
             return Err(self.ui.status.clone());
         }
+        self.refuse_second_freeze(id)?;
         if let Some(r) = self.run_recovery(id, &params).or_else(|| menus::run_ui_command(self, id, &params)) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
@@ -470,6 +589,7 @@ impl SoundApp {
             self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
+        self.count_device_inputs(id, &params);
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
@@ -493,7 +613,7 @@ impl SoundApp {
         } else {
             self.store_taken_plugin_states(id, &params)?;
         }
-        let mut params = params;
+        let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
@@ -530,11 +650,13 @@ impl SoundApp {
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
         let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
+        let focus_before = midi_editor::notes_under_focus(self);
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
+                self.clear_command_error(id);
                 self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
@@ -550,11 +672,14 @@ impl SoundApp {
                     self.queue_restored_send_pre_fader(&before);
                     self.show_restored_params(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.end_undone_rides();
                     crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
+                self.keep_engine_preferences(id);
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
+                    self.audio_health_report = None;
                     self.media.forget();
                     self.recent_changed = true;
                 } else if id == "file.import_session_data" {
@@ -583,6 +708,8 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                self.report_merge_marker_skips(id, &v);
+                midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
                 if id == "app.quit" {
@@ -625,6 +752,11 @@ impl SoundApp {
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "markers.recall" => self.show_marker_gone_to(&v),
+                    "markers.next" | "markers.previous" => {
+                        self.show_marker_gone_to(&v);
+                        self.say_marker_gone_to(id == "markers.next", &v);
+                    }
                     "track.scroll_to" => {
                         self.run("view.scroll_into_view", serde_json::json!({"track": v["track"], "reveal": true}))?;
                     }
@@ -653,6 +785,14 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// The engine keeps the Sample Rate Conversion Quality, this computer's preference: keep the
+    /// saved one with it however `setup.src_quality` was reached (Preferences, an agent, a script).
+    fn keep_engine_preferences(&mut self, id: &str) {
+        if id == "setup.src_quality" {
+            self.ui.src_quality = self.engine.src_quality().id().into();
         }
     }
 
@@ -694,7 +834,42 @@ impl SoundApp {
         }
     }
 
-    /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
+    /// Recalls a marker clicked in the timeline. The view stays where it is, so the second press of
+    /// a double-click lands on the marker the first one did.
+    pub(crate) fn recall_clicked_marker(&mut self, params: Value) -> Result<Value, String> {
+        let scroll = self.engine.session().edit.zoom.scroll;
+        let went = self.run("markers.recall", params);
+        self.marker_shown = None;
+        if self.engine.session().edit.zoom.scroll != scroll {
+            let _ = self.engine.execute("view.scroll", &serde_json::json!({ "to": scroll }));
+        }
+        went
+    }
+
+    /// Scrolls to the marker a command went to, if it is out of view. Playback has its own way of
+    /// following the playhead.
+    fn show_marker_gone_to(&mut self, result: &Value) {
+        if !self.engine.will_play()
+            && let Some(at) = result["at"].as_i64()
+        {
+            self.scroll_into_view(at, 0.25);
+            self.marker_shown = Some(at);
+        }
+    }
+
+    /// Says which marker Next or Previous Marker went to, or that there was none.
+    fn say_marker_gone_to(&mut self, next: bool, result: &Value) {
+        let s = self.engine.session();
+        let marker = result["at"].as_i64().and_then(|at| s.markers.iter().find(|m| m.start == at));
+        self.ui.status = match marker {
+            Some(m) => crate::edit_window::position_line(s, m),
+            None => crate::localization::text(if next { "No next marker" } else { "No previous marker" }).to_owned(),
+        };
+        self.ui.announce_status();
+    }
+
+    /// The zoom commands centre the playhead while playing, else the insertion point, on the timeline, whose width
+    /// only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
         if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")

@@ -24,7 +24,7 @@ fn main() {
     use native_menu::NativeMenu;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventSubtype, NSEventType, NSMenu};
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventSubtype, NSEventType, NSMenu, NSMenuItem};
     use objc2_foundation::{NSPoint, NSString};
     use serde_json::json;
     use soundcraft_ui_egui::{SoundApp, menus, shortcuts};
@@ -109,6 +109,15 @@ fn main() {
             },
         }
     }
+    /// The key equivalent `item` was given. AppKit fits the one it shows to the keyboard: `'` is `¨` on
+    /// a Norwegian one.
+    fn given_key(item: &NSMenuItem) -> (String, NSEventModifierFlags) {
+        let fitted = item.allowsAutomaticKeyEquivalentLocalization();
+        item.setAllowsAutomaticKeyEquivalentLocalization(false);
+        let given = (item.keyEquivalent().to_string(), item.keyEquivalentModifierMask());
+        item.setAllowsAutomaticKeyEquivalentLocalization(fitted);
+        given
+    }
     /// Check `menu` against the in-window menu `node`, submenus included: each item's key
     /// equivalent is its command's shortcut, or none; `shown` counts the items that have one.
     fn check(menu: &NSMenu, node: &menus::MenuNode, aliases: &[(&str, &str)], shown: &mut usize) {
@@ -129,11 +138,11 @@ fn main() {
                 continue;
             }
             let shortcut = menus::command_for_path(&child.path, aliases).as_deref().and_then(menus::shortcut_for);
-            let key = item.keyEquivalent().to_string();
+            let (key, modifiers) = given_key(&item);
             match shortcut.as_deref().and_then(shortcuts::menu_key_equivalent) {
                 Some(want) => {
                     assert_eq!(key, equivalent(want.1), "{} {shortcut:?}", child.path);
-                    assert_eq!(item.keyEquivalentModifierMask(), mask(want), "{} {shortcut:?}", child.path);
+                    assert_eq!(modifiers, mask(want), "{} {shortcut:?}", child.path);
                     *shown += 1;
                 }
                 None => assert!(key.is_empty(), "{} has key equivalent {key:?} for {shortcut:?}", child.path),

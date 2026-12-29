@@ -22,7 +22,7 @@ mod strip_silence;
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
 pub(crate) use files::ask_before_replacing;
-pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
+pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
 pub(crate) use files::{default_dir, opened};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
@@ -136,6 +136,15 @@ pub enum Dialog {
         at: Samples,
         bpm: f64,
     }, // from double-clicking the tempo ruler
+    /// A key change at `at`: a new one that replaces what is there (Event > Add Key Change), or with `edits` the one that
+    /// is there (the Key ruler).
+    KeyChange {
+        at: Samples,
+        key: soundcraft_engine::keys::Key,
+        /// The key as its note was last chosen: switching the scale there and back keeps that spelling.
+        picked: soundcraft_engine::keys::Key,
+        edits: bool,
+    },
     Spot(crate::spot::Spot),
     Fades {
         shape: String,
@@ -189,16 +198,8 @@ pub enum Dialog {
     },
     // Setup › Current Timecode Position…, Current Feet+Frames Position… and Video Sync Offset….
     Position(position_forms::PositionForm),
-    // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
-    // `filled` is the text the field opened with and the exact length it stands for.
-    Loop {
-        by: LoopBy,
-        count: u32,
-        length: String,
-        format: soundcraft_time::TimeFormat,
-        start: Samples,
-        filled: (String, Samples),
-    },
+    // Clip › Loop…
+    Loop(LoopFields),
     ScoreSetup {
         title: String,
         composer: String,
@@ -257,6 +258,21 @@ fn floating_window_owns_enter(app: &SoundApp, ctx: &egui::Context) -> bool {
         events.chain(i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten()).collect()
     });
     clicked_at.into_iter().all(|pos| ctx.layer_id_at(pos) == Some(layer))
+}
+
+/// The Clip Looping dialog's fields. `length` is typed in `format`, measured from `start` (the
+/// first selected clip's). `filled` is the text the field opened with and the exact length it
+/// stands for. `fit` stretches the clip to a whole number of beats first, so the copies land on
+/// the tempo grid.
+#[derive(Debug, Clone)]
+pub struct LoopFields {
+    pub by: LoopBy,
+    pub count: u32,
+    pub length: String,
+    pub format: soundcraft_time::TimeFormat,
+    pub start: Samples,
+    pub filled: (String, Samples),
+    pub fit: bool,
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -318,6 +334,9 @@ pub struct Dialogs {
     import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
+    /// How many Save Changes decisions ended without their action done: canceled, a Save that
+    /// left the session unsaved, or the action itself failing.
+    save_declined: u64,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
     pub strip_names: StripNames,
     /// The values Strip Silence last had, which it opens with next time.
@@ -399,6 +418,7 @@ impl Dialogs {
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
+            Dialog::KeyChange { .. } => "key_change",
             Dialog::Spot(_) => "spot",
             Dialog::Fades { .. } => "fades",
             Dialog::Elastic { .. } => "elastic_properties",
@@ -410,10 +430,23 @@ impl Dialogs {
             Dialog::Session { .. } => "session",
             Dialog::MidiInputFilter { .. } => "midi_input_filter",
             Dialog::Position(p) => p.name(),
-            Dialog::Loop { .. } => "clip_looping",
+            Dialog::Loop(_) => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
         })
+    }
+
+    /// Whether a Save Changes question waits for its answer: the question itself, or the Save As
+    /// its Save opened for an untitled session. The action it carries on with hasn't run yet.
+    pub fn deciding_save(&self) -> bool {
+        matches!(self.open, Some(Dialog::SaveChanges { .. })) || (self.after_save.is_some() && self.open.is_some())
+    }
+
+    /// How many Save Changes decisions ended without the action they carried done (Cancel,
+    /// Escape, a Save that failed, or the action failing). A caller that queued work behind a question compares it
+    /// with the value it saw when the question was asked.
+    pub fn save_declined(&self) -> u64 {
+        self.save_declined
     }
 
     /// Whether a worker thread is finding Strip Silence rectangles.
@@ -429,7 +462,7 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects, or a reading of the old session.
+    /// session can reuse those ids for other objects, or one that holds a key change or a reading of the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
@@ -452,6 +485,7 @@ impl Dialogs {
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::KeyChange { .. }
                     | Dialog::Position(_)
                     | Dialog::ScrollToTrack(_)
             )
@@ -507,6 +541,24 @@ impl Dialogs {
         let Some(d) = memory_location::Location::edit(e.session(), id) else { return false };
         self.set(Dialog::MemoryLocation(Box::new(d)));
         true
+    }
+
+    /// The Key Change dialog the Key ruler opens for `at`, filled in with the key in force there. OK edits the change at
+    /// `at`, or adds one when none is there.
+    pub(crate) fn open_key_change(&mut self, e: &Engine, at: Samples) {
+        let edits = e.session().key_signatures.iter().any(|(t, _)| *t == at);
+        self.open_key_change_as(e, at, edits);
+    }
+
+    /// The Key Change dialog Event > Add Key Change opens for `at`. OK always adds: the key it picks replaces what the
+    /// position holds, also when a change there is gone by then.
+    pub(crate) fn open_add_key_change(&mut self, e: &Engine, at: Samples) {
+        self.open_key_change_as(e, at, false);
+    }
+
+    fn open_key_change_as(&mut self, e: &Engine, at: Samples, edits: bool) {
+        let key = crate::edit_window::key_at(e.session(), at);
+        self.set(Dialog::KeyChange { at, key, picked: key, edits });
     }
 
     /// Groups list › Modify Group…: the creation dialog, pre-filled from an existing group. False
@@ -678,7 +730,7 @@ impl Dialogs {
     /// Clip › Elastic Properties for the audio clips among the selected ones, filled in with their ratio when they share
     /// one. False when there is no audio clip.
     fn open_elastic(&mut self, e: &Engine) -> bool {
-        let ids = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
+        let ids = e.target_clips();
         let (clips, ratios): (Vec<_>, Vec<_>) =
             ids.into_iter().filter_map(|id| Some((id, soundcraft_engine::cmd::elastic_ratio(e.session(), id)?))).unzip();
         let Some(&first) = ratios.first() else { return false };
@@ -717,7 +769,7 @@ impl Dialogs {
 
     fn open_command_dialog(&mut self, e: &Engine, id: &str) -> bool {
         // Unloop with no looped clip opens nothing.
-        let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
+        let unloop_clips = if id == "clip.unloop" { e.target_clips() } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
         }
@@ -795,6 +847,10 @@ impl Dialogs {
             "event.quantize" => {
                 Dialog::Number { cmd: id.into(), title: "Quantize strength".into(), key: "strength".into(), value: 100.0, suffix: "%".into() }
             }
+            "event.add_key_change" => {
+                self.open_add_key_change(e, e.session().edit.selection.start.max(0));
+                return true;
+            }
             "edit.fades_create" => Dialog::Fades { shape: "equal power".into() },
             "edit.strip_silence" => {
                 let StripValues([threshold, min_ms, pre_ms, post_ms]) = self.strip_values;
@@ -823,18 +879,26 @@ impl Dialogs {
             "clip.auto_rename" => return self.open_auto_rename(e, e.session().edit.selected_clips.clone()),
             "clip.elastic_properties" => return self.open_elastic(e),
             "clip.rename" => {
-                let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
+                let target = e.target_clips().first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
                 Dialog::RenameClip { id: clip.id, name: clip.name.clone() }
             }
             "clip.loop" => {
-                let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
+                let target = e.target_clips().first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
                 let s = e.session();
                 let format = s.edit.main_counter;
                 let exact = clip.length.saturating_mul(4);
                 let length = soundcraft_time::format_length(clip.start, exact, format, s.sample_rate, &s.tempo, s.frame_rate);
-                Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
+                Dialog::Loop(LoopFields {
+                    by: LoopBy::Count,
+                    count: 4,
+                    length: length.clone(),
+                    format,
+                    start: clip.start,
+                    filled: (length, exact),
+                    fit: false,
+                })
             }
             _ => match position_forms::open(e.session(), id, self.document_epoch).or_else(|| path_dialog(id, &home, &name)) {
                 Some(d) => {
@@ -909,20 +973,20 @@ fn clear_message(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> Option<
     let listed: std::collections::BTreeSet<ClipId> = clips.iter().copied().collect();
     let names: Vec<&str> = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| listed.contains(&c.id)).map(|c| c.name.as_str()).collect();
     let files: Vec<_> = sources.iter().filter_map(|id| s.source(*id)).collect();
-    let count = |n: usize, what: &str| {
-        if n == 1 { crate::localized_format!("1 {what}", what = what) } else { crate::localized_format!("{n} {what}s", n = n, what = what) }
+    // Whole phrases per noun and number: a language cannot make its plurals by appending a suffix.
+    let clip_count = |n: usize| {
+        if n == 1 { crate::localization::text("1 clip").to_owned() } else { crate::localized_format!("{n} clips", n = n) }
+    };
+    let file_count = |n: usize| {
+        if n == 1 { crate::localization::text("1 file").to_owned() } else { crate::localized_format!("{n} files", n = n) }
     };
     let what = match (names.as_slice(), files.as_slice()) {
         ([], []) => return None,
         ([name], []) => crate::localized_format!("the clip \"{name}\"", name = name),
         ([], [f]) => crate::localized_format!("the file \"{name}\"", name = f.name),
-        (c, []) => count(c.len(), crate::localization::text("clip")),
-        ([], f) => count(f.len(), crate::localization::text("file")),
-        (c, f) => crate::localized_format!(
-            "{clips} and {files}",
-            clips = count(c.len(), crate::localization::text("clip")),
-            files = count(f.len(), crate::localization::text("file"))
-        ),
+        (c, []) => clip_count(c.len()),
+        ([], f) => file_count(f.len()),
+        (c, f) => crate::localized_format!("{clips} and {files}", clips = clip_count(c.len()), files = file_count(f.len())),
     };
     let mut text = crate::localized_format!("Remove {what} from the session?", what = what);
     let used: Vec<(&str, usize)> =
@@ -1120,6 +1184,21 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     }
     let file = soundcraft_engine::io::written_file(cmd, path);
     let replaces = soundcraft_engine::io::replaces(&app.engine, cmd, &file);
+    if cmd == "session.save_copy" {
+        let preview = soundcraft_engine::io::session_copy_preview(&app.engine);
+        if preview["ready"] != true {
+            let missing = preview["missing_audio"].as_u64().unwrap_or_default();
+            let invalid = preview["invalid_audio"].as_u64().unwrap_or_default();
+            ui.label(crate::localized_format!("Restore missing or invalid audio before copying (missing: {}, invalid: {}).", missing, invalid));
+            buttons_enabled(ui, "Copy", false, false);
+            return None;
+        }
+        let linked = preview["linked_audio"].as_u64().unwrap_or_default();
+        if linked > 0 {
+            ui.label(crate::localized_format!("Audio sources that will stay linked outside the copy: {}.", linked));
+        }
+        ui.label(crate::localization::text("Video and external plugin assets are not checked."));
+    }
     if replaces {
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
     }
@@ -1210,6 +1289,13 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
         // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
         // sample, an IR Reverb's impulse response) says which, rather than look complete.
         app.ui.say(crate::localization::error_text(warning));
+    } else if cmd == "clip.loop" {
+        // Fit to Grid left some clips alone: say so, instead of showing a partial result as success.
+        let skipped = v["skipped"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some(first) = skipped.first() {
+            let reason = first["reason"].as_str().unwrap_or_default();
+            app.ui.say(crate::localized_format!("{n} clip(s) were not looped: {reason}", n = skipped.len(), reason = reason));
+        }
     } else if cmd == "clip.elastic_properties" {
         match v["skipped"].as_u64().unwrap_or(0) {
             0 => {}
@@ -1225,7 +1311,7 @@ pub(crate) fn audio_clip(session: &Session, id: ClipId) -> Option<&Clip> {
 
 /// Resolve the menu's one target using the same selection rule as the gain command.
 pub(crate) fn selected_audio_clip(engine: &Engine) -> Option<ClipId> {
-    let clips = soundcraft_engine::cmd::clip_ids_param(engine, &json!({}));
+    let clips = engine.target_clips();
     let [id] = clips.as_slice() else { return None };
     audio_clip(engine.session(), *id).map(|clip| clip.id)
 }
@@ -1357,6 +1443,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
+        Dialog::KeyChange { .. } => "Key Change",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
@@ -1396,6 +1483,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
+    crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
@@ -1485,11 +1573,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             match &mut d {
                 form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
-                Dialog::NewTracks(tracks) => {
-                    if let Some(params) = tracks.show(ui, enter) {
-                        action = Some(("track.new".into(), params));
-                    }
-                }
+                Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
                 Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
@@ -1651,6 +1735,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
+                | Dialog::KeyChange { .. }
                 | Dialog::Fades { .. }
                 | Dialog::Elastic { .. }
                 | Dialog::Session { .. }
@@ -1663,6 +1748,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::RenameClip { .. }
                 | Dialog::AutoRename { .. } => {}
                 Dialog::Spot(d) => {
+                    d.refresh(app.engine.session(), app.engine.revision);
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
                         keep = false;
@@ -1730,19 +1816,21 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some((cmd.into(), params));
                     }
                 }
-                Dialog::Loop { by, count, length, format, start, filled } => {
+                Dialog::Loop(fields) => {
                     let s = app.engine.session();
                     ui.horizontal(|ui| {
-                        let count_label = crate::widgets::radio_value(ui, by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
+                        let count_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Count, crate::localization::text("Number of Loops"));
+                        ui.add_enabled(fields.by == LoopBy::Count, egui::DragValue::new(&mut fields.count).range(1..=1000)).labelled_by(count_label.id);
                     });
                     ui.horizontal(|ui| {
-                        let length_label = crate::widgets::radio_value(ui, by, LoopBy::Length, crate::localization::text("Loop Length"));
-                        ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
-                        ui.label(crate::localization::text(format.label()));
+                        let length_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Length, crate::localization::text("Loop Length"));
+                        ui.add_enabled(fields.by == LoopBy::Length, egui::TextEdit::singleline(&mut fields.length).desired_width(140.0))
+                            .labelled_by(length_label.id);
+                        ui.label(crate::localization::text(fields.format.label()));
                     });
-                    crate::widgets::radio_value(ui, by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
-                    let params = loop_params(s, *by, *count, length, *format, *start, filled);
+                    crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
+                    crate::widgets::checkbox(ui, &mut fields.fit, crate::localization::text("Fit to Grid"));
+                    let params = loop_params(s, fields);
                     if buttons_enabled(ui, "OK", enter, params.is_some()) {
                         action = params.map(|p| ("clip.loop".into(), p));
                     }
@@ -1800,6 +1888,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         action = None;
         bounce_params = None;
         save_first = None;
+        if confirmed || app.dialogs.after_save.is_some() {
+            app.dialogs.save_declined += 1;
+        }
         app.dialogs.after_save = None;
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
@@ -1848,6 +1939,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
+        app.dialogs.save_declined += 1;
         app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
     }
     if saving {
@@ -1885,16 +1977,27 @@ fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
 
 /// Carries on with what waited on a save, once the save worked.
 fn run_after_save(app: &mut SoundApp) {
-    if let Some((then, params)) = app.dialogs.after_save.take()
-        && !app.engine.is_dirty()
-    {
+    if let Some((then, params)) = app.dialogs.after_save.take() {
+        if app.engine.is_dirty() {
+            // The save did not finish: what it was to carry on with does not run.
+            app.dialogs.save_declined += 1;
+            return;
+        }
         if then == "app.quit" {
             crate::opening::cancel(app);
         }
         if let Err(e) = run_then(app, &then, params, true) {
             app.ui.status = crate::localization::error_text(&e);
+            app.dialogs.save_declined += 1;
         }
     }
+}
+
+fn new_tracks_form(app: &mut SoundApp, ui: &mut egui::Ui, tracks: &mut new_tracks::NewTracks, enter: bool) -> Option<(String, Value)> {
+    if tracks.rows.iter().any(|row| soundcraft_model::TrackKind::from_id(&row.kind) == Some(soundcraft_model::TrackKind::Audio)) {
+        app.probe_input_width();
+    }
+    tracks.show(ui, enter).map(|params| ("track.new".into(), params))
 }
 
 fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services, enter: bool) -> Option<(String, Value)> {
@@ -1950,6 +2053,8 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Valu
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
+            // Don't Save (or Revert) carried on with an action that failed.
+            app.dialogs.save_declined += u64::from(matches!(d, Dialog::SaveChanges { .. }));
             if let Dialog::RelinkAudio { error, .. } = d {
                 *error = app.ui.status.clone();
                 return true;
@@ -2447,22 +2552,21 @@ fn tempo_change_action(at: Samples, bpm: f64) -> (String, Value) {
 
 /// The `clip.loop` params the Clip Looping dialog's OK sends; None while the typed length does not
 /// read as a duration longer than zero. An untouched length field sends the exact length it was
-/// filled with, which its text can round.
-fn loop_params(
-    s: &Session,
-    by: LoopBy,
-    count: u32,
-    length: &str,
-    format: soundcraft_time::TimeFormat,
-    start: Samples,
-    filled: &(String, Samples),
-) -> Option<Value> {
-    match by {
-        LoopBy::Count => Some(json!({"count": count})),
-        LoopBy::Length if length == filled.0 => Some(json!({"length": filled.1})),
-        LoopBy::Length => loop_length(s, length, format, start).filter(|l| *l > 0).map(|l| json!({"length": l})),
-        LoopBy::Fill => Some(json!({"fill": true})),
+/// filled with, which its text can round. `fit` asks the engine to stretch the clip to a whole
+/// number of beats first, so its copies land on the tempo grid.
+fn loop_params(s: &Session, fields: &LoopFields) -> Option<Value> {
+    let LoopFields { by, count, length, format, start, filled, fit } = fields;
+    let (count, format, start, fit) = (*count, *format, *start, *fit);
+    let mut params = match *by {
+        LoopBy::Count => json!({"count": count}),
+        LoopBy::Length if *length == filled.0 => json!({"length": filled.1}),
+        LoopBy::Length => loop_length(s, length, format, start).filter(|l| *l > 0).map(|l| json!({"length": l}))?,
+        LoopBy::Fill => json!({"fill": true}),
+    };
+    if fit {
+        params["fit"] = Value::Bool(true);
     }
+    Some(params)
 }
 
 /// A duration typed in `format`, the way `format_length` writes it, for a span that starts at `start`.
@@ -2699,6 +2803,32 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.dialogs.after_save.is_none());
         assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    /// The save decision lasts through the Save As that Save opens for an untitled session, and
+    /// ends when that is canceled.
+    #[test]
+    fn deciding_save_lasts_through_the_save_as_it_opens() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert!(!app.dialogs.deciding_save());
+        app.dialogs.open = Some(Dialog::SaveChanges { then: ("session.close".into(), json!({})) });
+        assert!(app.dialogs.deciding_save());
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(matches!(&app.dialogs.open, Some(Dialog::PathPrompt { cmd, .. }) if cmd == "session.save_as"));
+        assert!(app.dialogs.deciding_save());
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.dialogs.save_declined(), 0);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none());
+        assert!(!app.dialogs.deciding_save());
+        assert_eq!(app.dialogs.save_declined(), 1);
     }
 
     /// Don't Save, answered while the mix is being written, quits once it is written: the question is not asked again.
@@ -3162,6 +3292,25 @@ mod tests {
     }
 
     #[test]
+    fn clear_question_is_assembled_in_czech() {
+        let _scope = crate::localization::enter(crate::localization::Language::Czech);
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let kick = e.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
+        let kick_clips: Vec<ClipId> = e.session().clips_using(kick).map(|c| c.id).collect();
+        let message = |d: &Dialogs| match &d.open {
+            Some(Dialog::ClearClips { message, .. }) => message.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut d = Dialogs::default();
+        assert!(d.open_clear(&e, kick_clips, vec![kick]));
+        let combined = message(&d);
+        assert_eq!(combined, "Odebrat klip: 3 a soubor: 1 z relace?");
+        e.session_mut().sources.iter_mut().for_each(|f| f.unsaved = false);
+        assert!(d.open_clear(&e, vec![], vec![kick]));
+        assert_eq!(message(&d), "Odebrat soubor „Kick“ z relace? Použití: klipy na časové ose: 3; budou také odebrány. Soubor zůstane na disku.");
+    }
+
+    #[test]
     fn clear_always_asks_and_names_the_timeline_clips_that_go_too() {
         let mut e = soundcraft_engine::demo::demo_engine();
         let file = |e: &Engine, name: &str| e.session().sources.iter().find(|f| f.name == name).map(|f| f.id).unwrap();
@@ -3255,11 +3404,12 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [clip.id.0]})).unwrap();
         assert!(d.open_for_command(&e, "clip.loop"));
         assert_eq!(d.open_name(), Some("clip_looping"));
-        let Some(Dialog::Loop { by, count, length, format, start, filled }) = &d.open else { panic!("{:?}", d.open) };
-        assert_eq!((*by, *count, *start), (LoopBy::Count, 4, clip.start));
-        assert_eq!(*format, e.session().edit.main_counter);
+        let Some(Dialog::Loop(fields)) = &d.open else { panic!("{:?}", d.open) };
+        assert_eq!((fields.by, fields.count, fields.start), (LoopBy::Count, 4, clip.start));
+        assert!(!fields.fit, "the dialog opens with Fit to Grid off");
+        assert_eq!(fields.format, e.session().edit.main_counter);
         // OK on the untouched field loops exactly four times, whatever its text rounds to.
-        let sent = loop_params(e.session(), LoopBy::Length, *count, length, *format, *start, filled);
+        let sent = loop_params(e.session(), &LoopFields { by: LoopBy::Length, ..fields.clone() });
         assert_eq!(sent, Some(json!({"length": clip.length * 4})));
     }
 
@@ -3286,13 +3436,19 @@ mod tests {
         let s = e.session();
         let samples = soundcraft_time::TimeFormat::Samples;
         let filled = ("0:01.000".to_string(), 48_001);
-        let send = |by, length: &str| loop_params(s, by, 3, length, samples, 0, &filled);
-        assert_eq!(send(LoopBy::Count, ""), Some(json!({"count": 3})));
-        assert_eq!(send(LoopBy::Length, "4800"), Some(json!({"length": 4800})));
-        assert_eq!(send(LoopBy::Length, "0:01.000"), Some(json!({"length": 48_001})));
-        assert_eq!(send(LoopBy::Length, "0"), None);
-        assert_eq!(send(LoopBy::Length, "soon"), None);
-        assert_eq!(send(LoopBy::Fill, "soon"), Some(json!({"fill": true})));
+        let send = |by, length: &str, fit: bool| {
+            loop_params(s, &LoopFields { by, count: 3, length: length.to_string(), format: samples, start: 0, filled: filled.clone(), fit })
+        };
+        assert_eq!(send(LoopBy::Count, "", false), Some(json!({"count": 3})));
+        assert_eq!(send(LoopBy::Length, "4800", false), Some(json!({"length": 4800})));
+        assert_eq!(send(LoopBy::Length, "0:01.000", false), Some(json!({"length": 48_001})));
+        assert_eq!(send(LoopBy::Length, "0", false), None);
+        assert_eq!(send(LoopBy::Length, "soon", false), None);
+        assert_eq!(send(LoopBy::Fill, "soon", false), Some(json!({"fill": true})));
+        // Fit to Grid rides along with whichever loop option is chosen.
+        assert_eq!(send(LoopBy::Count, "", true), Some(json!({"count": 3, "fit": true})));
+        assert_eq!(send(LoopBy::Fill, "soon", true), Some(json!({"fill": true, "fit": true})));
+        assert_eq!(send(LoopBy::Length, "0", true), None, "a length that does not read sends nothing, fit or not");
         assert!(soundcraft_engine::command_specs().iter().any(|c| c.id == "clip.loop"));
     }
 
@@ -3848,7 +4004,9 @@ mod tests {
                 match way {
                     "quit" => assert!(run_or_ask(&mut app, "app.quit", json!({})).is_err()),
                     "close" => assert!(close_window(&mut app), "the window stays open"),
-                    "drop" => open_path(&mut app, std::path::Path::new("Other.scraft")),
+                    "drop" => {
+                        open_path(&mut app, std::path::Path::new("Other.scraft"));
+                    }
                     _ => open_session_bytes(&mut app, "Other.scraft".into(), bytes.clone()),
                 }
                 assert!(app.engine.transport.recording, "{way}: the take goes on");

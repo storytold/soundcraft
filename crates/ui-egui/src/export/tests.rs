@@ -99,7 +99,7 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     let dir = Folder::new();
     let (app, track) = fixture();
     let before = Before::new(&app);
-    let (mut copy, _) = detached_engine(&app.engine, capture(track));
+    let (mut copy, _) = detached_engine(&app.engine, capture(track), |_, _, _| false);
     check_states(&copy, track);
     let path = dir.path("Copy.scraft");
     copy.execute("session.save_copy", &json!({"path":path})).unwrap();
@@ -115,7 +115,7 @@ fn skipped_captures_keep_saved_state_and_apply_valid_overlays() {
     let mut states = vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])];
     states.push((TrackId(u64::MAX), 0, b"stale".to_vec()));
     states.push((track, soundcraft_mix::INSTRUMENT_SLOT, b"live instrument".to_vec()));
-    let (copy, refused) = detached_engine(&app.engine, states);
+    let (copy, refused) = detached_engine(&app.engine, states, |_, _, _| false);
     assert!(refused.contains(&(track, 0)), "a state too large to store is told");
     assert!(!refused.contains(&(track, soundcraft_mix::INSTRUMENT_SLOT)));
     let tr = copy.session().track(track).unwrap();
@@ -185,7 +185,9 @@ fn detached_exports_keep_the_current_file_gateway_authority() {
 }
 #[test]
 fn document_freeze_edits_the_active_track_without_consulting_stale_export_capture() {
-    let (mut app, track) = fixture();
+    // Freeze renders the track, so it needs one with sound and only plugins that are there.
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let track = app.engine.session().tracks.iter().find(|t| t.name == "Kick").unwrap().id;
     app.captured_states_for_test = Some(vec![(TrackId(u64::MAX), 0, b"stale export state".to_vec())]);
     let original = app.engine.session_arc();
     let revision = app.engine.revision;
@@ -195,7 +197,7 @@ fn document_freeze_edits_the_active_track_without_consulting_stale_export_captur
     assert!(app.engine.revision > revision);
     assert!(app.engine.undo());
     assert!(!app.engine.session().track(track).unwrap().frozen);
-    assert_eq!(app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"stored insert");
+    assert_eq!(app.engine.session().track(track), original.track(track));
 }
 
 #[test]

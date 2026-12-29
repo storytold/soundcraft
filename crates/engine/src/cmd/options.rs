@@ -1,5 +1,5 @@
 //! Options menu toggles and Setup › Session settings.
-use super::{CommandSpec, always, bad, position_param, str_param};
+use super::{CommandSpec, always, bad, sample_amount_param, str_param};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -44,7 +44,20 @@ pub fn specs() -> Vec<CommandSpec> {
         toggle!("options.tab_to_transient", "Tab to Transient", ["Options"], Some("Cmd+Alt+Tab"), tab_to_transient),
         toggle!("options.mirrored_midi", "Mirrored MIDI Editing", ["Options"], None, mirrored_midi),
         toggle!("options.automation_follows_edit", "Automation Follows Edit", ["Options"], None, automation_follows_edit),
-        toggle!("options.markers_follow_edit", "Markers Follow Edit", ["Options"], None, markers_follow_edit),
+        cmd!(
+            noundo "options.markers_follow_edit",
+            "Markers Follow Edit",
+            ["Options"],
+            None,
+            "{value?: bool} — stores the option, kept with the session. Edits don't move markers yet: it changes nothing else",
+            always,
+            |e, p| {
+                let s = e.session_mut();
+                let on = p.get("value").and_then(Value::as_bool).unwrap_or(!s.edit.markers_follow_edit);
+                s.edit.markers_follow_edit = on;
+                Ok(json!({"value": on, "implemented": false, "note": "edits don't move markers yet: the option is stored but changes nothing else"}))
+            }
+        ),
         toggle!("options.layered_editing", "Layered Editing", ["Options"], None, layered_editing),
         toggle!("options.click", "Click", ["Options"], None, click),
         toggle!("options.countoff", "Count Off", [], None, countoff),
@@ -70,12 +83,12 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"focus": f}))
         }),
         cmd!(noundo "options.pre_roll", "Pre-Roll Amount", [], None, "{length: samples|{seconds}}", always, |e, p| {
-            let v = position_param(e, "options.pre_roll", p, "length")?.unwrap_or(0).max(0);
+            let v = sample_amount_param(e, "options.pre_roll", p, "length")?.unwrap_or(0).max(0);
             e.session_mut().edit.pre_roll = v;
             Ok(json!({"pre_roll": v}))
         }),
         cmd!(noundo "options.post_roll", "Post-Roll Amount", [], None, "{length}", always, |e, p| {
-            let v = position_param(e, "options.post_roll", p, "length")?.unwrap_or(0).max(0);
+            let v = sample_amount_param(e, "options.post_roll", p, "length")?.unwrap_or(0).max(0);
             e.session_mut().edit.post_roll = v;
             Ok(json!({"post_roll": v}))
         }),
@@ -144,7 +157,7 @@ fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad("setup.session", "bit_depth must be 16, 24 or 32f")),
         None => None,
     };
-    let tc = position_param(e, "setup.session", p, "timecode_start")?;
+    let tc = sample_amount_param(e, "setup.session", p, "timecode_start")?;
     let s = e.session_mut();
     if let Some(f) = fr {
         s.frame_rate = f;

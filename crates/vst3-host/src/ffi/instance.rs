@@ -76,6 +76,8 @@ pub(crate) struct Instance {
     pub(super) controller_initialized: bool,
     pub(super) active: bool,
     pub(super) processing: bool,
+    /// `process` was called since processing started, so the plugin may hold audio.
+    pub(super) processed: bool,
     pub(super) max_frames: usize,
     /// `kRealtime` or `kOffline`, for `setupProcessing` and every `process` call.
     pub(super) process_mode: i32,
@@ -209,18 +211,29 @@ impl Instance {
         v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
-    /// The parameter each MIDI controller drives on channel 1 (`IMidiMapping`), indexed by VST3's
-    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. Main thread only.
+    /// The parameter each MIDI controller drives (`IMidiMapping`), indexed by channel then VST3's
+    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. A channel for which the
+    /// plug-in maps nothing at all takes channel 1's row, so an instrument that answers for channel 1
+    /// only still gets the controllers of clips on other channels. Main thread only.
     pub fn midi_mapping(&self) -> Vec<Option<u32>> {
         let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
-        (0..=PITCH_BEND)
-            .map(|n| {
+        let mut map: Vec<Option<u32>> = (0..16i16)
+            .flat_map(|channel| (0..=PITCH_BEND).map(move |n| (channel, n)))
+            .map(|(channel, n)| {
                 let mut id: sv::ParamID = 0;
                 let n = i16::try_from(n).unwrap_or(0);
                 // SAFETY: valid mapping interface on the main thread; `id` is a local.
-                ok(unsafe { m.getMidiControllerAssignment(0, 0, n, &mut id) }).then_some(id)
+                ok(unsafe { m.getMidiControllerAssignment(0, channel, n, &mut id) }).then_some(id)
             })
-            .collect()
+            .collect();
+        let stride = PITCH_BEND + 1;
+        let first: Vec<Option<u32>> = map.iter().take(stride).copied().collect();
+        for row in map.chunks_mut(stride).skip(1) {
+            if row.iter().all(Option::is_none) {
+                row.copy_from_slice(&first);
+            }
+        }
+        map
     }
 
     /// Every parameter some MIDI controller drives on any of the 16 channels (`IMidiMapping`),
@@ -273,6 +286,11 @@ impl Instance {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether it is in the processing state ([`Instance::start_processing`]).
+    pub fn is_processing(&self) -> bool {
+        self.processing
     }
 
     /// Offline (`kOffline`: no realtime pressure, e.g. a bounce) or realtime processing, from the
@@ -456,12 +474,30 @@ impl Instance {
         }
     }
 
-    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
-    /// enters it again. The API allows this on the audio thread and means it for what a host
-    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
-    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    /// Enters the processing state (`setProcessing(true)`). Plugins may clear their delay lines
+    /// here, which takes time. True when this call entered it: not when it was in that state
+    /// already, isn't active or has no processor.
+    pub fn start_processing(&mut self) -> bool {
+        if !self.active || self.processing {
+            return false;
+        }
+        let Some(p) = self.processor() else { return false };
+        // Many plugins return kNotImplemented here; that is not an error.
+        // SAFETY: valid, active processor.
+        unsafe { p.setProcessing(1) };
+        self.processing = true;
+        self.processed = false;
+        true
+    }
+
+    /// Leaves the processing state (`setProcessing(false)`), unless nothing was processed since it
+    /// was entered: there is nothing to drop then. [`Instance::start_processing`] or the next
+    /// [`Instance::process`] enters it again. The API allows this on the audio thread and means it
+    /// for what a host does at a stop or a jump: plugins drop what they still hold there (delay
+    /// lines, reverb tails), where `setActive(false)` would have them free and allocate their
+    /// buffers.
     pub fn stop_processing(&mut self) {
-        if !self.processing {
+        if !self.processing || !self.processed {
             return;
         }
         if let Some(p) = self.processor() {
@@ -533,12 +569,8 @@ impl Instance {
             return Err(Vst3Error::Process("block larger than the configured size".into()));
         }
         let p = self.processor.clone().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?;
-        if !self.processing {
-            // Many plugins return kNotImplemented here; that is not an error.
-            // SAFETY: valid, active processor.
-            unsafe { p.setProcessing(1) };
-            self.processing = true;
-        }
+        self.start_processing();
+        self.processed = true;
         self.in_params.clear();
         for &(id, v, order) in params.iter().take(PARAM_QUEUE_CAP) {
             self.in_params.set(id, 0, v.clamp(0.0, 1.0), order);
