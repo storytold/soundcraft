@@ -322,7 +322,7 @@ fn set_place(node: &mut accesskit::Node, note: Rect, roll: Rect) {
 /// among many small notes, between dark lines that part it from the notes beside it. The roll is dark in every theme.
 fn outline(p: &egui::Painter, r: Rect) {
     let t = Tokens::current();
-    p.rect_stroke(r.expand(1.0), 3.0, Stroke::new(4.5, super::ROW_BLACK), StrokeKind::Outside);
+    p.rect_stroke(r.expand(1.0), 3.0, Stroke::new(4.5, t.midi.row_black), StrokeKind::Outside);
     p.rect_stroke(r.expand(2.0), 3.0, Stroke::new(2.5, t.fret_cursor), StrokeKind::Outside);
 }
 
