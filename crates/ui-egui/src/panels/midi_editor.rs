@@ -1338,13 +1338,15 @@ fn roll_geometry<'a>(
 ) -> Roll<'a> {
     let v = app.midi.view;
     let rows = (roll.height() / v.row_h).floor() as i32;
+    // The view counts whole ticks; a clip can end between two, and the whole clip fills the roll at zoom 1.
+    let px_per_tick = (f64::from(v.px_per_tick()) * v.len() / span_ticks) as f32;
     Roll {
         sequence,
         preview,
         roll,
         keys,
         vel,
-        px_per_tick: v.px_per_tick(),
+        px_per_tick,
         left_tick: v.left_tick,
         start_tick,
         span_ticks,
