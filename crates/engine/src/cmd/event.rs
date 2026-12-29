@@ -942,7 +942,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         (None, Some(p), None) | (None, None, Some(p)) => (p, p),
         _ if kind == MarkerKind::Selection => (sel.start, sel.end),
         _ => {
-            let point = if e.transport.playing { e.transport.position } else { sel.start };
+            let point = if e.transport.playing { e.transport.position } else { crate::playback_range(e.session()).start };
             (point, point)
         }
     };
@@ -1116,18 +1116,24 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let Some(m) = s.markers.get(i).cloned() else { return Err(bad("markers.recall", "gone")) };
     let recording = e.transport.recording;
-    let s = e.session_mut();
+    let edit = &mut e.session_mut().edit;
     match m.kind {
-        MarkerKind::Marker => s.edit.selection = soundcraft_time::Range::point(m.start),
-        MarkerKind::Selection => s.edit.selection = soundcraft_time::Range::new(m.start, m.end),
+        MarkerKind::Marker => select_and_play(edit, soundcraft_time::Range::point(m.start)),
+        MarkerKind::Selection => select_and_play(edit, soundcraft_time::Range::new(m.start, m.end)),
         // During a record pass a location without a place leaves the selection and the transport
         // alone: a cue would mark the selection as moved, and Stop would not follow playback.
         MarkerKind::None if recording => return Ok(json!({"at": m.start})),
         MarkerKind::None => {}
     }
-    s.edit.playhead = m.start;
+    edit.playhead = m.start;
     e.transport_requests.push(crate::TransportRequest::Cue(m.start));
     Ok(json!({"at": m.start}))
+}
+
+/// A marker is a place to edit at and to play from: it sets both selections, also while they are not linked.
+fn select_and_play(edit: &mut soundcraft_model::EditState, range: soundcraft_time::Range) {
+    edit.selection = range;
+    edit.timeline_selection = range;
 }
 
 /// Refuses a jump that would end a take, or one that a Record still waiting in this pass starts.
@@ -1140,8 +1146,9 @@ fn not_recording(e: &Engine) -> std::result::Result<(), String> {
 /// asked for stays a stop, and two quick steps go two markers on. Last, whether that is the moving playhead.
 fn after_requests(e: &Engine) -> (bool, i64, bool) {
     use crate::TransportRequest as R;
-    let edit = &e.session().edit;
-    let mut insertion = edit.selection.start;
+    let s = e.session();
+    let edit = &s.edit;
+    let mut insertion = crate::playback_range(s).start;
     let (mut playing, mut moving) = (e.transport.playing, e.transport.playing);
     // By one of the requests: a jump after it is still to come, also when Stop leaves the insertion point elsewhere.
     let mut stopped = false;
@@ -1191,9 +1198,9 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
         before(cur).map(|near| if cur.saturating_sub(near) <= grace { before(near).unwrap_or(near) } else { near })
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
-    let s = e.session_mut();
-    s.edit.selection = soundcraft_time::Range::point(t);
-    s.edit.playhead = t;
+    let edit = &mut e.session_mut().edit;
+    select_and_play(edit, soundcraft_time::Range::point(t));
+    edit.playhead = t;
     use crate::TransportRequest as R;
     e.transport_requests.push(if playing { R::PlayFrom(t) } else { R::Cue(t) });
     Ok(json!({"at": t}))
@@ -1203,6 +1210,30 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
 mod tests {
     use crate::demo::demo_engine;
     use serde_json::json;
+
+    /// A marker is a place to play from as well as to edit at. Unlinked, a new one goes to the playhead, recalling one sets
+    /// both selections, and the next one is counted from the playhead (#1925).
+    #[test]
+    fn unlinked_markers_go_by_the_playhead_and_set_both_selections() {
+        use soundcraft_time::Range;
+        let mut e = crate::Engine::default();
+        let edit = &mut e.session_mut().edit;
+        (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::point(7), Range::point(10_000), false);
+        for marker in [json!({}), json!({"start": 20_000, "end": 30_000, "kind": "selection"}), json!({"at": 40_000})] {
+            e.execute("markers.add", &marker).unwrap();
+        }
+        assert_eq!(e.session().markers[0].start, 10_000, "a new marker");
+        for (id, params, set) in [
+            ("markers.recall", json!({"number": 2}), Range::new(20_000, 30_000)),
+            ("markers.recall", json!({"number": 1}), Range::point(10_000)),
+            ("markers.next", json!({}), Range::point(20_000)),
+        ] {
+            e.execute(id, &params).unwrap();
+            assert_eq!((e.session().edit.selection, e.session().edit.timeline_selection), (set, set), "{id} {params}");
+        }
+        e.execute("transport.locate", &json!({"at": 15_000})).unwrap();
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"], 20_000, "from the playhead, not from the edit selection");
+    }
 
     #[test]
     fn grid_ticks_accepts_the_quarter_triplet() {
