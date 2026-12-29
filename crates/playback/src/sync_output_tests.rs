@@ -1714,3 +1714,30 @@ fn a_second_hold_before_a_late_open_ends_keeps_the_ports_closed_until_it_is_let_
     drop(worker);
     handle.thread().unpark();
 }
+
+/// Two holds under way at once (two scans of inputs): the ports open again only when the last
+/// one is let go of.
+#[test]
+fn overlapping_holds_keep_the_ports_closed_until_the_last_is_dropped() {
+    let (tx, rx) = channel();
+    let (wire, got) = channel::<()>();
+    let handle = std::thread::spawn(move || {
+        drive(View::default(), Arc::new(Session::default()), rx, Default::default(), Arc::default(), move |_| {
+            let _ = wire.send(());
+            Ok((FakePort::default(), None))
+        })
+    });
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    assert!(got.recv_timeout(Duration::from_secs(2)).is_ok(), "VOUT is open");
+    let workers = list_of(vec![worker.clone()]);
+    let (first, _) = hold(workers, Duration::from_secs(2));
+    let (second, _) = hold(workers, Duration::from_secs(2));
+    drop(first);
+    assert!(got.recv_timeout(Duration::from_millis(400)).is_err(), "still held by the second hold");
+    drop(second);
+    assert!(got.recv_timeout(Duration::from_secs(2)).is_ok(), "opened again after the last");
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}

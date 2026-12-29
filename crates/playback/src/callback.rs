@@ -2324,7 +2324,7 @@ impl TakeWriter<'_> {
         if self.within(stamp) {
             let at = self.at(age);
             if self.before_end(at) {
-                self.feed.record_lost(at, bits);
+                self.feed.record_lost(at, bits, stamp);
             }
         }
     }

@@ -855,9 +855,10 @@ impl SoundApp {
 
 /// The recorded entries as the take builder reads them. `devices` names the ports
 /// ([`feed_devices`]). The MIDI Keyboard window's port loses its input when the user closes the
-/// window (`MidiFeed::set_keyboard_open`): its held keys end there, but nothing was dropped and the
-/// take is complete ([`MidiTakeEvent::CLOSED`]). A device port that loses input still makes the
-/// take incomplete.
+/// window (`MidiFeed::set_keyboard_open`), which the feed records as such
+/// ([`RecordedMidi::WINDOW_CLOSED`]): its held keys end there, but nothing was dropped and the
+/// take is complete ([`MidiTakeEvent::CLOSED`]). Any other loss, on a device port or on the
+/// window's (its queue was full), makes the take incomplete.
 fn take_events(recorded: &[RecordedMidi], devices: &[String]) -> Vec<MidiTakeEvent> {
     let window = |port: u8| devices.get(usize::from(port)).is_some_and(|n| n == crate::panels::windows::KEYBOARD_PORT);
     recorded
@@ -865,7 +866,7 @@ fn take_events(recorded: &[RecordedMidi], devices: &[String]) -> Vec<MidiTakeEve
         .map(|e| MidiTakeEvent {
             at: e.at,
             device: e.port,
-            status: if e.is_lost() && window(e.port) {
+            status: if e.is_lost() && window(e.port) && e.data1 == RecordedMidi::WINDOW_CLOSED {
                 MidiTakeEvent::CLOSED
             } else if e.is_lost() {
                 MidiTakeEvent::LOST
@@ -2448,6 +2449,18 @@ mod tests {
         assert!(!midi_pass_waits(false, 2), "no engine takes MIDI in");
     }
 
+    /// A drop from a full queue on the MIDI Keyboard window's port is a loss: the take is
+    /// reported incomplete, unlike the window closing.
+    #[test]
+    fn a_drop_on_the_midi_keyboard_window_port_makes_the_take_incomplete() {
+        use soundcraft_playback::midi::{KEYBOARD_PORT, RecordedMidi};
+        let devices = vec![KEYBOARD_PORT.to_string()];
+        let lost = RecordedMidi { at: 10, port: 0, status: RecordedMidi::LOST, data1: 0, data2: 0 };
+        let closed = RecordedMidi { data1: RecordedMidi::WINDOW_CLOSED, ..lost };
+        let events = super::take_events(&[lost, closed], &devices);
+        assert_eq!(events.iter().map(|e| e.status).collect::<Vec<_>>(), [MidiTakeEvent::LOST, MidiTakeEvent::CLOSED]);
+    }
+
     /// Closing the MIDI Keyboard window while recording is the user's own act: the key it held
     /// ends at the close, a device's note after it is recorded, and the take is complete. A
     /// device that loses its input still makes the take incomplete.
@@ -2467,7 +2480,7 @@ mod tests {
             app.midi_take = vec![
                 entry(0, window, 0x90, 60, 100),
                 // The window closes with its key down.
-                entry(24_000, window, RecordedMidi::LOST, 0, 0),
+                entry(24_000, window, RecordedMidi::LOST, RecordedMidi::WINDOW_CLOSED, 0),
                 entry(48_000, device, 0x90, 62, 100),
                 entry(60_000, device, 0x80, 62, 0),
             ];

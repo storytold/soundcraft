@@ -180,6 +180,10 @@ impl RecordedMidi {
     /// closing the window, which ends its notes but leaves the take complete.
     pub const LOST: u8 = 0xFF;
 
+    /// The `data1` of a [`Self::LOST`] entry that stands for the MIDI Keyboard window closing
+    /// ([`MidiFeed::set_keyboard_open`]): its notes end there, but nothing was dropped.
+    pub const WINDOW_CLOSED: u8 = 1;
+
     /// The `status` of an entry that says loop recording went back to the start of the loop
     /// here: what follows was played in the next round. Without it, a key pressed in one round
     /// and released later in the next would look like one short note.
@@ -385,6 +389,12 @@ pub struct MidiFeed {
     connected: AtomicUsize,
     /// The MIDI Keyboard window is open: it plays in like a connected port.
     keyboard: AtomicBool,
+    /// The window's port index (`u16::MAX` before the window was first closed).
+    keyboard_port: std::sync::atomic::AtomicU16,
+    /// When the window was last closed ([`Self::now`]; `i64::MIN` before): the loss of its port
+    /// at that very time is recorded as the window closing ([`RecordedMidi::WINDOW_CLOSED`]),
+    /// not as a drop. Any other loss of its port (a full queue) stays a loss.
+    keyboard_closed_at: AtomicI64,
     /// Events received so far (low 32 bits: the last one), for the "is my keyboard seen" readout.
     activity: AtomicU64,
     /// Ports ([`midi_port_bit`]) whose events did not all reach the audio thread, until it asks.
@@ -460,6 +470,8 @@ impl Default for MidiFeed {
             epoch: Instant::now(),
             connected: AtomicUsize::new(0),
             keyboard: AtomicBool::new(false),
+            keyboard_port: std::sync::atomic::AtomicU16::new(u16::MAX),
+            keyboard_closed_at: AtomicI64::new(i64::MIN),
             activity: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
@@ -510,7 +522,12 @@ impl MidiFeed {
     /// does, so no note it sent keeps sounding while a device keeps live MIDI on.
     pub fn set_keyboard_open(&self, open: bool) {
         if self.keyboard.swap(open, Ordering::Relaxed) && !open {
-            self.port_lost(self.ports.assign(KEYBOARD_PORT));
+            let port = self.ports.assign(KEYBOARD_PORT);
+            let now = self.now();
+            // The port and the time first: whoever sees the loss sees what it stands for.
+            self.keyboard_port.store(u16::from(port), Ordering::Release);
+            self.keyboard_closed_at.store(now, Ordering::Release);
+            self.port_lost_at(port, now);
         }
     }
 
@@ -880,6 +897,19 @@ impl MidiFeed {
         self.heard.fetch_and(!midi_port_bit(port), Ordering::Release);
     }
 
+    /// Let a connection that was not heard yet be heard: `decide` (which may mark the port's loss,
+    /// but takes no lock of the feed's) runs, then the gate opens, both under the lock a message
+    /// takes to get into the queue. A message turned away by the closed gate was turned away
+    /// before `decide` ran, and the connection noted it before trying; one that comes after gets
+    /// in. So a rejected release is always seen by `decide`, and nothing new gets in before it.
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn admit(&self, gate: &AtomicBool, decide: impl FnOnce() -> bool) -> bool {
+        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        let released = decide();
+        gate.store(true, Ordering::Release);
+        released
+    }
+
     /// Shut the connection off, drop the SysEx message it left unfinished and, when `lost`,
     /// mark its port as having lost its input.
     fn shut_off_connection(&self, open: &AtomicBool, port: u8, lost: bool) {
@@ -1020,14 +1050,23 @@ impl MidiFeed {
     }
 
     /// Audio thread: events of the ports in `lost` ([`midi_port_bit`]) were dropped at `at`.
-    pub(crate) fn record_lost(&self, at: Samples, lost: u64) {
+    /// `stamp` is when the loss happened ([`Self::lost_at`]): the MIDI Keyboard window's port
+    /// lost at the time the window was closed is recorded as that.
+    pub(crate) fn record_lost(&self, at: Samples, lost: u64, stamp: i64) {
         // The top bit stands for the ports without an index: that is any of them.
         if lost >> 63 != 0 {
             self.record_entry(at, lost_entry(u8::MAX));
             return;
         }
         for port in (0..63u8).filter(|p| lost & midi_port_bit(*p) != 0) {
-            self.record_entry(at, lost_entry(port));
+            let closed_at = self.keyboard_closed_at.load(Ordering::Acquire);
+            let closed = closed_at != i64::MIN && stamp == closed_at && u16::from(port) == self.keyboard_port.load(Ordering::Acquire);
+            let entry = if closed {
+                pack(&LiveMidi { offset: 0, port, status: RecordedMidi::LOST, data1: RecordedMidi::WINDOW_CLOSED, data2: 0 })
+            } else {
+                lost_entry(port)
+            };
+            self.record_entry(at, entry);
         }
     }
 
@@ -2121,12 +2160,12 @@ impl Reopening {
     /// gets in before the release, so no loss is marked after a new message. Returns whether it
     /// released.
     fn admit(&self, name: &str, elapsed: std::time::Duration, gate: &AtomicBool, missed: &AtomicBool, feed: &MidiFeed) -> bool {
-        // A message the new connection delivered before this was turned away: it may have been
-        // a release, so the notes it holds are not kept, however quick the reopen.
-        let elapsed = if missed.load(Ordering::Acquire) { elapsed.max(REOPEN_KEEPS_NOTES * 2) } else { elapsed };
-        let released = self.before_open(name, elapsed, feed);
-        gate.store(true, Ordering::Release);
-        released
+        feed.admit(gate, || {
+            // A message the new connection delivered before this was turned away: it may have
+            // been a release, so the notes it holds are not kept, however quick the reopen.
+            let elapsed = if missed.load(Ordering::Acquire) { elapsed.max(REOPEN_KEEPS_NOTES * 2) } else { elapsed };
+            self.before_open(name, elapsed, feed)
+        })
     }
 
     /// After the scan has opened what it could: an input that was closed and did not open again
@@ -4429,6 +4468,70 @@ mod tests {
     }
 
     #[test]
+    fn a_release_during_admission_gets_in_after_the_gate_opens() {
+        // The connection's callback notes that its gate turned a message away, then tries to
+        // queue it. Admission (decide, then open the gate) holds the queue's lock, so the
+        // callback either is turned away before the decision (and the decision sees it) or gets
+        // in after the gate is open: never turned away unseen.
+        let feed = Arc::new(MidiFeed::default());
+        let syn = feed.ports().assign("SYN");
+        let (gate, missed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let callback = {
+            let (feed, gate, missed) = (Arc::clone(&feed), Arc::clone(&gate), Arc::clone(&missed));
+            move || {
+                if !gate.load(Ordering::Acquire) {
+                    missed.store(true, Ordering::Release);
+                }
+                feed.receive_while_open(&gate, syn, &[0x80, 60, 0]);
+            }
+        };
+        // The key-up comes while the decision is being made: the decision has read `missed`
+        // already, so the key-up must get in (after the gate opens), not be turned away.
+        let saw = feed.admit(&gate, || {
+            let seen = missed.load(Ordering::Acquire);
+            let thread = std::thread::spawn(callback.clone());
+            // It has noted the closed gate and now waits for the lock.
+            while !missed.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!thread.is_finished(), "the callback waits for the admission");
+            std::mem::forget(thread);
+            seen
+        });
+        assert!(!saw);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut got = false;
+        while !got && std::time::Instant::now() < deadline {
+            got = std::iter::from_fn(|| feed.next()).any(|(_, e)| e.status == 0x80);
+        }
+        assert!(got, "the key-up got in once the gate was open");
+    }
+
+    #[test]
+    fn the_keyboard_window_closing_is_recorded_apart_from_a_drop() {
+        let f = MidiFeed::default();
+        f.begin_pass();
+        f.set_keyboard_open(true);
+        let kb = f.ports().assign(KEYBOARD_PORT);
+        // The window closes: its loss at that time is recorded as the close.
+        f.set_keyboard_open(false);
+        let closed = f.lost_at(kb);
+        // A drop from a full queue on the window's port, before or after: a loss, also with the
+        // close still unrecorded (an overflow and a close told by one flag keep their times).
+        f.record_lost(10, midi_port_bit(kb), closed - 5);
+        f.record_lost(20, midi_port_bit(kb), closed);
+        f.record_lost(30, midi_port_bit(kb), closed + 5);
+        // Closed while no pass recorded, then open again: a later drop is a loss, not a close.
+        f.set_keyboard_open(true);
+        f.record_lost(40, midi_port_bit(kb), i64::MIN);
+        let mut out = Vec::new();
+        f.take_recorded(&mut out);
+        let marks: Vec<(i64, u8)> = out.iter().filter(|e| e.is_lost()).map(|e| (e.at, e.data1)).collect();
+        assert_eq!(marks, [(10, 0), (20, RecordedMidi::WINDOW_CLOSED), (30, 0), (40, 0)]);
+    }
+
+    #[test]
     fn a_key_that_did_not_get_into_the_queue_is_not_held() {
         // The queue is full: a note-on is dropped and the port's loss marked. The port holds
         // nothing then, and a reopen does not mark a loss for that key.
@@ -4488,8 +4591,8 @@ mod tests {
         assert!(out[0].is_lost() && out[0].port == u8::MAX && out[0].at == 99);
         assert_eq!((out[1].status, out[1].is_lost()), (0x80, false));
         // Ports that lost input get an entry each; a port without an index means all of them.
-        f.record_lost(7, midi_port_bit(0) | midi_port_bit(4));
-        f.record_lost(8, midi_port_bit(3) | midi_port_bit(u8::MAX));
+        f.record_lost(7, midi_port_bit(0) | midi_port_bit(4), i64::MIN);
+        f.record_lost(8, midi_port_bit(3) | midi_port_bit(u8::MAX), i64::MIN);
         out.clear();
         f.take_recorded(&mut out);
         assert_eq!(out.iter().map(|e| (e.at, e.port, e.is_lost())).collect::<Vec<_>>(), [(7, 0, true), (7, 4, true), (8, u8::MAX, true)]);

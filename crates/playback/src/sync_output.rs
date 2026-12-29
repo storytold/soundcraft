@@ -165,17 +165,18 @@ enum Update {
 #[derive(Default)]
 struct Workers {
     list: Vec<(WorkerSender, bool)>,
-    holding: bool,
+    /// The holds under way: the workers are let go of when the last one is dropped.
+    holds: usize,
 }
 
 impl Workers {
     const fn new() -> Workers {
-        Workers { list: Vec::new(), holding: false }
+        Workers { list: Vec::new(), holds: 0 }
     }
 
     /// A worker was started: held at once while a hold is under way.
     fn register(&mut self, worker: WorkerSender) {
-        let held = self.holding && {
+        let held = self.holds > 0 && {
             // Its answer is not waited for: it has no port open yet.
             let (ack, _) = channel();
             worker.send(Update::Hold(ack)).is_ok()
@@ -218,7 +219,11 @@ impl OutputHold {
 impl Drop for OutputHold {
     fn drop(&mut self) {
         let mut workers = lock(self.list);
-        workers.holding = false;
+        workers.holds = workers.holds.saturating_sub(1);
+        // Another hold still needs the ports closed.
+        if workers.holds > 0 {
+            return;
+        }
         for (worker, held) in workers.list.iter_mut().filter(|(_, held)| *held) {
             let _ = worker.send(Update::Release);
             *held = false;
@@ -247,7 +252,7 @@ fn hold(list: &'static Mutex<Workers>, wait: Duration) -> (OutputHold, bool) {
     let (ack, acks) = channel();
     let asked = {
         let mut workers = lock(list);
-        workers.holding = true;
+        workers.holds += 1;
         workers.list.retain_mut(|(worker, held)| {
             *held = worker.send(Update::Hold(ack.clone())).is_ok();
             *held

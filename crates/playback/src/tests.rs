@@ -5100,6 +5100,34 @@ fn lost_midi_input_is_written_into_the_take() {
     assert!(feed.dropped() > 0);
 }
 
+/// The MIDI Keyboard window closing during a pass is written into the take as the close; a drop
+/// from a full queue on its port before that stays a loss.
+#[test]
+fn the_keyboard_window_closing_and_its_queue_overflowing_are_told_apart_in_the_take() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_keyboard_open(true);
+    let kb = feed.ports().assign(midi::KEYBOARD_PORT);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+    feed.receive(kb, &[0x90, 60, 100]);
+    heard(&mut st, 2);
+    // The window's queue overflows: a loss.
+    for _ in 0..midi::INCOMING {
+        feed.receive(kb, &[0xB0, 1, 0]);
+    }
+    feed.receive(kb, &[0x90, 61, 100]);
+    heard(&mut st, 2);
+    // The window closes: the close.
+    feed.receive(kb, &[0x90, 62, 100]);
+    heard(&mut st, 2);
+    feed.set_keyboard_open(false);
+    heard(&mut st, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let marks: Vec<u8> = rec.iter().filter(|e| e.is_lost() && e.port == kb).map(|e| e.data1).collect();
+    assert_eq!(marks, [0, midi::RecordedMidi::WINDOW_CLOSED], "the overflow is a loss, the close is the close");
+}
+
 #[test]
 fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
     // The device runs at 96 kHz, the session at 48 kHz: a callback of 1024 device frames is 512
