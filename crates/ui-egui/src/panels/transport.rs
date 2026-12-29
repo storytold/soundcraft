@@ -30,7 +30,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         vec2(34.0, 26.0),
                         icon,
                         (cmd == "transport.play" && app.is_playing())
-                            || (cmd == "transport.pause" && app.engine.transport.paused)
+                            || (cmd == "transport.pause" && app.engine.is_paused())
                             || (cmd == "transport.record" && app.engine.transport.recording),
                         cmd,
                     );

@@ -324,7 +324,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
         (None, Some(p), None) | (None, None, Some(p)) => (p, p),
         _ if kind == MarkerKind::Selection => (sel.start, sel.end),
         _ => {
-            let point = if e.transport.playing { e.transport.position } else { sel.start };
+            let point = e.transport_position();
             (point, point)
         }
     };

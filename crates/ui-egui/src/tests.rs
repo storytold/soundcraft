@@ -207,6 +207,100 @@ fn space_toggle_pauses_instead_of_stopping_to_the_selection() {
     assert!(app.position() > paused_at, "resume must continue from the pause, not the selection start");
 }
 
+#[test]
+fn a_new_selection_after_pause_is_where_play_starts() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.5);
+    let paused_at = app.position();
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.is_paused());
+    assert_eq!(app.position(), paused_at);
+    // A click elsewhere: the counter follows it, and Play starts there.
+    app.run("edit.select", json!({"start": 480_000, "end": 480_000})).unwrap();
+    assert_eq!(app.position(), 480_000, "the counter follows the click");
+    assert!(!app.engine.is_paused());
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing() && !app.engine.transport.paused);
+    assert_eq!(app.position(), 480_000 + i64::from(app.engine.session().sample_rate.hz()) / 4);
+    // A new range does the same.
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing() && app.position() < 144_000, "plays from the new range");
+}
+
+#[test]
+fn pause_follows_the_stop_options_for_the_insertion() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+    app.run("transport.play", json!({"from": 48_000})).unwrap();
+    app.handle_transport(0.5);
+    let paused_at = app.position();
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.engine.session().edit.selection, soundcraft_time::Range::point(paused_at));
+    // The insertion moved with the pause, which is still a pause.
+    assert!(app.engine.is_paused());
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing());
+    assert!(app.position() > paused_at, "resumes from the pause");
+}
+
+#[test]
+fn resuming_past_the_loop_end_keeps_the_paused_position() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    // Moved past the end of the selection while paused (a scrub keeps the selection).
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.engine.transport.position = 240_000;
+    app.run("transport.toggle", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    assert_eq!(app.play_loop, None, "a playhead outside the selection does not loop");
+    assert_eq!(app.position(), 240_000);
+}
+
+#[test]
+fn record_after_pause_starts_at_the_paused_playhead_unless_a_range_is_selected() {
+    use soundcraft_playback::midi::MidiInputs;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+    let synth = app.run("track.new", json!({"name": "Synth", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("mix.record_arm", json!({"tracks": [synth], "value": true})).unwrap();
+    app.run("transport.play", json!({"from": 480_000})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.pause", json!({})).unwrap();
+    app.handle_transport(0.0);
+    let paused_at = app.position();
+    assert!(paused_at > 480_000);
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.engine.transport.recording, "{}", app.ui.status);
+    assert_eq!(app.record_start, paused_at, "the take starts where the counter showed");
+    app.run("transport.stop", json!({})).unwrap();
+    app.handle_transport(0.0);
+
+    // With a range selected the pass punches into it, as before.
+    app.run("transport.play", json!({"from": 480_000})).unwrap();
+    app.handle_transport(0.25);
+    app.run("transport.pause", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.record_start, 96_000);
+}
+
 /// Record, then Space: the take is finished at the pause, as Stop finished it before Pause
 /// existed. Resuming and stopping afterwards neither extends it nor makes a second one.
 #[test]

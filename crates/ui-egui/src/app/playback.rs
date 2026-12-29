@@ -25,12 +25,9 @@ impl SoundApp {
     }
 
     /// Current transport position (playhead while playing or paused, else the edit insertion).
+    /// A pause ends when the edit selection changes: a click then moves the position with it.
     pub fn position(&self) -> Samples {
-        if self.engine.transport.playing || self.engine.transport.paused {
-            self.engine.transport.position
-        } else {
-            self.engine.session().edit.selection.start
-        }
+        self.engine.transport_position()
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
@@ -44,6 +41,7 @@ impl SoundApp {
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.engine.transport.playing = true;
         self.engine.transport.paused = false;
+        self.engine.transport.paused_selection = None;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
         // A fresh start resumes the playhead follow: clear a manual hold and
@@ -67,7 +65,15 @@ impl SoundApp {
         self.play_loop = None;
         self.engine.transport.playing = false;
         self.engine.transport.paused = false;
+        self.engine.transport.paused_selection = None;
         self.engine.transport.recording = false;
+        self.follow_stopped_position();
+    }
+
+    /// What Stop and Pause share once the transport has stopped at `transport.position`: the
+    /// insertion follows it (Insertion Follows Playback), the view scrolls to it (After
+    /// Playback scrolling), and the playhead follow resumes.
+    fn follow_stopped_position(&mut self) {
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -102,6 +108,11 @@ impl SoundApp {
             return;
         }
         if let Some(p) = &self.player {
+            // The audio may have moved on since the last frame read it back: pause where it
+            // really stopped, not at that older position.
+            if self.engine.transport.playing {
+                self.engine.transport.position = p.position();
+            }
             // Half-speed must not stick across Pause, matching Stop.
             p.set_speed(1.0);
             p.stop();
@@ -113,10 +124,15 @@ impl SoundApp {
         }
         self.sim = None;
         self.engine.transport.playing = false;
-        self.engine.transport.paused = true;
         self.engine.transport.recording = false;
         let pos = self.engine.transport.position;
         self.engine.session_mut().edit.playhead = pos;
+        // The same follow-up as Stop: Insertion Follows Playback and After Playback scrolling.
+        self.follow_stopped_position();
+        // Remember the selection as it stands now (Insertion Follows Playback may have moved
+        // it): the pause lasts until the selection is changed.
+        self.engine.transport.paused = true;
+        self.engine.transport.paused_selection = Some(self.engine.session().edit.selection);
     }
 
     fn start_recording(&mut self) {
@@ -192,7 +208,10 @@ impl SoundApp {
             // Record into the selection when there is one (punch), with pre/post-roll if enabled;
             // the take is trimmed back to the punch range afterwards.
             let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
-            let from = (sel.start - pre).max(0);
+            // With no range to punch into, a paused transport records from the playhead it
+            // shows, not from the insertion it paused away from.
+            let base = if self.engine.is_paused() && sel.is_empty() { self.engine.transport.position } else { sel.start };
+            let from = (base - pre).max(0);
             self.record_start = from;
             self.punch = (!sel.is_empty()).then_some(sel);
             let end = (!sel.is_empty()).then_some(sel.end + post);
@@ -421,11 +440,16 @@ impl SoundApp {
         let sel = s.edit.selection;
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
-        if self.engine.transport.paused {
+        // Paused and the selection untouched since: continue from the playhead. A click or a new
+        // range after the pause plays from there instead (below).
+        if self.engine.is_paused() {
             let from = self.engine.transport.position.max(0);
-            if s.edit.loop_playback && !sel.is_empty() {
+            // A playhead past the end of the selection is outside its loop, which would send
+            // the first block back to the loop start: play on from it without looping.
+            let inside = !sel.is_empty() && from < sel.end;
+            if s.edit.loop_playback && inside {
                 self.start_play(from, None, Some(sel));
-            } else if !sel.is_empty() && from < sel.end {
+            } else if inside {
                 self.start_play(from, Some(sel.end + postroll), None);
             } else {
                 self.start_play(from, None, None);
@@ -515,6 +539,10 @@ impl SoundApp {
                         self.last_write_at = i64::MIN;
                     }
                     self.engine.transport.position = at;
+                    // A locate moves the selection with it: a pause goes on from the new place.
+                    if self.engine.transport.paused {
+                        self.engine.transport.paused_selection = Some(self.engine.session().edit.selection);
+                    }
                 }
                 TransportRequest::PlaySelection => {
                     let sel = self.engine.session().edit.selection;

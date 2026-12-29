@@ -106,7 +106,12 @@ pub struct TransportStatus {
     pub recording: bool,
     pub position: Samples,
     /// True after Pause: the next Play continues from `position` instead of the edit selection.
+    /// It holds only while the edit selection is still the one Pause left ([`Engine::is_paused`]).
     pub paused: bool,
+    /// The edit selection at the moment of Pause (and of a Locate while paused). A different
+    /// selection since then, a click say, ends the pause.
+    #[serde(skip)]
+    pub paused_selection: Option<soundcraft_time::Range>,
 }
 
 /// Clipboard contents: per-track clip copies relative to the copied range start.
@@ -272,6 +277,18 @@ impl Engine {
 
     pub fn session(&self) -> &Session {
         &self.doc
+    }
+
+    /// Whether Play would continue from the paused playhead: Pause left the transport stopped and
+    /// the edit selection has not changed since. A new click or range makes the selection the
+    /// place to play from again.
+    pub fn is_paused(&self) -> bool {
+        self.transport.paused && !self.transport.playing && self.transport.paused_selection == Some(self.doc.edit.selection)
+    }
+
+    /// Where the transport is: the playhead while playing or paused, else the edit insertion.
+    pub fn transport_position(&self) -> Samples {
+        if self.transport.playing || self.is_paused() { self.transport.position } else { self.doc.edit.selection.start }
     }
 
     pub fn session_arc(&self) -> Arc<Session> {
