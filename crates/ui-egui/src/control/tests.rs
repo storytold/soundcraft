@@ -66,6 +66,27 @@ fn local_ui_state_command_remains_available() {
 }
 
 #[test]
+fn implicit_plugin_automation_commands_wait_for_plugin_tries() {
+    for (id, params) in [
+        ("automation.write_to_current", json!({})),
+        ("automation.write_to_current", json!({"track": 1})),
+        ("automation.write_to_all", json!({})),
+        ("automation.write_to_all", json!({"track": 1})),
+        ("mix.instrument_param", json!({"track": 1, "param": "cutoff", "value": 0.5})),
+        ("automation.write_range", json!({"track": 1, "param": "plugin:a:7", "start": 0, "end": 50, "value": 0.5})),
+        ("mix.insert_params", json!({"track": 1, "slot": 0, "params": {}})),
+    ] {
+        assert!(control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+    for (id, params) in [
+        ("automation.write_range", json!({"track": 1, "param": "volume", "start": 0, "end": 50, "value": 0.0})),
+        ("mix.volume", json!({"track": 1, "db": -3.0})),
+    ] {
+        assert!(!control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+}
+
+#[test]
 fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
     let mut app = app();
     app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));

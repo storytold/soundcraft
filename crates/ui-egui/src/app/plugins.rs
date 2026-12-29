@@ -800,6 +800,11 @@ impl SoundApp {
     /// Says which third-party plugins the player couldn't start as the session has them, behind what the status line was
     /// given since the last frame: how the session opened, or that an audio device is gone, is said only once too.
     pub(crate) fn tell_plugin_trouble(&mut self) {
+        // The plugins of an opened session come in one after the other: they are named once the last one is in, or each
+        // frame's message would take the place of the one before it.
+        if self.player.as_ref().is_some_and(|p| !p.waiting_plugins().is_empty()) {
+            return;
+        }
         let trouble = self.player.as_ref().map(|p| p.take_plugin_trouble(self.engine.session())).unwrap_or_default();
         if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
             let (line, announcements) = &self.status_seen;

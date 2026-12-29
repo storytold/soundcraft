@@ -1464,6 +1464,63 @@ fn a_render_says_which_plugins_could_not_be_loaded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A muted instrument track that sends pre-fader to an audible return is skipped when silent, and still reports its
+/// missing instrument without duplicating a missing plugin on the shared return.
+#[test]
+fn a_silent_muted_stem_reports_a_plugin_that_could_not_be_loaded() {
+    use serde_json::json;
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+    let dir = scratch("bounce-silent-muted-missing-plugin");
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize / 4;
+    let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let aux = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    {
+        let t = s.track_mut(aux).unwrap();
+        t.mixer.input = soundcraft_model::Route::Bus(bus);
+        t.mixer.output = soundcraft_model::Route::Main;
+        t.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.aux-gone"));
+    }
+    let muted = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, Some("SilentKeys"));
+    let clip = soundcraft_model::Clip::midi(s.new_clip_id(), "Notes", 0, frames as i64, Default::default());
+    soundcraft_engine::edit::place_clip(s, muted, clip);
+    {
+        let t = s.track_mut(muted).unwrap();
+        t.mixer.mute = true;
+        t.instrument = Some(soundcraft_model::Insert::new("clap:test.muted-gone"));
+        let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus));
+        send.level_db = 0.0;
+        send.pre_fader = true;
+        t.mixer.sends[0] = Some(send);
+    }
+    let audible = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vox"));
+    let source = soundcraft_engine::io::add_source(s, "Vox", audio, None, FileFormat::Wav);
+    let audio_clip = soundcraft_model::Clip::audio(s.new_clip_id(), "Vox", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, audible, audio_clip);
+    {
+        let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus));
+        send.level_db = 0.0;
+        send.pre_fader = true;
+        s.track_mut(audible).unwrap().mixer.sends[0] = Some(send);
+    }
+    let reply = e.execute("file.bounce_stems", &json!({"dir": dir.join("stems"), "start": 0, "end": frames})).unwrap();
+    let files = reply["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "only the audible audio track gets a stem: {reply}");
+    assert!(files[0].as_str().unwrap().contains("Vox"), "{reply}");
+    let missing = reply["missing_plugins"].as_array().unwrap();
+    assert_eq!(missing.len(), 2, "missing muted instrument + deduplicated aux plugin: {reply}");
+    let ids: Vec<&str> = missing.iter().filter_map(|m| m["plugin"].as_str()).collect();
+    assert!(ids.contains(&"clap:test.muted-gone") && ids.contains(&"clap:test.aux-gone"), "{reply}");
+    let warning = reply["warning"].as_str().unwrap();
+    assert!(warning.contains("clap:test.muted-gone on SilentKeys") && warning.contains("clap:test.aux-gone on Verb"), "{warning}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A saved session with a clip on each of `tracks` whose file has gone away, opened again.
 fn with_missing_audio(dir: &std::path::Path, tracks: &[&str]) -> soundcraft_engine::Engine {
     let mut e = soundcraft_engine::Engine::default();

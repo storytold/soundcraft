@@ -638,6 +638,10 @@ pub(crate) fn slot_letter(slot: usize) -> String {
 ///
 /// A hosted plugin that has to be tried first goes in once that is done, on the track or slot this pick was for (true).
 pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) -> bool {
+    insert_with(app, plugin, preset, false)
+}
+
+fn insert_with(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>, borrowed: bool) -> bool {
     let first = app.engine.target_tracks().first().copied();
     if let Some(why) = cannot_insert(app, plugin, preset, first) {
         // With no track selected only the browser says so: a screen reader would read it out twice.
@@ -655,19 +659,31 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     };
     let (later, named) = (plugin.clone(), preset.map(str::to_string));
     let waits = app.wait_for_try(&plugin.id, slot, move |app| {
-        let b = &mut app.plugin_browser;
-        let before = (std::mem::replace(&mut b.target, target), std::mem::replace(&mut b.empty_only, empty_only));
-        insert_now(app, &later, named.as_deref(), first);
-        // The browser was aimed elsewhere meanwhile: it stays so.
-        if before != (target, empty_only) {
-            (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
-        }
+        finish_deferred_insert(app, target, empty_only, borrowed, &later, named.as_deref(), first);
     });
     if waits {
         app.plugin_browser.note.clone_from(&app.ui.status);
         return true;
     }
     insert_now(app, plugin, preset, first)
+}
+
+fn finish_deferred_insert(
+    app: &mut SoundApp,
+    target: Option<Target>,
+    empty_only: bool,
+    borrowed: bool,
+    plugin: &Plugin,
+    preset: Option<&str>,
+    first: Option<soundcraft_model::TrackId>,
+) {
+    let b = &mut app.plugin_browser;
+    let before = (std::mem::replace(&mut b.target, target), std::mem::replace(&mut b.empty_only, empty_only));
+    insert_now(app, plugin, preset, first);
+    // Another picker only borrowed the browser's target; or the browser was aimed elsewhere meanwhile: it stays so.
+    if borrowed || before != (target, empty_only) {
+        (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
+    }
 }
 
 /// Why this pick can't go in whatever its plugin's try says.
@@ -773,7 +789,7 @@ fn insert_now(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>, first: 
 pub(crate) fn insert_for(app: &mut SoundApp, target: Option<Target>, plugin: &Plugin, preset: Option<&str>) -> bool {
     let b = &mut app.plugin_browser;
     let before = (std::mem::replace(&mut b.target, target), std::mem::take(&mut b.empty_only));
-    let done = insert(app, plugin, preset);
+    let done = insert_with(app, plugin, preset, true);
     (app.plugin_browser.target, app.plugin_browser.empty_only) = before;
     done
 }
@@ -2195,5 +2211,30 @@ mod tests {
         h.run_steps(2);
         assert_eq!(head(&h), during, "the list doesn't move when the progress goes");
         assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
+    }
+
+    /// A deferred Slot panel insert (`borrowed == true`) always restores the Browser's target even when both aimed at
+    /// the same empty slot with `empty_only == false`, while the Browser's own pick still clears it.
+    #[test]
+    fn a_deferred_slot_panel_insert_keeps_the_browsers_matching_target() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let gain = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
+
+        app.plugin_browser.target = Some(super::Target::Insert(track, 0));
+        app.plugin_browser.empty_only = false;
+        super::finish_deferred_insert(&mut app, Some(super::Target::Insert(track, 0)), false, true, &gain, None, Some(track));
+        assert!(app.engine.session().track(track).unwrap().mixer.inserts[0].is_some());
+        assert_eq!(app.plugin_browser.target, Some(super::Target::Insert(track, 0)));
+        assert!(!app.plugin_browser.empty_only);
+
+        app.plugin_browser.target = Some(super::Target::Insert(track, 1));
+        app.plugin_browser.empty_only = false;
+        super::finish_deferred_insert(&mut app, Some(super::Target::Insert(track, 1)), false, false, &gain, None, Some(track));
+        assert!(app.engine.session().track(track).unwrap().mixer.inserts[1].is_some());
+        assert_eq!(app.plugin_browser.target, None);
     }
 }

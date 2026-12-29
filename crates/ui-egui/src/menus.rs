@@ -963,8 +963,7 @@ pub(crate) fn wants_dialog(id: &str) -> bool {
 /// `{}` brings it forward aimed at no slot (an insert goes on the selected track's first free slot); `{value: false}` closes it.
 fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if p.get("value").and_then(Value::as_bool) == Some(false) {
-        app.plugin_slot.slot = None;
-        app.ui.show_plugin_slot = false;
+        crate::plugin_slot::SlotPanel::close(app);
         return Ok(json!({"value": false}));
     }
     if p.get("slot").is_none_or(Value::is_null) && p.get("track").is_none() {
@@ -1301,6 +1300,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_plugins = false;
             app.ui.show_plugin_browser = false;
             app.ui.show_plugin_slot = false;
+            app.plugin_slot.bump_target_gen();
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_tuner = false;
