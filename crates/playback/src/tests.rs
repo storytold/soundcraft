@@ -9262,6 +9262,26 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
 }
 
 #[test]
+fn a_queued_clap_release_keeps_the_base_until_the_plugin_receives_it() {
+    clap_fixture::fixture_dir();
+    let mut instance = soundcraft_mix::create_instance("clap:org.soundcraft.test.gain", Some(&gain_state(0.5)), 48_000., BLOCK, 2).unwrap();
+    let plugin = instance.plugin.as_mut();
+    let mut reader = callback::capture_reader(plugin, 48_000., 2).unwrap();
+    let index = plugin.info().params.iter().position(|p| p.id == "7").unwrap();
+    plugin.publish_automation_base(index, Some(0.5));
+    assert!(plugin.set_param("7", 1.5));
+    assert_eq!(gain_of(plugin), 1.5);
+    assert!(plugin.set_param("7", 0.5));
+    plugin.publish_automation_base(index, None);
+    assert_eq!(reader.save_state(), Some(gain_state(1.5)));
+    assert_eq!(reader.save_base_state(), Some(gain_state(0.5)));
+    assert_eq!(gain_of(plugin), 0.5);
+    assert!(plugin.set_param("7", 0.75));
+    assert_eq!(gain_of(plugin), 0.75);
+    assert_eq!(reader.save_base_state(), Some(gain_state(0.75)));
+}
+
+#[test]
 fn captured_state_restores_the_gain_under_an_unstored_lane() {
     use soundcraft_model::{AutoParam, AutomationMode, Insert};
     clap_fixture::fixture_dir();

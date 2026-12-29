@@ -338,6 +338,13 @@ pub trait Plugin: Send {
     fn automation_bases(&mut self) -> Option<&mut AutomationBases> {
         None
     }
+    /// Publish before driving a lane. Queued hosts may defer clearing until the
+    /// plugin has consumed the value restoring its own setting.
+    fn publish_automation_base(&mut self, index: usize, value: Option<f32>) {
+        if let Some(bases) = self.automation_bases() {
+            bases.set(index, value);
+        }
+    }
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
     /// Whether the last `prepare` left it able to play. A hosted plugin that didn't start, or not with this many

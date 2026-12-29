@@ -38,6 +38,8 @@ enum NoteMode {
 pub struct ClapPlugin {
     inst: Hosted,
     bases: soundcraft_dsp::AutomationBases,
+    // At most one deferred release per parameter. Reserved before playback.
+    releasing: Vec<usize>,
     info: &'static PluginInfo,
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -89,6 +91,7 @@ impl ClapPlugin {
         ClapPlugin {
             inst: Hosted::new(inst),
             bases: Default::default(),
+            releasing: Vec::with_capacity(ids.len()),
             info,
             ids,
             values,
@@ -124,6 +127,13 @@ impl ClapPlugin {
         }
         // Pending changes from before the load would undo it.
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
+        Self::finish_releases(&mut self.releasing, &self.bases);
+    }
+
+    fn finish_releases(releasing: &mut Vec<usize>, bases: &soundcraft_dsp::AutomationBases) {
+        for index in releasing.drain(..) {
+            bases.set(index, None);
+        }
     }
 
     /// Queues an event other than a note release; see [`push_event`]. A note played while the plugin is off
@@ -315,6 +325,21 @@ impl Plugin for ClapPlugin {
         Some(&mut self.bases)
     }
 
+    fn publish_automation_base(&mut self, index: usize, value: Option<f32>) {
+        // A new hold supersedes a release that hasn't reached the plugin yet.
+        if let Some(i) = self.releasing.iter().position(|&p| p == index) {
+            self.releasing.swap_remove(i);
+        }
+        if value.is_none()
+            && let Some(&id) = self.ids.get(index)
+            && self.queue.iter().any(|e| matches!(e, Event::Param { id: queued, .. } if *queued == id))
+        {
+            self.releasing.push(index);
+        } else {
+            self.bases.set(index, value);
+        }
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }
@@ -499,6 +524,10 @@ impl Plugin for ClapPlugin {
             );
             track_delivered_notes(&mut self.held, events, r.is_ok());
             finish_block(&mut self.queue, k, r.is_ok());
+            // Parameter events all have time zero. A refused block retains them.
+            if r.is_ok() && !self.releasing.is_empty() {
+                Self::finish_releases(&mut self.releasing, &self.bases);
+            }
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {
