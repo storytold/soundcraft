@@ -474,6 +474,17 @@ impl Default for UiState {
     }
 }
 
+/// Which part of the still-combined audio setup window a menu entry opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PlaybackEngineSection {
+    /// Preserve the existing default route for direct window and control calls.
+    #[default]
+    Combined,
+    Hardware,
+    PlaybackEngine,
+    MidiInputs,
+}
+
 /// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).
 pub fn preset_folder_name(plugin: &str) -> String {
     plugin.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect()
@@ -906,6 +917,10 @@ pub struct SoundApp {
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
     pub ui: UiState,
+    /// The selected section of the combined audio setup window. This is transient menu intent.
+    playback_engine_section: PlaybackEngineSection,
+    /// A menu selection to scroll to on the next frame, if the window is open.
+    playback_engine_section_request: Option<PlaybackEngineSection>,
     /// The status text of the last invalid-parameter error from a document edit command, or about
     /// the session's plugins, or both, which a session replacement should clear. A later command
     /// error, an explicit status or a replacement resets it.
