@@ -96,7 +96,7 @@ Weights and evidence per row: [target-app-parity.md](docs/target-app-parity.md#f
 | French | fr | partial — catalog of 1,368 strings, the rest in English | ≈ 62 % |
 | Portuguese (Brazil) | pt-BR | full — 100 % of fixed UI strings; tests pass | 100 % (native-speaker review pending) |
 | Indonesian | id | none | 0 % |
-| Japanese | ja | full — all but a few of the strings the other catalogs translate (2,202 strings, 328 engine error templates); tests pass | ≈ 100 % of what the other catalogs translate (two terms confirmed by a native speaker; the rest of the review pending) |
+| Japanese | ja | full — all but a few of the strings the other catalogs translate (2,203 strings, 328 engine error templates); tests pass | ≈ 100 % of what the other catalogs translate (two terms confirmed by a native speaker; the rest of the review pending) |
 | German | de | none | 0 % |
 | Korean | ko | none | 0 % |
 | Vietnamese | vi | none | 0 % |

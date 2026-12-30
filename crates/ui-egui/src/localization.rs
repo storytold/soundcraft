@@ -49,8 +49,17 @@ pub enum Language {
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 9] =
-        [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::German, Self::Finnish, Self::Czech, Self::Japanese];
+    pub const ALL: [Self; 9] = [
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::French,
+        Self::Spanish,
+        Self::SimplifiedChinese,
+        Self::German,
+        Self::Finnish,
+        Self::Czech,
+        Self::Japanese,
+    ];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -89,9 +98,9 @@ impl Language {
     /// Rewrites the decimal point of a rendered number for this language.
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
-            Self::English | Self::Japanese => number.to_owned(),
+            Self::English => number.to_owned(),
             Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech => number.replace('.', ","),
-            Self::SimplifiedChinese => number.to_owned(),
+            Self::SimplifiedChinese | Self::Japanese => number.to_owned(),
         }
     }
 
@@ -308,6 +317,7 @@ pub(crate) fn has_entry(language: Language, source: &str) -> bool {
         Language::Czech => cs::translate(source).is_some(),
         Language::German => de::translate(source).is_some(),
         Language::Finnish => fi::translate(source).is_some(),
+        Language::Japanese => ja::translate(source).is_some(),
     }
 }
 

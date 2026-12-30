@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-28 · **Change:** minor (Japanese catalog completed: 2,202 strings and 328 engine error templates, with the bundled Noto Sans JP face where the system has no Japanese one; previously minor: the Han fallback now leads with the unambiguously Simplified macOS faces, and the UI families append the system Japanese, Chinese and Korean faces ordered by the interface language, with an OFL web subset; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-30 · **Change:** minor (Japanese catalog completed: 2,203 strings and 328 engine error templates, with craft-fonts' BIZ UDPGothic where the system has no Japanese face and the build has that checkout; previously minor: the Playback Engine's MIDI inputs section is translated, #1751; previously minor: added Czech with the same source keys and error templates as pt-BR, language selection, decimal commas and catalog tests; AI-assisted, skimmed by a native speaker, not reviewed line by line; previously minor: the Han fallback now leads with the unambiguously Simplified macOS faces, and the UI families append the system Japanese, Chinese and Korean faces ordered by the interface language, with an OFL web subset; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
 Simplified Chinese, Finnish, Czech and Japanese. The Japanese catalog covers nearly every string the other catalogs translate
@@ -37,12 +37,12 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | French | fr | 🟡 1,368 of ~2,210 catalog strings (≈ 62 %); engine errors not yet translated | 🟡 partial | Latin ✅ | no | partial | 1–3 | ✅ |
 | Portuguese (Brazil) | pt-BR | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages and engine errors; catalog tests pass | 🟡 partial | Latin ✅ | no (native review pending) | full | 0–4 | ❌ |
 | Indonesian | id | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ❌ |
-| Japanese | ja | ✅ all but a few of the strings the other catalogs translate (2,202 strings, 328 engine error templates; the rest shows in English) | 🟡 partial | Kana and kanji ✅ (system font on the desktop, bundled Noto Sans JP (OFL) without one and on the web); no IME testing | partial (AI-assisted; two terms, grid and Show / Hide, confirmed by a native speaker; the rest of the review pending) | full | 0–4 (native review) | ✅ |
+| Japanese | ja | ✅ all but a few of the strings the other catalogs translate (2,203 strings, 328 engine error templates; the rest shows in English) | 🟡 partial | Kana and kanji ✅ (system font on the desktop, craft-fonts' BIZ UDPGothic (OFL) without one and on the web, in a build with that checkout); no IME testing | partial (AI-assisted; two terms, grid and Show / Hide, confirmed by a native speaker; the rest of the review pending) | full | 0–4 (native review) | ✅ |
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 
-Other languages shipped: **2** (Brazilian Portuguese and Czech). (Pro Tools also ships Traditional Chinese, zh-Hant.) Outside the key languages,
+Other languages shipped: **3** (Brazilian Portuguese, Czech and Japanese). (Pro Tools also ships Traditional Chinese, zh-Hant.) Outside the key languages,
 SoundCraft also ships **Finnish** (`fi`), covering most of the same fixed UI strings and engine error
 templates as pt-BR (native review pending).
 
@@ -54,13 +54,14 @@ Hangul face first for Korean, and the Han face first for every other language (m
 The first face with a glyph wins, so shared Han ideographs draw in the language's own shapes for
 Chinese, Japanese and Korean, and in Han shapes for every other language; the Han face still
 answers the Simplified-only characters (页, 选). Traditional Chinese would need its own Han face,
-since the Han list is Simplified-first. Every build also bundles Noto Sans JP: it
-stands in for the system's Japanese face where there is none, and is the last CJK fallback otherwise.
+since the Han list is Simplified-first. A build with `CRAFT_FONTS_DIR`
+set also embeds craft-fonts' BIZ UDPGothic: it stands in for the system's Japanese face where there is
+none, and is the last CJK fallback otherwise.
 
 ## Usage
 
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
-  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"fi"`,`"ja"`, `"cs"`); with no parameter it reports the
+  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"fi"`, `"cs"`, `"ja"`); with no parameter it reports the
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
@@ -68,7 +69,7 @@ stands in for the system's Japanese face where there is none, and is the last CJ
   duplicate keys, and list (without failing) the strings passed to `text` / `localized_format!`
   and the menu labels that a catalog lacks, and the pt-BR source keys and error templates the
   Czech catalog lacks.
-- How a catalog is edited depends on how it is kept. pt-BR, fr and ja, es, fi and cs are hand-written: add a
+- How a catalog is edited depends on how it is kept. pt-BR, fr, es, fi and cs are hand-written: add a
   `"English text" => "translated text"` arm to `crates/ui-egui/locales/<tag>/mod.rs`. zh-Hans is
   generated: add the row to `crates/ui-egui/src/i18n/zh-hans.tsv` and run
   `python3 docs/i18n/tools/gen_zh_hans_locale.py` — never edit the generated module by hand. See

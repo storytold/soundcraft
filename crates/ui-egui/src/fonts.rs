@@ -2,7 +2,8 @@
 //! craft-fonts). Behind them come egui's bundled defaults and the operating system's own UI fonts, loaded at runtime
 //! when present (never redistributed), for the characters they lack. The web build, which reaches no operating-system
 //! fonts, bundles a small Open Font License subset of Noto Sans SC instead (see `assets/fonts/` and
-//! `ATTRIBUTION.md`). Every build bundles Noto Sans JP for Japanese. A "bold" family is always defined so the UI can use it.
+//! `ATTRIBUTION.md`). A build with craft-fonts also carries a Japanese face for systems without one. A "bold" family is
+//! always defined so the UI can use it.
 
 use craft_ui::fonts::EmbeddedFace;
 use egui::{FontData, FontDefinitions, FontFamily};
@@ -10,6 +11,11 @@ use std::sync::Arc;
 
 /// JetBrains Mono, when the build had a craft-fonts checkout with it (`build.rs`).
 static MONO_FACE: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/mono_face.rs"));
+/// BIZ UDPGothic, when the build had a craft-fonts checkout with it (`build.rs`). It draws Japanese where the system has
+/// no Japanese face, and in the web build, which has no system faces. There a Japanese interface puts it ahead of the Han
+/// and Hangul faces, so Han glyphs take their Japanese shapes. Otherwise it is the last CJK fallback, which only supplies
+/// kana and what no earlier face has.
+static JAPANESE_FACE: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/japanese_face.rs"));
 /// (path, ttc index) candidates for the regular and bold system faces behind Inter, by platform, for
 /// characters it lacks. Which ones depends on the face: those of Windows and Linux add Hebrew and Arabic, Helvetica Neue
 /// does not.
@@ -147,14 +153,6 @@ const MAX_FONT_BYTES: u64 = 64 << 20;
 /// (`test` keeps it available to the glyph-coverage tests).
 #[cfg(any(target_arch = "wasm32", feature = "bundled-han", test))]
 const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
-
-/// Noto Sans JP (the `SubsetOTF/JP` build of the Noto CJK fonts, SIL OFL 1.1; see `ATTRIBUTION.md`
-/// and `assets/fonts/OFL-NotoSansJP.txt`), bundled in every build so Japanese draws on every
-/// platform, also where the system has no Japanese face and in the web build, which has no system
-/// faces. There a Japanese interface puts it ahead of the Han and Hangul faces, so Han glyphs take
-/// their Japanese shapes. Otherwise it is the last CJK fallback, which only supplies kana and what
-/// no earlier face has.
-const BUNDLED_JA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansJP-Regular.otf"));
 
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
 /// used: egui cannot read Type 1 or bitmap fonts, which `fc-match` may return on minimal systems.
@@ -339,6 +337,11 @@ fn cjk_order(language: &str) -> [&'static str; 3] {
     }
 }
 
+/// The font data of the first face of an embedded table.
+fn embedded(faces: &[EmbeddedFace]) -> Option<FontData> {
+    faces.first().map(|face| FontData { index: face.index, ..FontData::from_static(face.bytes) })
+}
+
 /// Puts `face` first in `family`, which must exist, and nowhere else in it.
 fn lead(fonts: &mut FontDefinitions, family: &FontFamily, name: &str, face: Arc<FontData>) {
     if let Some(chain) = fonts.families.get_mut(family) {
@@ -359,8 +362,8 @@ fn lead_with_app_faces(fonts: &mut FontDefinitions, mono: &[EmbeddedFace]) {
             lead(fonts, &to, name, face.clone());
         }
     }
-    if let Some(face) = mono.first() {
-        lead(fonts, &FontFamily::Monospace, face.family, Arc::new(FontData { index: face.index, ..FontData::from_static(face.bytes) }));
+    if let (Some(face), Some(font)) = (mono.first(), embedded(mono)) {
+        lead(fonts, &FontFamily::Monospace, face.family, Arc::new(font));
     }
 }
 
@@ -368,6 +371,11 @@ fn lead_with_app_faces(fonts: &mut FontDefinitions, mono: &[EmbeddedFace]) {
 /// `system_fonts` is true, and (web, or native with the `bundled-han` feature and no system fonts) the bundled Han face as the last
 /// fallback of every family. The interface language decides the order of the CJK fallbacks.
 pub fn definitions(system_fonts: bool) -> FontDefinitions {
+    definitions_with(system_fonts, embedded(JAPANESE_FACE))
+}
+
+/// [`definitions`] with `japanese` as the build's own Japanese face, if it has one.
+fn definitions_with(system_fonts: bool, japanese: Option<FontData>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     #[cfg(not(target_arch = "wasm32"))]
@@ -400,10 +408,11 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
             let (_, cands, pattern, lang) = candidates.swap_remove(pos);
             let font = load(cands, pattern, lang, system_fonts);
             if name == "system-japanese" && japanese_first(language) {
-                // The system's Japanese face, or the bundled one where the system has none, so that a
-                // Chinese or Korean face never draws a Japanese interface.
-                let (name, font) = font.map_or_else(|| ("bundled-ja", FontData::from_static(BUNDLED_JA)), |font| (name, font));
-                add_japanese_first(&mut fonts, name, font);
+                // The system's Japanese face, or the build's own where the system has none, so that a
+                // Chinese or Korean face draws a Japanese interface only when there is neither.
+                if let Some((name, font)) = font.map(|font| (name, font)).or_else(|| japanese.clone().map(|font| ("bundled-ja", font))) {
+                    add_japanese_first(&mut fonts, name, font);
+                }
             } else if let Some(font) = font {
                 add_fallback(&mut fonts, name, font);
             }
@@ -421,8 +430,10 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
             }
         }
         // The last CJK fallback, unless it already leads: it draws what no system face does.
-        if !fonts.font_data.contains_key("bundled-ja") {
-            add_fallback(&mut fonts, "bundled-ja", FontData::from_static(BUNDLED_JA));
+        if let Some(japanese) = japanese
+            && !fonts.font_data.contains_key("bundled-ja")
+        {
+            add_fallback(&mut fonts, "bundled-ja", japanese);
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -431,12 +442,12 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         // Chinese session, track and clip names, readable instead of drawing boxes.
         let _ = system_fonts;
         fonts.families.insert(FontFamily::Name("bold".into()), base);
+        let mut faces = [Some(("web-han", bundled_han())), japanese.map(|font| ("bundled-ja", font))];
         if japanese_first(crate::localization::current_language().id()) {
-            add_fallback(&mut fonts, "bundled-ja", FontData::from_static(BUNDLED_JA));
-            add_fallback(&mut fonts, "web-han", bundled_han());
-        } else {
-            add_fallback(&mut fonts, "web-han", bundled_han());
-            add_fallback(&mut fonts, "bundled-ja", FontData::from_static(BUNDLED_JA));
+            faces.reverse();
+        }
+        for (name, font) in faces.into_iter().flatten() {
+            add_fallback(&mut fonts, name, font);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -755,8 +766,9 @@ mod tests {
     }
 
     /// A Japanese interface puts a Japanese face ahead of the system Han and Hangul faces in every
-    /// family, so Han glyphs take Japanese shapes: the system's Japanese face, or the bundled one
-    /// where the system has none. Other interfaces keep the bundled face last. The primary faces
+    /// family, so Han glyphs take Japanese shapes: the system's Japanese face, or the build's own one
+    /// where the system has none (the Han subset stands in for it, so this holds without craft-fonts).
+    /// Other interfaces keep that face last. The primary faces
     /// count too: fontconfig's "sans-serif" match can itself be a Han face, so the Japanese face
     /// leads a system-regular or system-bold face that draws Japanese, and only there; one that does
     /// not stays first, so Latin text keeps its face and bold weight.
@@ -769,7 +781,7 @@ mod tests {
         assert!(!japanese_first("en"));
         for system_fonts in [true, false] {
             let _language = crate::localization::enter(crate::localization::Language::Japanese);
-            let defs = definitions(system_fonts);
+            let defs = definitions_with(system_fonts, Some(FontData::from_static(BUNDLED_HAN)));
             let leading = if defs.font_data.contains_key("system-japanese") { "system-japanese" } else { "bundled-ja" };
             for (family, family_fonts) in &defs.families {
                 let ja = family_fonts.iter().position(|font| font == leading);
@@ -788,13 +800,13 @@ mod tests {
                     if draws_japanese(&defs.font_data[&faces[primary]]) {
                         assert!(ja < primary, "{family:?} puts a Japanese-capable primary face before the Japanese one: {faces:?}");
                     } else {
-                        assert_eq!((primary, ja), (0, 1), "{family:?} does not keep its Latin primary face first: {faces:?}");
+                        assert_eq!(ja, primary + 1, "{family:?} does not keep its Latin primary face first: {faces:?}");
                     }
                 }
             }
         }
         let _language = crate::localization::enter(crate::localization::Language::SimplifiedChinese);
-        for (family, family_fonts) in &definitions(true).families {
+        for (family, family_fonts) in &definitions_with(true, Some(FontData::from_static(BUNDLED_HAN))).families {
             let ja = family_fonts.iter().position(|font| font == "bundled-ja");
             let han = family_fonts.iter().position(|font| font == "system-han");
             if let (Some(ja), Some(han)) = (ja, han) {
@@ -807,12 +819,12 @@ mod tests {
         }
     }
 
-    /// The probe tells a face that draws Japanese (the bundled Japanese face, a Chinese face) from a
+    /// The probe tells a face that draws Japanese (a Japanese face, a Chinese face) from a
     /// Latin UI face (egui's bundled default).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn draws_japanese_tells_cjk_faces_from_latin_ones() {
-        assert!(draws_japanese(&Arc::new(FontData::from_static(BUNDLED_JA))));
+        assert!(embedded(JAPANESE_FACE).is_none_or(|face| draws_japanese(&Arc::new(face))));
         assert!(draws_japanese(&Arc::new(FontData::from_static(BUNDLED_HAN))));
         let defaults = FontDefinitions::default();
         let latin = defaults.families[&FontFamily::Proportional].first().cloned().unwrap_or_default();
@@ -842,10 +854,15 @@ mod tests {
         assert_eq!(bare, names(&["bundled-ja", "Ubuntu-Light"]));
     }
 
-    /// The bundled face alone draws every Japanese character of the catalog in every family, with no
+    /// The craft-fonts face alone draws every Japanese character of the catalog in every family, with no
     /// operating system font: the property that keeps the interface, the web build included, free of boxes.
+    /// Skipped in a build without craft-fonts, whose Japanese draws from the system's face.
     #[test]
-    fn bundled_japanese_face_draws_the_ja_catalog_in_every_family() {
+    fn embedded_japanese_face_draws_the_ja_catalog_in_every_family() {
+        if JAPANESE_FACE.is_empty() {
+            eprintln!("skipping: no Japanese face from craft-fonts (CRAFT_FONTS_DIR)");
+            return;
+        }
         // Kana, CJK ideographs and the full-width forms the catalog uses; symbols such as the
         // disclosure triangles come from the faces egui and the operating system already provide.
         let japanese = |c: &char| matches!(*c, '\u{3000}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}');

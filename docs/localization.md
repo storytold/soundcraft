@@ -88,11 +88,12 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
   ```
 
   and keep [`ATTRIBUTION.md`](../ATTRIBUTION.md) in step; `cargo xtask assets` enforces that.
-- Every build embeds `assets/fonts/NotoSansJP-Regular.otf` (Noto Sans JP, OFL-1.1, the `SubsetOTF/JP`
-  build of the Noto CJK fonts) so Japanese draws everywhere. A Japanese interface puts a Japanese
-  face ahead of the Han and Hangul faces, so Han glyphs take Japanese shapes: the operating system's
-  own, or this one where the system has none (and always in the web build). Otherwise it is the last
-  CJK fallback, which supplies kana and what no earlier face has.
+- A Japanese interface puts a Japanese face ahead of the Han and Hangul faces, so Han glyphs take
+  Japanese shapes. That is the operating system's own face. Where there is none, and always in the web
+  build, it is BIZ UDPGothic (OFL-1.1) from [craft-fonts](https://github.com/storytold/craft-fonts), which
+  `crates/ui-egui/build.rs` embeds when `CRAFT_FONTS_DIR` names a checkout. In the other languages it is
+  the last CJK fallback, which supplies kana and what no earlier face has. A build without the checkout
+  has no Japanese face of its own: kana draw as boxes on a desktop without a Japanese font and on the web.
 - Han comes before the Hangul fallback for every interface language except Korean, so a Chinese
   interface and Chinese names draw Chinese shapes even where fontconfig would resolve the Korean
   face of Noto Sans CJK first.
