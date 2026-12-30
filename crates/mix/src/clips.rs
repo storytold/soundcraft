@@ -290,8 +290,8 @@ impl ClipFx {
         render_silenced(s, clip, at, frames, buf, hint);
         self.process(buf, frames);
     }
-    /// After each block: forget what rings when the clip didn't play in it (muted, bypassed, deleted, or the
-    /// track hears its input). Otherwise it would come out whenever the clip is back.
+    /// After each block: forget what rings when the clip didn't play in it (muted, bypassed, deleted, or moved
+    /// out of reach of the block). Otherwise it would come out whenever the clip is back.
     pub(crate) fn end_block(&mut self) {
         if !std::mem::take(&mut self.ran_in_block) && self.ringing > 0 {
             self.reset();

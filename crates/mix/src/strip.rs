@@ -1648,6 +1648,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         if !live.monitor_only {
             render_audio_clips(s, t, strip, blk);
         }
+        strip.clip_fx.values_mut().for_each(ClipFx::end_block);
         monitor_input(t, strip, live, frames);
         strip.gr = 0.0;
         strip.listening = false;

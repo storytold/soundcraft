@@ -2,7 +2,7 @@
 
 use craft_audio::AudioBuffer;
 use soundcraft_mix::{MixEngine, render_clips, render_range};
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, Route, Session, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::Range;
 use std::sync::Arc;
 
@@ -56,6 +56,7 @@ fn playback_rings_as_long_as_consolidate() {
 #[test]
 fn a_tail_cut_short_does_not_come_back_later() {
     // Mute the clip, bypass its effects or switch its track off while it rings, and undo that 1,000 blocks later.
+    // Also while the interface monitors the track, until the undo.
     type Edit = fn(&mut Session, bool);
     let edits: [(&str, Edit); 3] = [
         ("mute", |s, on| s.tracks[0].playlist_mut().unwrap().clips[0].muted = on),
@@ -65,18 +66,26 @@ fn a_tail_cut_short_does_not_come_back_later() {
         }),
         ("inactive", |s, on| s.tracks[0].inactive = on),
     ];
-    for (name, edit) in edits {
+    for ((name, edit), monitored) in edits.into_iter().flat_map(|e| [(e, false), (e, true)]) {
         let (mut s, _) = session(&[("eq.mid_gain", 12.0)]);
         let mut mixer = MixEngine::new(48_000.0, 64);
+        if monitored {
+            (s.tracks[0].mixer.input, s.tracks[0].mixer.input_monitor) = (Route::Hardware("In 1".into()), true);
+            s.edit.set_flag("options.low_latency_monitoring", true);
+            (mixer.direct_monitor_available, mixer.input) = (true, vec![vec![0.0; 64]]);
+        }
         let mut out = vec![vec![0.0; 64]; 2];
         let cut = END / 64 + 1;
         for block in 0..cut + 1_100 {
             if block == cut || block == cut + 1_000 {
                 edit(&mut s, block == cut);
             }
+            if block == cut + 1_000 {
+                s.tracks[0].mixer.input_monitor = false;
+            }
             mixer.render(&s, (block * 64) as i64, 64, &mut out);
             let peak = out[0].iter().fold(0.0f32, |a, x| a.max(x.abs()));
-            assert!(block < cut || peak < 1e-6, "{name}: {peak} in block {block}, the cut is at {cut}");
+            assert!(block < cut || peak < 1e-6, "{name}, monitored {monitored}: {peak} in block {block}, the cut is at {cut}");
         }
     }
 }
