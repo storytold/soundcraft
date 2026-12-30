@@ -539,6 +539,7 @@ impl Bundle {
                 conn,
                 ..EditorInner::default()
             }),
+            ..EditorLink::default()
         });
         Ok(inst)
     }

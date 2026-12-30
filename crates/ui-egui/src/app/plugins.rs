@@ -331,6 +331,8 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
+        // Here rather than in the player: the one that let go of them may be gone itself.
+        soundcraft_engine::release_dropped_plugins();
         let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {

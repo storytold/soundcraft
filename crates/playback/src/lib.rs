@@ -927,6 +927,13 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
+    /// The pixels of `plugin`'s open editor window in that slot, for its thumbnail. Main thread only.
+    /// An error says why not (no editor open, a window SoundCraft can't read, an unsupported system,
+    /// or a slot whose plugin was replaced and whose new instance isn't loaded yet).
+    pub fn capture_editor(&self, track: TrackId, slot: usize, plugin: &str) -> Result<soundcraft_dsp::EditorImage, String> {
+        self.side().capture((track, slot), plugin)
+    }
+
     /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
@@ -1259,7 +1266,7 @@ impl Drop for Player {
         // (CoreAudio's device monitors briefly hold the stream): wait for it, so the receiver is
         // still here. The wasm player renders on this thread and cannot block.
         if had_output && !came_back && cfg!(not(target_arch = "wasm32")) && !drop_returned(&self.returned, RETURN_TIMEOUT) {
-            log::warn!("audio state not handed back in time; its plugins may be released off the main thread");
+            log::warn!("audio state not handed back in time; its plugins are released once it is");
         }
         self.returned.try_iter().for_each(drop);
     }

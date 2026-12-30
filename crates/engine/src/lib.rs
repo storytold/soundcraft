@@ -27,6 +27,7 @@ mod live;
 pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
+pub mod plugin_thumbnails;
 pub mod score;
 mod selection_repeat;
 mod undo_options;
@@ -91,6 +92,13 @@ const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 /// that thread can then deliver UI-thread plugin messages between blocks.
 pub fn register_plugin_ui_thread() {
     soundcraft_vst3_host::register_ui_thread();
+}
+
+/// Lets go of the third-party plugins that were dropped on another thread, such as that of an audio
+/// stream that ended late: they wait for the UI thread. Call it there, once per frame.
+pub fn release_dropped_plugins() {
+    soundcraft_clap_host::release_dropped();
+    soundcraft_vst3_host::release_dropped();
 }
 
 /// Shuts the third-party plugin hosts down, running the module exit of every plugin binary they
@@ -869,6 +877,11 @@ impl Engine {
     pub fn set_settings_dir(&mut self, dir: &std::path::Path) {
         self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
         self.plugin_marks.sync_saved_folders();
+    }
+
+    /// The settings folder given to [`Engine::set_settings_dir`], when there is one.
+    pub fn settings_dir(&self) -> Option<&std::path::Path> {
+        self.plugin_marks.dir()
     }
 
     /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine, and the

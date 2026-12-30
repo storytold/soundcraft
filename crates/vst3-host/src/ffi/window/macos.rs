@@ -261,3 +261,9 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
         win.setContentSize(NSSize::new(w, h));
     }
 }
+
+/// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
+/// (see `PluginEditor::capture`).
+pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
+}

@@ -703,6 +703,11 @@ impl PluginMarks {
         self.dir.is_some()
     }
 
+    /// The settings folder, when there is one.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     /// Whether a later save in this call's authority could legitimately retry marks left in memory.
     /// Keep the check conservative and tied to the exact settings, lock, and preferences paths.
     fn may_retry(&self, tmp: &Path) -> bool {

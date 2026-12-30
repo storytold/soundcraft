@@ -160,6 +160,12 @@ impl HostWindow {
         self.shown.load(Ordering::Relaxed) && !x.closed().contains(&self.id)
     }
 
+    /// A window value that names no window, for tests of the editor link.
+    #[cfg(test)]
+    pub fn stand_in() -> HostWindow {
+        HostWindow { id: 0, shown: AtomicBool::new(false) }
+    }
+
     pub fn close(self) {
         let Some(x) = x().filter(|_| on_main_thread()) else { return };
         x.closed().remove(&self.id);
@@ -179,4 +185,10 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     x.size_hints(id, width.into(), height.into());
     let _ = x.conn.configure_window(id, &ConfigureWindowAux::new().width(u32::from(width)).height(u32::from(height)));
     let _ = x.conn.flush();
+}
+
+/// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
+/// (see `PluginEditor::capture`).
+pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
 }

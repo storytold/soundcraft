@@ -367,6 +367,112 @@ impl HostWindow {
     }
 }
 
+/// A host window's client area (`window` from [`HostWindow::raw`]) as RGBA pixels (top row
+/// first, opaque), for the plugin's thumbnail; main thread only. Asks the window, and the
+/// plugin's child windows in it, to draw into a bitmap of our own (`PrintWindow` with full
+/// content, which also reads windows drawn with Direct3D or OpenGL and ones partly off screen or
+/// covered). By handle, so the editor link can draw without holding its lock; a handle whose
+/// window is gone, or goes while it draws, fails rather than being read.
+pub fn capture(window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    // SAFETY: `IsWindow` accepts any value.
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return Err("the plugin's window is not open".into());
+    }
+    capture_window(window)
+}
+
+/// Reads a live window's client area; see [`capture`]. Main thread only.
+fn capture_window(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SelectObject,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    // Checked before the bitmap and the pixel buffer are made: an editor larger than this (64 MiB of pixels at
+    // most) is refused rather than allocated. A 4K screen is about half of it.
+    const MAX_SIDE: i32 = 8192;
+    const MAX_PIXELS: i64 = 16 * 1024 * 1024;
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: a live window of this thread and a RECT to write into.
+    if unsafe { GetClientRect(hwnd, &mut r) } == 0 {
+        return Err("the plugin's window size can't be read".into());
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return Err("the plugin's window has no picture to capture".into());
+    }
+    if w > MAX_SIDE || h > MAX_SIDE || i64::from(w) * i64::from(h) > MAX_PIXELS {
+        return Err(format!("the plugin's window ({w}x{h}) is too large to capture"));
+    }
+    // SAFETY: the window's own device context, released below.
+    let screen = unsafe { GetDC(hwnd) };
+    if screen.is_null() {
+        return Err("the plugin's window can't be drawn".into());
+    }
+    // SAFETY: a memory DC and bitmap compatible with the window's DC; each is freed below,
+    // whatever happens in between.
+    let (dc, bitmap) = unsafe { (CreateCompatibleDC(screen), CreateCompatibleBitmap(screen, w, h)) };
+    let result = (|| {
+        if dc.is_null() || bitmap.is_null() {
+            return Err("there is not enough memory to capture the plugin's window".to_string());
+        }
+        // SAFETY: our DC and bitmap; the old object is put back before either is freed.
+        let old = unsafe { SelectObject(dc, bitmap) };
+        // SAFETY: a live window of this thread drawing into our DC.
+        let drawn = unsafe { PrintWindow(hwnd, dc, PW_CLIENTONLY_FULL) } != 0;
+        // SAFETY: restores the DC's original bitmap so ours can be read and freed.
+        unsafe { SelectObject(dc, old) };
+        if !drawn {
+            return Err("the plugin's window didn't draw itself".to_string());
+        }
+        let mut info: BITMAPINFO = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                // Negative: rows top first.
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+        };
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        // SAFETY: the buffer holds exactly `h` rows of `w` 32-bit pixels, the format `info` asks
+        // for; the bitmap is not selected into any DC.
+        let rows = unsafe { GetDIBits(dc, bitmap, 0, h as u32, pixels.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS) };
+        if rows != h {
+            return Err("the plugin's window picture can't be read".to_string());
+        }
+        // BGRA → RGBA; GDI leaves the alpha byte undefined, so the picture is made opaque.
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Ok((w as u32, h as u32, pixels))
+    })();
+    // SAFETY: frees what was made above (null handles are skipped) and releases the window DC.
+    unsafe {
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        ReleaseDC(hwnd, screen);
+    }
+    result
+}
+
+/// `PrintWindow` flags: the client area only, drawn in full (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`).
+const PW_CLIENTONLY_FULL: u32 = windows_sys::Win32::Storage::Xps::PW_CLIENTONLY | windows_sys::Win32::UI::WindowsAndMessaging::PW_RENDERFULLCONTENT;
+
 /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
 pub fn resize(window: *mut c_void, w: f64, h: f64) {
     // SAFETY: `IsWindow` accepts any value.
@@ -542,6 +648,137 @@ mod tests {
                 // for the duration of the call.
                 assert_ne!(unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) }, 0, "the pump swallowed the quit");
                 assert_eq!((msg.message, msg.wParam), (WM_QUIT, 7), "the quit signal or its exit code changed");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// A thumbnail is the editor's own pixels: a child window painted one colour inside the host
+    /// window (as a plugin's GUI is) comes back in that colour, right side up, opaque.
+    #[test]
+    fn capture_reads_the_plugins_child_window_pixels() {
+        use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_VISIBLE};
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                let window = HostWindow::new("capture test", 160.0, 100.0).expect("host window");
+                window.raise();
+                let class = wide("SoundCraftVst3CaptureTest");
+                // SAFETY: a solid brush owned by the class for the rest of the process.
+                let brush = unsafe { CreateSolidBrush(0x0028_28C8) };
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(DefWindowProcW),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    // SAFETY: null asks for this process's module handle.
+                    hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: brush,
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                // SAFETY: a filled-in class whose strings outlive the call.
+                unsafe { RegisterClassExW(&wc) };
+                // SAFETY: the registered class, a child of our live host window.
+                let child = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        160,
+                        40,
+                        window.parent(),
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!child.is_null(), "child window");
+                // The compositor shows a new window's first paint a moment later (a real editor has
+                // been open for a while when it is captured): try for up to two seconds.
+                let red = |px: &[u8], w: u32, _h: u32| {
+                    let i = (20 * w as usize + (w / 2) as usize) * 4;
+                    px[i] > 150 && px[i + 1] < 90
+                };
+                let mut shot = capture(window.raw()).expect("capture");
+                for _ in 0..40 {
+                    if red(&shot.2, shot.0, shot.1) {
+                        break;
+                    }
+                    window.service();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    shot = capture(window.raw()).expect("capture");
+                }
+                let (w, h, px) = shot;
+                assert!(w >= 100 && h >= 60, "{w}x{h}");
+                assert_eq!(px.len(), w as usize * h as usize * 4);
+                let at = |x: u32, y: u32| {
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    [px[i], px[i + 1], px[i + 2], px[i + 3]]
+                };
+                // The plugin's child fills the top 40 rows only: red there, not below, so an image upside down fails.
+                for (x, y) in [(w / 2, 20), (2, 2), (w - 3, 37)] {
+                    let [r, g, b, a] = at(x, y);
+                    assert!(r > 150 && g < 90 && b < 90 && a == 255, "pixel at {x},{y} is {r},{g},{b},{a}");
+                }
+                for (x, y) in [(w / 2, h - 3), (2, h - 3)] {
+                    let [r, g, b, a] = at(x, y);
+                    assert!(!(r > 150 && g < 90 && b < 90) && a == 255, "below the child, pixel at {x},{y} is {r},{g},{b},{a}");
+                }
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// An editor window larger than the capture limit is refused before its pixels are allocated.
+    #[test]
+    fn a_window_too_large_to_capture_is_refused() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                let window = HostWindow::new("capture limit test", 200.0, 100.0).expect("host window");
+                // A child window keeps the size it is given (a top-level one is kept to the screen), as a plugin's
+                // editor inside the host window does.
+                let class = wide("STATIC");
+                // SAFETY: a system class, as a child of our live host window.
+                let big = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD,
+                        0,
+                        0,
+                        9000,
+                        2000,
+                        window.parent(),
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!big.is_null(), "child window");
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: our live child window and a RECT to write into.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(big, &mut r) };
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                assert!(i64::from(w) * i64::from(h) > 16 * 1024 * 1024, "the window is larger than the limit: {w}x{h}");
+                let err = capture_window(big).expect_err("refused");
+                assert!(err.contains("too large"), "{err}");
+                window.close();
             })
             .expect("spawn")
             .join()
