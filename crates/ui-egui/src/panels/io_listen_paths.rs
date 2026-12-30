@@ -32,6 +32,8 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
         let combo = combo.response.labelled_by(label.id).on_hover_text(crate::localization::text("Where AFL and PFL solos are heard"));
         // Asked for by the AFL/PFL prompt's OK: the row comes into view with the keyboard focus.
         if std::mem::take(&mut app.focus_afl_pfl_path) {
+            // I/O Setup may be a native window of its own, already open behind the main one: it comes forward.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
             combo.request_focus();
             combo.scroll_to_me(Some(egui::Align::Center));
         }
@@ -425,8 +427,13 @@ impl SoundApp {
         if same_place && device.is_none() && seen.name == name {
             return;
         }
-        if same_place && seen.lacking == lacking && rename {
+        if same_place && rename && (seen.lacking == lacking || device.is_none()) {
+            // With no device there is nothing new to judge the path by: what was last said of it stays.
+            let was = seen.lacking;
             self.take_solo_mode();
+            if let Some(seen) = &mut self.solo_seen {
+                seen.lacking = was;
+            }
             return;
         }
         let line = solo_mode_line(mode, name, lacking, cleared);
@@ -681,6 +688,34 @@ mod tests {
                 assert!(!app.ui.status.contains("Solo Mode"), "{outputs} outputs, {command}: {}", app.ui.status);
             }
         }
+    }
+
+    /// A path the device lacked, renamed (and the rename undone and redone) with no device open: no
+    /// news over a newer line. The next device is judged against what was last said: the same device
+    /// says nothing, one the path fits says so.
+    #[test]
+    fn renaming_an_unavailable_path_with_no_device_says_nothing() {
+        let mut app = on_device(2);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        app.player = None;
+        app.follow_solo_frame();
+        for (command, params) in [
+            ("setup.io", json!({"action": "rename_output", "name": "Phones", "new_name": "Cans"})),
+            ("edit.undo", json!({})),
+            ("edit.redo", json!({})),
+        ] {
+            app.ui.say("a newer line".into());
+            app.run(command, params).unwrap();
+            app.follow_solo_frame();
+            assert_eq!(app.ui.status, "a newer line", "{command}");
+        }
+        set_device(&mut app, 2);
+        app.follow_solo_frame();
+        assert_eq!(app.ui.status, "a newer line", "the same device: still unavailable, as said");
+        set_device(&mut app, 4);
+        app.follow_solo_frame();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Cans)", "a device the path fits");
     }
 
     /// The main path widened to the name a stored PFL holds: PFL comes in and the line says the solos
