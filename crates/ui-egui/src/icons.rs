@@ -220,6 +220,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             line(painter, vec![p(r, 0.52, 0.72), p(r, 0.52, 0.12)], s);
             line(painter, arc(p(r, 0.78, 0.14), r.width() * 0.26, 2.0 * FRAC_PI_2, FRAC_PI_2).collect(), s);
         }
+        "quarter_note" => {
+            painter.circle_filled(p(r, 0.36, 0.76), r.width() * 0.17, c);
+            painter.line_segment([p(r, 0.5, 0.76), p(r, 0.5, 0.1)], s);
+        }
         "piano_keys" => {
             // Four white keys in an outline, with three black keys over their top half.
             let keys = Rect::from_min_max(p(r, 0.14, 0.2), p(r, 0.86, 0.8));

@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
+pub(crate) mod afl_pfl;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
@@ -217,6 +218,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(event::specs());
         v.extend(mix::specs());
         v.extend(options::specs());
+        v.extend(afl_pfl::specs());
         v.extend(transport::specs());
         v.extend(tab::specs());
         v.extend(query::specs());

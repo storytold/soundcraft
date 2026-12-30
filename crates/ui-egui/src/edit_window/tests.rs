@@ -6494,9 +6494,12 @@ fn harness_with_ruler(ruler: &str, commands: &[(&str, serde_json::Value)]) -> Ha
     harness_with(engine)
 }
 
+/// How far the middle of the bottom ruler is above the timeline: past the strip under the rulers.
+const RULER_ROW: f32 = 11.5 + super::COLUMN_TITLES_H;
+
 /// The point of the ruler row `dx` px into the timeline.
 fn ruler_point(h: &Harness<SoundApp>, dx: f32) -> Pos2 {
-    timeline(h).min + vec2(dx, -11.5)
+    timeline(h).min + vec2(dx, -RULER_ROW)
 }
 
 /// A drag along a timebase ruler selects the range it covers, on the grid in Grid mode (#1925).
@@ -6668,7 +6671,7 @@ fn alt_click_on_a_marker_deletes_it() {
     let mut h = harness_with(engine);
     let s = h.state().engine.session_arc();
     let marker = s.markers.iter().find(|m| m.name == "Alt-delete me").unwrap();
-    let at = pos2(x_of(&s, timeline(&h), marker.start), timeline(&h).min.y - 11.5);
+    let at = pos2(x_of(&s, timeline(&h), marker.start), timeline(&h).min.y - RULER_ROW);
     let before = s.markers.len();
 
     click_with(&mut h, at, egui::Modifiers::ALT);
@@ -6687,7 +6690,7 @@ fn dragging_a_marker_on_its_ruler_moves_it() {
     let start_of = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Drag me").map(|m| m.start);
     let s = h.state().engine.session_arc();
     let x = x_of(&s, timeline(&h), 48_000);
-    let y = timeline(&h).min.y - 11.5;
+    let y = timeline(&h).min.y - RULER_ROW;
     let before: Vec<_> = s.markers.iter().map(|m| m.start).collect();
 
     // From empty ruler, well clear of every marker and its name: nothing moves.
@@ -6752,7 +6755,7 @@ fn dragging_a_held_name_moves_its_marker_only_with_the_flag_in_view() {
         let mut h = harness_with(engine);
         let start_of = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Held").map(|m| m.start);
         let (text, _) = name_extent(&h, "Held").expect("the name shows");
-        let from = pos2(text.center().x, timeline(&h).min.y - 11.5);
+        let from = pos2(text.center().x, timeline(&h).min.y - RULER_ROW);
 
         drag(&mut h, from, from + vec2(120.0, 0.0));
         let start = start_of(&h).unwrap();
@@ -6777,7 +6780,7 @@ fn dragging_a_tempo_change_on_its_ruler_moves_it() {
         s.tempo.tempos().iter().map(|e| s.tempo.tick_to_samples(e.tick, s.sample_rate)).collect::<Vec<_>>()
     };
     let s = h.state().engine.session_arc();
-    let y = timeline(&h).min.y - 11.5;
+    let y = timeline(&h).min.y - RULER_ROW;
     let x = x_of(&s, timeline(&h), 96_000) + 3.0;
     let before = starts(&h);
 
@@ -6831,7 +6834,7 @@ fn dragging_between_close_markers_moves_the_nearest() {
     let s = h.state().engine.session_arc();
     let x = x_of(&s, timeline(&h), near_at);
     assert!((x - x_of(&s, timeline(&h), 48_000)).abs() < 8.0, "both markers are in reach of the press");
-    let y = timeline(&h).min.y - 11.5;
+    let y = timeline(&h).min.y - RULER_ROW;
 
     drag(&mut h, pos2(x, y), pos2(x + 120.0, y));
     assert!(start_of(&h, "Later").unwrap() > near_at, "the marker under the pointer moves");
@@ -6850,7 +6853,7 @@ fn a_nearly_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
     let mut h = harness_with(engine);
     let s = h.state().engine.session_arc();
     let x = x_of(&s, timeline(&h), at);
-    let y = timeline(&h).min.y - 11.5;
+    let y = timeline(&h).min.y - RULER_ROW;
 
     drag(&mut h, pos2(x, y), pos2(x + 2.0, y + 40.0));
     let start = h.state().engine.session().markers.iter().find(|m| m.name == "Off grid").map(|m| m.start);
@@ -6872,7 +6875,7 @@ fn alt_click_delete_leaves_the_palette_pick_alone() {
     let at_of = |h: &Harness<'_, SoundApp>, name: &str| {
         let s = h.state().engine.session_arc();
         let m = s.markers.iter().find(|m| m.name == name).unwrap();
-        pos2(x_of(&s, timeline(h), m.start), timeline(h).min.y - 11.5)
+        pos2(x_of(&s, timeline(h), m.start), timeline(h).min.y - RULER_ROW)
     };
     let picked = id_of(&h, "Pick me");
     let app = h.state_mut();
@@ -10562,7 +10565,7 @@ fn track_markers_stay_off_other_lanes_and_the_ruler() {
 
     let s = h.state().engine.session_arc();
     let tl = timeline(&h);
-    let on_ruler = pos2(x_of(&s, tl, 48_000) + 1.0, tl.min.y - 11.5);
+    let on_ruler = pos2(x_of(&s, tl, 48_000) + 1.0, tl.min.y - RULER_ROW);
     let before = s.markers.len();
     click(&mut h, on_ruler);
     click(&mut h, on_ruler);
@@ -11105,7 +11108,7 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     engine.execute("event.tempo_move", &json!({"from": far, "to": near})).unwrap();
     let mut h = harness_with(engine);
     let s = h.state().engine.session_arc();
-    let (x, y) = (x_of(&s, timeline(&h), near) + 3.0, timeline(&h).min.y - 11.5);
+    let (x, y) = (x_of(&s, timeline(&h), near) + 3.0, timeline(&h).min.y - RULER_ROW);
     start_drag(&mut h, pos2(x, y));
     h.hover_at(pos2(x + 60.0, y));
     h.step();
@@ -11537,7 +11540,8 @@ fn the_key_in_force_shows_with_the_start_scrolled_away() {
     assert_eq!(keys(&h), before);
 }
 
-/// Shift+Tab from the first key goes back to the session view, not to the bare ruler: Space plays there.
+/// Shift+Tab from the first key goes to the + and the ruler selector beside the ruler's name, then back to the session view,
+/// never to the bare ruler: Space plays there.
 #[test]
 fn tab_stops_only_at_the_keys_of_the_key_ruler() {
     let (mut h, _) = harness_with_keys();
@@ -11545,6 +11549,11 @@ fn tab_stops_only_at_the_keys_of_the_key_ruler() {
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
     h.run_steps(3);
+    for key in ["Add Key Change", "Rulers"] {
+        assert!(h.get_by_label(key).is_focused(), "{key}");
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+        h.run_steps(3);
+    }
     h.key_press(egui::Key::Space);
     h.run_steps(3);
     assert!(h.state().engine.transport.playing);

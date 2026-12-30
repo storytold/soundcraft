@@ -857,6 +857,18 @@ pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
     std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
 }
 
+/// Removes the file at `path`, inside the automation write root when there is one: `Ok(false)` when nothing was
+/// there.
+pub(crate) fn remove_path(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
 /// Place a movie prepared for this session's rate ([`prepare_movie`]): a Video track clip spanning
 /// the picture (the movie is referenced by `path`, never copied) plus its audio on a new audio
 /// track when it has a usable audio stream. Fails only when the file has neither a readable picture
@@ -2176,6 +2188,9 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 /// The session a stem of track `id` over `r` is rendered from: `id` soloed, with the auxes and folders it goes through.
 fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
     let mut solo = s.clone();
+    // A stem is the solo heard in place: in AFL or PFL a solo would mute nothing.
+    solo.edit.solo_mode = "sip".into();
+    crate::cmd::more_util::set_text(&mut solo.edit, soundcraft_mix::AFL_PFL_PATH_KEY, None);
     let behind = soundcraft_mix::returns_behind(s, id, r);
     for t in &mut solo.tracks {
         t.mixer.solo = t.id == id;
