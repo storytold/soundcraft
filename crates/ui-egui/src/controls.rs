@@ -680,7 +680,10 @@ impl Widget for Input<'_> {
         // A sizing pass of the menu around it (drawn invisibly) is not the pass that takes it.
         let drawn = ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx());
         let asked = drawn && ui.ctx().data_mut(|d| d.remove_temp::<bool>(id.with("take_focus"))).unwrap_or(false);
-        let field = if asked { self.field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { self.field };
+        // A native child window can give focus directly to the outer field id. Forward that
+        // request to the text part so the window reports typing and routes clipboard shortcuts.
+        let window_focus = drawn && self.id.is_some() && ui.ctx().viewport_id() != egui::ViewportId::ROOT && ui.memory(|m| m.has_focus(id));
+        let field = if asked || window_focus { self.field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { self.field };
         let edit = field.id(id).show_at(ui, rect);
         let mut response = edit.response;
         if edit.events.landed().is_some() {
