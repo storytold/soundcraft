@@ -109,12 +109,13 @@ mac_nightly_check_bundle() {
 }
 
 # `stapler validate` asks Apple's CloudKit service, which sometimes drops the connection (error 68)
-# though the ticket is there (verify.sh).
+# though the ticket is there (verify.sh). Fewer tries than the signer's staple loop: the signer runs
+# this too, after notarization and stapling, inside its 90-minute step.
 mac_nightly_validate_staple() {
   local target="$1" attempt
-  for attempt in 1 2 3 4 5; do
+  for attempt in 1 2 3 4 5 6; do
     xcrun stapler validate "$target" && return 0
-    [[ "$attempt" = 5 ]] || sleep $((attempt * 20))
+    [[ "$attempt" = 6 ]] || sleep $((attempt * 30 > 120 ? 120 : attempt * 30))
   done
   return 1
 }

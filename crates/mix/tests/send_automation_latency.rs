@@ -1,4 +1,4 @@
-//! Send automation follows the delayed audio at its tap, without changing existing PDC routing.
+//! Send automation follows the delayed audio at its tap, under both prepared path and fallback strip compensation.
 
 use craft_audio::AudioBuffer;
 use soundcraft_dsp::pan::PanLaw;
@@ -112,6 +112,13 @@ fn make_mix() -> MixEngine {
     mix
 }
 
+// Controlled playback with no prepared plan still uses the strip clocks.
+fn fallback_mix() -> MixEngine {
+    let mut mix = make_mix();
+    mix.set_path_pdc_controlled();
+    mix
+}
+
 fn capture_pcm(mix: &mut MixEngine, graph: &Graph, start: i64, length: usize, sizes: &[usize]) -> Vec<Vec<f32>> {
     let mut main = vec![Vec::new(), Vec::new()];
     let mut offset = 0;
@@ -166,7 +173,13 @@ fn check_known(output: &[Vec<f32>], graph: &Graph, start: i64, delay: usize, len
 fn unrelated_silent_lookahead_keeps_audio_pre_post_pan_and_last_source_sample_299() {
     for pre in [false, true] {
         let graph = ordinary(pre, 0, 1, true, 0, 0, 600);
-        let mut mix = make_mix();
+        // The unrelated strip has no output. Only fallback waits for its insert.
+        let mut path = make_mix();
+        let pcm = capture_pcm(&mut path, &graph, 0, 800, &[1, 7, 37, 100, 3, 64]);
+        assert_eq!(path.latency, 0);
+        check_known(&pcm, &graph, 0, 0, 800);
+        assert_eq!(pcm[0].iter().rposition(|x| x.abs() > 1e-6), Some(MUTE_AT as usize - 1));
+        let mut mix = fallback_mix();
         let output = capture_pcm(&mut mix, &graph, 0, 800, &[1, 7, 37, 100, 3, 64]);
         assert_eq!(mix.latency, LOOKAHEAD, "the unrelated real Maximizer actually contributes latency");
         check_known(&output, &graph, 0, LOOKAHEAD, 800);
@@ -203,9 +216,14 @@ fn aux_pre_tap_omits_post_alignment_while_both_taps_include_upstream_and_own_del
             send(&mut session, sender, capture, pre, 0, 600, true);
             let receiver = return_to_main(&mut session, capture);
             let graph = Graph { session, capture, receiver, clip_start: 0, pan_start: 0, pan_end: 600 };
+            // Source and sending Aux each contribute once, before either tap.
+            let mut path = make_mix();
+            let pcm = capture_pcm(&mut path, &graph, 0, 900, &[100, 17, 1, 37, 64]);
+            assert_eq!(path.latency, if pdc { 2 * LOOKAHEAD } else { 0 });
+            check_known(&pcm, &graph, 0, 2 * LOOKAHEAD, 900);
             let tap_delay = if pdc && !pre { 3 * LOOKAHEAD } else { 2 * LOOKAHEAD };
             let observation_delay = if pdc { 2 * LOOKAHEAD } else { 0 };
-            let mut mix = make_mix();
+            let mut mix = fallback_mix();
             let output = capture_pcm(&mut mix, &graph, 0, 900, &[100, 17, 1, 37, 64]);
             assert_eq!(mix.latency, if pdc { 3 * LOOKAHEAD } else { 0 });
             check_known(&output, &graph, 0, tap_delay + observation_delay, 900);
@@ -231,11 +249,16 @@ fn nested_aux_taps_accumulate_the_actual_upstream_path_instead_of_global_latency
         send(&mut session, sender, capture, pre, 0, 600, true);
         let receiver = return_to_main(&mut session, capture);
         let graph = Graph { session, capture, receiver, clip_start: 0, pan_start: 0, pan_end: 600 };
-        // Upstream audio2*71; first Aux own+alignment2*71; target pre adds1*71,
+        // The source and the two connected Aux inserts each contribute once.
+        let mut path = make_mix();
+        let pcm = capture_pcm(&mut path, &graph, 0, 1100, &[37, 3, 100, 64, 1]);
+        assert_eq!(path.latency, 3 * LOOKAHEAD);
+        check_known(&pcm, &graph, 0, 3 * LOOKAHEAD, 1100);
+        // Fallback: upstream audio2*71; first Aux own+alignment2*71; target pre adds1*71,
         // target post adds2*71. The scalar global mix delay is only4*71.
         let tap_delay = if pre { 5 * LOOKAHEAD } else { 6 * LOOKAHEAD };
         let observation_delay = 2 * LOOKAHEAD;
-        let mut mix = make_mix();
+        let mut mix = fallback_mix();
         let output = capture_pcm(&mut mix, &graph, 0, 1100, &[37, 3, 100, 64, 1]);
         assert_eq!(mix.latency, 4 * LOOKAHEAD);
         check_known(&output, &graph, 0, tap_delay + observation_delay, 1100);
@@ -252,21 +275,24 @@ fn output_extra_downstream_aux_and_master_delay_do_not_shift_the_send_clock() {
         silent_aux(&mut graph.session, 2);
         let master = graph.session.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
         maximizers(&mut graph.session, master, 1);
-        let mut mix = make_mix();
-        let main = capture_pcm(&mut mix, &graph, 0, 900, &[100, 37, 1, 64]);
-        assert_eq!(mix.latency, 4 * LOOKAHEAD);
-        assert!(main.iter().all(|channel| channel[..4 * LOOKAHEAD].iter().all(|sample| *sample == 0.0)));
-        assert!(main[0][4 * LOOKAHEAD] > 0.4, "main really traverses the excluded output/Aux/Master delays");
-        for (channel, samples) in main.iter().enumerate() {
-            for (at, &sample) in samples.iter().enumerate() {
-                let source_time = at as i64 - (4 * LOOKAHEAD) as i64;
-                let expected = if source_time < 0 {
-                    0.0
-                } else {
-                    let sent = if source_time < MUTE_AT { AMPLITUDE * numeric_pan(source_time, 0, 600)[channel] } else { 0.0 };
-                    AMPLITUDE + sent
-                };
-                assert!((sample - expected).abs() < 2e-7, "exclusion channel {channel}, emit {at}: {sample} != {expected}");
+        // Main joins at the receiver delay, then passes the master. Fallback
+        // additionally waits for unrelated strips at both stages.
+        for (mut mix, delay) in [(make_mix(), 2 * LOOKAHEAD), (fallback_mix(), 4 * LOOKAHEAD)] {
+            let main = capture_pcm(&mut mix, &graph, 0, 900, &[100, 37, 1, 64]);
+            assert_eq!(mix.latency, delay);
+            assert!(main.iter().all(|channel| channel[..delay].iter().all(|sample| *sample == 0.0)));
+            assert!(main[0][delay] > 0.4, "main really traverses the excluded output/Aux/Master delays");
+            for (channel, samples) in main.iter().enumerate() {
+                for (at, &sample) in samples.iter().enumerate() {
+                    let source_time = at as i64 - delay as i64;
+                    let expected = if source_time < 0 {
+                        0.0
+                    } else {
+                        let sent = if source_time < MUTE_AT { AMPLITUDE * numeric_pan(source_time, 0, 600)[channel] } else { 0.0 };
+                        AMPLITUDE + sent
+                    };
+                    assert!((sample - expected).abs() < 2e-7, "exclusion channel {channel}, emit {at}: {sample} != {expected}");
+                }
             }
         }
     }
@@ -293,7 +319,17 @@ fn unequal_aux_pre_and_direct_bus_ages_keep_the_documented_raw_clock_fallback() 
         send(&mut session, sender, capture, target_pre, 0, 600, false);
         let receiver = return_to_main(&mut session, capture);
         let graph = Graph { session, capture, receiver, clip_start: 0, pan_start: 0, pan_end: 600 };
-        let mut mix = make_mix();
+        // The same contributor reaches both inputs after the same two inserts.
+        // Both copies must survive through source sample 299 on either tap.
+        let mut path = make_mix();
+        let pcm = capture_pcm(&mut path, &graph, 0, 900, &[37, 100, 1, 3, 64]);
+        assert_eq!(path.latency, 2 * LOOKAHEAD);
+        for (at, (&left, &right)) in pcm[0].iter().zip(&pcm[1]).enumerate() {
+            let expected = if (2 * LOOKAHEAD..2 * LOOKAHEAD + MUTE_AT as usize).contains(&at) { 2. * AMPLITUDE } else { 0. };
+            assert!((left - expected).abs() < 2e-7, "aligned pre={target_pre} emit{at}: {left} != {expected}");
+            assert_eq!(right, 0.);
+        }
+        let mut mix = fallback_mix();
         let output = capture_pcm(&mut mix, &graph, 0, 900, &[37, 100, 1, 3, 64]);
         let extra = if target_pre { 0 } else { 2 * LOOKAHEAD };
         let observation_delay = 2 * LOOKAHEAD;

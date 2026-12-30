@@ -4,9 +4,10 @@
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
 //! (Command on macOS) on Solo toggles the track's Solo Safe. Record Enable and TrackInput take Alt
 //! the same way, over the tracks that record (a Video track is switched off by it, never on), and
-//! Alt-Shift on a selected track sets the selected ones.
+//! Alt-Shift on a selected track sets the selected ones. Ctrl-click (Command on macOS) on Record Enable
+//! toggles the track's Record Safe, with Alt and Alt-Shift over the same tracks.
 
-use egui::{Modifiers, Response, Stroke, Ui, pos2};
+use egui::{Modifiers, Painter, Response, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::{TrackId, TrackKind};
 
@@ -23,6 +24,23 @@ pub(crate) fn mark_solo_safe(ui: &Ui, resp: &Response, lit: bool) {
     let ink = if lit { t.text_dark } else { t.text };
     ui.painter().line_segment([pos2(r.center().x - half, y), pos2(r.center().x + half, y)], Stroke::new(1.5, ink));
     let safe = crate::localization::text("Solo Safe");
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(safe));
+}
+
+/// The sign on the Record button of a track in Record Safe: a ring with a line through it in place
+/// of the red dot, so it doesn't rest on colour alone.
+pub(crate) fn paint_record_safe(p: &Painter, center: egui::Pos2, radius: f32) {
+    let t = Tokens::current();
+    // Dimmer text is too faint on the Edit window's keys in Dark, most of all under the pointer.
+    let stroke = Stroke::new(1.5, t.text);
+    p.circle_stroke(center, radius, stroke);
+    let d = vec2(radius, -radius) * std::f32::consts::FRAC_1_SQRT_2;
+    p.line_segment([center - d, center + d], stroke);
+}
+
+/// Says "Record Safe" as the accessible description of the Record button `resp`.
+pub(crate) fn describe_record_safe(resp: &Response) {
+    let safe = crate::localization::text("Record Safe");
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(safe));
 }
 
@@ -70,11 +88,27 @@ pub(crate) fn record_input_hint(video: bool) -> String {
     crate::localization::text(source).to_string()
 }
 
+/// The hover hint of a Record Enable button: [`record_input_hint`], after how to switch Record Safe.
+pub(crate) fn record_hint(video: bool, safe: bool) -> String {
+    let source = match (safe, cfg!(target_os = "macos")) {
+        (false, false) => "Ctrl-click: Record Safe, so the track can't be record-enabled",
+        (false, true) => "Cmd-click: Record Safe, so the track can't be record-enabled",
+        (true, false) => "Record Safe: Ctrl-click to allow recording on this track",
+        (true, true) => "Record Safe: Cmd-click to allow recording on this track",
+    };
+    format!("{}\n{}", crate::localization::text(source), record_input_hint(video))
+}
+
 /// Alt sets every track that records, Alt-Shift on a selected track the selected ones; mix groups add none.
 /// A Video track records nothing: neither click switches it on, and on its own buttons they are plain
 /// clicks. Switching off still takes it in, so a Video track armed by hand does not stay armed.
+///
+/// With Command (Ctrl) held on Record Enable, the same tracks go in or out of Record Safe instead.
 pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modifiers, cmd: &str, lit: bool) {
     let s = app.engine.session();
+    let record = cmd == "mix.record_arm";
+    let safe = soundcraft_engine::record_safe::is_on(s, track);
+    let (cmd, lit) = if record && mods.command { ("mix.record_safe", safe) } else { (cmd, lit) };
     let video = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind == TrackKind::Video);
     let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist()) && (lit || !video(id));
     let tracks: Option<Vec<u64>> = if !mods.alt || video(&track) {
@@ -86,8 +120,18 @@ pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modif
     } else {
         None
     };
+    // A refusal is on the status line already.
     let _ = match tracks {
         Some(tracks) => app.run(cmd, json!({"tracks": tracks, "value": !lit, "follow_groups": false})),
         None => app.run(cmd, json!({"track": track.0})),
     };
+}
+
+/// What the status line says when Record Enable (its button or its shortcut) finds only tracks in Record Safe.
+pub(crate) fn record_safe_refusal() -> &'static str {
+    crate::localization::text(if cfg!(target_os = "macos") {
+        "In Record Safe: Cmd-click the Record button to allow recording"
+    } else {
+        "In Record Safe: Ctrl-click the Record button to allow recording"
+    })
 }
