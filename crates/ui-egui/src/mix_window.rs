@@ -566,7 +566,7 @@ fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>
 }
 
 /// The open/closed triangle: pointing down when open, right when closed. Painted, as the glyphs may be missing.
-fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+pub(crate) fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
     let pts = if open {
         vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
     } else {
