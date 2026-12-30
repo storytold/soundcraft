@@ -3185,7 +3185,11 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
 pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
     let tempo = s.tempo.clone();
     let tc = TimeCtx { tempo: &tempo, sr: s.sample_rate };
-    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    let mut performances = std::mem::take(&mut s.midi_originals);
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else {
+        s.midi_originals = performances;
+        return 0;
+    };
     // Of two that start together, the one that ends first is the earlier one.
     pl.clips.sort_by_key(|c| (c.start, c.end(), c.id.0));
     let before: Vec<_> = pl.clips.iter().map(|c| (c.range(), c.fade_in.len, c.fade_out.len)).collect();
@@ -3217,6 +3221,7 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
             row.push((i, clip.id, range));
         }
     }
+    let mut cut = Vec::new();
     for pair in row.windows(2) {
         let [(i, a_id, a), (next, b_id, b)] = pair else { continue };
         if a.end > b.start && (touched.contains(a_id) || touched.contains(b_id)) {
@@ -3226,13 +3231,18 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
             }
             if let Some(b) = pl.clips.get_mut(*next) {
                 let old = b.start;
+                trim_performance(&mut performances, b, mid, tc);
                 trim_start(b, mid);
-                rebase_midi_start(b, old, tc);
+                cut.push((b.id, rebase_midi_start(b, old, tc)));
             }
         }
     }
     // Trimming can move a start past a later clip's start when one clip overlapped several.
     pl.sort();
+    s.midi_originals = performances;
+    for (id, delta) in cut {
+        crate::clip_effects::cut_swing_start(s, id, delta);
+    }
     n
 }
 
