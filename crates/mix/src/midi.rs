@@ -1,24 +1,103 @@
 use super::clips::Key;
+use super::instances::is_third_party;
 use super::live_midi::LiveNotes;
+use super::parts::Offered;
 use super::strip::{PluginSlot, Strip};
-use super::{Clip, ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
+use super::{Clip, ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track, TrackId};
 use soundcraft_midi::Note;
 use soundcraft_model::ClipId;
 use std::cell::Cell;
 use std::sync::Arc;
 
-/// The track's MIDI Track Offset (`midi.offset.<id>` in the edit values), in samples. Looked up
-/// without formatting the key, since this runs on the audio thread every block.
+/// The edit value that holds the global MIDI playback offset, in samples: added to every MIDI and
+/// instrument track's own MIDI Track Offset.
+pub const GLOBAL_MIDI_OFFSET: &str = "midi.offset.global";
+
+/// The global MIDI playback offset is kept within this many samples either way.
+pub const GLOBAL_MIDI_OFFSET_LIMIT: i64 = 10_000;
+
+/// How late the track's MIDI plays, in samples: its MIDI Track Offset (`midi.offset.<id>` in the
+/// edit values) plus the global MIDI playback offset ([`GLOBAL_MIDI_OFFSET`]). Looked up without
+/// formatting the key, since this runs on the audio thread every block. The plug-in path and the
+/// external MIDI output both shift the track's clip events by it.
 pub fn midi_offset(s: &Session, t: &Track) -> i64 {
     const PREFIX: &str = "midi.offset.";
-    s.edit
+    let track = s
+        .edit
         .values
         .range::<str, _>((std::ops::Bound::Included(PREFIX), std::ops::Bound::Unbounded))
         .take_while(|(k, _)| k.starts_with(PREFIX))
         .find(|(k, _)| k.get(PREFIX.len()..).and_then(|id| id.parse::<u64>().ok()) == Some(t.id.0))
         .map(|(_, v)| *v)
         .filter(|v| v.is_finite())
-        .map_or(0, |v| v as i64)
+        .map_or(0, |v| v as i64);
+    track.saturating_add(s.edit.value(GLOBAL_MIDI_OFFSET, 0.0) as i64)
+}
+
+/// One event a track's MIDI clips play, at clip-time samples: before the track's MIDI Track
+/// Offset ([`midi_offset`]) moves it. Real-Time Properties are already applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipEvent {
+    /// A note that starts at `on` and ends at `off` (cut at its clip's end).
+    Note { on: Samples, off: Samples, pitch: u8, velocity: u8 },
+    /// A controller, pitch bend, pressure or program change at `at` (`tick` ticks from the
+    /// session start), as a MIDI 1.0 message on channel 1. Program change and channel pressure use
+    /// only the first two bytes.
+    Ctrl { at: Samples, tick: i64, message: [u8; 3] },
+}
+
+/// Walk the events of `t`'s unmuted MIDI clips that touch the clip-time window `[from, to)`:
+/// every note whose start or end falls inside it or that is sounding at `from` (one
+/// [`ClipEvent::Note`] each, carrying both positions) and every controller inside it. The
+/// external MIDI output reads clips through this. It ends a note with its clip; an instrument
+/// lets one that is longer ring on ([`schedule_notes`]). Does not allocate.
+pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: impl FnMut(ClipEvent)) {
+    let sr = s.sample_rate;
+    // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
+    let props = RealTime::of(s, t);
+    for clip in t.clips() {
+        if clip.muted {
+            continue;
+        }
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        // A note-off clamped to the clip end falls on the first sample after the
+        // clip, so a window starting exactly there still releases its notes.
+        if !clip.range().overlaps(&Range { start: from, end: to }) && clip.end() != from {
+            continue;
+        }
+        let base = s.tempo.samples_to_ticks(clip.start, sr);
+        let near = ticks_near(s, clip, from, to);
+        for n in &sequence.notes {
+            let n = props.play(n);
+            // A note whose on and off both fall outside the window sends nothing: skip it before
+            // converting its positions, so a long sequence costs a comparison per note per block.
+            if !touches(&n, &near) {
+                continue;
+            }
+            let on = event_sample(s, clip, base.saturating_add(n.start));
+            let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
+            if on >= clip.end() {
+                continue;
+            }
+            // A note sounding at `from` is reported too, so a player that starts there can
+            // strike it (the instrument's chase after a start or seek).
+            if (on >= from && on < to) || (off >= from && off < to) || (on < from && off > from) {
+                f(ClipEvent::Note { on, off, pitch: n.pitch, velocity: n.velocity });
+            }
+        }
+        // Events before tick 0 are what a start trim hid: they don't play.
+        for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
+            let tick = delayed_tick(c.tick, props.delay);
+            if !near.contains(&tick) {
+                continue;
+            }
+            let tick = base.saturating_add(tick);
+            let at = event_sample(s, clip, tick);
+            if at >= from && at < to && at < clip.end() {
+                f(ClipEvent::Ctrl { at, tick, message: ctrl_message(c.kind, c.value, props.transpose) });
+            }
+        }
+    }
 }
 
 /// The track's MIDI Real-Time Properties delay (`rtp.<id>.delay` in the edit values), in ticks.
@@ -35,8 +114,22 @@ pub fn delayed_tick(tick: i64, delay: i64) -> i64 {
     tick.saturating_add(delay).max(0)
 }
 
-/// The most notes a track's clips can hold at once: one per pitch.
 const PITCHES: usize = 128;
+/// The MIDI channels an instrument can keep apart.
+const CHANNELS: usize = 16;
+
+/// What an instrument ends notes by: the pitch, and for a hosted instrument, which keeps its channels
+/// apart, the channel. Any other has every note on the first channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Voice {
+    channel: u8,
+    pitch: u8,
+}
+
+/// The pitches in `bits`, a bit each.
+fn pitches_in(bits: u128) -> impl Iterator<Item = u8> {
+    (0..PITCHES as u8).filter(move |p| bits & (1u128 << p) != 0)
+}
 
 /// When a note the clips hold ends.
 #[derive(Clone, Copy)]
@@ -55,7 +148,7 @@ struct NoteEvent {
     at: usize,
     /// Where the event is, in ticks from the session start.
     tick: i64,
-    pitch: u8,
+    voice: Voice,
     on: Option<(u8, NoteEnd)>,
     /// The order it was found in, for events at one tick.
     seq: usize,
@@ -110,7 +203,7 @@ enum Collected {
 #[derive(Clone, Copy)]
 struct Strike {
     at: usize,
-    pitch: u8,
+    voice: Voice,
     what: Struck,
 }
 
@@ -130,16 +223,16 @@ enum Struck {
 /// after the other, so that everything still happens in order.
 const EVENTS: usize = 512;
 /// The most strikes a piece can leave for after its controllers: a note that starts can end one first,
-/// and up to a note per pitch was chased before the piece or rings out in it.
-const STRIKES: usize = 2 * (EVENTS + PITCHES);
+/// and up to a note per voice was chased before the piece or rings out in it.
+const STRIKES: usize = 2 * (EVENTS + CHANNELS * PITCHES);
 
-/// The notes a track's clips hold on its instrument, by pitch (instruments end notes by pitch), and
-/// when each one ends. A note can end long after its clip, when the clip itself is no longer looked
-/// at. Never allocates after it is made.
+/// The notes a track's clips hold on its instrument, one per [`Voice`] at the most, and when each
+/// one ends. A note can end long after its clip, when the clip itself is no longer looked at. Never
+/// allocates after it is made.
 pub(crate) struct ClipNotes {
-    pitches: Vec<u8>,
-    /// On the heap: a strip is moved in every block, and this is 4 KB.
-    ends: Box<[Option<NoteEnd>; PITCHES]>,
+    /// The pitches held on each channel, a bit each.
+    held: [u128; CHANNELS],
+    ends: Vec<(Voice, NoteEnd)>,
     /// The note events of the piece being played, empty between blocks.
     events: Vec<NoteEvent>,
     /// What the piece still has to send once its controllers are out, empty between blocks.
@@ -149,39 +242,49 @@ pub(crate) struct ClipNotes {
 impl ClipNotes {
     pub(crate) fn new() -> Self {
         Self {
-            pitches: Vec::with_capacity(PITCHES),
-            ends: Box::new([None; PITCHES]),
+            held: [0; CHANNELS],
+            ends: Vec::with_capacity(CHANNELS * PITCHES),
             events: Vec::with_capacity(EVENTS),
             strikes: Vec::with_capacity(STRIKES),
         }
     }
 
-    pub(crate) fn pitches(&self) -> &[u8] {
-        &self.pitches
+    /// The pitches held on each channel, a bit each.
+    pub(crate) fn held(&self) -> &[u128; CHANNELS] {
+        &self.held
     }
 
     /// The [`super::strip::place`] of each list it keeps.
     #[cfg(test)]
     pub(crate) fn places(&self) -> [(usize, usize); 3] {
         use super::strip::place;
-        [place(&self.pitches), place(&self.events), place(&self.strikes)]
+        [place(&self.ends), place(&self.events), place(&self.strikes)]
     }
 
     pub(crate) fn clear(&mut self) {
-        self.pitches.clear();
-        self.ends.fill(None);
+        self.held.fill(0);
+        self.ends.clear();
     }
 
-    fn end(&self, pitch: u8) -> Option<NoteEnd> {
-        self.ends.get(usize::from(pitch)).copied().flatten()
+    fn voices(&self) -> impl Iterator<Item = Voice> + use<> {
+        (0u8..).zip(self.held).flat_map(|(channel, bits)| pitches_in(bits).map(move |pitch| Voice { channel, pitch }))
     }
 
-    fn hold(&mut self, pitch: u8, end: NoteEnd) {
-        if let Some(e) = self.ends.get_mut(usize::from(pitch)) {
-            if e.is_none() {
-                self.pitches.push(pitch);
-            }
-            *e = Some(end);
+    fn holds(&self, voice: Voice) -> bool {
+        self.held.get(usize::from(voice.channel)).is_some_and(|bits| bits & (1u128 << (voice.pitch & 127)) != 0)
+    }
+
+    fn end(&self, voice: Voice) -> Option<NoteEnd> {
+        // Asked for every note of a long clip: mostly the bit alone says no.
+        if self.holds(voice) { self.ends.iter().find(|(v, _)| *v == voice).map(|(_, end)| *end) } else { None }
+    }
+
+    fn hold(&mut self, voice: Voice, end: NoteEnd) {
+        if let Some((_, e)) = self.ends.iter_mut().find(|(v, _)| *v == voice) {
+            *e = end;
+        } else if let Some(bits) = self.held.get_mut(usize::from(voice.channel)) {
+            *bits |= 1u128 << (voice.pitch & 127);
+            self.ends.push((voice, end));
         }
     }
 
@@ -192,19 +295,20 @@ impl ClipNotes {
     }
 
     fn strike_all(&self, inst: &mut PluginSlot) {
-        for Strike { at, pitch, what } in self.strikes.iter().copied() {
+        for Strike { at, voice: Voice { channel, pitch }, what } in self.strikes.iter().copied() {
             match what {
-                Struck::On { velocity } => inst.plugin.note_on(at, pitch, velocity),
-                Struck::Off { .. } => inst.plugin.note_off(at, pitch),
+                Struck::On { velocity } => inst.plugin.note_on_channel(at, channel, pitch, velocity),
+                Struck::Off { .. } => inst.plugin.note_off_channel(at, channel, pitch),
             }
         }
     }
 
-    fn release(&mut self, pitch: u8) {
-        if let Some(e) = self.ends.get_mut(usize::from(pitch))
-            && e.take().is_some()
-        {
-            self.pitches.retain(|p| *p != pitch);
+    fn release(&mut self, voice: Voice) {
+        if let Some(bits) = self.held.get_mut(usize::from(voice.channel)) {
+            *bits &= !(1u128 << (voice.pitch & 127));
+        }
+        if let Some(i) = self.ends.iter().position(|(v, _)| *v == voice) {
+            self.ends.swap_remove(i);
         }
     }
 }
@@ -216,12 +320,15 @@ struct RealTime {
     transpose: i64,
     duration: f64,
     delay: i64,
+    /// The track's instrument keeps its channels apart ([`Voice`]).
+    apart: bool,
 }
 
 impl RealTime {
     fn of(s: &Session, t: &Track) -> Self {
+        let apart = t.instrument.as_ref().is_some_and(|i| is_third_party(&i.plugin));
         if s.edit.values.is_empty() {
-            return Self { velocity: 0, transpose: 0, duration: 1.0, delay: 0 };
+            return Self { velocity: 0, transpose: 0, duration: 1.0, delay: 0, apart };
         }
         let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
         Self {
@@ -229,7 +336,18 @@ impl RealTime {
             transpose: rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
             duration: rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
             delay: rtp_delay(s, t.id),
+            apart,
         }
+    }
+
+    /// The channel of the [`Voice`] of an event on `channel`.
+    fn channel(&self, channel: u8) -> u8 {
+        if self.apart { channel } else { 0 }
+    }
+
+    /// The voice `n`, as it plays, sounds in.
+    fn voice(&self, n: &Note) -> Voice {
+        Voice { channel: self.channel(n.channel), pitch: n.pitch }
     }
 
     /// Whether `n` can still sound `tick` ticks after its clip starts: quick, and never wrongly no.
@@ -261,10 +379,10 @@ fn starts_before(s: &Session, start: i64, edge_tick: i64, edge: Samples) -> bool
 pub fn notes_end(s: &Session, t: &Track, most_ring: Samples) -> Samples {
     let sr = s.sample_rate;
     let props = RealTime::of(s, t);
-    // Pitch, start and end of each note, and whether it outlasts its clip.
-    let mut notes: Vec<(u8, i64, i64, bool)> = Vec::new();
-    // Pitch and tick of the note-off of each note that doesn't.
-    let mut offs: Vec<(u8, i64)> = Vec::new();
+    // Channel and pitch, start and end of each note, and whether it outlasts its clip.
+    let mut notes: Vec<((u8, u8), i64, i64, bool)> = Vec::new();
+    // Channel, pitch and tick of the note-off of each note that doesn't.
+    let mut offs: Vec<((u8, u8), i64)> = Vec::new();
     for clip in t.clips().iter().filter(|c| !c.muted) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
         let base = s.tempo.samples_to_ticks(clip.start, sr);
@@ -272,25 +390,26 @@ pub fn notes_end(s: &Session, t: &Track, most_ring: Samples) -> Samples {
         let latest = s.tempo.samples_to_ticks(clip.end().saturating_add(most_ring), sr);
         for n in sequence.notes.iter().map(|n| props.play(n)) {
             let start = base.saturating_add(n.start);
+            let key = (props.channel(n.channel), n.pitch);
             if starts_before(s, start, clip_end, clip.end()) {
                 let end = start.saturating_add(n.length);
                 let past_clip = !starts_before(s, end, clip_end, clip.end().saturating_add(1));
                 if !past_clip {
-                    offs.push((n.pitch, end));
+                    offs.push((key, end));
                 }
-                notes.push((n.pitch, start, end.min(latest), past_clip));
+                notes.push((key, start, end.min(latest), past_clip));
             }
         }
     }
     notes.sort_by_key(|n| (n.0, n.1));
     offs.sort_unstable();
     let mut last = 0;
-    for (i, &(pitch, start, end, past_clip)) in notes.iter().enumerate() {
+    for (i, &(key, start, end, past_clip)) in notes.iter().enumerate() {
         // The next note of its pitch ends a note that outlasts its clip, and lasts longer itself.
-        let replaced = past_clip && notes.get(i + 1).is_some_and(|next| next.0 == pitch && next.1 < end);
+        let replaced = past_clip && notes.get(i + 1).is_some_and(|next| next.0 == key && next.1 < end);
         // So does the note-off of any other note of its pitch, which counts itself.
-        let next_off = offs.get(offs.partition_point(|&off| off <= (pitch, start)));
-        let released = past_clip && next_off.is_some_and(|off| off.0 == pitch && off.1 < end);
+        let next_off = offs.get(offs.partition_point(|&off| off <= (key, start)));
+        let released = past_clip && next_off.is_some_and(|off| off.0 == key && off.1 < end);
         if !replaced && !released {
             last = last.max(end);
         }
@@ -310,30 +429,32 @@ pub fn end_note_at(s: &Session, t: &Track, n: &mut Note, tick: i64) {
     }
 }
 
-/// End `pitch` at `at` in the block, where the note's length or another note ends it at `tick`, unless a
+/// End `voice` at `at` in the block, where the note's length or another note ends it at `tick`, unless a
 /// live key holds it (its own release ends it then).
-fn release_note(inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes, pitch: u8, at: usize, tick: i64) {
-    if live.holds(pitch) {
-        live.clip_off_held_back(pitch, at);
-    } else if notes.strikes.iter().any(|n| n.pitch == pitch && n.at == at) {
+fn release_note(inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes, voice: Voice, at: usize, tick: i64) {
+    // Live input plays on the first channel.
+    if voice.channel == 0 && live.holds(voice.pitch) {
+        live.clip_off_held_back(voice.pitch, at);
+    } else if notes.strikes.iter().any(|n| n.voice == voice && n.at == at) {
         // Struck on this very sample: its note-off can't come first, or it would stay held.
-        let start = notes.end(pitch).map_or(tick, |e| e.start);
-        notes.strike(Strike { at, pitch, what: Struck::Off { start, tick } });
+        let start = notes.end(voice).map_or(tick, |e| e.start);
+        notes.strike(Strike { at, voice, what: Struck::Off { start, tick } });
     } else {
-        inst.plugin.note_off(at, pitch);
+        inst.plugin.note_off_channel(at, voice.channel, voice.pitch);
     }
-    notes.release(pitch);
+    notes.release(voice);
 }
 
 /// The last note of each pitch that starts before `pos` in the clips, over by then or not: its velocity,
 /// its end, and where its clip ends. By where it starts: a clip that starts first can hold the
-/// later note. Only the `wanted` pitches, and nothing from clips that are over by `since`.
+/// later note. Only the `wanted` pitches on `channel`, and nothing from clips that are over by `since`.
 fn last_started(
     s: &Session,
     t: &Track,
     pos: Samples,
     since: Samples,
     props: RealTime,
+    channel: u8,
     wanted: impl Fn(u8) -> bool,
 ) -> [Option<(u8, NoteEnd, Samples)>; PITCHES] {
     let sr = s.sample_rate;
@@ -347,7 +468,11 @@ fn last_started(
             let n = props.play(n);
             let start = base.saturating_add(n.start);
             let Some(slot) = latest.get_mut(usize::from(n.pitch)).filter(|l| l.is_none_or(|(_, e, _)| e.start <= start)) else { continue };
-            if !wanted(n.pitch) || !starts_before(s, start, pos_tick, pos) || !starts_before(s, start, clip_end, clip.end()) {
+            if props.channel(n.channel) != channel
+                || !wanted(n.pitch)
+                || !starts_before(s, start, pos_tick, pos)
+                || !starts_before(s, start, clip_end, clip.end())
+            {
                 continue;
             }
             let tick = start.saturating_add(n.length);
@@ -358,41 +483,47 @@ fn last_started(
     latest
 }
 
-/// The notes that still sound at `pos` although their clip ended there or before, by pitch, with their
-/// velocity. Not one that a later note of the same pitch, starting before `until`, took over from.
-fn ringing_past_clips(s: &Session, t: &Track, pos: Samples, until: Samples, props: RealTime) -> [Option<(u8, NoteEnd)>; PITCHES] {
+/// Give `visit` the notes that still sound at `pos` although their clip ended there or before, with their
+/// velocity. Not one that a later note of the same voice, starting before `until`, took over from.
+fn ringing_past_clips(s: &Session, t: &Track, pos: Samples, until: Samples, props: RealTime, mut visit: impl FnMut(Voice, u8, NoteEnd)) {
     let sr = s.sample_rate;
-    let mut ringing = [None; PITCHES];
-    // Most songs have none, and a note that is over is quickly passed: so first which pitches may
+    // Most songs have none, and a note that is over is quickly passed: so first which voices may
     // ring, and since when, and then only those, from the clips since then.
     let pos_tick = s.tempo.samples_to_ticks(pos, sr);
-    let mut pitches = [false; PITCHES];
+    let mut may = [0u128; CHANNELS];
     let mut since: Option<i64> = None;
     for clip in t.clips().iter().filter(|c| !c.muted && c.end() <= pos) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
         let left = pos_tick.saturating_sub(s.tempo.samples_to_ticks(clip.start, sr)).saturating_sub(1);
         for n in sequence.notes.iter().filter(|n| props.may_reach(n, left)) {
-            let n = props.play(n);
-            if let Some(p) = pitches.get_mut(usize::from(n.pitch)) {
-                *p = true;
+            let voice = props.voice(&props.play(n));
+            if let Some(bits) = may.get_mut(usize::from(voice.channel)) {
+                *bits |= 1u128 << (voice.pitch & 127);
             }
             since = Some(since.map_or(clip.start, |x| x.min(clip.start)));
         }
     }
-    let Some(since) = since else { return ringing };
-    let latest = last_started(s, t, until, since, props, |p| pitches.get(usize::from(p)).is_some_and(|x| *x));
-    for (r, note) in ringing.iter_mut().zip(latest) {
-        *r = note
-            .filter(|(_, e, clip_end)| *clip_end <= pos && s.tempo.tick_to_samples(e.start, sr) < pos && s.tempo.tick_to_samples(e.tick, sr) > pos)
-            .map(|(velocity, e, _)| (velocity, NoteEnd { past_clip: true, ..e }));
+    let Some(since) = since else { return };
+    for (channel, pitches) in (0u8..).zip(may).filter(|(_, pitches)| *pitches != 0) {
+        let latest = last_started(s, t, until, since, props, channel, |p| pitches & (1u128 << (p & 127)) != 0);
+        let mut ringing = latest.map(|note| {
+            note.filter(|(_, e, clip_end)| {
+                *clip_end <= pos && s.tempo.tick_to_samples(e.start, sr) < pos && s.tempo.tick_to_samples(e.tick, sr) > pos
+            })
+            .map(|(velocity, e, _)| (velocity, NoteEnd { past_clip: true, ..e }))
+        });
+        end_released(s, t, pos, props, channel, &mut ringing);
+        for (pitch, note) in (0u8..).zip(ringing) {
+            if let Some((velocity, end)) = note {
+                visit(Voice { channel, pitch }, velocity, end);
+            }
+        }
     }
-    end_released(s, t, pos, props, &mut ringing);
-    ringing
 }
 
-/// Take out of `ringing` the notes that another note of their pitch, one that ends within its clip, has ended before
+/// Take out of `ringing`, by pitch on `channel`, the notes that another note of their pitch, one that ends within its clip, has ended before
 /// `pos`: instruments end notes by pitch, so its note-off did.
-fn end_released(s: &Session, t: &Track, pos: Samples, props: RealTime, ringing: &mut [Option<(u8, NoteEnd)>; PITCHES]) {
+fn end_released(s: &Session, t: &Track, pos: Samples, props: RealTime, channel: u8, ringing: &mut [Option<(u8, NoteEnd)>; PITCHES]) {
     let sr = s.sample_rate;
     let Some(first) = ringing.iter().flatten().map(|(_, e)| e.start).min() else { return };
     let since = s.tempo.tick_to_samples(first, sr);
@@ -401,7 +532,7 @@ fn end_released(s: &Session, t: &Track, pos: Samples, props: RealTime, ringing: 
         let ClipContent::Midi { sequence } = &clip.content else { continue };
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         let clip_end = s.tempo.samples_to_ticks(clip.end(), sr);
-        for n in sequence.notes.iter().map(|n| props.play(n)) {
+        for n in sequence.notes.iter().map(|n| props.play(n)).filter(|n| props.channel(n.channel) == channel) {
             let Some(slot) = ringing.get_mut(usize::from(n.pitch)) else { continue };
             let start = base.saturating_add(n.start);
             let end = start.saturating_add(n.length);
@@ -430,48 +561,64 @@ pub fn notes_ringing_up_to(s: &Session, t: &Track, pos: Samples) -> Vec<(ClipId,
 
 fn notes_ringing(s: &Session, t: &Track, pos: Samples, until: Samples) -> Vec<(ClipId, usize)> {
     let props = RealTime::of(s, t);
-    let find = |(pitch, r): (u8, Option<(u8, NoteEnd)>)| {
-        let (_, end) = r?;
-        let clip = t.clips().iter().find(|c| c.id == end.clip)?;
-        let ClipContent::Midi { sequence } = &clip.content else { return None };
+    let mut found = Vec::new();
+    ringing_past_clips(s, t, pos, until, props, |voice, _, end| {
+        let Some(clip) = t.clips().iter().find(|c| c.id == end.clip) else { return };
+        let ClipContent::Midi { sequence } = &clip.content else { return };
         let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
         let same = |n: &Note| {
             let n = props.play(n);
-            n.pitch == pitch && base.saturating_add(n.start) == end.start
+            props.voice(&n) == voice && base.saturating_add(n.start) == end.start
         };
-        let at = sequence.notes.iter().rposition(same)?;
-        Some((clip.id, at))
-    };
-    (0u8..).zip(ringing_past_clips(s, t, pos, until, props)).filter_map(find).collect()
+        found.extend(sequence.notes.iter().rposition(same).map(|at| (clip.id, at)));
+    });
+    found
 }
 
 /// Strike the notes that still sound at `pos` although their clip ended there or before.
 fn chase_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime, notes: &mut ClipNotes) {
-    for (pitch, note) in (0u8..).zip(ringing_past_clips(s, t, pos, pos.saturating_add(1), props)) {
-        if let Some((velocity, end)) = note {
-            notes.strike(Strike { at: 0, pitch, what: Struck::On { velocity } });
-            notes.hold(pitch, end);
-        }
-    }
+    ringing_past_clips(s, t, pos, pos.saturating_add(1), props, |voice, velocity, end| {
+        notes.strike(Strike { at: 0, voice, what: Struck::On { velocity } });
+        notes.hold(voice, end);
+    });
 }
 
 /// Bring the held notes in line with the clips, which may have been edited since the notes began. A
 /// note that is now longer or shorter gets its new end, also when it is in another clip now (a
 /// consolidate) or was moved a little. One that was deleted or muted, or that is over by now, ends here.
 fn follow_edits(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNotes) {
-    if notes.pitches().is_empty() {
-        return;
+    for (channel, held) in (0u8..).zip(*notes.held()).filter(|(_, held)| *held != 0) {
+        follow_edits_on(s, t, pos, props, (channel, held), inst, notes, live);
     }
+}
+
+/// [`follow_edits`] of the pitches `held` on one channel.
+// One call per channel in use from `follow_edits`, so a struct would only repack these.
+#[allow(clippy::too_many_arguments)]
+fn follow_edits_on(
+    s: &Session,
+    t: &Track,
+    pos: Samples,
+    props: RealTime,
+    (channel, held): (u8, u128),
+    inst: &mut PluginSlot,
+    notes: &mut ClipNotes,
+    live: &mut LiveNotes,
+) {
     let sr = s.sample_rate;
+    let held_end = |notes: &ClipNotes, pitch: u8| notes.end(Voice { channel, pitch });
     let mut found: [Option<NoteEnd>; PITCHES] = [None; PITCHES];
-    for clip in t.clips().iter().filter(|c| !c.muted && notes.pitches().iter().any(|p| notes.end(*p).is_some_and(|e| e.clip == c.id))) {
+    for clip in t.clips().iter().filter(|c| !c.muted && notes.ends.iter().any(|(v, e)| v.channel == channel && e.clip == c.id)) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         let clip_end = s.tempo.samples_to_ticks(clip.end(), sr);
         for n in &sequence.notes {
             let n = props.play(n);
             let start = base.saturating_add(n.start);
-            if !notes.end(n.pitch).is_some_and(|e| e.clip == clip.id && e.start == start) || !starts_before(s, start, clip_end, clip.end()) {
+            if props.channel(n.channel) != channel
+                || !held_end(notes, n.pitch).is_some_and(|e| e.clip == clip.id && e.start == start)
+                || !starts_before(s, start, clip_end, clip.end())
+            {
                 continue;
             }
             let tick = start.saturating_add(n.length);
@@ -482,23 +629,21 @@ fn follow_edits(s: &Session, t: &Track, pos: Samples, props: RealTime, inst: &mu
     }
     let lost = |found: &[Option<NoteEnd>; PITCHES], p: u8| found.get(usize::from(p)).is_some_and(Option::is_none);
     // Only after an edit: a held note that is no longer where it was.
-    if notes.pitches().iter().any(|p| lost(&found, *p)) {
-        let latest = last_started(s, t, pos, Samples::MIN, props, |p| notes.end(p).is_some() && lost(&found, p));
+    if pitches_in(held).any(|p| lost(&found, p)) {
+        let latest = last_started(s, t, pos, Samples::MIN, props, channel, |p| held_end(notes, p).is_some() && lost(&found, p));
         for ((pitch, slot), note) in (0u8..).zip(&mut found).zip(latest) {
             // The same note is in the same clip, which may have moved, or in a new one at the same place, but for
             // the rounding of that clip's start. Another clip's note is not the one that sounds, also if it would
             // have rung on without it.
-            let same = |e: &NoteEnd| notes.end(pitch).is_some_and(|held| held.clip == e.clip || held.start.abs_diff(e.start) <= 1);
+            let same = |e: &NoteEnd| held_end(notes, pitch).is_some_and(|held| held.clip == e.clip || held.start.abs_diff(e.start) <= 1);
             *slot = slot.or(note.map(|(_, e, _)| e).filter(same));
         }
     }
-    for (pitch, found) in (0u8..).zip(found) {
-        if notes.end(pitch).is_none() {
-            continue;
-        }
-        match found.filter(|e| s.tempo.tick_to_samples(e.tick, sr) >= pos) {
-            Some(end) => notes.hold(pitch, end),
-            None => release_note(inst, notes, live, pitch, 0, i64::MIN),
+    for pitch in pitches_in(held) {
+        let voice = Voice { channel, pitch };
+        match found.get(usize::from(pitch)).copied().flatten().filter(|e| s.tempo.tick_to_samples(e.tick, sr) >= pos) {
+            Some(end) => notes.hold(voice, end),
+            None => release_note(inst, notes, live, voice, 0, i64::MIN),
         }
     }
 }
@@ -512,23 +657,23 @@ fn play_events(s: &Session, piece: Piece, inst: &mut PluginSlot, notes: &mut Cli
     for e in &events {
         let Some((velocity, end)) = e.on else {
             // In a later round of a crowded sample, what is over has had its note-off before the controllers.
-            if matches!(piece.round, Round::Only | Round::First) || notes.end(e.pitch).is_some() {
-                release_note(inst, notes, live, e.pitch, e.at, e.tick);
+            if matches!(piece.round, Round::Only | Round::First) || notes.holds(e.voice) {
+                release_note(inst, notes, live, e.voice, e.at, e.tick);
             }
             continue;
         };
         // A note still ringing past the end of another clip stops here, so that its own end can't
         // cut this one.
-        if let Some(old) = notes.end(e.pitch).filter(|o| o.past_clip && o.clip != end.clip) {
+        if let Some(old) = notes.end(e.voice).filter(|o| o.past_clip && o.clip != end.clip) {
             // Starting inside both, the later one already sounds.
             if piece.chase && old.start > end.start {
                 continue;
             }
             let old_off = s.tempo.tick_to_samples(old.tick, s.sample_rate).saturating_sub(piece.block.start);
-            release_note(inst, notes, live, e.pitch, e.at.min(usize::try_from(old_off).unwrap_or(0)), old.tick.min(e.tick));
+            release_note(inst, notes, live, e.voice, e.at.min(usize::try_from(old_off).unwrap_or(0)), old.tick.min(e.tick));
         }
-        notes.strike(Strike { at: e.at, pitch: e.pitch, what: Struck::On { velocity } });
-        notes.hold(e.pitch, end);
+        notes.strike(Strike { at: e.at, voice: e.voice, what: Struck::On { velocity } });
+        notes.hold(e.voice, end);
     }
     events.clear();
     notes.events = events;
@@ -541,17 +686,18 @@ fn event_sample(s: &Session, clip: &Clip, tick: i64) -> Samples {
     s.tempo.tick_to_samples(tick, s.sample_rate).max(clip.start)
 }
 
-/// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
-/// first block after a start or seek), notes already sounding at `pos` are struck at the block
-/// start too, so a chord that began before a seek is heard rather than skipped until the next one.
+/// Send note on/offs and controllers for MIDI clips overlapping the block, each on the MIDI channel
+/// of the clip's note or controller. With `chase` (the first block after a start or seek), notes
+/// already sounding at `pos` are struck at the block start too, so a chord that began before a
+/// seek is heard rather than skipped until the next one.
 ///
-/// `live` holds the notes played live on the same instrument. Instruments end notes by pitch, so
-/// a clip note-off is not sent while a live key holds that pitch: the key's own release ends it.
-/// A note-off held back that way is told to `live`: when the key goes up earlier in the same
-/// block, the note still lasts until the clip's note-off.
+/// `live` holds the notes played live on the same instrument, on its first channel. Instruments end
+/// notes by pitch, so a clip note-off there is not sent while a live key holds that pitch: the key's
+/// own release ends it. A note-off held back that way is told to `live`: when the key goes up earlier
+/// in the same block, the note still lasts until the clip's note-off.
 ///
 /// A note that starts in its clip sounds for its whole length, also when the clip ends first. The
-/// next note of the same pitch from another clip ends it.
+/// next note of the same [`Voice`] from another clip ends it.
 ///
 /// On one sample the instrument gets note-offs, then controllers and Program Change, then note-ons,
 /// whatever clips they come from. It reads a controller when a note starts, so that must come first;
@@ -689,7 +835,7 @@ fn each_event(
             let n = props.play(n);
             // A note whose on and off both fall outside the piece sends nothing: skip it before
             // converting its positions, so a long sequence costs a comparison per note per piece.
-            if !touches(&n, &near) {
+            if !touches(&n, &near) || usize::from(n.channel) >= CHANNELS {
                 continue;
             }
             let start_tick = base.saturating_add(n.start);
@@ -709,7 +855,7 @@ fn each_event(
             let ends = !ending.past_clip && off >= from && off < to;
             let start = starts.then_some((on, start_tick, Some((n.velocity, ending)), on_seq));
             for (at, tick, start, seq) in start.into_iter().chain(ends.then_some((off, tick, None, off_seq))) {
-                let event = NoteEvent { at: usize::try_from(at - block.start).unwrap_or(0), tick, pitch: n.pitch, on: start, seq };
+                let event = NoteEvent { at: usize::try_from(at - block.start).unwrap_or(0), tick, voice: props.voice(&n), on: start, seq };
                 if !visit(event, on < from) {
                     return false;
                 }
@@ -766,8 +912,8 @@ fn end_earlier_notes(s: &Session, t: &Track, piece: Piece, props: RealTime, inst
         |event, earlier| {
             // Its own end, or a note of another clip that takes over from it, as in `play_events`.
             let ends = |old: NoteEnd| event.on.map_or(earlier, |(_, new)| !earlier && old.past_clip && old.clip != new.clip);
-            if notes.end(event.pitch).is_some_and(ends) {
-                release_note(inst, notes, live, event.pitch, event.at, event.tick);
+            if notes.end(event.voice).is_some_and(ends) {
+                release_note(inst, notes, live, event.voice, event.at, event.tick);
             }
             true
         },
@@ -785,10 +931,10 @@ struct Around {
     next: Option<(EventOrder, Option<ClipId>)>,
 }
 
-/// Whether a note that starts on the crowded sample `piece` before `at` ends there too, at `at` or later: a pedal
-/// down at `at` waits for its note-off, whichever round that is in. As in `play_events`, any note-off of its pitch
+/// Whether a note on `channel` that starts on the crowded sample `piece` before `at` ends there too, at `at` or later: a
+/// pedal down at `at` waits for its note-off, whichever round that is in. As in `play_events`, any note-off of its pitch
 /// ends it, also that of a note that started earlier.
-fn ends_in_crowd(s: &Session, t: &Track, piece: Piece, props: RealTime, at: i64) -> bool {
+fn ends_in_crowd(s: &Session, t: &Track, piece: Piece, props: RealTime, at: i64, channel: u8) -> bool {
     let mut around = [Around::default(); PITCHES];
     each_event(
         s,
@@ -797,7 +943,7 @@ fn ends_in_crowd(s: &Session, t: &Track, piece: Piece, props: RealTime, at: i64)
         props,
         |_| true,
         |event, _| {
-            let Some(a) = around.get_mut(usize::from(event.pitch)) else { return true };
+            let Some(a) = around.get_mut(usize::from(event.voice.pitch)).filter(|_| event.voice.channel == channel) else { return true };
             let order = event.order();
             if event.tick >= at {
                 if a.next.is_none_or(|(o, _)| order < o) {
@@ -835,18 +981,18 @@ fn play_piece(s: &Session, t: &Track, piece: Piece, inst: &mut PluginSlot, notes
     play_events(s, piece, inst, notes, live);
     // The notes that outlast their clips. By tick first: only the ones ending about now are converted.
     let last = s.tempo.samples_to_ticks(to, sr).saturating_add(1);
-    for pitch in 0..PITCHES as u8 {
-        let Some(e) = notes.end(pitch).filter(|e| e.tick <= last) else { continue };
+    for voice in notes.voices() {
+        let Some(e) = notes.end(voice).filter(|e| e.tick <= last) else { continue };
         let off = s.tempo.tick_to_samples(e.tick, sr);
         if off < to {
-            release_note(inst, notes, live, pitch, usize::try_from(off - pos).unwrap_or(0), e.tick);
+            release_note(inst, notes, live, voice, usize::try_from(off - pos).unwrap_or(0), e.tick);
         }
     }
     // The controllers, then the notes that start. A pedal down on the tick where a note of this very
     // sample ends waits for that note's note-off, so that it doesn't sustain it.
     let crowded = round != Round::Only;
     // Few ticks fall on one sample, so going over the notes once for each is enough.
-    let mut asked: [Option<(i64, bool)>; 4] = [None; 4];
+    let mut asked: [Option<((i64, u8), bool)>; 4] = [None; 4];
     for late in [false, true] {
         if late {
             notes.strike_all(inst);
@@ -863,7 +1009,7 @@ fn play_piece(s: &Session, t: &Track, piece: Piece, inst: &mut PluginSlot, notes
             let near = s.tempo.samples_to_ticks(from, sr).saturating_sub(base).saturating_sub(1)
                 ..=s.tempo.samples_to_ticks(to, sr).saturating_sub(base).saturating_add(1);
             // Events before tick 0 are what a start trim hid: they don't play.
-            for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
+            for c in sequence.ctrls.iter().filter(|c| c.tick >= 0 && usize::from(c.channel) < CHANNELS) {
                 let tick = delayed_tick(c.tick, props.delay);
                 if !near.contains(&tick) {
                     continue;
@@ -874,20 +1020,23 @@ fn play_piece(s: &Session, t: &Track, piece: Piece, inst: &mut PluginSlot, notes
                     continue;
                 }
                 let at = usize::try_from(at - pos).unwrap_or(0);
-                let ends_here = |n: &Strike| n.at == at && matches!(n.what, Struck::Off { start, tick: end } if start < tick && tick <= end);
+                let channel = props.channel(c.channel);
+                let ends_here = |n: &Strike| {
+                    n.at == at && n.voice.channel == channel && matches!(n.what, Struck::Off { start, tick: end } if start < tick && tick <= end)
+                };
                 let mut waits = matches!(c.kind, CtrlKind::Cc(64)) && c.value >= 64;
                 if waits && crowded {
-                    waits = asked.iter().flatten().find(|a| a.0 == tick).map(|a| a.1).unwrap_or_else(|| {
-                        let ends = ends_in_crowd(s, t, piece, props, tick);
+                    waits = asked.iter().flatten().find(|a| a.0 == (tick, channel)).map(|a| a.1).unwrap_or_else(|| {
+                        let ends = ends_in_crowd(s, t, piece, props, tick, channel);
                         asked.rotate_right(1);
-                        asked[0] = Some((tick, ends));
+                        asked[0] = Some(((tick, channel), ends));
                         ends
                     });
                 } else if waits {
                     waits = notes.strikes.iter().any(ends_here);
                 }
                 if waits == late {
-                    inst.plugin.midi(at, ctrl_message(c.kind, c.value, props.transpose));
+                    inst.plugin.midi(at, on_channel(ctrl_message(c.kind, c.value, props.transpose), c.channel));
                 }
             }
         }
@@ -895,7 +1044,7 @@ fn play_piece(s: &Session, t: &Track, piece: Piece, inst: &mut PluginSlot, notes
     notes.strikes.clear();
 }
 
-/// A controller event as a MIDI 1.0 message on channel 1 (where the notes go), with `transpose`
+/// A controller event as a MIDI 1.0 message on channel 1, with `transpose`
 /// applied to a poly-pressure key.
 fn ctrl_message(kind: CtrlKind, value: i32, transpose: i64) -> [u8; 3] {
     let v7 = value.clamp(0, 127) as u8;
@@ -911,17 +1060,51 @@ fn ctrl_message(kind: CtrlKind, value: i32, transpose: i64) -> [u8; 3] {
     }
 }
 
-/// Before an instrument plays from `pos`: reset its controllers, then send each one the last value
-/// it had on this track before `pos`. Returns the control changes that were given a value, bit
-/// `n` for CC `n`.
-pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot) -> u128 {
-    inst.plugin.midi(0, [0xB0, 121, 0]);
-    let pos = pos.saturating_sub(midi_offset(s, t));
+/// A channel-1 `message` ([`ctrl_message`]) on `channel` (0 to 15).
+fn on_channel(mut message: [u8; 3], channel: u8) -> [u8; 3] {
+    message[0] |= channel & 0x0F;
+    message
+}
+
+const BEND: usize = 128;
+const PRESSURE: usize = 129;
+const PROGRAM: usize = 130;
+const PROGRAM_BANK_MSB: usize = 131;
+const PROGRAM_BANK_LSB: usize = 132;
+const CHASE_PER_CHANNEL: usize = PROGRAM_BANK_LSB + 1;
+const CHASE_SLOTS: usize = 16 * CHASE_PER_CHANNEL;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ChaseEvent {
+    time: i64,
+    order: usize,
+    message: [u8; 3],
+}
+
+/// Whether a hosted instrument's channel that was not reset takes this controller again: a value
+/// that is already in effect there. A program change, a bank select, data entry and channel mode
+/// messages (CC 120 and up) are not sent again, as they could change a patch or cut notes.
+fn replays_without_reset(kind: CtrlKind) -> bool {
+    match kind {
+        CtrlKind::PitchBend | CtrlKind::ChannelPressure => true,
+        CtrlKind::Cc(n) => !matches!(n & 0x7F, 0 | 6 | 32 | 38 | 96..=101 | 120..),
+        CtrlKind::PolyPressure(_) | CtrlKind::Program => false,
+    }
+}
+
+/// The last value each control change, pitch bend, channel pressure and program change had on
+/// `t` before the clip-time position `pos`, as channel-1 messages: control changes in number
+/// order (so bank select, CC 0 and 32, comes before the program), then bend, pressure and
+/// program. A controller with no event before `pos` sends nothing, and the channel-mode
+/// messages (CC 120-127) are never chased. Each value comes with the clip-time position of the
+/// event that set it, so tracks sharing a channel can keep the latest one. Returns the control
+/// changes that were given a value, bit `n` for CC `n`.
+pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut(Samples, [u8; 3])) -> u128 {
     const BEND: usize = 128;
     const PRESSURE: usize = 129;
     const PROGRAM: usize = 130;
     // MIDI Real-Time Properties: the delay moves the track's controllers as it does when they
-    // are played (`schedule_notes`), so a value is in the past here when it was already sent.
+    // are played (`clip_events`), so a value is in the past here when it was already sent.
     let delay = rtp_delay(s, t.id);
     let mut last = [(i64::MIN, 0i32); 131];
     let mut sent = 0u128;
@@ -935,6 +1118,9 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
         let until = pos.min(clip.end());
         for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
             let slot = match c.kind {
+                // Channel-mode messages (All Sound Off, Reset All Controllers, All Notes Off…)
+                // are not values to restore, and sent in number order they would wipe the rest.
+                CtrlKind::Cc(n) if n & 0x7F >= 120 => continue,
                 CtrlKind::Cc(n) => usize::from(n & 0x7F),
                 CtrlKind::PitchBend => BEND,
                 CtrlKind::ChannelPressure => PRESSURE,
@@ -958,7 +1144,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
             n => CtrlKind::Cc(u8::try_from(n).unwrap_or(0)),
         };
         if at != i64::MIN {
-            inst.plugin.midi(0, ctrl_message(kind, value, 0));
+            f(at, ctrl_message(kind, value, 0));
             if slot < 128 {
                 sent |= 1u128 << slot;
             }
@@ -967,8 +1153,159 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
     sent
 }
 
+/// Whether Reset All Controllers clears the value of this slot of [`ChaseEvent`]s (pitch bend,
+/// channel pressure, mod wheel, expression and the pedals), as opposed to volume, pan and the like.
+fn cleared_by_reset(slot: usize) -> bool {
+    matches!(slot, BEND | PRESSURE | 1 | 11 | 64..=69)
+}
+
+/// Reset the controllers of the channels in `channels` (bit `n` for channel `n + 1`), then replay
+/// the latest values and recorded resets in playback order. Shared or omni receivers therefore
+/// hear the latest event regardless of its MIDI channel.
+///
+/// A hosted instrument's other channels are not reset, but their latest bend, channel pressure and
+/// ordinary controllers are sent again (those after the channel's last recorded reset): live input
+/// plays on the first channel only, and a receiver that shares its controllers across channels
+/// would otherwise keep the live value over what the clips set there.
+///
+/// The volume and the pan that a live source that is gone had set go back to MIDI's defaults
+/// right after the reset ([`LiveNotes::restore_defaults`]), unless the clips give the first
+/// channel a value for them: the replay follows, so a receiver that shares them ends on the
+/// clips' value.
+pub(crate) fn chase_controllers(
+    s: &Session,
+    t: &Track,
+    pos: Samples,
+    inst: &mut PluginSlot,
+    last: &mut Vec<ChaseEvent>,
+    channels: u16,
+    live: &mut LiveNotes,
+) {
+    let multichannel = is_third_party(&inst.id);
+    let reset = if multichannel { channels } else { channels & 1 };
+    // Channels of a hosted instrument that keep their state.
+    let kept = if multichannel { !channels } else { 0 };
+    for channel in (0..16u8).filter(|channel| reset & (1 << channel) != 0) {
+        inst.plugin.midi(0, [0xB0 | channel, 121, 0]);
+    }
+    let pos = pos.saturating_sub(midi_offset(s, t));
+    last.clear();
+    last.resize_with(CHASE_SLOTS, ChaseEvent::default);
+    // MIDI Real-Time Properties: the delay moves the track's controllers as it does when they
+    // are played (`schedule_notes`), so a value is in the past here when it was already sent.
+    let delay = rtp_delay(s, t.id);
+    let sr = s.sample_rate;
+    let candidates = || {
+        t.clips()
+            .iter()
+            .filter_map(|clip| {
+                let ClipContent::Midi { sequence } = &clip.content else { return None };
+                if clip.muted || clip.start >= pos {
+                    return None;
+                }
+                let base = s.tempo.samples_to_ticks(clip.start, sr);
+                let until = pos.min(clip.end());
+                Some(sequence.ctrls.iter().filter_map(move |c| {
+                    if c.tick < 0 || c.channel >= 16 {
+                        return None;
+                    }
+                    // A reset is recorded for the filter below, not sent again.
+                    if kept & (1 << c.channel) != 0 && !replays_without_reset(c.kind) && !matches!(c.kind, CtrlKind::Cc(121)) {
+                        return None;
+                    }
+                    let at = event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay)));
+                    (at < until).then_some((c, at))
+                }))
+            })
+            .flatten()
+            .enumerate()
+    };
+    for (order, (c, at)) in candidates() {
+        let slot = match c.kind {
+            CtrlKind::Cc(n) => usize::from(n & 0x7F),
+            CtrlKind::PitchBend => BEND,
+            CtrlKind::ChannelPressure => PRESSURE,
+            CtrlKind::Program => PROGRAM,
+            CtrlKind::PolyPressure(_) => continue,
+        };
+        let index = usize::from(c.channel) * CHASE_PER_CHANNEL + slot;
+        if let Some(event) = last.get_mut(index)
+            && (event.order == 0 || at >= event.time)
+        {
+            *event = ChaseEvent { time: at, order: order.saturating_add(1), message: on_channel(ctrl_message(c.kind, c.value, 0), c.channel) };
+        }
+    }
+    // A channel that was not reset keeps what a recorded reset did not clear: drop the values
+    // that came before its last reset (the receiver has them cleared already).
+    for channel in (0..16usize).filter(|channel| kept & (1 << channel) != 0) {
+        let Some(row) = last.get_mut(channel * CHASE_PER_CHANNEL..(channel + 1) * CHASE_PER_CHANNEL) else { continue };
+        let reset = row.get(121).copied().unwrap_or_default();
+        if let Some(event) = row.get_mut(121) {
+            event.order = 0;
+        }
+        if reset.order != 0 {
+            for (_, event) in row.iter_mut().enumerate().filter(|(slot, _)| cleared_by_reset(*slot)) {
+                if (event.time, event.order) < (reset.time, reset.order) {
+                    event.order = 0;
+                }
+            }
+        }
+    }
+    // A newer Bank Select stays pending for the next Program Change. Recover the older
+    // selection separately when it was overwritten, even when clips overlap in time.
+    let mut needs_bank = [[false; 2]; 16];
+    for (needed, slots) in needs_bank.iter_mut().zip(last.as_chunks::<CHASE_PER_CHANNEL>().0) {
+        let Some(program) = slots.get(PROGRAM).filter(|program| program.order != 0) else { continue };
+        for (needed, cc) in needed.iter_mut().zip([0, 32]) {
+            *needed = slots.get(cc).is_some_and(|bank| bank.order != 0 && (bank.time, bank.order) > (program.time, program.order));
+        }
+    }
+    if needs_bank.iter().flatten().any(|&needed| needed) {
+        for (order, (c, at)) in candidates() {
+            let (component, slot) = match c.kind {
+                CtrlKind::Cc(0) => (0, PROGRAM_BANK_MSB),
+                CtrlKind::Cc(32) => (1, PROGRAM_BANK_LSB),
+                _ => continue,
+            };
+            let channel = usize::from(c.channel);
+            if !needs_bank.get(channel).and_then(|parts| parts.get(component)).copied().unwrap_or(false) {
+                continue;
+            }
+            let base = channel * CHASE_PER_CHANNEL;
+            let Some(program) = last.get(base + PROGRAM).copied() else { continue };
+            let order = order.saturating_add(1);
+            if (at, order) < (program.time, program.order)
+                && let Some(bank) = last.get_mut(base + slot)
+                && (bank.order == 0 || at >= bank.time)
+            {
+                *bank = ChaseEvent { time: at, order, message: on_channel(ctrl_message(c.kind, c.value, 0), c.channel) };
+            }
+        }
+    }
+    last.retain(|event| event.order != 0);
+    last.sort_unstable_by_key(|event| (event.time, event.order));
+    // The controllers the clips give the first channel a value for (every channel of an
+    // instrument that has one part).
+    let from_clips = last.iter().fold(0u128, |sent, event| {
+        let [status, cc, _] = event.message;
+        if status & 0xF0 == 0xB0 && (status & 0x0F == 0 || !multichannel) { sent | 1u128 << cc } else { sent }
+    });
+    live.restore_defaults(from_clips, inst.plugin.as_mut());
+    for event in last {
+        inst.plugin.midi(0, event.message);
+    }
+}
+
+pub(crate) fn chase_scratch() -> Vec<ChaseEvent> {
+    Vec::with_capacity(CHASE_SLOTS)
+}
+
 /// Session audio shared with a sample-playing instrument.
 pub(crate) struct PoolSample(pub(crate) Arc<SourceAudio>);
+
+pub(crate) fn sample_source(audio: &Arc<SourceAudio>) -> Arc<dyn SampleSource> {
+    Arc::new(PoolSample(Arc::clone(audio)))
+}
 
 impl SampleSource for PoolSample {
     fn sample_rate(&self) -> f32 {
@@ -1011,7 +1348,7 @@ pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &soundcraft_model::Inser
 
 /// Hands a strip's instrument the audio of its insert's sample source when it changed (a new
 /// sample, a cleared one, or a new instance). Missing media plays nothing.
-pub(crate) fn sync_sample(strip: &mut Strip, want: Option<&soundcraft_model::Insert>, s: &Session) {
+pub(crate) fn sync_sample(track: TrackId, strip: &mut Strip, want: Option<&soundcraft_model::Insert>, s: &Session, offered: &mut Offered) {
     let audio = want.and_then(|i| i.sample).and_then(|id| s.pool.get(id));
     let same = match (strip.sample.as_ref(), audio) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1022,8 +1359,14 @@ pub(crate) fn sync_sample(strip: &mut Strip, want: Option<&soundcraft_model::Ins
         return;
     }
     if let Some(inst) = strip.instrument.as_mut() {
-        let shared = audio.map(|a| Arc::new(PoolSample(Arc::clone(a))) as Arc<dyn SampleSource>);
-        inst.plugin.set_sample(shared);
+        let shared = audio.map(|a| {
+            offered.sample(track, a).unwrap_or_else(|| {
+                offered.made_here();
+                sample_source(a)
+            })
+        });
+        inst.plugin.set_sample(shared.clone());
+        offered.hand_back_sample(std::mem::replace(&mut strip.sample_source, shared));
     }
     strip.sample = audio.cloned();
 }

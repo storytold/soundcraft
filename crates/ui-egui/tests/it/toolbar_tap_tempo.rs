@@ -124,18 +124,28 @@ fn a_click_pressed_and_released_in_one_frame_still_taps() {
 fn tab_reaches_the_tap_key_and_its_focus_ring_shows() {
     let mut r = Rig::new();
     let at = r.tap_key();
-    let ringed = |r: &Rig| {
-        fn walk(shape: &Shape, ink: egui::Color32, at: Pos2) -> bool {
+    let focus_rects = |r: &Rig| {
+        fn walk(shape: &Shape, ink: egui::Color32, at: Pos2, out: &mut Vec<Rect>) {
             match shape {
-                Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, ink, at)),
-                Shape::Rect(rect) => rect.stroke.color == ink && rect.stroke.width > 0.0 && rect.rect.contains(at) && rect.rect.width() < 80.0,
-                _ => false,
+                Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, ink, at, out);
+                    }
+                }
+                Shape::Rect(rect) if rect.stroke.color == ink && rect.stroke.width > 0.0 && rect.rect.contains(at) && rect.rect.width() < 80.0 => {
+                    out.push(rect.rect);
+                }
+                _ => {}
             }
         }
         let ink = soundcraft_ui_egui::theme::Tokens::current().accent;
-        r.shapes.iter().any(|c| walk(&c.shape, ink, at))
+        let mut out = Vec::new();
+        for c in &r.shapes {
+            walk(&c.shape, ink, at, &mut out);
+        }
+        out
     };
-    assert!(!ringed(&r), "no focus ring before the key has focus");
+    assert!(focus_rects(&r).is_empty(), "no focus ring before the key has focus");
     let tab = Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
     let focused_on_tap = |r: &Rig| r.ctx.memory(|m| m.focused()).and_then(|id| r.ctx.read_response(id)).is_some_and(|resp| resp.rect.contains(at));
     for _ in 0..300 {
@@ -146,7 +156,12 @@ fn tab_reaches_the_tap_key_and_its_focus_ring_shows() {
         r.frame(vec![]);
     }
     assert!(focused_on_tap(&r), "Tab never reached the Tap key");
-    assert!(ringed(&r), "the focused Tap key shows a focus ring");
+    let rings = focus_rects(&r);
+    assert_eq!(rings.len(), 1, "expected only one focus ring on Tap, got {rings:?}");
+    assert!(
+        (rings[0].width() - 33.0).abs() <= 1.0 && (rings[0].height() - 21.0).abs() <= 1.0,
+        "focus ring should wrap the 31x19 Tap face, got {rings:?}"
+    );
 }
 
 #[test]
