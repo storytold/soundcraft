@@ -177,7 +177,7 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
     let before = media.clone();
     crate::widgets::checkbox(ui, &mut media.enabled, text("Enable Media Catalog"))
         .on_hover_text(text("Find identified recordings in folders on this computer when they aren't where a session saved them."));
-    ui.add_enabled_ui(media.enabled, |ui| {
+    crate::controls::enabled_ui(ui, media.enabled, |ui| {
         ui.caption(text("Media Folders"));
         let mut remove = None;
         egui::ScrollArea::vertical().id_salt("preferences_media_folders").max_height(120.0).show(ui, |ui| {
@@ -321,11 +321,11 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
         *page = (*page).min(last);
         if last > 0 {
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(*page > 0, crate::controls::Action::new(text("Previous page"))).clicked() {
+                if ui.add_enabled_control(*page > 0, crate::controls::Action::new(text("Previous page"))).clicked() {
                     *page -= 1;
                 }
                 ui.caption(format!("{} / {}", *page + 1, last + 1));
-                if ui.add_enabled(*page < last, crate::controls::Action::new(text("Next page"))).clicked() {
+                if ui.add_enabled_control(*page < last, crate::controls::Action::new(text("Next page"))).clicked() {
                     *page += 1;
                 }
             });

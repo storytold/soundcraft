@@ -452,7 +452,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             ui.progress(progress);
             ui.horizontal(|ui| {
-                cancel |= ui.add_enabled(!publishing, crate::controls::Action::new(crate::localization::text("Cancel"))).clicked();
+                cancel |= ui.add_enabled_control(!publishing, crate::controls::Action::new(crate::localization::text("Cancel"))).clicked();
                 ui.caption(egui::RichText::new(state).color(Tokens::current().text_dim));
             });
         }

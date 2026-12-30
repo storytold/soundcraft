@@ -163,7 +163,16 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
         egui::Align::Center => rect.center_top(),
         egui::Align::RIGHT => rect.right_top(),
     };
-    ui.painter().galley(pos, galley, ui.visuals().text_color());
+    // A caption has no disabled palette of its own. Keep the host's
+    // single fade when its neighboring controls supply their own colors.
+    let ink = ui.visuals().text_color();
+    if !ui.is_enabled() && ui.stack().iter().any(|entry| entry.info.tags.contains(DISABLED_CONTROLS)) {
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity(ui.visuals().disabled_alpha());
+        painter.galley(pos, galley, ink);
+    } else {
+        ui.painter().galley(pos, galley, ink);
+    }
     response
 }
 
@@ -756,16 +765,20 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
 mod number;
 pub use number::{Number, duration_slider, slider};
 
+const DISABLED_CONTROLS: &str = "disabled_craft_controls";
+
 /// `add_enabled_ui` for content drawn by Craft's controls. Craft paints a disabled control from the theme's disabled
 /// colours; egui's `disable()` also multiplies the painter's opacity, which would dim that look a second time.
 /// Keep any fade inherited from the parent.
 pub fn enabled_ui<R>(ui: &mut Ui, enabled: bool, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
-    ui.scope(|ui| {
-        if !enabled && ui.is_enabled() {
-            let opacity = ui.opacity();
-            ui.disable();
-            ui.set_opacity(opacity);
-        }
+    if enabled || !ui.is_enabled() {
+        return ui.scope(add);
+    }
+    let info = egui::UiStackInfo::default().with_tag(DISABLED_CONTROLS);
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
+        let opacity = ui.opacity();
+        ui.disable();
+        ui.set_opacity(opacity);
         add(ui)
     })
 }
@@ -897,6 +910,34 @@ mod picker_and_link_tests;
 #[cfg(test)]
 mod enabled_ui_tests {
     use super::enabled_ui;
+
+    #[test]
+    fn a_caption_beside_disabled_controls_keeps_the_hosts_single_fade() {
+        use super::EditorUi as _;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_opacity(0.8);
+            ui.caption("Active");
+            ui.add_enabled_ui(false, |ui| {
+                ui.caption("Host");
+            });
+            enabled_ui(ui, false, |ui| {
+                ui.caption("Craft");
+            });
+        });
+        let opacity = |name: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => Some(text.fallback_color.a()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(opacity("Host") < opacity("Active"));
+        assert_eq!(opacity("Craft"), opacity("Host"));
+        out.textures_delta.clear();
+    }
 
     fn inside(enabled: bool, parent_opacity: f32) -> (bool, f32, bool, f32) {
         let mut seen = (true, 0.0, true, 0.0);

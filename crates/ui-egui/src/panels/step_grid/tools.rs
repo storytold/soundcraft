@@ -56,7 +56,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
         ui.add_enabled_ui(set.steps, |ui| number(ui, localization::text("Density"), &mut set.density, 0..=100, "%"));
         ui.checkbox(&mut set.velocity, localization::text("Velocity"));
         ui.rule();
-        crate::controls::enabled_ui(ui, set.steps || set.velocity, |ui| {
+        // The popup draws these command rows with the host menu colors.
+        ui.add_enabled_ui(set.steps || set.velocity, |ui| {
             for (label, pitches) in [
                 (crate::localized_format!("Randomize {row}", row = row_name(names, pitch)), vec![pitch]),
                 (localization::text("Randomize every row").to_string(), rows.to_vec()),

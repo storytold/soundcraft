@@ -66,7 +66,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.caption(crate::localization::text("Earlier versions open as copies."));
                 for version in left.earlier() {
                     let label = crate::localized_format!("Open version {n} · {age}", n = version.number(), age = saved_age(version.saved));
-                    let version_button = ui.add_enabled(!app.engine.transport.recording, crate::controls::Action::new(label));
+                    let version_button = ui.add_enabled_control(!app.engine.transport.recording, crate::controls::Action::new(label));
                     if answers(ui, &version_button) {
                         selected = version;
                         recover = Some(true);
@@ -91,7 +91,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
             let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
             let can_recover = !app.engine.transport.recording;
-            let recover_resp = ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
+            let recover_resp =
+                ui.add_enabled_control(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
             // The question starts on Recover, its default. Only while the focus is outside the window, so Tab can still
             // reach its close button.
             if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {

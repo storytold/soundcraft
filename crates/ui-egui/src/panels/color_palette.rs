@@ -323,7 +323,7 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui) {
             PaletteTarget::Groups => ("Groups have no automatic color to go back to.", "Make the group black"),
             PaletteTarget::Markers => ("Give the memory location the default marker color", "Give the memory location the default marker color"),
         };
-        let default = ui.add_enabled(target != PaletteTarget::Groups, crate::controls::Action::new(crate::localization::text("Default")));
+        let default = ui.add_enabled_control(target != PaletteTarget::Groups, crate::controls::Action::new(crate::localization::text("Default")));
         let default = if target == PaletteTarget::Groups {
             default.on_disabled_hover_text(crate::localization::text(default_tip))
         } else {

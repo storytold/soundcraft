@@ -1302,12 +1302,12 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!waiting, crate::controls::Action::new(crate::localization::text("Refresh devices"))).clicked() {
+            if ui.add_enabled_control(!waiting, crate::controls::Action::new(crate::localization::text("Refresh devices"))).clicked() {
                 refresh = true;
             }
             let changed = draft != app.ui.audio;
             if ui
-                .add_enabled(changed, crate::controls::Action::new(crate::localization::text("Apply")))
+                .add_enabled_control(changed, crate::controls::Action::new(crate::localization::text("Apply")))
                 .on_hover_text(crate::localization::text("Reopen the audio devices with these settings"))
                 .clicked()
             {

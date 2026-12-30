@@ -191,14 +191,14 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     ui.horizontal_wrapped(|ui| {
         // Before the page buttons, so Tab goes from those straight into the grid.
         tools::show(app, ui, clip.0, cursor.pitch, rows, names, g.swing);
-        let previous = ui.add_enabled(page > 0, crate::controls::Action::new(crate::localization::text("Previous steps")));
+        let previous = ui.add_enabled_control(page > 0, crate::controls::Action::new(crate::localization::text("Previous steps")));
         if previous.clicked() {
             page -= 1;
         }
         let from = page * PAGE + 1;
         let to = ((page + 1) * PAGE).min(steps);
         ui.caption(crate::localized_format!("Steps {from}–{to} of {steps}", from = from, to = to, steps = steps));
-        let next = ui.add_enabled(page + 1 < pages, crate::controls::Action::new(crate::localization::text("Next steps")));
+        let next = ui.add_enabled_control(page + 1 < pages, crate::controls::Action::new(crate::localization::text("Next steps")));
         if next.clicked() {
             page += 1;
         }

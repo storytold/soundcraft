@@ -334,9 +334,9 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
         crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
         ui.horizontal(|ui| {
-            let analyze = ui.add_enabled(range.is_some(), crate::controls::Action::new(crate::localization::text("Analyze"))).clicked();
+            let analyze = ui.add_enabled_control(range.is_some(), crate::controls::Action::new(crate::localization::text("Analyze"))).clicked();
             let apply = ui
-                .add_enabled(range.is_some(), crate::controls::Action::new(egui::RichText::new(crate::localization::text("Apply")).strong()))
+                .add_enabled_control(range.is_some(), crate::controls::Action::new(egui::RichText::new(crate::localization::text("Apply")).strong()))
                 .clicked();
             if let Some((start, end)) = range.filter(|_| analyze || apply) {
                 let mut p = json!({
@@ -804,7 +804,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Tokens::current().text_dim);
             ui.caption(crate::localization::text("A negative offset plays the track earlier, a positive one later."));
             let any = rows.iter().any(|(_, _, offset)| *offset != 0);
-            let reset = ui.add_enabled(any, crate::controls::Action::new(crate::localization::text("Reset All"))).clicked();
+            let reset = ui.add_enabled_control(any, crate::controls::Action::new(crate::localization::text("Reset All"))).clicked();
             if reset {
                 for (id, ..) in rows.iter().filter(|(_, _, offset)| *offset != 0) {
                     let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": 0}));

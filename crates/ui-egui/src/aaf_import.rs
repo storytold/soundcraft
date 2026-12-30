@@ -186,7 +186,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     let label = ui.caption("AAF file");
                     let before = state.path.clone();
                     let edited = ui
-                        .add_enabled(
+                        .add_enabled_control(
                             state.busy.is_none(),
                             crate::controls::Input::new(&mut state.path).desired_width((ui.available_width() - 200.0).max(200.0)),
                         )
@@ -195,7 +195,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     if edited {
                         state.path_edited(&before);
                     }
-                    if ui.add_enabled(state.busy.is_none(), crate::controls::Action::new("Browse…")).clicked()
+                    if ui.add_enabled_control(state.busy.is_none(), crate::controls::Action::new("Browse…")).clicked()
                         && let Some(path) = app.services.pick_open.as_ref().and_then(|pick| pick("file.import_aaf", &["aaf", "omf"]))
                     {
                         match crate::dialogs::unicode(&path) {
@@ -204,7 +204,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                     if ui
-                        .add_enabled(
+                        .add_enabled_control(
                             state.busy.is_none() && !state.path.is_empty() && !state.media_dir.is_empty(),
                             crate::controls::Action::new("Analyze AAF"),
                         )
@@ -228,7 +228,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                             .find(|(_, id)| *id == state.composition)
                             .map_or("Choose one…".to_string(), |(n, _)| n.clone());
                         // Locked while analyzing, so a finished analysis always matches the selection.
-                        ui.add_enabled_ui(state.busy.is_none(), |ui| {
+                        crate::controls::enabled_ui(ui, state.busy.is_none(), |ui| {
                             crate::controls::Picker::new("aaf_composition")
                                 .selected_text(current)
                                 .show_ui(ui, |ui| {
@@ -270,8 +270,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.caption(RichText::new("Media Options").strong());
                         if !embedded {
                         let label=ui.caption(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
-                        if ui.add_enabled(state.busy.is_none(),crate::controls::Input::new(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
-                        if ui.add_enabled(state.busy.is_none(),crate::controls::Action::new("Choose media folder…")).clicked()
+                        if ui.add_enabled_control(state.busy.is_none(),crate::controls::Input::new(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
+                        if ui.add_enabled_control(state.busy.is_none(),crate::controls::Action::new("Choose media folder…")).clicked()
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
                         }
@@ -347,7 +347,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         && state.offset.parse::<i64>().is_ok()
                         && !app.engine.transport.playing
                         && !app.engine.transport.recording;
-                    if ui.add_enabled(ready, crate::controls::Action::new("Import")).clicked() {
+                    if ui.add_enabled_control(ready, crate::controls::Action::new("Import")).clicked() {
                         state.pending = true;
                         ctx.request_repaint();
                     }

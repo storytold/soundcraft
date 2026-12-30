@@ -187,7 +187,7 @@ fn recovery_action(ui: &egui::Ui, label: &str) -> crate::controls::Action {
 }
 /// A footer button that opens a file chooser. Shows `why_not` when the platform has none.
 fn file_button(ui: &mut egui::Ui, label: &'static str, can_pick: bool, why_not: &'static str) -> egui::Response {
-    ui.add_enabled(can_pick, recovery_action(ui, text(label))).on_disabled_hover_text(text(why_not))
+    ui.add_enabled_control(can_pick, recovery_action(ui, text(label))).on_disabled_hover_text(text(why_not))
 }
 
 /// Apply every colour typed but not yet entered, before a footer action reads or replaces the look: the footer is

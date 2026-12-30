@@ -1391,7 +1391,7 @@ fn show_clip_gain(
                 .horizontal(|ui| {
                     (
                         ui.action(crate::localization::text("Cancel")).clicked(),
-                        ui.add_enabled(can_apply, crate::controls::Action::new(crate::localization::text("Apply"))).clicked(),
+                        ui.add_enabled_control(can_apply, crate::controls::Action::new(crate::localization::text("Apply"))).clicked(),
                     )
                 })
                 .inner;
@@ -1902,12 +1902,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 let s = app.engine.session();
                 ui.horizontal(|ui| {
                     let count_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                    ui.add_enabled(fields.by == LoopBy::Count, crate::controls::Number::new(&mut fields.count).range(1..=1000))
+                    ui.add_enabled_control(fields.by == LoopBy::Count, crate::controls::Number::new(&mut fields.count).range(1..=1000))
                         .labelled_by(count_label.id);
                 });
                 ui.horizontal(|ui| {
                     let length_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Length, crate::localization::text("Loop Length"));
-                    ui.add_enabled(fields.by == LoopBy::Length, crate::controls::Input::new(&mut fields.length).desired_width(140.0))
+                    ui.add_enabled_control(fields.by == LoopBy::Length, crate::controls::Input::new(&mut fields.length).desired_width(140.0))
                         .labelled_by(length_label.id);
                     ui.caption(crate::localization::text(fields.format.label()));
                 });
@@ -2648,7 +2648,7 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
                     let label = egui::RichText::new(label).strong().color(t.on_selection);
                     ui.add_enabled(ready, egui::Button::new(label).fill(t.accent))
                 } else {
-                    ui.add_enabled(ready, crate::widgets::primary_button(label))
+                    ui.add_enabled_control(ready, crate::widgets::primary_button(label))
                 }
             })
             .inner;

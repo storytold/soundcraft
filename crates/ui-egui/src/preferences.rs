@@ -1466,14 +1466,14 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Choice(text, value) | Control::ChoiceOptions(text, value, _) => {
-            ui.add_enabled_ui(false, |ui| {
+            crate::controls::enabled_ui(ui, false, |ui| {
                 crate::controls::Picker::labelled(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
             })
             .response
             .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Value(text, value) => {
-            ui.add_enabled_ui(false, |ui| {
+            crate::controls::enabled_ui(ui, false, |ui| {
                 ui.horizontal(|ui| {
                     let caption = ui.caption(label(text));
                     let mut shown = crate::localization::text(value).to_string();
@@ -1489,11 +1489,11 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
             .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Button(text) => {
-            ui.add_enabled(false, crate::controls::Action::new(label(text)))
+            ui.add_enabled_control(false, crate::controls::Action::new(label(text)))
                 .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
         }
         Control::Radios(text, values) => {
-            ui.add_enabled_ui(false, |ui| {
+            crate::controls::enabled_ui(ui, false, |ui| {
                 ui.caption(label(text));
                 let mut selected = 0usize;
                 ui.indent(id, |ui| {

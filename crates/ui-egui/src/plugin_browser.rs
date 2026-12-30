@@ -1437,7 +1437,7 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let insert = crate::controls::Action::new(egui::RichText::new(label).font(bold(12.0)).color(t.on_selection))
             .fill(t.accent)
             .min_size(vec2(ui.available_width() - 40.0, 28.0));
-        let resp = ui.add_enabled(destination.is_some(), insert);
+        let resp = ui.add_enabled_control(destination.is_some(), insert);
         if resp.on_disabled_hover_text(crate::localization::text("Select a track first")).clicked() {
             asks.push(Ask::Insert(at, app.plugin_browser.selected_preset.clone()));
         }

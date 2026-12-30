@@ -760,7 +760,7 @@ fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let full = crate::controls::Action::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
         let full_w = 110.0;
         let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.on_selection);
-        let insert = ui.add_enabled(
+        let insert = ui.add_enabled_control(
             picked.is_some(),
             crate::controls::Action::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)),
         );

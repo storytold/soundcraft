@@ -293,14 +293,14 @@ impl NewTracks {
                     }
                     let size = vec2(ROW_BUTTON_WIDTH, ui.spacing().interact_size.y);
                     if ui
-                        .add_enabled(len > 1, crate::controls::Action::new(crate::localization::text("−")).min_size(size))
+                        .add_enabled_control(len > 1, crate::controls::Action::new(crate::localization::text("−")).min_size(size))
                         .on_hover_text(crate::localization::text("Remove this row"))
                         .clicked()
                     {
                         remove = Some(index);
                     }
                     if ui
-                        .add_enabled(len < MAX_TRACKS, crate::controls::Action::new(crate::localization::text("+")).min_size(size))
+                        .add_enabled_control(len < MAX_TRACKS, crate::controls::Action::new(crate::localization::text("+")).min_size(size))
                         .on_hover_text(crate::localization::text("Add a row below"))
                         .clicked()
                     {
