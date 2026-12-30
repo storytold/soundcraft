@@ -258,7 +258,7 @@ impl SoundApp {
             return;
         }
         if self.is_playing() {
-            self.stop_transport();
+            self.stop_play_as(false);
         }
         let at = at.max(0);
         soundcraft_mix::cue_streams(self.engine.session(), &[at]);
@@ -274,7 +274,7 @@ impl SoundApp {
             return self.position();
         }
         if self.is_playing() {
-            self.stop_transport();
+            self.stop_play_as(false);
         }
         let at = at.max(0);
         soundcraft_mix::cue_streams(self.engine.session(), &[at]);
@@ -292,7 +292,7 @@ impl SoundApp {
             return self.position();
         }
         if self.is_playing() {
-            self.stop_transport();
+            self.stop_play_as(false);
         }
         let at = at.max(0);
         if let Some(p) = &self.player {
