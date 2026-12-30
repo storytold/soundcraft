@@ -396,6 +396,12 @@ fn fitted_counter_size(ui: &Ui, text: &str, maximum_size: f32, size: egui::Vec2)
     points
 }
 
+/// The field of the selection's Start, End or Length value in the counters' box `r`, centred on `y`. The rows are
+/// closer than a line of their text is high, so neighbouring fields overlap; a lower one would shrink every value.
+fn selection_field(r: Rect, y: f32) -> Rect {
+    Rect::from_min_max(pos2(r.min.x + 226.0, y - 8.0), pos2(r.max.x - 8.0, y + 8.0))
+}
+
 /// Paints a counter value inside its reserved field, leaving selectors and labels clear.
 fn counter_readout(ui: &Ui, rect: Rect, text: &str, maximum_size: f32, color: Color32) {
     let points = fitted_counter_size(ui, text, maximum_size, rect.size());
@@ -435,8 +441,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         for (i, (label, val)) in rows.iter().enumerate() {
             let y = r.min.y + 12.5 + i as f32 * 12.0;
             ui.painter().text(pos2(r.min.x + 219.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
-            let field = Rect::from_min_max(pos2(r.min.x + 226.0, y - 6.0), pos2(r.max.x - 8.0, y + 6.0));
-            counter_readout(ui, field, val, 10.5, t.counter_text);
+            counter_readout(ui, selection_field(r, y), val, 10.5, t.counter_text);
         }
         // Sub counter row.
         let y = r.max.y - 12.0;
@@ -1077,6 +1082,21 @@ mod tests {
     fn open(harness: &mut Harness<SoundApp>, label: &str) {
         harness.get_by_label(label).click();
         harness.run_steps(3);
+    }
+
+    /// A short selection value keeps its full size in its field.
+    #[test]
+    fn short_selection_values_are_not_shrunk() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(313.0, SECTION));
+            let size = selection_field(r, 12.5).size();
+            for text in ["0", "0:00.000", "1|1|000"] {
+                assert_eq!(fitted_counter_size(ui, text, 10.5, size), 10.5, "{text}");
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// Long counter values stay inside their own fields in both dimensions.
