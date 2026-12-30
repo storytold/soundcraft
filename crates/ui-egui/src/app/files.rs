@@ -1,6 +1,11 @@
 use super::{SoundApp, midi_editor};
 use crate::RecoveryRetention;
 
+/// What an autosave failure says while a take is waiting to be placed.
+fn take_plan_unsaved() -> &'static str {
+    crate::localization::text("Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.")
+}
+
 impl SoundApp {
     /// The open document was replaced outside [`Self::run`] (Recover, a session the browser read
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
@@ -176,7 +181,17 @@ impl SoundApp {
         let Some(notice) = self.take_notice.take() else { return };
         let Some(at) = notice.find(unread) else { return };
         let saved = format!("{} {}", &notice[..at + unread.len()], super::playback::take_waits());
-        self.ui.status = self.ui.status.replacen(notice.as_str(), &saved, 1);
+        let mut status = self.ui.status.replacen(notice.as_str(), &saved, 1);
+        if let Some(at) = status.find(&saved) {
+            let end = at + saved.len();
+            if status[end..].trim_start().starts_with(take_plan_unsaved()) {
+                status.truncate(end);
+            }
+        }
+        self.ui.status = status;
+        if let Some(stopped) = &mut self.stopped_take {
+            *stopped = stopped.replacen(notice.as_str(), &saved, 1);
+        }
         self.take_notice = Some(saved);
         self.ui.announce_status();
     }
@@ -245,9 +260,7 @@ impl SoundApp {
         let said = if self.take_plan.is_none() || self.engine.transport.recording {
             failed
         } else {
-            let fix = crate::localization::text(
-                "Its place in the session couldn't be autosaved: fix that before you quit SoundCraft, or the take can't be recovered.",
-            );
+            let fix = take_plan_unsaved();
             format!("{fix} {failed}")
         };
         match self.stopped_take.as_ref().filter(|stopped| self.ui.status.starts_with(stopped.as_str())) {
@@ -648,6 +661,19 @@ mod tests {
         }
         // Once the user has gone on to something else, the failure is all there is to say.
         app.ui.status = "Something else".into();
+        assert!(!app.write_autosave());
+        assert!(app.ui.status.starts_with("Autosave failed"), "{}", app.ui.status);
+        // Starting another pass clears it even while the status line hasn't changed yet.
+        app.run("track.new", serde_json::json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", serde_json::json!({"value": true})).unwrap();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.engine.transport.recording = true;
+        app.input_failed(crate::app::Trouble::Disk("The disk is full.".into()));
+        let stopped = app.ui.status.clone();
+        assert!(stopped.starts_with("Recording stopped"), "{stopped}");
+        app.start_recording(None);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        assert_eq!(app.ui.status, stopped);
         assert!(!app.write_autosave());
         assert!(app.ui.status.starts_with("Autosave failed"), "{}", app.ui.status);
     }
