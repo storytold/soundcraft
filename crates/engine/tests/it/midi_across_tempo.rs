@@ -772,3 +772,110 @@ fn a_loop_that_goes_on_in_a_slower_part_is_unlooped_whole() {
     e.execute("clip.unloop", &json!({"clip": second})).unwrap();
     assert_eq!(json!(clips(&e, 0).iter().map(|c| c.id).collect::<Vec<_>>()), json!([first, second]));
 }
+
+/// Cut where its first piece is just as long in samples as the clip it was looped from, a copy at the slower tempo is no
+/// copy any more: Unloop leaves both pieces.
+#[test]
+fn unloop_leaves_the_pieces_of_a_copy_that_was_split_in_a_slower_part() {
+    let (mut e, [_, second]) = two_bars(true);
+    e.execute("edit.move_clips", &json!({"clips": [second], "to": SLOW - 2 * SECOND})).unwrap();
+    e.execute("clip.loop", &json!({"clip": second, "count": 2})).unwrap();
+    let copy = clips(&e, SLOW)[0].clone();
+    assert_eq!(copy.length, 4 * SECOND);
+    e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": SLOW + 2 * SECOND})).unwrap();
+    let split = clips(&e, 0);
+    let _ = e.execute("clip.unloop", &json!({"clip": second}));
+    assert_eq!(clips(&e, 0), split);
+}
+
+/// The clip starts behind the end of the range as it was copied, and inside it at the faster tempo there.
+#[test]
+fn repeat_to_fill_puts_no_midi_clip_on_an_audio_track_at_a_faster_tempo() {
+    let (mut e, _) = two_bars(true);
+    e.execute("event.tempo", &json!({"bpm": 240, "at": SLOW})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Vox", "format": "mono"})).unwrap();
+    e.execute("track.timebase", &json!({"tracks": ["Vox"], "ticks": true})).unwrap();
+    // The copy starts with a rest of two seconds.
+    e.execute("edit.clear", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+    assert_eq!(clips(&e, 0).len(), 1);
+    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 4 * SECOND})).unwrap();
+    let _ = e.execute("edit.paste_repeat_to_fill", &json!({"tracks": ["Vox"], "start": SLOW, "end": SLOW + 3 * SECOND / 2}));
+    assert!(e.session().track_by_name("Vox").unwrap().clips().is_empty());
+}
+
+/// A breakpoint in the rest behind a clip stays behind it when the clip gets longer, and off its last notes.
+#[test]
+fn automation_behind_a_pasted_midi_clip_stays_behind_it_in_shuffle_mode() {
+    for ticks in [false, true] {
+        let (mut e, _) = two_bars(ticks);
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": SLOW, "length": 4 * SECOND})).unwrap();
+        e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+        for (at, db) in [(2 * SECOND, -9.0), (4 * SECOND - 1, -9.0), (4 * SECOND + SECOND / 4, -30.0)] {
+            e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+        }
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND + SECOND / 2})).unwrap();
+        e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+        let pasted = clips(&e, SLOW)[0].clone();
+        assert_eq!(pasted.length, 4 * SECOND);
+        let track = e.session().track_by_name("Keys").unwrap();
+        let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+        for note in 0..4 {
+            let level = volume.value_at(pasted.start + note * SECOND + SECOND / 2, 0.0);
+            assert!((level - -9.0).abs() < 0.1, "ticks: {ticks}: note {note} at {level}");
+        }
+        assert!(volume.points.iter().any(|p| p.at >= pasted.end() && (p.value - -30.0).abs() < 0.1), "ticks: {ticks}");
+    }
+}
+
+/// Automation in a rest stays in what is left of that rest when the clip in front of it gets longer, and the rest behind
+/// the last clip moves along with that clip's end.
+#[test]
+fn automation_in_a_rest_stays_out_of_the_longer_clip_in_shuffle_mode() {
+    let (mut e, [_, second]) = two_bars(false);
+    let slow = 2 * SLOW;
+    e.execute("event.tempo", &json!({"bpm": 120, "at": SLOW})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
+    e.execute("edit.move_clips", &json!({"clips": [second], "to": 6 * SECOND})).unwrap();
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    let quarter = SECOND / 4;
+    // The first clip is steady at -9 and the second one at -12, with a rest of four seconds between them and one behind.
+    for (at, db) in
+        [(0, -9), (8 * quarter - 1, -9), (9 * quarter, -30), (20 * quarter, -20), (24 * quarter, -12), (32 * quarter - 1, -12), (33 * quarter, -40)]
+    {
+        e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+    }
+    let volume = |e: &Engine, at: i64| {
+        let track = e.session().track_by_name("Keys").unwrap();
+        track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap().value_at(at, 0.0)
+    };
+    let rest = volume(&e, 4 * SECOND);
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 34 * quarter})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": slow})).unwrap();
+    let pasted = clips(&e, slow);
+    assert_eq!(pasted.iter().map(|c| (c.start - slow, c.length)).collect::<Vec<_>>(), [(0, 4 * SECOND), (6 * SECOND, 4 * SECOND)]);
+    let mut wanted: Vec<(i64, f32)> = Vec::new();
+    for eighth in 0..8 {
+        wanted.push((pasted[0].start + eighth * SECOND / 2, -9.0));
+        wanted.push((pasted[1].start + eighth * SECOND / 2, -12.0));
+    }
+    wanted.extend([(pasted[0].end(), rest), (slow + 5 * SECOND, -20.0), (pasted[1].end() - 1, -12.0), (pasted[1].end() + quarter, -40.0)]);
+    for (at, db) in wanted {
+        let now = volume(&e, at);
+        assert!((now - db).abs() < 0.1, "{} s after the start: {now}, wanted {db}", (at - slow) as f64 / SECOND as f64);
+    }
+}
+
+/// The copies in a session from before they fitted the tempo are all equally long in time. They are still one loop.
+#[test]
+fn unloop_still_takes_copies_that_never_fitted_the_tempo() {
+    let (mut e, [first, second]) = two_bars(false);
+    e.execute("midi.note_add", &json!({"clip": first, "pitch": 72, "start_ticks": 0, "length_ticks": 900})).unwrap();
+    e.execute("clip.loop", &json!({"clip": second, "count": 3})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": 4 * SECOND})).unwrap();
+    let all = clips(&e, 0);
+    assert!(all.len() == 4 && all.iter().all(|c| c.length == 2 * SECOND));
+    e.execute("clip.unloop", &json!({"clip": second})).unwrap();
+    assert_eq!(clips(&e, 0), all[..2]);
+}
