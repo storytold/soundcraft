@@ -1512,17 +1512,40 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
             let spoken = crate::localized_format!("{preset}, preset", preset = shown);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &spoken));
             let resp = resp.on_hover_text(crate::localization::text("Click to select, double-click to insert with this preset"));
-            if resp.double_clicked() {
-                asks.push(Ask::Insert(at, Some(name.to_string())));
-            } else if resp.clicked() {
-                asks.push(Ask::Select(at, Some(name.to_string())));
+            let context_key = |key: egui::Key, mods: egui::Modifiers| {
+                (key == egui::Key::F10 && mods.matches_logically(egui::Modifiers::SHIFT)) || (key == egui::Key::Menu && mods.is_none())
+            };
+            let by_key = own
+                && resp.has_focus()
+                && (crate::widgets::fresh_press(ui.ctx(), context_key)
+                    || ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+                    }));
+            let keyed_menu = by_key || (own && crate::widgets::context_menu_by_key(&resp));
+            if !keyed_menu {
+                if resp.double_clicked() {
+                    asks.push(Ask::Insert(at, Some(name.to_string())));
+                } else if resp.clicked() {
+                    asks.push(Ask::Select(at, Some(name.to_string())));
+                }
             }
             if own {
                 // Craft handles the primary action. Ask the host for the same
                 // row's secondary click or long touch, including the press origin.
                 let row = if context_press { ui.ctx().read_response(resp.id).unwrap_or(resp) } else { resp };
-                let menu = egui::Popup::context_menu(&row).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-                menu.show(|ui| {
+                let popup_id = egui::Popup::default_response_id(&row);
+                if by_key {
+                    egui::Popup::open_id(ui.ctx(), popup_id);
+                }
+                let mut menu = egui::Popup::context_menu(&row).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                if keyed_menu {
+                    menu = menu.open_memory(None);
+                }
+                if egui::Popup::is_id_open(ui.ctx(), popup_id) && egui::Popup::position_of_id(ui.ctx(), popup_id).is_none() {
+                    menu = menu.anchor(row.rect);
+                }
+                let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+                let shown = menu.show(|ui| {
                     let b = &mut app.plugin_browser;
                     b.name_from(Some(name), ui.ctx(), || name.to_string());
                     let field = crate::widgets::named_text_field(
@@ -1541,6 +1564,11 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                         ui.close();
                     }
                 });
+                let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    || crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Escape && mods.is_none());
+                if was_open && shown.is_none() && escaped {
+                    row.request_focus();
+                }
             }
         };
         section(ui, "Your presets");

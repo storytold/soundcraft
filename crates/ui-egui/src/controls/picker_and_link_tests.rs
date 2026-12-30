@@ -28,23 +28,57 @@ fn assistive_click_opens_a_list_below_the_viewport() {
 }
 #[test]
 fn a_middle_click_or_assistive_click_below_the_viewport_opens_the_link() {
-    for offscreen in [true, false] {
+    for (offscreen, middle) in [(true, false), (false, true), (false, false)] {
         let mut h = clickable_controls(offscreen);
         h.run_steps(3);
         let link = h.get_by_role(Role::Link);
         assert_eq!(link.accesskit_node().data().url(), Some("https://example.org/"));
         if offscreen {
             link.click_accesskit();
-        } else {
+        } else if middle {
             link.click_button(PointerButton::Middle);
+        } else {
+            link.click();
         }
         let mut opened = Vec::new();
         for _ in 0..5 {
             h.step();
             opened.extend(craft_ui::runtime::frame::take_output(&h.ctx).opened);
         }
-        assert_eq!(opened, [craft_ui::runtime::open::OpenRequest::url("https://example.org/", !offscreen)]);
+        assert_eq!(opened, [craft_ui::runtime::open::OpenRequest::url("https://example.org/", true)]);
     }
+}
+
+#[test]
+fn multi_word_link_wraps_across_lines_and_opens_in_a_new_tab() {
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(220., 160.)).build_ui(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.caption("Contributors:");
+            ui.web_link("Ada Byron Lovelace", "https://example.org/ada");
+        });
+    });
+    h.run_steps(3);
+    let caption = h.get_by_role_and_label(Role::Label, "Contributors:").rect();
+    let link = h.get_by_role_and_label(Role::Link, "Ada Byron Lovelace");
+    assert_eq!(link.accesskit_node().data().url(), Some("https://example.org/ada"));
+    let rect = link.rect();
+    // The link starts on the caption's line and wraps to the next rather than moving whole.
+    assert!(rect.top() <= caption.bottom(), "first word stays on the first line: caption={caption:?} link={rect:?}");
+    assert!(rect.height() > caption.height() * 1.5, "multi-word link spans multiple rows: caption={caption:?} link={rect:?}");
+    // Clicking the wrapped continuation on the second row opens the URL in a new tab.
+    let second_row = egui::pos2(rect.left() + 8.0, rect.bottom() - 4.0);
+    h.event(egui::Event::PointerMoved(second_row));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: second_row, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    let mut opened = Vec::new();
+    for _ in 0..5 {
+        h.step();
+        opened.extend(craft_ui::runtime::frame::take_output(&h.ctx).opened);
+    }
+    assert_eq!(opened, [craft_ui::runtime::open::OpenRequest::url("https://example.org/ada", true)]);
 }
 // Render enough rows that the initial selection and the assistive
 // focus target cannot both be in the viewport.
@@ -98,11 +132,90 @@ fn outside_click_clears_the_closed_pickers_focus_policy() {
     h.get_by_role(Role::ComboBox).focus();
     h.run_steps(2);
     h.key_press(Key::Enter);
-    h.run_steps(3);
-    let policy = h.state().with("popup").with("return_focus");
-    assert_eq!(h.ctx.data(|d| d.get_temp::<bool>(policy)), Some(true));
+    h.run_steps(1);
+    let pending = h.state().with("popup").with("focus_pending");
     h.get_by_label("Outside").click();
     h.run_steps(3);
     assert!(h.query_by_label("First").is_none());
-    assert_eq!(h.ctx.data(|d| d.get_temp::<bool>(policy)), None);
+    assert_eq!(h.ctx.data(|d| d.get_temp::<bool>(pending)), None);
+}
+
+#[test]
+fn replacing_a_picker_clears_its_pending_focus_note() {
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(460., 300.)).build_ui_state(
+        |ui, first_id: &mut egui::Id| {
+            ui.horizontal(|ui| {
+                let first = Picker::new("kind").selected_text("Audio").show_ui(ui, |_| {});
+                *first_id = first.response.id;
+                Picker::new("format").selected_text("Stereo").show_ui(ui, |ui| {
+                    ui.choice(true, "Stereo");
+                    ui.choice(false, "Mono");
+                });
+            });
+        },
+        egui::Id::NULL,
+    );
+    h.run_steps(3);
+    // Open the first picker (with no enabled rows, focus_pending stays set while open),
+    // then immediately replace it by clicking the second picker.
+    h.get_by_value("Audio").click();
+    h.run_steps(2);
+    let pending = h.state().with("popup").with("focus_pending");
+    assert_eq!(h.ctx.data(|d| d.get_temp::<bool>(pending)), Some(true));
+    h.get_by_value("Stereo").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::ListBoxOption, "Mono").is_some());
+    assert_eq!(h.ctx.data(|d| d.get_temp::<bool>(pending)), None, "replaced picker must clear focus_pending");
+}
+
+#[test]
+fn picker_returns_focus_after_keyboard_close_even_when_opened_by_mouse_and_exposes_list_options() {
+    for close in [Key::Enter, Key::Space, Key::Escape] {
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(360., 220.)).build_ui_state(
+            |ui, chosen: &mut usize| {
+                Picker::from_label("Subdivision").selected_text(format!("Option {chosen}")).show_ui(ui, |ui| {
+                    for row in 0..3 {
+                        ui.choose(chosen, row, format!("Option {row}"));
+                    }
+                });
+            },
+            0,
+        );
+        h.run_steps(3);
+        h.get_by_role(Role::ComboBox).click();
+        h.run_steps(3);
+        let opt0 = h.get_by_role_and_label(Role::ListBoxOption, "Option 0");
+        let opt1 = h.get_by_role_and_label(Role::ListBoxOption, "Option 1");
+        assert_eq!(opt0.accesskit_node().is_selected(), Some(true));
+        assert_eq!(opt0.accesskit_node().toggled(), None);
+        assert_eq!(opt1.accesskit_node().is_selected(), Some(false));
+        assert_eq!(opt1.accesskit_node().toggled(), None);
+        h.key_press(Key::ArrowDown);
+        h.run_steps(2);
+        h.key_press(close);
+        h.run_steps(3);
+        assert!(h.query_by_role(Role::ListBoxOption).is_none(), "{close:?} closes the list");
+        assert!(h.get_by_role(Role::ComboBox).is_focused(), "{close:?} returns focus to the picker");
+        assert_eq!(*h.state(), if close == Key::Escape { 0 } else { 1 });
+    }
+
+    // Choosing a row by pointer click leaves focus alone so Space stays free for playback.
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(360., 220.)).build_ui_state(
+        |ui, chosen: &mut usize| {
+            Picker::from_label("Subdivision").selected_text(format!("Option {chosen}")).show_ui(ui, |ui| {
+                for row in 0..3 {
+                    ui.choose(chosen, row, format!("Option {row}"));
+                }
+            });
+        },
+        0,
+    );
+    h.run_steps(3);
+    h.get_by_role(Role::ComboBox).click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ListBoxOption, "Option 2").click();
+    h.run_steps(3);
+    assert_eq!(*h.state(), 2);
+    assert!(!h.get_by_role(Role::ComboBox).is_focused(), "pointer click leaves focus alone");
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "no stale focus remains after pointer pick");
 }

@@ -281,7 +281,26 @@ fn a_right_click_cannot_rename_the_neighboring_preset() {
         h.step();
     }
     h.run_steps(3);
-    assert_ne!(h.query_by_label("New name").and_then(|n| n.value()).as_deref(), Some("Warm"));
+    assert_eq!(h.get_by_label("New name").value().as_deref(), Some("Quiet"));
+}
+
+#[test]
+fn shift_f10_on_a_focused_user_preset_opens_its_rename_and_delete_menu() {
+    for (modifiers, key) in [(Modifiers::SHIFT, Key::F10), (Modifiers::NONE, Key::Menu)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = preset_list(dir.path());
+        h.get_by_label("Quiet, preset").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(modifiers, key);
+        h.run_steps(3);
+        assert_eq!(h.get_by_label("New name").value().as_deref(), Some("Quiet"), "{key:?} opens the focused preset's menu");
+        assert!(h.query_by_label("Rename").is_some());
+        assert!(h.query_by_label("Delete").is_some());
+        retype(&mut h, "Still");
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+        assert!(h.query_by_label("Still, preset").is_some() && h.query_by_label("Quiet, preset").is_none(), "{key:?} menu can rename from keyboard");
+    }
 }
 #[test]
 fn long_press_opens_the_menu_of_the_held_preset() {

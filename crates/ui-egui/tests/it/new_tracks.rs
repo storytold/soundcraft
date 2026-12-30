@@ -91,7 +91,7 @@ fn enter_creates_the_track_after_picking_a_channel_format_with_the_mouse() {
     h.run_steps(5);
     h.get_by_role_and_label(Role::ComboBox, "Channel format").click();
     h.run_steps(3);
-    h.get_by_role_and_label(Role::Button, "Stereo").click();
+    h.get_by_role_and_label(Role::ListBoxOption, "Stereo").click();
     h.run_steps(3);
     assert!(!egui::Popup::is_any_open(&h.ctx));
     h.key_press(egui::Key::Enter);

@@ -329,8 +329,12 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
     crate::os_dialog::tool(ctx, window, &mut open, "Beat Analysis", crate::os_dialog::Size::Free(vec2(360.0, 220.0), egui::Vec2::ZERO), |ui| {
         ui.caption(crate::localization::text("Analyses the captured range on the selected tracks."));
         let range = beat_analysis_range(ui, app);
-        crate::controls::slider(ui, &mut app.ops.beat_sensitivity, 0.0..=1.0, crate::localization::text("Sensitivity"));
-        subdivision_menu(ui, &mut app.ops.beat_subdivision);
+        if crate::controls::slider(ui, &mut app.ops.beat_sensitivity, 0.0..=1.0, crate::localization::text("Sensitivity")).changed() {
+            app.ops.beat_result.clear();
+        }
+        if subdivision_menu(ui, &mut app.ops.beat_subdivision) {
+            app.ops.beat_result.clear();
+        }
         crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
         crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
         ui.horizontal(|ui| {
@@ -392,7 +396,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Which hits Beat Analysis keeps: every one, or those on a note value, straight, dotted or triplet.
-fn subdivision_menu(ui: &mut egui::Ui, value: &mut String) {
+fn subdivision_menu(ui: &mut egui::Ui, value: &mut String) -> bool {
     use crate::localization::text;
     use crate::toolbar::{note_value_id, note_value_name};
     use soundcraft_time::NoteValue;
@@ -407,16 +411,20 @@ fn subdivision_menu(ui: &mut egui::Ui, value: &mut String) {
     });
     let options: Vec<(String, String)> = std::iter::once((String::new(), text("Every hit").to_owned())).chain(options).collect();
     let shown = options.iter().find(|(id, _)| id == value).or(options.first()).map(|(_, name)| name.clone()).unwrap_or_default();
+    let mut changed = false;
     ui.horizontal(|ui| {
         let label = ui.caption(text("Subdivision"));
         ui.spacing_mut().combo_height = 320.0;
         let menu = crate::controls::Picker::new("beat_subdivision").width(140.0).selected_text(shown).show_ui(ui, |ui| {
             for (id, name) in options {
-                ui.choose(value, id, name);
+                if ui.choose(value, id, name).changed() {
+                    changed = true;
+                }
             }
         });
         menu.response.labelled_by(label.id).on_hover_text(text("Keeps the hit nearest each line of this note value, by the session's tempo"));
     });
+    changed
 }
 
 /// Where Identify Beat's span starts, in ticks, and the session meter there. With only a cursor that is the last

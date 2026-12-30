@@ -239,7 +239,7 @@ fn shift_clicks_with_no_clips_leave_the_hold_alone() {
 fn choose(h: &mut Harness<'_, SoundApp>, combo: &str, option: &str) {
     h.get_by_role_and_label(Role::ComboBox, combo).click();
     h.run_steps(2);
-    h.get_by_role_and_label(Role::Button, option).click();
+    h.get_by_role_and_label(Role::ListBoxOption, option).click();
     h.run_steps(2);
 }
 
@@ -557,12 +557,27 @@ fn space_plays_after_picking_a_color_target_with_the_mouse() {
 }
 
 #[test]
-fn space_plays_after_escaping_a_list_opened_with_the_mouse() {
+fn escape_returns_focus_to_a_list_opened_with_the_mouse_while_outside_click_leaves_space_for_playback() {
     let (mut h, _) = palette_open_on("Keys");
     h.get_by_role_and_label(Role::ComboBox, "Apply to").click();
     h.run_steps(3);
     assert!(egui::Popup::is_any_open(&h.ctx));
     press(&mut h, Key::Escape);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(h.get_by_role_and_label(Role::ComboBox, "Apply to").is_focused(), "Escape returns focus to the picker");
+
+    // Reopening with the mouse and clicking outside leaves Space free for playback.
+    h.get_by_role_and_label(Role::ComboBox, "Apply to").click();
+    h.run_steps(3);
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    let outside = h.get_by_role_and_label(Role::ComboBox, "Apply to").rect().left_top() - egui::vec2(20.0, 20.0);
+    h.event(egui::Event::PointerMoved(outside));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
     assert!(!egui::Popup::is_any_open(&h.ctx));
     press(&mut h, Key::Space);
     assert!(!egui::Popup::is_any_open(&h.ctx), "Space reopened Apply to");

@@ -1327,9 +1327,11 @@ fn mixing_page_body(ui: &mut egui::Ui, search: &str, draft: &mut PreferencesDraf
 /// Draws every control in one section inside its shared frame.
 fn section_ui(ui: &mut egui::Ui, page: PreferencesPage, section: Section, search: &str, show_unavailable: bool, draft: &mut PreferencesDraft) {
     section_frame(ui, section, search, |ui| {
-        for (index, control) in section.controls.iter().copied().enumerate() {
-            if control.visible(show_unavailable) {
-                control_ui(ui, page, section.title, index, control, search, draft);
+        let visible: Vec<(usize, Control)> = section.controls.iter().copied().enumerate().filter(|(_, c)| c.visible(show_unavailable)).collect();
+        for (pos, (index, control)) in visible.iter().copied().enumerate() {
+            control_ui(ui, page, section.title, index, control, search, draft);
+            if control.description().is_some() && pos + 1 < visible.len() {
+                ui.add_space(craft_ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
             }
         }
     });
@@ -1366,12 +1368,19 @@ fn section_frame(ui: &mut egui::Ui, section: Section, search: &str, add_contents
 fn section_ui_columns(ui: &mut egui::Ui, page: PreferencesPage, section: Section, split_at: usize, search: &str, draft: &mut PreferencesDraft) {
     section_frame(ui, section, search, |ui| {
         let split_at = split_at.min(section.controls.len());
+        let right = section.controls.len() - split_at;
         ui.columns(2, |columns| {
             for (index, control) in section.controls[..split_at].iter().copied().enumerate() {
                 control_ui(&mut columns[0], page, section.title, index, control, search, draft);
+                if control.description().is_some() && index + 1 < split_at {
+                    columns[0].add_space(craft_ui::runtime::env::Env::of(&columns[0]).tokens.space.gap.stack);
+                }
             }
             for (offset, control) in section.controls[split_at..].iter().copied().enumerate() {
                 control_ui(&mut columns[1], page, section.title, split_at + offset, control, search, draft);
+                if control.description().is_some() && offset + 1 < right {
+                    columns[1].add_space(craft_ui::runtime::env::Env::of(&columns[1]).tokens.space.gap.stack);
+                }
             }
         });
     });
@@ -2467,5 +2476,55 @@ mod tests {
         assert!(!takes_page_chord(&app, Key::C, command, true), "a letter is no page");
         assert!(!takes_page_chord(&app, Key::Num1, Modifiers::NONE, true), "a bare digit");
         assert!(!takes_page_chord(&app, Key::Num1, Modifiers { shift: true, ..command }, true), "⌘⇧1");
+    }
+
+    #[test]
+    fn description_leaves_extra_space_before_a_following_setting() {
+        let _palette = crate::theme::lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::apply(&ctx, false);
+
+        const CONTROLS: &[Control] = &[Control::ReduceVisualEffects, Control::Theme];
+        let desc_text = Control::ReduceVisualEffects.description().expect("ReduceVisualEffects carries a description");
+        let section = Section { title: "Spacing Test", controls: CONTROLS };
+
+        let app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        let mut draft = PreferencesDraft::from_live(&app);
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(420.0);
+                section_ui(ui, PreferencesPage::Display, section, "", true, &mut draft);
+            });
+            out.textures_delta.clear();
+        }
+        let desc_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == desc_text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("description drawn");
+        let next_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "UI Theme" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("following setting caption drawn");
+        let prev_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Reduce Visual Effects" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("own setting caption drawn");
+        let gap_before = desc_rect.top() - prev_rect.bottom();
+        let gap_after = next_rect.top() - desc_rect.bottom();
+        assert!(gap_after > gap_before, "gap after description ({gap_after}) should exceed gap to its own setting ({gap_before})");
     }
 }

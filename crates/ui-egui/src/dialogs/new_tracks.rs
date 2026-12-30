@@ -510,7 +510,7 @@ mod tests {
         let mut h = harness();
         h.get_by_value("Audio Track").click();
         h.run_steps(2);
-        let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::Button, k.label()).rect().min.y).collect();
+        let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::ListBoxOption, k.label()).rect().min.y).collect();
         for k in NOT_OFFERED {
             assert!(h.query_by_label(k.label()).is_none(), "{} is not offered yet", k.label());
         }
@@ -557,9 +557,9 @@ mod tests {
                 h.get_by_value("Audio Track").click();
                 h.run_steps(2);
                 // Where the list is shorter than its rows, a click on a row that is cut off misses.
-                h.get_by_role_and_label(Role::Button, kind.label()).scroll_to_me();
+                h.get_by_role_and_label(Role::ListBoxOption, kind.label()).scroll_to_me();
                 h.run_steps(4);
-                h.get_by_role_and_label(Role::Button, kind.label()).click();
+                h.get_by_role_and_label(Role::ListBoxOption, kind.label()).click();
                 h.run_steps(2);
             }
             h.get_by_role_and_label(Role::Button, "Create").click();

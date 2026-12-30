@@ -86,6 +86,9 @@ impl EditorUi for Ui {
     fn web_link(&mut self, text: impl Into<String>, url: impl Into<String>) -> Response {
         let label = text.into();
         let url = url.into();
+        if let Some(response) = web_link_wrapped(self, &label, &url) {
+            return response;
+        }
         let mut link = craft_ui::buttons::Link::new(label.clone());
         let size = link.measure_in(self, craft_behavior::Proposal::Ideal);
         let (id, rect) = self.allocate_space(size);
@@ -93,12 +96,18 @@ impl EditorUi for Ui {
             let response = self.interact(rect, id, egui::Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, self.is_enabled(), &label));
             self.ctx().accesskit_node_builder(id, |node| node.set_url(url.clone()));
-            if response.clicked() {
-                craft_ui::runtime::open::request_open(self.ctx(), craft_ui::runtime::open::OpenRequest::url(url, false));
+            if !craft_ui::runtime::measure::active(self.ctx()) && (response.clicked() || response.middle_clicked()) {
+                craft_ui::runtime::open::request_open(self.ctx(), craft_ui::runtime::open::OpenRequest::url(url, true));
             }
             return response;
         }
-        link.url(url).id(id).show_at(self, rect).response
+        let shown = link.id(id).show_at(self, rect);
+        self.ctx().accesskit_node_builder(id, |node| node.set_url(url.clone()));
+        let middle = self.ctx().read_response(id).is_some_and(|r| r.middle_clicked());
+        if shown.clicked() || middle {
+            craft_ui::runtime::open::request_open(self.ctx(), craft_ui::runtime::open::OpenRequest::url(url, true));
+        }
+        shown.response
     }
     fn add_enabled_control(&mut self, enabled: bool, control: impl Widget) -> Response {
         // egui's add_enabled dims the painter around the control and puts it back after it; the control itself is
@@ -181,6 +190,86 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
         ui.painter().galley(pos, galley, ink);
     }
     response
+}
+
+/// Lay out a multi-word link row by row when inside a wrapping horizontal layout so lines fill evenly.
+fn web_link_wrapped(ui: &mut Ui, label: &str, url: &str) -> Option<Response> {
+    let available = ui.available_width();
+    if ui.wrap_mode() != TextWrapMode::Wrap
+        || ui.layout().main_dir() != egui::Direction::LeftToRight
+        || !ui.layout().main_wrap()
+        || !available.is_finite()
+    {
+        return None;
+    }
+    let indent = (available - ui.available_size_before_wrap().x).max(0.0);
+    let mut job = std::sync::Arc::unwrap_or_clone(WidgetText::from(label).into_layout_job(
+        ui.style(),
+        egui::FontSelection::Default,
+        ui.layout().vertical_align(),
+    ));
+    if job.language.is_none() {
+        job.language = ui.language();
+    }
+    job.wrap.max_width = available;
+    job.first_row_min_height = ui.cursor().height();
+    job.halign = egui::Align::Min;
+    job.halign_min_is_start = false;
+    job.justify = false;
+    if let Some(first) = job.sections.first_mut() {
+        first.leading_space = indent;
+    }
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let first_non_empty = galley.rows.first().is_some_and(|row| row.rect_without_leading_space().width() > 0.0);
+    if galley.rows.len() <= 1 || (!first_non_empty && galley.rows.len() == 2) {
+        return None;
+    }
+    let pos = egui::pos2(ui.max_rect().left(), ui.cursor().top());
+    let mut response: Option<Response> = None;
+    let mut rects = Vec::with_capacity(galley.rows.len());
+    for (index, row) in galley.rows.iter().enumerate() {
+        let rect = if index == 0 { row.rect_without_leading_space() } else { row.rect() }.translate(pos.to_vec2());
+        if index == 0 && !first_non_empty {
+            ui.advance_cursor_after_rect(rect);
+            continue;
+        }
+        rects.push(rect);
+        let sense = if response.is_none() { egui::Sense::click() } else { egui::Sense::CLICK };
+        let part = ui.allocate_rect(rect, sense);
+        response = Some(match response {
+            Some(combined) => combined | part,
+            None => part,
+        });
+    }
+    let mut response = response?;
+    response.set_intrinsic_size(galley.intrinsic_size());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), label));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Link);
+        node.set_label(label.to_owned());
+        node.set_url(url.to_owned());
+    });
+    if !craft_ui::runtime::measure::active(ui.ctx()) && (response.clicked() || response.middle_clicked()) {
+        craft_ui::runtime::open::request_open(ui.ctx(), craft_ui::runtime::open::OpenRequest::url(url, true));
+    }
+    if !craft_ui::runtime::measure::active(ui.ctx()) && ui.is_rect_visible(response.rect) {
+        let env = craft_ui::runtime::env::Env::of(ui);
+        let rgba = if ui.is_enabled() { env.tokens.color.accent.text } else { env.tokens.color.text.disabled };
+        let [r, g, b, a] = rgba.0;
+        let color = Color32::from_rgba_unmultiplied(r, g, b, a);
+        let always = env.get::<craft_ui::buttons::LinkLook>() == craft_ui::buttons::LinkLook::Underlined;
+        let underline = if always || response.hovered() || response.has_focus() { egui::Stroke::new(1.0, color) } else { egui::Stroke::NONE };
+        ui.painter().add(egui::epaint::TextShape::new(pos, galley, color).with_underline(underline));
+        if response.has_focus() {
+            for rect in &rects {
+                crate::widgets::show_focus(ui.painter(), *rect, &response);
+            }
+        }
+        if response.hovered() && ui.is_enabled() {
+            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    Some(response)
 }
 
 fn font_ref(family: &egui::FontFamily) -> FontRef {
@@ -307,6 +396,48 @@ impl Widget for Action {
 }
 
 impl Action {
+    fn show_in_menu(
+        ui: &mut Ui,
+        id: egui::Id,
+        rect: egui::Rect,
+        pad: Vec2,
+        label: &str,
+        text: std::sync::Arc<egui::Galley>,
+        selected: Option<bool>,
+    ) -> Response {
+        let response = ui.interact(rect, id, egui::Sense::click());
+        let picker_rows = ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<PickerRows>("picker_rows"));
+        if response.enabled()
+            && let Some(rows) = &picker_rows
+        {
+            rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(&response, selected == Some(true));
+        }
+        if response.enabled() && ui.data_mut(|data| data.remove_temp::<u64>(next_menu_item_id())) == Some(ui.ctx().cumulative_pass_nr()) {
+            response.request_focus();
+        }
+        if picker_rows.is_some() {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, ui.is_enabled(), label));
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(selected.unwrap_or(false)));
+        } else {
+            response.widget_info(|| match selected {
+                Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label),
+                None => egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label),
+            });
+        }
+        if ui.is_rect_visible(rect) {
+            let style = ui.style().interact_selectable(&response, selected.unwrap_or(false));
+            let ink = style.fg_stroke.color;
+            if response.hovered() || response.has_focus() || selected == Some(true) {
+                ui.painter().rect_filled(rect, style.corner_radius, style.weak_bg_fill);
+            }
+            let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
+            // The row owns the accessible name and the focus stop. Reuse
+            // its measured line breaks even when the hit box is wider.
+            ui.painter().galley(start, text, ink);
+        }
+        response
+    }
+
     fn show_in(self, ui: &mut Ui, choices: Option<&MenuChoices>) -> Response {
         let in_menu = choices.is_some() || egui::containers::menu::is_in_menu(ui);
         let menu = self.key.is_some();
@@ -354,31 +485,7 @@ impl Action {
         // The host menu owns the Tab order, shortcut dispatch and overflow
         // scrolling. Keep one full-size focus stop even outside its clip.
         if in_menu && !menu {
-            let response = ui.interact(rect, id, egui::Sense::click());
-            if response.enabled()
-                && let Some(rows) = ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<PickerRows>("picker_rows"))
-            {
-                rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(&response, self.selected == Some(true));
-            }
-            if response.enabled() && ui.data_mut(|data| data.remove_temp::<u64>(next_menu_item_id())) == Some(ui.ctx().cumulative_pass_nr()) {
-                response.request_focus();
-            }
-            response.widget_info(|| match self.selected {
-                Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label),
-                None => egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label),
-            });
-            if ui.is_rect_visible(rect) {
-                let style = ui.style().interact_selectable(&response, self.selected.unwrap_or(false));
-                let ink = style.fg_stroke.color;
-                if response.hovered() || response.has_focus() || self.selected == Some(true) {
-                    ui.painter().rect_filled(rect, style.corner_radius, style.weak_bg_fill);
-                }
-                let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
-                // The row owns the accessible name and the focus stop. Reuse
-                // its measured line breaks even when the hit box is wider.
-                ui.painter().galley(start, text, ink);
-            }
-            return response;
+            return Self::show_in_menu(ui, id, rect, pad, &label, text, self.selected);
         }
         if !ui.is_rect_visible(rect) {
             let response = ui.interact(rect, id, egui::Sense::click());
@@ -486,6 +593,7 @@ struct PickerFocus {
     next: Option<PickerTarget>,
     gained: bool,
     clicked: bool,
+    clicked_by_pointer: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -498,6 +606,7 @@ impl PickerFocus {
     fn observe(&mut self, row: &Response, selected: bool) {
         let target = PickerTarget { id: row.id, rect: row.rect };
         self.clicked |= row.clicked();
+        self.clicked_by_pointer |= row.clicked_by(egui::PointerButton::Primary);
         self.first.get_or_insert(target);
         if selected {
             self.selected.get_or_insert(target);
@@ -603,6 +712,9 @@ impl Picker {
         }
         let (_, rect) = ui.allocate_space(size);
         let open = egui::Popup::is_id_open(ui.ctx(), list);
+        // The first popup pass can be invisible while it measures the list.
+        // Defer the focus handoff until an enabled row has registered.
+        let focus_pending = list.with("focus_pending");
         let (response, activated) = if !open && !ui.is_rect_visible(rect) && !ui.memory(|m| m.has_focus(id)) {
             let response = ui.interact(rect, id, egui::Sense::click());
             response.widget_info(|| {
@@ -617,6 +729,7 @@ impl Picker {
                 node.set_expanded(false);
             });
             if !response.clicked() {
+                ui.data_mut(|d| d.remove_temp::<bool>(focus_pending));
                 return egui::InnerResponse { response, inner: None };
             }
             // A screen reader can activate a control under a scroller.
@@ -625,17 +738,8 @@ impl Picker {
         } else {
             Self::button(ui, id, rect, &value, open)
         };
-        // The first popup pass can be invisible while it measures the list.
-        // Defer the focus handoff until an enabled row has registered.
-        let focus_pending = list.with("focus_pending");
-        let return_focus = list.with("return_focus");
         if activated && !egui::Popup::is_id_open(ui.ctx(), list) {
-            // A mouse click must leave Space for playback and Enter for the dialog when the list closes.
-            let from_pointer = response.clicked_by(egui::PointerButton::Primary);
-            ui.data_mut(|d| {
-                d.insert_temp(focus_pending, true);
-                d.insert_temp(return_focus, !from_pointer);
-            });
+            ui.data_mut(|d| d.insert_temp(focus_pending, true));
         }
         let height = ui.spacing().combo_height;
         let inner = egui::Popup::menu(&response)
@@ -654,12 +758,16 @@ impl Picker {
                         let scope = egui::UiStackInfo::default().with_tag_value("picker_rows", rows.clone());
                         let result = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(scope), contents).inner;
                         let rows = rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        // The popup handles outside clicks. A keyboard choice has no pointer click
-                        // to dismiss it, and focus must leave the disappearing row on either exit.
-                        if rows.clicked || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                        // The popup handles outside clicks. Return focus to the picker after
+                        // Enter, Space or Escape; leave focus alone after a pointer click so
+                        // Space stays free for playback and Enter stays free for the dialog.
+                        if rows.clicked || escape {
                             ui.close();
-                            if ui.data_mut(|d| d.remove_temp::<bool>(return_focus)).unwrap_or(false) {
+                            if escape || !rows.clicked_by_pointer {
                                 response.request_focus();
+                            } else if let Some(focused) = rows.focused {
+                                ui.memory_mut(|m| m.surrender_focus(focused.id));
                             }
                             return result;
                         }
@@ -680,11 +788,8 @@ impl Picker {
             node.set_value(value);
             node.set_expanded(inner.is_some());
         });
-        if (open || activated) && !egui::Popup::is_id_open(ui.ctx(), list) {
-            ui.data_mut(|d| {
-                d.remove::<bool>(focus_pending);
-                d.remove::<bool>(return_focus);
-            });
+        if !egui::Popup::is_id_open(ui.ctx(), list) {
+            ui.data_mut(|d| d.remove_temp::<bool>(focus_pending));
         }
         egui::InnerResponse { response, inner }
     }
