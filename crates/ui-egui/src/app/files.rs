@@ -625,6 +625,7 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
         rate: 48_000,
         new_playlists: false,
         takes: vec![take],
+        placed: Vec::new(),
     });
     let blocked = dir.path().join("Blocked");
     std::fs::write(&blocked, b"file, not a folder").unwrap();
@@ -687,6 +688,7 @@ mod tests {
             rate: 48_000,
             takes: vec![take],
             new_playlists: false,
+            placed: Vec::new(),
         });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);
