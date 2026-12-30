@@ -4,12 +4,14 @@ use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, 
 use super::gui::GuiLink;
 use super::host::HostState;
 use super::{
-    Arc, CLAP_AUDIO_PORT_IS_MAIN, CLAP_PROCESS_ERROR, CStr, CString, ClapError, MAX_PARAMS, MAX_PORT_CHANNELS, MAX_PORTS, Ordering, Transport,
-    c_char, c_void, clap_audio_buffer, clap_audio_port_info, clap_host, clap_input_events, clap_istream, clap_note_port_info, clap_output_events,
-    clap_param_info, clap_plugin, clap_plugin_audio_ports, clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params, clap_plugin_state,
-    clap_process, read_name,
+    Arc, CLAP_AUDIO_PORT_IS_MAIN, CLAP_PROCESS_ERROR, CStr, CString, ClapError, MAX_PARAMS, MAX_PORT_CHANNELS, MAX_PORTS, Mutex, Ordering,
+    PoisonError, Transport, c_char, c_void, clap_audio_buffer, clap_audio_port_info, clap_host, clap_input_events, clap_istream, clap_note_port_info,
+    clap_output_events, clap_param_info, clap_plugin, clap_plugin_audio_ports, clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params,
+    clap_plugin_state, clap_process, read_name,
 };
 use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
+use clap_sys::id::CLAP_INVALID_ID;
+use std::mem::ManuallyDrop;
 
 // ---- audio buffers -------------------------------------------------------------------------
 
@@ -252,6 +254,10 @@ impl Instance {
             if !unsafe { get_info(self.plugin, i, &mut info) } {
                 continue;
             }
+            if info.id == CLAP_INVALID_ID {
+                // Kept in the list like any other, so nothing else about the plugin changes.
+                log::warn!("clap: parameter {i} ({:?}) reports CLAP_INVALID_ID as its id", read_name(&info.name));
+            }
             let (min, max) = (info.min_value, info.max_value);
             if !(min.is_finite() && max.is_finite()) || max < min {
                 continue;
@@ -403,6 +409,11 @@ impl Instance {
         }
     }
 
+    /// Reserve the same bounded input-event capacity as the offline host queue before prepare.
+    pub(crate) fn reserve_input_events(&mut self, capacity: usize) {
+        self.raw.reserve_exact(capacity.saturating_sub(self.raw.len()));
+    }
+
     /// Runs one `clap_process` call over `frames` frames. Events must be sorted by time; their
     /// times are made relative to `offset`. Returns the CLAP process status.
     pub fn process(&mut self, _turn: &Turn, input: ProcessInput<'_>) -> Result<i32, ClapError> {
@@ -470,6 +481,8 @@ impl Instance {
             }
         }
         self.out_params.clear();
+        // Counted once its reports can be read.
+        self.state.blocks.fetch_add(1, Ordering::Release);
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }
@@ -482,6 +495,64 @@ pub(crate) struct ProcessInput<'a> {
     pub events: &'a [Event],
     pub offset: u32,
     pub transport: Option<&'a Transport>,
+}
+
+/// The plugin's [`Instance`]. Dropped on another thread, it waits for the main thread if it was made there or has its
+/// GUI there: CLAP destroys a plugin there, and what the plugin still has waiting there needs it alive. Otherwise it
+/// goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
+pub(crate) struct Hosted {
+    inst: ManuallyDrop<Instance>,
+    /// Made on the main thread.
+    made_on_main: bool,
+}
+
+/// Let go of on another thread, until the main thread comes by ([`release_dropped`]).
+static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
+
+fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
+    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets go of the plugins that were dropped on other threads. Main thread only (no-op elsewhere).
+pub(crate) fn release_dropped() {
+    if super::gui::on_main_thread() {
+        // Not under the lock: a plugin may take its time.
+        let gone = std::mem::take(&mut *dropped());
+        // One whose own nested event loop got here goes the next time, once its call returned.
+        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.gui.busy());
+        dropped().extend(busy);
+        drop(gone);
+    }
+}
+
+impl Hosted {
+    pub fn new(inst: Instance) -> Hosted {
+        Hosted { inst: ManuallyDrop::new(inst), made_on_main: super::gui::on_main_thread() }
+    }
+}
+
+impl std::ops::Deref for Hosted {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.inst
+    }
+}
+
+impl std::ops::DerefMut for Hosted {
+    fn deref_mut(&mut self) -> &mut Instance {
+        &mut self.inst
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and `self.inst` is not used again.
+        let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
+        // (else it goes here and now)
+        if !super::gui::on_main_thread() && inst.gui.leave_for_main(self.made_on_main) {
+            dropped().push(inst);
+        }
+    }
 }
 
 impl Drop for Instance {
