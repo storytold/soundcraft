@@ -76,8 +76,11 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().comments = comments;
             Ok(json!({}))
         }),
-        cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
+        cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{replace?: false}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, p| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
+            if e.is_dirty() && !cmd::flag_param(p, "session.revert", "replace")? {
+                return Err(bad("session.revert", "the open session has unsaved changes: pass `replace: true` to discard them"));
+            }
             // Reloading the saved file keeps the same session's track IDs, so copied track markers whose track
             // ID is still the saved file's track stay. Not when the file was written over with something else,
             // nor for an ID that Undo made free for another track since the save.
@@ -638,7 +641,7 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session();
     let row = |src: &soundcraft_model::Source| {
         let location = src.reference.location.as_ref();
-        json!({
+        let mut v = json!({
             "source": src.id,
             "name": src.name,
             "identity": src.media_identity,
@@ -647,7 +650,9 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
             "active_path": location.and_then(|r| r.as_ref().ok()),
             "offline_reason": location.and_then(|r| r.as_ref().err()),
             "loaded": s.pool.contains(src.id),
-        })
+        });
+        crate::inspect::add_playback(&mut v, s, src);
+        v
     };
     Ok(Value::Array(s.sources.iter().map(row).collect()))
 }

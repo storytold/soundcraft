@@ -1,4 +1,4 @@
-//! Commit and Bounce render a track with what its plugins are set to now.
+//! Commit renders live hosted settings. File Bounce must refuse unsupported plug-ins.
 
 use craft_audio::AudioBuffer;
 use serde_json::json;
@@ -8,7 +8,7 @@ use soundcraft_ui_egui::{Services, SoundApp};
 /// The plugin plays at one gain while the session still holds an older one, as after a change in
 /// the plugin's own window.
 #[test]
-fn commit_and_bounce_use_the_plugins_current_settings() {
+fn commit_uses_current_settings_and_file_bounce_refuses_a_hosted_plugin() {
     crate::track_preset_state::install_clap_fixture();
     for command in ["track.commit", "track.bounce"] {
         let mut e = soundcraft_engine::Engine::default();
@@ -28,6 +28,16 @@ fn commit_and_bounce_use_the_plugins_current_settings() {
         e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().state = Some(settings(0.5));
         let mut app = SoundApp::new(e, Some(player), Services::default());
 
+        if command == "track.bounce" {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vox.wav");
+            let before = app.engine.session().to_json().unwrap();
+            let error = app.run(command, json!({"tracks": [t.0], "path": path})).unwrap_err();
+            assert!(error.contains("unsupported plugin clap:org.soundcraft.test.gain"), "{error}");
+            assert!(!path.exists());
+            assert_eq!(app.engine.session().to_json().unwrap(), before);
+            continue;
+        }
         app.run(command, json!({"tracks": [t.0]})).unwrap();
         let s = app.engine.session();
         let made = s.pool.get(s.sources.last().unwrap().id).unwrap();
