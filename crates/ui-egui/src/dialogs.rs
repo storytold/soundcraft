@@ -478,10 +478,14 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects, or one that holds a key change or a reading of the old session.
+    /// session can reuse those ids for other objects, one that holds a key change or a reading of the old session,
+    /// or a File Changed question whose saved command and path belong to the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
+        if matches!(self.open, Some(Dialog::FileChanged { .. })) && self.after_save.take().is_some() {
+            self.save_declined += 1;
+        }
         if matches!(
             self.open,
             Some(
@@ -506,6 +510,7 @@ impl Dialogs {
                     | Dialog::Position(_)
                     | Dialog::ScrollToTrack(_)
                     | Dialog::SendToNewTrack(_)
+                    | Dialog::FileChanged { .. }
             )
         ) {
             self.open = None;
@@ -2572,8 +2577,8 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
 /// Makes the window of dialog `d` modal (see `modal`), if `d` keeps the focus.
 fn hold_focus(ctx: &egui::Context, d: &Dialog, window: Option<&egui::Response>) {
     if let Some(window) = window.filter(|_| d.keeps_focus()) {
-        // A question about the session's unsaved changes interrupts, so it is an alert; the rest are ordinary dialogs.
-        let alert = matches!(d, Dialog::SaveChanges { .. });
+        // A question about unsaved changes, or about a file changed elsewhere, interrupts, so it is an alert; the rest are ordinary dialogs.
+        let alert = matches!(d, Dialog::SaveChanges { .. } | Dialog::FileChanged { .. });
         modal(ctx, window, if alert { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog });
     }
 }

@@ -2906,9 +2906,13 @@ fn a_save_does_not_replace_what_another_copy_saved() {
     let theirs = std::fs::read(&song).unwrap();
 
     add_track(&mut first, "Bass");
-    for (id, params) in [("session.save", json!({})), ("session.save_as", json!({"path": song})), ("session.save_copy", json!({"path": song}))] {
+    for (id, params, why) in [
+        ("session.save", json!({}), "changed outside this session"),
+        ("session.save_as", json!({"path": song}), "changed outside this session"),
+        ("session.save_copy", json!({"path": song}), "choose a destination other than the open session"),
+    ] {
         let refused = first.execute(id, &params).unwrap_err().to_string();
-        assert!(refused.contains("changed outside this session"), "{id}: {refused}");
+        assert!(refused.contains(why), "{id}: {refused}");
         assert_eq!(std::fs::read(&song).unwrap(), theirs, "{id}");
     }
     assert!(first.is_dirty());

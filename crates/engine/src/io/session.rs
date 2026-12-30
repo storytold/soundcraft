@@ -62,12 +62,19 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     separate_clashing_files(e, &file);
     let gone = gone_files(e, &file);
     let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-    let saved = write_session(e.session(), path, false, &mut given, Some(&mut left_out), may_retire.then_some(sync));
+    let mut published = None;
+    let saved = write_session(e.session(), path, false, &mut given, Some(&mut left_out), may_retire.then_some(sync), Some(&mut published));
     let retry = |e: &mut Engine| {
         write_again_where_taken(e, &file, &given);
         write_again_if_gone(e);
     };
-    let (mut fresh, written, p, fingerprint) = saved.inspect_err(|_| retry(e))?;
+    let (mut fresh, written, p, fingerprint) = saved.inspect_err(|_| {
+        if let Some(fp) = published {
+            record_published(e, &file, fp);
+        }
+        retry(e);
+    })?;
+    record_published(e, &file, fingerprint);
     if may_retire {
         pending.iter().map(PathBuf::as_path).try_for_each(sync).inspect_err(|_| retry(e))?;
         e.unconfirmed_dirs.retain(|dir| !pending.iter().any(|parent| dir.parent() == Some(parent.as_path())));
@@ -143,6 +150,12 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let why: Vec<String> = left_out.why.into_iter().chain(stuck).chain(warning).collect();
     why.iter().for_each(|w| e.message(w.clone()));
     Ok((written, why))
+}
+
+fn record_published(e: &mut Engine, file: &Path, fingerprint: blake3::Hash) {
+    if e.path.as_deref().is_some_and(|own| super::same_path(Path::new(own), file)) {
+        e.file_seen = Some(fingerprint);
+    }
 }
 
 /// A link in `links` that the save just made copied is that copy in the sessions Undo and Redo bring back too: the
@@ -444,7 +457,7 @@ fn rebind_streams(
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true, &mut NewFiles::new(), None, None).map(|(_, n, ..)| n)
+    write_session(e.session(), path, true, &mut NewFiles::new(), None, None, None).map(|(_, n, ..)| n)
 }
 
 /// Report what can be packaged from the open document, without reading or writing a destination.
@@ -571,7 +584,14 @@ pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(Pat
     }
     let mut given = NewFiles::new();
     let mut left_out = LeftOut::default();
-    let saved = write_session_at(e.session(), file.clone(), false, &mut given, Some(&mut left_out), None, true);
+    let saved = write_session_at(
+        e.session(),
+        file.clone(),
+        false,
+        &mut given,
+        Some(&mut left_out),
+        super::Publish { confirm: None, explicit_copy: true, fingerprint: None },
+    );
     // Beside the open session, whose own files can be gone from there, the copy can take their names.
     write_again_where_taken(e, &file, &given);
     if let Some(kept) = &mut e.saved_copy {
@@ -668,17 +688,16 @@ pub(crate) fn held_by(file: &Path) -> Option<blake3::Hash> {
 
 /// Whether `command` would save the open session over its own `file` after another copy of the app, or
 /// another program, changed that file. What is in the file is compared with what it held when the session was
-/// opened or last saved, never its date. A file that is there but can't be read counts as changed; one
-/// that is gone doesn't. Where the automation roots don't allow reading the file, nothing is compared.
+/// opened or last saved, never its date. When no fingerprint is stored (for instance after recovering while the
+/// file was missing or unreadable), a file that is still gone saves without asking, while one that is now
+/// present counts as changed. A file that is there but can't be read counts as changed; one that is gone
+/// doesn't. Where the automation roots don't allow reading the file, nothing is compared.
 pub fn changed_on_disk(e: &Engine, command: &str, file: &Path) -> bool {
-    let (Some(own), Some(seen)) = (e.path.as_deref().map(Path::new), e.file_seen) else { return false };
-    if !matches!(command, "session.save" | "session.save_as" | "session.save_copy")
-        || !super::same_path(own, file)
-        || crate::file_access::check_read(own).is_err()
-    {
+    let Some(own) = e.path.as_deref().map(Path::new) else { return false };
+    if !matches!(command, "session.save" | "session.save_as") || !super::same_path(own, file) || crate::file_access::check_read(own).is_err() {
         return false;
     }
-    held_by(own).map_or_else(|| super::writable_entry_found(own), |now| now != seen)
+    held_by(own).map_or_else(|| super::writable_entry_found(own), |now| Some(now) != e.file_seen)
 }
 
 /// The session file to follow the stored path `stored` from: `links`, or `origin` for a full path that
@@ -1697,6 +1716,100 @@ mod save_tests {
         assert!(leftovers(&root).is_empty());
     }
 
+    #[test]
+    fn retrying_a_recovered_save_after_folder_sync_fails_is_not_refused() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        std::thread_local! {
+            static FAIL_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        }
+        fn fail_folder_once(dir: &Path) -> Result<()> {
+            let hit = FAIL_DIR.with(|slot| {
+                let mut target = slot.borrow_mut();
+                if target.as_deref() == Some(dir) {
+                    *target = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if hit { Err(EngineError::Io("folder sync failed".into())) } else { Ok(()) }
+        }
+        let scratch = Scratch::new("recover-folder-sync-retry");
+        let dir = scratch.0.join("Project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("Song.scraft");
+        let other = dir.join("Other.scraft");
+        let mut original = Engine::default();
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Kick"})).unwrap();
+        save_session(&mut original, song.to_str().unwrap()).unwrap();
+
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Bass"})).unwrap();
+        writer.write(original.session_arc(), Some(song.to_string_lossy().into_owned()), None);
+        writer.flush().unwrap();
+        drop(writer);
+
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root)[0]).unwrap();
+        let before = e.file_seen;
+        assert!(before.is_some());
+
+        // A failed Save As to another file must leave the session's own fingerprint unchanged.
+        FAIL_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+        assert!(save_with_confirmation(&mut e, other.to_str().unwrap(), fail_folder_once).is_err());
+        assert!(FAIL_DIR.with(|slot| slot.borrow().is_none()), "folder sync failure fired");
+        assert_eq!(e.file_seen, before);
+
+        // Failing the folder sync after renaming the session's own file still records the new fingerprint.
+        FAIL_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+        assert!(save_with_confirmation(&mut e, song.to_str().unwrap(), fail_folder_once).is_err());
+        assert!(FAIL_DIR.with(|slot| slot.borrow().is_none()), "folder sync failure fired");
+        assert_ne!(e.file_seen, before);
+        assert_eq!(e.file_seen, held_by(&song));
+
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(leftovers(&root).is_empty());
+    }
+
+    #[test]
+    fn recovering_an_unreadable_file_still_refuses_a_file_written_outside() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-unreadable-file-outside");
+        let dir = scratch.0.join("Project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("Song.scraft");
+        let mut original = Engine::default();
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Kick"})).unwrap();
+        save_session(&mut original, song.to_str().unwrap()).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        original.execute("track.new", &json!({"count": 1, "format": "mono", "name": "Bass"})).unwrap();
+        writer.write(original.session_arc(), Some(song.to_string_lossy().into_owned()), None);
+        writer.flush().unwrap();
+        drop(writer);
+
+        // Read the leftover first so its origin matches the checkpoint, then recover without read access to the
+        // session file so recovery keeps `e.path` with `e.file_seen == None`.
+        let left = leftovers(&root).remove(0);
+        let roots = crate::file_access::AutomationRoots::new(&[&root], &[]).unwrap();
+        let mut e = Engine::default();
+        crate::file_access::confine(roots.as_ref(), || recover(&mut e, &left)).unwrap();
+        assert!(e.path.is_some());
+        assert!(e.file_seen.is_none());
+
+        std::fs::write(&song, b"written outside").unwrap();
+        let refused = e.execute("session.save", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains("changed outside this session"), "{refused}");
+        assert_eq!(std::fs::read(&song).unwrap(), b"written outside");
+
+        // If the file is gone, saving goes ahead without asking.
+        std::fs::remove_file(&song).unwrap();
+        e.execute("session.save", &json!({})).unwrap();
+    }
+
     fn with_take(level: f32) -> Engine {
         let mut e = Engine::default();
         let s = e.session_mut();
@@ -1939,7 +2052,7 @@ mod save_tests {
         std::fs::write(dir.0.join("gone.wav"), b"gone").unwrap();
         let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
         let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-        write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None).unwrap();
+        write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None, None).unwrap();
         assert_eq!(left_out.links.len(), 1);
         assert_eq!(given.keys().collect::<Vec<_>>(), ["Audio Files/here.wav"]);
         assert!(given.values().all(|new| new.whole));
@@ -1971,7 +2084,7 @@ mod save_tests {
             }
         });
         let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None).unwrap();
+        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None, None).unwrap();
         let paths: Vec<_> = saved.sources.iter().map(|src| src.path.clone()).collect();
         assert_eq!(paths.len(), 2);
         assert_ne!(paths[0], paths[1], "each import has a file of its own");

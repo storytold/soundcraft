@@ -463,3 +463,50 @@ fn quitting_waits_until_a_session_another_copy_changed_is_saved() {
         assert_eq!(holds(&song, "Theirs"), answer != "Replace", "{answer}");
     }
 }
+
+#[test]
+fn opening_another_session_closes_file_changed_and_keeps_the_first_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let song_a = dir.path().join("A.scraft");
+    let song_b = dir.path().join("B.scraft");
+    let mut other = soundcraft_engine::Engine::default();
+    other.execute("track.new", &json!({"count": 1, "format": "mono", "name": "OtherTrack"})).unwrap();
+    other.execute("session.save_as", &json!({"path": song_b})).unwrap();
+
+    // Clean session A: Save As onto its own changed file opens FileChanged, then opening B replaces A.
+    let mut h = harness();
+    h.state_mut().run("session.save_as", json!({"path": song_a})).unwrap();
+    let mut copy = soundcraft_engine::Engine::default();
+    copy.execute("session.open", &json!({"path": song_a})).unwrap();
+    copy.execute("track.rename", &json!({"track": "Kick", "name": "Theirs"})).unwrap();
+    copy.execute("session.save", &json!({})).unwrap();
+
+    menus::invoke_menu(h.state_mut(), "session.save_as", "File > Save Session As...");
+    match &mut h.state_mut().dialogs.open {
+        Some(Dialog::PathPrompt { path, .. }) => *path = song_a.to_string_lossy().into_owned(),
+        other => panic!("expected Save As, got {other:?}"),
+    }
+    steps(&mut h);
+    click(&mut h, "OK");
+    assert_eq!(h.state().dialogs.open_name(), Some("file_changed"));
+
+    h.state_mut().run("session.open", json!({"path": song_b})).unwrap();
+    steps(&mut h);
+    assert!(h.state().dialogs.open.is_none());
+    assert!(h.state().engine.session().track_by_name("OtherTrack").is_some());
+    assert!(holds(&song_a, "Theirs") && !holds(&song_a, "OtherTrack"));
+
+    // Pending Quit waiting on FileChanged is dropped and counted in save_declined.
+    let (mut h, _dir, song) = changed_by_another_copy();
+    menus::invoke_menu(h.state_mut(), "app.quit", "");
+    steps(&mut h);
+    click(&mut h, "Save");
+    assert_eq!(h.state().dialogs.open_name(), Some("file_changed"));
+    assert_eq!(h.state().dialogs.save_declined(), 0);
+    h.state_mut().run("session.open", json!({"path": song_b, "replace": true})).unwrap();
+    steps(&mut h);
+    assert!(h.state().dialogs.open.is_none());
+    assert!(!h.state().quit_requested);
+    assert_eq!(h.state().dialogs.save_declined(), 1);
+    assert!(holds(&song, "Theirs") && !holds(&song, "OtherTrack"));
+}

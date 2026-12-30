@@ -2588,10 +2588,19 @@ struct NewFile {
     sources: Vec<soundcraft_model::SourceId>,
 }
 
+/// How [`write_session_at`] publishes the session file.
+struct Publish<'a> {
+    confirm: Option<ConfirmDirectory>,
+    explicit_copy: bool,
+    /// Receives the file's fingerprint as soon as the rename succeeds, even if a later sync fails.
+    fingerprint: Option<&'a mut Option<blake3::Hash>>,
+}
+
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written, the final path and the fingerprint of the file. `given` gets each audio file as it is made, also one that could
 /// be neither finished nor removed, so a save that fails tells which names it used. It also gets the files
-/// that went away and couldn't be written again.
+/// that went away and couldn't be written again. When `published` is given, it receives the file's
+/// fingerprint as soon as the rename succeeds, even if a later directory sync fails.
 fn write_session(
     session: &Session,
     path: &str,
@@ -2599,8 +2608,9 @@ fn write_session(
     given: &mut NewFiles,
     left_out: Option<&mut LeftOut>,
     confirm: Option<ConfirmDirectory>,
+    published: Option<&mut Option<blake3::Hash>>,
 ) -> Result<(Session, usize, PathBuf, blake3::Hash)> {
-    write_session_at(session, session_file(path), overwrite, given, left_out, confirm, false)
+    write_session_at(session, session_file(path), overwrite, given, left_out, Publish { confirm, explicit_copy: false, fingerprint: published })
 }
 
 // Browser downloads cannot reuse a file in a native session folder.
@@ -2674,9 +2684,9 @@ fn write_session_at(
     overwrite: bool,
     given: &mut NewFiles,
     mut left_out: Option<&mut LeftOut>,
-    confirm: Option<ConfirmDirectory>,
-    explicit_copy: bool,
+    publish: Publish<'_>,
 ) -> Result<(Session, usize, PathBuf, blake3::Hash)> {
+    let Publish { confirm, explicit_copy, fingerprint: published } = publish;
     use std::collections::{HashMap, HashSet};
     // Before any audio is written: a session saved outside the write root changes nothing.
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
@@ -2948,8 +2958,14 @@ fn write_session_at(
         publish_session_copy(&p, text.as_bytes())?;
         return Ok((s, written, p, blake3::hash(text.as_bytes())));
     }
-    replace_file_checked(&tmp, &p, text.as_bytes(), confirm)?;
-    Ok((s, written, p, blake3::hash(text.as_bytes())))
+    let fingerprint = blake3::hash(text.as_bytes());
+    let mut renamed = false;
+    let res = replace_file_checked(&tmp, &p, text.as_bytes(), confirm, Some(&mut renamed));
+    if renamed && let Some(out) = published {
+        *out = Some(fingerprint);
+    }
+    res?;
+    Ok((s, written, p, fingerprint))
 }
 
 /// Whether `src` is a link that the session file `file` would not open: its path is on another network
@@ -2961,33 +2977,42 @@ fn unreachable_link(src: &Source, file: &Path) -> bool {
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the
 /// old or the new contents, never a mix.
 pub fn replace_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
-    replace_file_checked(tmp, file, bytes, None)
+    replace_file_checked(tmp, file, bytes, None, None)
 }
 
 type ConfirmDirectory = fn(&Path) -> Result<()>;
 
 /// Publish a checkpoint marker with the same durability as a recovered project.
 pub(crate) fn replace_recovery_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
-    replace_file_checked(tmp, file, bytes, Some(confirm_directory))
+    replace_file_checked(tmp, file, bytes, Some(confirm_directory), None)
 }
 
-fn replace_file_checked(tmp: &Path, file: &Path, bytes: &[u8], confirm: Option<ConfirmDirectory>) -> Result<()> {
+fn replace_file_checked(tmp: &Path, file: &Path, bytes: &[u8], confirm: Option<ConfirmDirectory>, renamed: Option<&mut bool>) -> Result<()> {
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     crate::file_access::check_write(tmp).map_err(EngineError::Io)?;
-    publish_written(tmp, file, write_synced(tmp, bytes), confirm)
+    publish_written(tmp, file, write_synced(tmp, bytes), confirm, renamed)
 }
 
 /// Renames `tmp` over `file` once it is `written`, or removes it when writing or renaming failed.
 /// The caller has checked both paths ([`crate::file_access::check_write`]).
 fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result<()> {
-    publish_written(tmp, file, written, None)
+    publish_written(tmp, file, written, None, None)
 }
 
-fn publish_written(tmp: &Path, file: &Path, written: std::io::Result<()>, confirm: Option<ConfirmDirectory>) -> Result<()> {
+fn publish_written(
+    tmp: &Path,
+    file: &Path,
+    written: std::io::Result<()>,
+    confirm: Option<ConfirmDirectory>,
+    renamed: Option<&mut bool>,
+) -> Result<()> {
     let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Err(err) = written.and_then(|()| readonly_target(file)).and_then(|()| std::fs::rename(tmp, file)) {
         let _ = std::fs::remove_file(tmp);
         return Err(EngineError::Io(format!("{}: {err}", file.display())));
+    }
+    if let Some(renamed) = renamed {
+        *renamed = true;
     }
     if let Some(sync) = confirm {
         // Windows cannot flush directories through File::open. Flush the
