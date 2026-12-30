@@ -2291,6 +2291,27 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
     drop(p);
 }
 
+/// The editors stay until a reconnect makes a new player, so a rename still has to reach them.
+#[test]
+fn a_rename_reaches_the_editors_while_the_output_is_gone() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let p = silent_player();
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:kept"));
+    s.track_mut(t).unwrap().name = "Kick".into();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    p.side().shadow.insert((t, 0), ("clap:kept".into(), 1, true));
+    p.side().add_editor((t, 0), Box::new(Named(got.clone())));
+    p.side().name_tracks(&s);
+    p.fault.gone.store(true, Ordering::Relaxed);
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    for _ in 0..2 {
+        assert!(!p.update_session_with(Arc::new(s.clone()), &StateGenerations::new(), None), "the output is gone");
+    }
+    assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"]);
+}
+
 /// An open editor that records the thread that closed it.
 struct Watched(Arc<Mutex<Option<std::thread::ThreadId>>>);
 
@@ -2848,6 +2869,91 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
     side.states.insert(k, Box::new(|| Some(b"loaded".to_vec())));
     side.add_editor(k, Box::new(Dirty(true)));
     assert!(side.changed_states().is_empty());
+}
+
+/// An editor that records the track names it is given.
+struct Named(Arc<Mutex<Vec<String>>>);
+
+impl PluginEditor for Named {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn set_track_name(&mut self, name: &str) {
+        self.0.lock().unwrap().push(name.to_string());
+    }
+}
+
+/// A plugin learns the name of its track when its editor arrives and again when the track is
+/// renamed, not on every session update; a new editor in the slot learns it too. Also when the
+/// update goes out inside an earlier one that no callback has taken yet.
+#[test]
+fn editors_learn_their_track_name_once_and_again_on_rename() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().name = "Kick".into();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(got.clone())));
+    publish(&mut side, &tx, s.clone());
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(*got.lock().unwrap(), ["Kick"], "told once");
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(side.publications.len(), 1, "the later updates went out inside the first");
+    assert_eq!(*got.lock().unwrap(), ["Kick", "Kick In"], "told again on rename");
+    let again = Arc::new(Mutex::new(Vec::new()));
+    side.add_editor((t, 0), Box::new(Named(again.clone())));
+    side.seal_publication();
+    publish(&mut side, &tx, s);
+    assert_eq!(side.publications.len(), 2, "an update of its own");
+    assert_eq!(*again.lock().unwrap(), ["Kick In"], "a new editor in the slot");
+}
+
+/// An editor whose plugin keeps its track's name in its state, so each name it is told changes that.
+struct KeepsName(bool);
+
+impl PluginEditor for KeepsName {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn state_changed(&mut self) -> bool {
+        std::mem::take(&mut self.0)
+    }
+    fn set_track_name(&mut self, _name: &str) {
+        self.0 = true;
+    }
+}
+
+/// Opening a session tells every plugin its track's name, which leaves the session unchanged.
+#[test]
+fn a_state_marked_changed_by_the_first_track_name_is_not_a_change() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    side.add_editor((t, 0), Box::new(KeepsName(false)));
+    publish(&mut side, &tx, s.clone());
+    assert!(side.changed_states().is_empty(), "the first name belongs to loading the plugin");
+    s.track_mut(t).unwrap().name = "Kick In".into();
+    publish(&mut side, &tx, s);
+    assert_eq!(side.changed_states(), [(t, 0)], "a rename is a change");
 }
 
 #[test]

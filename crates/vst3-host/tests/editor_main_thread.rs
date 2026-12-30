@@ -1,9 +1,9 @@
 //! VST3 editors on the process main thread (`harness = false`: the standard harness never runs
 //! tests there). Opening a real window would flash on screen, so this only checks what the
-//! main thread changes without one: the view probe and the parameter round trip through the
-//! controller. On macOS one real window opens briefly to check that a hidden editor (as AppKit
-//! hides it while the app is inactive) stays open and a closed one doesn't; set
-//! `SOUNDCRAFT_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
+//! main thread changes without one: the view probe, the parameter round trip through the
+//! controller and the track name it is told. On macOS one real window opens briefly to check that a
+//! hidden editor (as AppKit hides it while the app is inactive) stays open and a closed one doesn't;
+//! set `SOUNDCRAFT_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
 //! is otherwise exercised manually (see `installed_plugins_smoke`).
 
 mod common;
@@ -55,6 +55,13 @@ fn main() {
     assert!((ed.param("7").unwrap_or(-1.0) - 1.5).abs() < 1e-6);
     #[cfg(target_os = "macos")]
     hidden_is_not_closed(&mut *ed);
+    // The controller's `IInfoListener` learns the name of the plugin's track, and a new one on a
+    // rename (the fixture keeps the last one at the end of its controller state).
+    for name in ["Kick", "Überkick 2"] {
+        ed.set_track_name(name);
+        let state = soundcraft_dsp::Plugin::save_state(&mut p).expect("state");
+        assert!(state.ends_with(name.as_bytes()), "{name}: {:?}", String::from_utf8_lossy(&state));
+    }
     drop(p);
     assert_eq!(ed.value_text("13", 0.375), None, "the plugin is gone");
     assert_eq!(ed.param("7"), None, "the plugin is gone");

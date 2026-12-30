@@ -1220,8 +1220,11 @@ impl Player {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
-            // of plugins removed or replaced meanwhile still go.
-            self.side().forget_removed(&s);
+            // of plugins removed or replaced meanwhile still go, and the others still learn a
+            // new track name.
+            let mut side = self.side();
+            side.forget_removed(&s);
+            side.name_tracks(&s);
             return false;
         }
         let mut side = self.side();
