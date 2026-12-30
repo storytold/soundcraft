@@ -188,10 +188,11 @@ impl SoundApp {
         if self.take_plan.is_none() || !std::mem::take(&mut self.take_unsaved) || !self.take_notice_shown() {
             return;
         }
-        let unread = super::playback::take_unread();
+        let in_media = self.take_plan.as_ref().is_none_or(|plan| plan.in_media_folder());
+        let unread = super::playback::take_unread(in_media);
         let Some(notice) = self.take_notice.take() else { return };
         let Some(at) = notice.find(unread) else { return };
-        let saved = format!("{} {}", &notice[..at + unread.len()], super::playback::take_waits());
+        let saved = format!("{} {}", &notice[..at + unread.len()], super::playback::take_waits(in_media));
         self.ui.status = self.ui.status.replacen(notice.as_str(), &saved, 1);
         self.take_notice = Some(saved);
         self.ui.announce_status();
@@ -524,6 +525,10 @@ impl SoundApp {
                         ),
                         PlanKept::NotListed => crate::localized_format!(
                             "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Settings, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
+                        PlanKept::SessionAway => crate::localized_format!(
+                            "A take in the session's folder couldn't be read, and stays on disk: save your work, reconnect the drive it is on and restart SoundCraft, then recover “{name}” again to place it.",
                             name = left.name
                         ),
                         PlanKept::Away => crate::localized_format!(

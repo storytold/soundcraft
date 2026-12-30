@@ -2609,8 +2609,8 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     recover_with_status(e, left).map(|(missing, _)| missing)
 }
 
-/// Why a recovery keeps the plan of a recording: a take in a Media Folder couldn't be placed, and
-/// a later recovery may still place it, or the plan itself couldn't be read.
+/// Why a recovery keeps the plan of a recording: a take couldn't be placed, and a later recovery
+/// may still place it, or the plan itself couldn't be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanKept {
     /// Its Media Folder isn't connected (or its drive went away while the take was read).
@@ -2619,6 +2619,8 @@ pub enum PlanKept {
     NotListed,
     /// The Media Catalog is off, so no Media Folder is in use.
     CatalogOff,
+    /// It couldn't be read from the session's own folder, which it was recorded into (its drive is away, say).
+    SessionAway,
     /// The plan is there but can't be read or is damaged, so which takes it names isn't known.
     Unreadable,
 }
@@ -2725,11 +2727,13 @@ fn recover_with_reader(
     // known to be the file's own track (Revert drops copied track markers).
     e.id_floor = 0;
     if let Some((plan, takes, placed)) = unfinished {
-        // A take repaired in a Media Folder whose drive went away before it could be read is
-        // placed by recovering again from the plan, once the drive is back.
+        // A take repaired on a drive that went away before it could be read is placed by recovering
+        // again from the plan, once the drive is back.
         for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed, stopped).1 {
             if unread.managed {
                 keep_plan.get_or_insert(PlanKept::Away);
+            } else if unread.away {
+                keep_plan.get_or_insert(PlanKept::SessionAway);
             }
             log::warn!("recovery skipped the take {}", unread.error);
             missing.push(unread.error);
@@ -2772,8 +2776,8 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// isn't a take SoundCraft recorded, in a folder it records into (for `e`, in its Media
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
 /// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
-/// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
-/// stays empty when none can. A plan that can't be read is kept too ([`PlanKept::Unreadable`]).
+/// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]), and
+/// for one in the session's folder whether it can ([`may_come_back`]); it stays empty when none can. A plan that can't be read is kept too ([`PlanKept::Unreadable`]).
 /// When the plan's start lies beyond ±[`MAX_POSITION`], none of its takes is placed: each is added
 /// to `skipped`, its file untouched, and `None` is returned.
 fn unfinished_takes(
@@ -2848,6 +2852,9 @@ fn unfinished_takes(
                         if in_media && keep_plan.is_none() && (drive_away(e, &file) || !deleted_from_connected_folder(&path, &file, &err)) {
                             *keep_plan = why_kept(e, &file, &media, &err);
                         }
+                        if !in_media && err.kind() != std::io::ErrorKind::InvalidData && may_come_back(&path) {
+                            keep_plan.get_or_insert(PlanKept::SessionAway);
+                        }
                         log::warn!("recovery skipped the take {}: {err}", path.display());
                         skipped.push(format!("{}: {err}", path.display()));
                         break;
@@ -2859,6 +2866,13 @@ fn unfinished_takes(
             let found = if placed_by_stop(&next).is_some() { Ok(true) } else { next_part(&next, &path, in_media) };
             match found {
                 Ok(true) => path = next,
+                // Nothing says whether the take goes on while the drive its session is on is away.
+                Ok(false) if !in_media && may_come_back(&next) => {
+                    keep_plan.get_or_insert(PlanKept::SessionAway);
+                    log::warn!("recovery can't look for the take {}: its folder isn't available", next.display());
+                    skipped.push(format!("{}: its folder isn't available", next.display()));
+                    break;
+                }
                 Ok(false) => break,
                 // The rest of a take in a Media Folder that went away is recovered again from the plan.
                 Err(err) => {
@@ -2925,11 +2939,40 @@ fn deleted_from_connected_folder(path: &Path, file: &Path, err: &std::io::Error)
     err.kind() == std::io::ErrorKind::NotFound && crate::io::deleted_from_connected_folder(path, file)
 }
 
+/// The take file at `path`, in a session's own folder, couldn't be read, and may be later: once the
+/// drive it is on is connected again, say. One missing from a folder that is there was deleted, or
+/// kept nothing (Stop removes its file), and one that starts unlike any take the recorder writes
+/// won't get better by waiting.
+pub(crate) fn may_come_back(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let mut head = [0; 4];
+            match std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)) {
+                Ok(()) => matches!(&head, b"RIFF" | b"RF64"),
+                Err(e) => e.kind() != std::io::ErrorKind::UnexpectedEof,
+            }
+        }
+        Ok(_) => true,
+        Err(_) => path.parent().is_none_or(|folder| std::fs::read_dir(folder).is_err()),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
+    /// A take file, the test's drive it is on, and where to move that drive just before Stop reads
+    /// the file, once.
+    static AWAY_AT_TAKE: std::cell::RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
     /// A test's Media Folder and where to move it while recovery looks for the next part of a
     /// take, once: as a drive that goes away for that moment and is back before placement.
     static AWAY_FOR_NEXT_PART: std::cell::RefCell<Option<(PathBuf, PathBuf, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The test's drive goes away ([`AWAY_AT_TAKE`]) if `take` is the file it waits for.
+#[cfg(test)]
+pub(crate) fn drive_goes_away_at(take: &Path) {
+    if let Some((_, drive, away)) = AWAY_AT_TAKE.with_borrow_mut(|at| at.take_if(|(waits_for, ..)| waits_for == take)) {
+        std::fs::rename(drive, away).expect("the test moves its drive away");
+    }
 }
 
 /// Whether the take whose file before it is `previous` goes on in `part`. In a Media Folder
@@ -6438,6 +6481,187 @@ mod tests {
         let playlists = &r.session().track(track).unwrap().playlists;
         let clips = playlists.iter().map(|p| p.clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>()).collect::<Vec<_>>();
         assert_eq!(clips, [vec![(300, 600)], vec![(120, 1_200), (1_320, 1_200)]]);
+    }
+
+    /// A session on a drive that goes away as Stop reads its takes, whole or after the first part of
+    /// one: the plan is kept, also by a recovery while the drive is still away, and recovering
+    /// with the drive back places the rest of the take once, where it was recorded. A take
+    /// deleted from a folder that is there is given up.
+    #[test]
+    fn a_take_stop_cant_read_as_the_sessions_drive_goes_away_is_recovered_once_it_is_back() {
+        use crate::io::Take;
+        for parts in [&[1_600][..], &[1_200, 400]] {
+            let dir = folder(&format!("autosave-session-away-{}", parts.len()));
+            let _gone = Gone(dir.clone());
+            let (drive, away, root) = (dir.join("drive"), dir.join("away"), dir.join("Autosave"));
+            let (song, audio_files) = (drive.join("Song.scraft"), drive.join("Audio Files"));
+            let mut e = Engine::default();
+            let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+            let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+            e.execute("session.save", &json!({"path": song})).unwrap();
+            std::fs::create_dir_all(&audio_files).unwrap();
+            let audio: Vec<f32> = (0..1_600).map(|i| (i + 1) as f32 / 1_600.0).collect();
+            let take = audio_files.join("Vox_01.wav");
+            let files: Vec<PathBuf> = (1..=parts.len()).map(|n| if n == 1 { take.clone() } else { take_part(&take, n) }).collect();
+            let mut from = 0;
+            for (path, len) in files.iter().zip(parts) {
+                let header = crate::io::take_header(path, 48_000, 1, *len as u64).unwrap();
+                std::fs::write(path, [header, audio[from..from + len].iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
+                from += len;
+            }
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1, bus: false }],
+                placement_offset: 0,
+                record_offset: 0,
+                new_playlists: false,
+                placed: Vec::new(),
+            };
+            let takes = || files.iter().map(|f| (track, f.clone())).collect::<Vec<_>>();
+            let last = files.last().unwrap();
+
+            // Deleted from a folder that is there: nothing to wait for.
+            let aside = dir.join("aside.wav");
+            std::fs::rename(last, &aside).unwrap();
+            let mut deleted = Engine::default();
+            *deleted.session_mut() = e.session().clone();
+            assert_eq!(crate::io::finish_recording_keeping(&mut deleted, &plan, takes()).1, None);
+            std::fs::rename(&aside, last).unwrap();
+
+            // Still listed, but it can't be read.
+            let mut failing = Engine::default();
+            *failing.session_mut() = e.session().clone();
+            crate::io::FAIL_TAKE_READS.set(true);
+            let kept = crate::io::finish_recording_keeping(&mut failing, &plan, takes()).1;
+            crate::io::FAIL_TAKE_READS.set(false);
+            assert_eq!(kept.as_ref().map(|k| &k.takes), Some(&plan.takes), "{parts:?}");
+
+            // The drive goes away once the parts before the last were read.
+            let kept = if parts.len() == 1 {
+                std::fs::rename(&drive, &away).unwrap();
+                crate::io::finish_recording_keeping(&mut e, &plan, takes()).1
+            } else {
+                AWAY_AT_TAKE.set(Some((last.clone(), drive.clone(), away.clone())));
+                crate::io::finish_recording_keeping(&mut e, &plan, takes()).1
+            };
+            assert_eq!(kept.as_ref().map(|k| &k.takes), Some(&plan.takes), "{parts:?}");
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), song.to_str().map(str::to_owned), kept);
+            drop(w);
+
+            let left = leftovers(&root).remove(0);
+            let (_, waiting) = recover_with_status(&mut Engine::default(), &left).unwrap();
+            assert_eq!(waiting, Some(PlanKept::SessionAway), "{parts:?}: still away");
+
+            // The drive is back, but drops out again before the take that recovery repaired is read.
+            std::fs::rename(&away, &drive).unwrap();
+            AWAY_AT_TAKE.set(Some((last.clone(), drive.clone(), away.clone())));
+            let (_, waiting) = recover_with_status(&mut Engine::default(), &left).unwrap();
+            assert_eq!(waiting, Some(PlanKept::SessionAway), "{parts:?}: away while the take was placed");
+
+            std::fs::rename(&away, &drive).unwrap();
+            let mut r = Engine::default();
+            assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::new(), None), "{parts:?}");
+            let s = r.session();
+            let clips = s.track(track).unwrap().clips();
+            let heard: Vec<f32> = clips
+                .iter()
+                .flat_map(|c| {
+                    let from = c.source_offset() as usize;
+                    s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][from..from + c.length as usize].to_vec()
+                })
+                .collect();
+            assert_eq!(heard, audio, "{parts:?}: the whole take, once");
+            assert!(clips[0].start == 120 && clips.windows(2).all(|c| c[1].start == c[0].start + c[0].length), "{parts:?}");
+        }
+    }
+
+    /// A loop take in the session's folder whose second file Stop can't read: the pass that goes on
+    /// in it keeps its start, however short, and recovery places the rest of it. A file that
+    /// doesn't start like a take isn't waited for.
+    #[test]
+    fn a_loop_take_stop_cant_read_to_its_end_in_the_sessions_folder_is_finished_by_recovery() {
+        use crate::io::Take;
+        let dir = folder("autosave-session-away-loop");
+        let _gone = Gone(dir.clone());
+        let (drive, away, root) = (dir.join("drive"), dir.join("away"), dir.join("Autosave"));
+        let (song, audio_files) = (drive.join("Song.scraft"), drive.join("Audio Files"));
+        let mut e = Engine::default();
+        let made = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let track = soundcraft_model::TrackId(made["tracks"][0].as_u64().unwrap());
+        e.execute("session.save", &json!({"path": song})).unwrap();
+        std::fs::create_dir_all(&audio_files).unwrap();
+        let audio: Vec<f32> = (0..1_600).map(|i| (i + 1) as f32 / 1_600.0).collect();
+        let take = audio_files.join("Vox_01.wav");
+        let files = [take.clone(), take_part(&take, 2)];
+        for (path, part) in files.iter().zip([&audio[..1_200], &audio[1_200..]]) {
+            let header = crate::io::take_header(path, 48_000, 1, part.len() as u64).unwrap();
+            std::fs::write(path, [header, part.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
+        }
+        let takes = vec![Take { track, path: take.clone(), channels: 1, bus: false }];
+        // The second pass is 200 samples into the first file, and 600 with the second one.
+        let plan = Recording {
+            start: 0,
+            pass: Some(1_000),
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes,
+            new_playlists: false,
+            placed: Vec::new(),
+        };
+        let recorded = || files.iter().map(|f| (track, f.clone())).collect::<Vec<_>>();
+        // Each pass is a take of its own in the Clip List.
+        let heard = |e: &Engine| {
+            let s = e.session();
+            let passes = s.sources.iter().filter(|src| src.name.starts_with("Vox_01-0"));
+            let mut passes: Vec<Vec<f32>> = passes.map(|src| s.pool.get(src.id).unwrap().buffer.channels[0].clone()).collect();
+            passes.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            passes.concat()
+        };
+
+        // A damaged second file: waiting wouldn't make it readable.
+        let good = std::fs::read(&files[1]).unwrap();
+        std::fs::write(&files[1], [b"JUNK", &good[4..]].concat()).unwrap();
+        let mut damaged = Engine::default();
+        *damaged.session_mut() = e.session().clone();
+        assert_eq!(crate::io::finish_recording_keeping(&mut damaged, &plan, recorded()).1, None);
+        std::fs::write(&files[1], good).unwrap();
+
+        // Only the second file can't be read, or the whole drive is gone and not even the first can be loaded.
+        let session = e.session().clone();
+        for (gone, now) in [(false, &audio[..1_200]), (true, &[][..])] {
+            let mut e = Engine::default();
+            *e.session_mut() = session.clone();
+            let aside = dir.join("aside.wav");
+            if gone {
+                AWAY_AT_TAKE.set(Some((files[1].clone(), drive.clone(), away.clone())));
+            } else {
+                std::fs::rename(&files[1], &aside).unwrap();
+                std::fs::create_dir(&files[1]).unwrap();
+            }
+            let kept = crate::io::finish_recording_keeping(&mut e, &plan, recorded()).1;
+            assert_eq!(kept.as_ref().map(|k| &k.takes), Some(&plan.takes), "drive gone: {gone}");
+            assert_eq!(heard(&e), now, "drive gone: {gone}");
+            let root = root.join(gone.to_string());
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), song.to_str().map(str::to_owned), kept);
+            drop(w);
+
+            if gone {
+                std::fs::rename(&away, &drive).unwrap();
+            } else {
+                std::fs::remove_dir(&files[1]).unwrap();
+                std::fs::rename(&aside, &files[1]).unwrap();
+            }
+            let mut r = Engine::default();
+            assert_eq!(recover_with_status(&mut r, &leftovers(&root).remove(0)).unwrap(), (Vec::new(), None));
+            assert_eq!(heard(&r), audio, "every pass, once; drive gone: {gone}");
+        }
     }
 
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan

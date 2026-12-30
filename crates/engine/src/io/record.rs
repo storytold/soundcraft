@@ -48,6 +48,13 @@ pub struct Recording {
     pub placed: Vec<(PathBuf, SourceId)>,
 }
 
+impl Recording {
+    /// Whether a take of it is recorded into a Media Folder, rather than the session's own folder.
+    pub fn in_media_folder(&self) -> bool {
+        self.takes.iter().any(|t| take_file(&t.path).1)
+    }
+}
+
 /// One track's take file.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Take {
@@ -373,6 +380,8 @@ pub(crate) struct Unread {
     pub track: TrackId,
     /// The take was recorded into a Media Folder.
     pub managed: bool,
+    /// The take was recorded into the session's own folder, and may be there to read later.
+    pub away: bool,
     /// The file, where it was then: one of its [`take_names`].
     pub path: PathBuf,
     /// What went wrong, naming the file.
@@ -416,11 +425,12 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 }
 
 /// [`finish_recording`], also returning the part of `plan` recovery still has to place: the takes
-/// recorded into a Media Folder that ended at a file Stop couldn't read (its drive went away, say),
+/// that ended at a file Stop couldn't read (its drive went away, say),
 /// with the plan's start, loop and punch, and which of their files were placed. `None` when there
 /// are none. A take nothing was placed from because the pre-roll, a punch or a loop keeps none of
 /// it isn't one of them, nor is one whose file was deleted from its connected Media Folder
-/// ([`deleted_from_connected_folder`]) while another file of the recording is still there.
+/// ([`deleted_from_connected_folder`]) while another file of the recording is still there, or from
+/// the session's own folder.
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
     finish_recording_published(e, plan, takes, false, PublishedTakes::default())
 }
@@ -517,7 +527,7 @@ fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)], session_rate
         });
         if let Err(err) = covered {
             let error = format!("{}: the end of this take may be missing from the session, so its file is kept: {err}", file.display());
-            not_covered.push(Unread { track: *track, managed, path: file, error });
+            not_covered.push(Unread { track: *track, managed, away: false, path: file, error });
         }
     }
     not_covered
@@ -560,9 +570,9 @@ struct Placed {
     kept_for_offset: Vec<PathBuf>,
     /// The files that couldn't be read, each of which ended its take.
     unread: Vec<Unread>,
-    /// The tracks whose take, recorded into a Media Folder, ended at a file that couldn't be read:
-    /// recovery can place the rest of it from the plan. Not one whose file was deleted from its
-    /// connected Media Folder.
+    /// The tracks whose take ended at a file that couldn't be read, in a Media Folder or in the
+    /// session's folder: recovery can place the rest of it from the plan. Not one whose file was
+    /// deleted there.
     retry: Vec<TrackId>,
     /// What went wrong writing a loop take's own file.
     write_errors: Vec<String>,
@@ -660,6 +670,9 @@ fn add_recording_in(
         // The file that couldn't be read was deleted from its connected Media Folder: no recovery
         // will find it again.
         let mut deleted = false;
+        // A file of it in the session's folder couldn't be read, but may be later.
+        let mut away = false;
+        let first_recorded = paths.first().cloned();
         for path in paths {
             // Where the take recorded at `path` is now: its file's published name once it has one.
             let (file, in_media) = take_file(&path);
@@ -695,6 +708,7 @@ fn add_recording_in(
                     files.push(TakeFile { recorded, name, link, unsaved: file.unsaved || !in_place, ..file });
                 }
                 Err(err) => {
+                    away = !in_media && crate::autosave::may_come_back(&recorded);
                     problems.push((recorded, err.to_string()));
                     deleted = gone;
                     break;
@@ -703,7 +717,7 @@ fn add_recording_in(
         }
         let all_read = files.len() == count;
         // Recovery goes on after what is placed now, so all of it is. It never finds a deleted file.
-        if managed
+        if (managed || away)
             && !deleted
             && !problems.is_empty()
             && let Some(last) = files.last_mut()
@@ -735,13 +749,15 @@ fn add_recording_in(
             placed: sources,
         } = place_take(e.session_mut(), tid, files, start, shift, pass, punch, load, new_playlists, ended);
         let failed = !problems.is_empty() || !placing.is_empty();
-        if managed && failed && !deleted {
+        // Its folder can also go away between measuring a file and loading what a punch or loop keeps.
+        away |= !managed && !placing.is_empty() && first_recorded.is_some_and(|p| crate::autosave::may_come_back(&p));
+        if (managed || away) && failed && !deleted {
             retry.push(tid);
             kept.extend(sources);
         }
         for (path, error) in problems.into_iter().chain(placing) {
             e.message(error.clone());
-            unread.push(Unread { track: tid, managed, path, error });
+            unread.push(Unread { track: tid, managed, away, path, error });
         }
         // A take the offset alone threw away keeps its files: only a pre-roll, punch or loop
         // that keeps none of a take makes them unused.
@@ -881,6 +897,7 @@ thread_local! {
 /// [`FAIL_TAKE_READ_OF`]).
 #[cfg(test)]
 fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
+    crate::autosave::drive_goes_away_at(path);
     let named = FAIL_TAKE_READ_OF.with_borrow(|name| name.is_some_and(|name| path.file_name().is_some_and(|f| f.to_string_lossy().contains(name))));
     if FAIL_TAKE_READS.get() || named {
         let err = std::io::Error::other("injected read failure");
