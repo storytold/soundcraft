@@ -2,6 +2,7 @@
 //! the type and place rows, On, Solo, Sweep, Dyn and remove, and the dynamics when the band is
 //! dynamic. The value fields take a drag, the arrow keys or a typed value.
 
+use crate::controls::EditorUi as _;
 use egui::{DragValue, Role, UiBuilder, WidgetInfo};
 
 use super::graph::type_name;
@@ -334,16 +335,25 @@ fn slope_box(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, slot: usize, slope: i32, 
     let text = |i: i32| info.choices.get(i.max(0) as usize).map_or("", |s| tr(s));
     let vr = Rect::from_min_max(pos2(r.left(), r.top() + 12.0), r.max);
     let mut chosen = None;
-    // Like other plugin window controls, leave Space for the transport instead of opening the list.
     let resp = ui
         .scope_builder(UiBuilder::new().max_rect(vr), |ui| {
-            egui::ComboBox::from_id_salt(("cleanq-slope", slot)).width(vr.width()).selected_text(text(slope)).show_ui(ui, |ui| {
-                for i in 0..q::NUM_SLOPES {
-                    if ui.selectable_label(i == slope, text(i)).clicked() {
-                        chosen = Some(i);
+            // Leave Space for playback while this plugin control has focus.
+            // Keep the value and its arrow on one line inside the narrow band card.
+            ui.spacing_mut().button_padding.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().icon_width = 14.0;
+            ui.spacing_mut().interact_size.y = vr.height();
+            egui::ComboBox::from_id_salt(("cleanq-slope", slot))
+                .width(vr.width())
+                .selected_text(egui::RichText::new(text(slope)).font(regular(10.5)))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for i in 0..q::NUM_SLOPES {
+                        if ui.choice(i == slope, text(i)).clicked() {
+                            chosen = Some(i);
+                        }
                     }
-                }
-            })
+                })
         })
         .inner
         .response;

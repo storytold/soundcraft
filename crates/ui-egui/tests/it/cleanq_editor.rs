@@ -1073,15 +1073,29 @@ fn the_window_shows_only_the_editor() {
 /// Space with the CleanQ band card's Slope list focused plays without opening the slope list.
 #[test]
 fn space_with_slope_focused_plays_without_opening_the_slope_list() {
-    let (mut h, _) = harness();
+    let (mut h, track) = harness();
     let at = node(&h, 1).center();
     click_at(&mut h, at, PointerButton::Primary);
     h.get_by_role_and_label(Role::RadioButton, "High Cut").click();
     h.run_steps(3);
-    h.get_by_role_and_label(Role::ComboBox, "Slope").focus();
+    let before = params(&h, track);
+    let slope = h.get_by_role_and_label(Role::ComboBox, "Slope");
+    assert_eq!(slope.rect().height(), h.get_by_label("Freq").rect().height());
+    assert!(
+        h.output()
+            .shapes
+            .iter()
+            .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "12 dB/oct" && !t.galley.elided && t.galley.rows.len() == 1) }),
+        "the cut slope fits in a single line"
+    );
+    slope.focus();
     h.run_steps(2);
     h.key_press(Key::Space);
     h.run_steps(3);
     assert!(h.state().is_playing(), "Space starts playback from the focused Slope list");
     assert!(!egui::Popup::is_any_open(&h.ctx), "Space must not open the Slope list");
+    assert_eq!(params(&h, track), before);
+    h.get_by_label("Slope").click();
+    h.run_steps(2);
+    assert!(h.ctx.any_popup_open());
 }
