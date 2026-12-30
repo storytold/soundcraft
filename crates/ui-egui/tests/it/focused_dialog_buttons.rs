@@ -436,8 +436,8 @@ fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
     let clip = app.engine.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
     menus::invoke_menu(&mut app, "clip.loop", "Clip > Loop...");
-    let Some(Dialog::Loop { by, length, .. }) = &mut app.dialogs.open else { panic!("Clip Looping is open") };
-    (*by, *length) = (LoopBy::Length, "no length".into());
+    let Some(Dialog::Loop(fields)) = &mut app.dialogs.open else { panic!("Clip Looping is open") };
+    (fields.by, fields.length) = (LoopBy::Length, "no length".into());
     a_held_enter_leaves_it_open(&mut app, "clip_looping");
 }
 

@@ -289,9 +289,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = Some(dir.clone());
-        let take = Take { track: soundcraft_model::TrackId(1), path: dir.join("Vox_01.wav"), channels: 1 };
-        app.take_plan =
-            Some(Recording { start: 48_000, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        let take = Take { track: soundcraft_model::TrackId(1), path: dir.join("Vox_01.wav"), channels: 1, bus: false };
+        app.take_plan = Some(Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+            new_playlists: false,
+        });
         // As `plan_recording` does when the pass starts.
         app.queue_autosave(dir.clone());
         app.place_audio_after(480);
