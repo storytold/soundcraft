@@ -87,18 +87,31 @@ impl InputWidth {
 }
 
 impl SoundApp {
-    /// How many channels the audio input has, for the input menus; 0 when that isn't known.
-    pub(crate) fn available_input_channels(&self) -> usize {
+    /// Whether the audio input can be asked about now: one is open, or the output device has
+    /// answered.
+    pub(crate) fn input_answers(&self) -> bool {
+        self.recorder.is_some() || self.player.as_ref().is_some_and(|player| !player.output_pending())
+    }
+
+    /// Changes when the audio devices are replaced or lost, so that what was read of the input
+    /// before is read again.
+    pub(crate) fn input_generation(&self) -> u64 {
+        self.input_width.generation
+    }
+
+    /// How many channels the audio input has (0 when that isn't known) and their names, for the
+    /// input menu: those of the open input, else of the device it would open.
+    pub(crate) fn available_input_layout(&self) -> (usize, Vec<String>) {
         if let Some(recorder) = &self.recorder {
-            return recorder.channels;
+            return (recorder.channels, recorder.channel_names.clone());
         }
         // Not while the output device has not answered: the audio system may be stuck, and this
         // asks it on the UI thread (#2222).
-        self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
+        self.player.as_ref().filter(|player| !player.output_pending()).map_or((0, Vec::new()), |player| player.input_layout(&self.ui.audio))
     }
 
-    /// The names of [`Self::available_input_channels`]: those of the open input, else of the
-    /// device it would open (read only on Core Audio on macOS; empty elsewhere).
+    /// The names of the input's channels: those of the open input, else of the device it would
+    /// open (read only on Core Audio on macOS; empty elsewhere).
     pub(crate) fn available_input_channel_names(&self) -> Vec<String> {
         self.recorder.as_ref().map_or_else(
             || {

@@ -1905,7 +1905,9 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                             &crate::localized_format!("First channel: {name}", name = path.name),
                         );
                         // The interface's own name for the path's channels, when it gives one.
-                        if let Some(name) = crate::mix_window::channel_span(&names, first.saturating_sub(1), format.channels()) {
+                        // For the main path, of the channels it plays on.
+                        let (from, width) = if index == 0 { crate::mix_window::main_span(app) } else { (first.saturating_sub(1), format.channels()) };
+                        if let Some(name) = crate::mix_window::channel_span(&names, from, width) {
                             ui.label(egui::RichText::new(name).small());
                         }
                         channel

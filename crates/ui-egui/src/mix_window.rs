@@ -35,8 +35,8 @@ pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held
 pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
-    channel_span, free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, selector_tooltip,
-    strip_output,
+    channel_span, free_bus_name, input_name, main_span, midi_output_popup, midi_output_selector, output_available, output_name, route_popup,
+    selector_tooltip, strip_output,
 };
 #[cfg(test)]
 use sends::dragged_send_db;

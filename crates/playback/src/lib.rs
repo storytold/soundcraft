@@ -38,7 +38,7 @@ pub fn loops(range: Range) -> bool {
 }
 
 /// Input width at the selected rate without opening a recording stream: the width the
-/// recorder would open, for the routing menus and new-track defaults.
+/// recorder would open, for new-track defaults.
 pub fn input_channels(cfg: &AudioConfig) -> usize {
     configured_input(cfg).map_or(0, |(_, config)| usize::from(config.channels()))
 }
@@ -627,10 +627,15 @@ impl Player {
         self
     }
 
-    /// Input width at the selected rate without opening a recording stream: the width the
-    /// recorder would open, for the routing menus.
-    pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
-        input_channels(cfg)
+    /// The width of the input the recorder would open (see [`input_channels`]) and the names of
+    /// its channels (see [`Player::input_channel_names`]), both of one device and configuration,
+    /// for the input menu.
+    pub fn input_layout(&self, cfg: &AudioConfig) -> (usize, Vec<String>) {
+        let Some((device, config)) = configured_input(cfg) else { return (0, Vec::new()) };
+        let channels = usize::from(config.channels());
+        let names =
+            devices::names_where_given(std::env::consts::OS, || devices::host(cfg).id().name(), || devices::channel_names(&device, true, channels));
+        (channels, names)
     }
 
     /// The names the input device gives its channels (see [`Player::device_channel_names`]),
