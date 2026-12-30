@@ -1495,7 +1495,12 @@ pub(crate) fn next_render_round() {
     RENDER_ROUND.with(|r| r.set(r.get().wrapping_add(1)));
 }
 
-fn render_round() -> u64 {
+/// Goes on in the hint round `round` of another thread, for a strip of the same block.
+pub(crate) fn join_render_round(round: u64) {
+    RENDER_ROUND.set(round);
+}
+
+pub(crate) fn render_round() -> u64 {
     RENDER_ROUND.with(std::cell::Cell::get)
 }
 

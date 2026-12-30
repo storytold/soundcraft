@@ -47,7 +47,7 @@ fn the_presets_menu_loads_a_preset_file_and_says_so() {
             app,
         );
     h.run_steps(4);
-    h.get_by_label("Insert A for Vox").click();
+    h.get_by_label("Window of Insert A for Vox").click();
     h.run_steps(4);
     for control in ["Presets v", "Load Preset File…"] {
         h.get_by_label(control).focus();
@@ -169,7 +169,7 @@ fn a_preset_can_be_named_with_the_mouse() {
             app,
         );
     h.run_steps(4);
-    h.get_by_label("Insert A for Vox").click();
+    h.get_by_label("Window of Insert A for Vox").click();
     h.run_steps(4);
     for name in ["Soft", "Loud"] {
         h.get_by_label("Presets v").click();

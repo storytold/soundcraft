@@ -19,8 +19,11 @@ fn mix() -> Harness<'static, SoundApp> {
     e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor", "params": {"threshold": -10.0, "ratio": 2.0}})).unwrap();
     let mut app = SoundApp::new(e, None, Services::default());
     app.ui.window = MainWindow::Mix;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_step_dt(1.0 / 60.0)
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -117,16 +120,29 @@ fn escape_cancels_a_drag() {
 }
 
 #[test]
-fn a_click_still_opens_the_insert() {
+fn a_click_turns_the_insert_off_and_on_and_a_double_click_opens_it() {
     let mut h = mix();
     let a = insert(&h, "Vox", 0);
     let here = slot(&h, 'A', "Vox");
-    h.hover_at(here.center());
-    h.step();
-    h.drag_at(here.center());
-    h.step();
-    drop(&mut h, here);
     let vox = h.state().engine.session().track_by_name("Vox").unwrap().id;
+    let click = |h: &mut Harness<'_, SoundApp>| {
+        h.hover_at(here.center());
+        h.step();
+        h.drag_at(here.center());
+        h.step();
+        drop(h, here);
+    };
+    let off = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(vox).unwrap().mixer.inserts[0].as_ref().unwrap().bypass;
+    click(&mut h);
+    assert!(off(&h) && h.state().ui.plugin_windows.is_empty());
+    // Long enough for the next one not to be a double click.
+    h.run_steps(60);
+    click(&mut h);
+    assert!(!off(&h) && h.state().ui.plugin_windows.is_empty());
+    h.run_steps(60);
+    click(&mut h);
+    click(&mut h);
+    assert!(!off(&h), "a double click leaves it as it was");
     assert!(h.state().ui.plugin_windows.contains(&(vox, 0)));
     assert_eq!(insert(&h, "Vox", 0), a);
 }

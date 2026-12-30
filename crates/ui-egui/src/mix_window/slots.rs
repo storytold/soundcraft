@@ -5,8 +5,7 @@ use crate::widgets::show_focus;
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
 
-/// An instrument or MIDI track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
-/// insert's click does (see `insert_slot`); right-click (or click, when none is set) picks another
+/// An instrument or MIDI track's INSTRUMENT row: a click on a set instrument opens its plugin window; right-click (or click, when none is set) picks another
 /// instrument. Dropping an audio file on it loads the sampler.
 pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
@@ -118,6 +117,16 @@ const NAME_SIZE: f32 = 9.5;
 /// The width of a slot's mark, left of its groove: an insert's dot is a button of its own there.
 const DOT_WIDTH: f32 = 10.5;
 
+/// The width of the window icon of a used insert.
+const ICON_WIDTH: f32 = 12.0;
+
+/// What a used slot has at its right: a send's level, or the room for an insert's window icon.
+#[derive(Clone, Copy)]
+pub(super) enum Right {
+    Level(f32),
+    Window,
+}
+
 fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     let at = r.min + vec2(4.75, 4.75);
     match mark {
@@ -157,7 +166,7 @@ pub(super) fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) 
 /// A used slot, a button a point bigger than the empty cell: the mark, a groove, the name
 /// centred, and for sends a level box at the right. It doesn't brighten on hover, which would
 /// cost its name contrast.
-pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: Mark, name: &str, color: Color32, level: Option<f32>) {
+pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: Mark, name: &str, color: Color32, right: Option<Right>) {
     let t = Tokens::current();
     let outer = r.expand(1.0);
     let top = raised_key(p, outer, faces, false);
@@ -168,7 +177,10 @@ pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: M
     let groove_x = r.min.x + DOT_WIDTH;
     groove(p, groove_x, r.y_range(), top);
     let mut text = r.with_min_x(groove_x + 1.5);
-    if let Some(k) = level {
+    if let Some(Right::Window) = right {
+        text.max.x = r.max.x - ICON_WIDTH;
+    }
+    if let Some(Right::Level(k)) = right {
         let well = level_icon(r);
         p.rect_filled(well, 1.0, Color32::BLACK);
         let inner = well.shrink(1.0);
@@ -187,10 +199,10 @@ pub(super) fn level_icon(r: Rect) -> Rect {
     Rect::from_min_max(pos2(outer.max.x - 9.0, outer.min.y + 2.0), pos2(outer.max.x - 4.0, outer.max.y - 2.0))
 }
 
-/// Draw one insert slot. Clicking a filled slot shows its plugin in the reusable window, or closes
-/// that window when it shows this slot; Shift-click keeps an extra window. With the keys in
-/// [modifiers::BYPASS] a click, a drag or Enter bypasses plugins instead. A plain click on its dot or
-/// a right-click opens the plugin list.
+/// Draw one insert slot. A click on a filled slot's name turns its plugin off or on, and it is lit while on. The icon at
+/// its right, or a double click, shows the plugin in the reusable window, or closes that window when it shows this slot;
+/// Shift-click keeps an extra window. With the keys in [modifiers::BYPASS] a click, a drag or Enter reaches more slots. A
+/// plain click on its dot or a right-click opens the plugin list.
 pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
@@ -198,6 +210,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), super::insert_drag::sense(ins.is_some()));
     // A short track's square is all mark: it stays one button, with the list on right-click.
     let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
+    let icon = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| window_icon(ui, track, slot, r));
     let name = ins.as_ref().map(shown_name).unwrap_or_default();
     resp.widget_info(|| {
         let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
@@ -209,8 +222,11 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
         Some(i) => {
-            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
-            used_slot(ui.painter(), r, faces, Mark::Dot, name, t.text, None);
+            let (faces, color) = if i.bypass { (t.slot_off, t.slot_off_text) } else { (t.slot_lit, t.text) };
+            used_slot(ui.painter(), r, faces, Mark::Dot, name, color, icon.as_ref().map(|_| Right::Window));
+            if let Some(icon) = &icon {
+                draw_window_icon(ui, icon, color);
+            }
         }
     }
     show_focus(ui.painter(), r, &resp);
@@ -244,14 +260,21 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
                     bypass_owns_click = true;
                     run_bypass_click(app, ui.ctx(), id, slot, g.click);
                 }
-                _ if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
+                _ if used && OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)) => crate::plugin_windows::slot_click(app, (id, slot), true, resp.id),
+                _ if used => run_bypass_click(app, ui.ctx(), id, slot, BypassClick::Slot),
                 // An empty slot opens the plugin browser for it.
                 _ => crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), id, slot),
             }
         }
         Some(true) if mouse_gesture_owns_press(ui.ctx()) => bypass_owns_click = true,
-        // A non-bypass press follows the standard plugin window click behavior.
-        Some(true) if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
+        Some(true) if used && OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)) => crate::plugin_windows::slot_click(app, (id, slot), true, resp.id),
+        Some(true) if used => {
+            // The second click of a double click puts back what the first one did, and opens the plugin.
+            run_bypass_click(app, ui.ctx(), id, slot, BypassClick::Slot);
+            if resp.double_clicked() {
+                crate::plugin_windows::slot_click(app, (id, slot), false, resp.id);
+            }
+        }
         Some(true) => crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), id, slot),
         None => {}
     }
@@ -293,6 +316,11 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));
+    if let Some(icon) = icon
+        && icon.clicked()
+    {
+        crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id);
+    }
     if let Some(dot) = dot {
         // Keys let go of before the button still make a press a bypass gesture's, not the dot's.
         dot_list(app, ui, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
@@ -311,6 +339,28 @@ fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect) -> egui::Respons
         egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Replace Insert {} for {}", letter, track.name))
     });
     resp
+}
+
+/// The icon at the right of a used insert slot's name: a button of its own, above the slot, that opens the plugin's window
+/// or closes it.
+fn window_icon(ui: &mut Ui, track: &Track, slot: usize, r: Rect) -> egui::Response {
+    let place = r.expand(1.0).with_min_x(r.max.x - ICON_WIDTH);
+    let resp = ui.interact(place, ui.scope_id().with(("ins-window", track.id.0, slot)), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Window of Insert {} for {}", slot_letter(slot), track.name))
+    });
+    resp
+}
+
+/// A small window: a frame with its title bar.
+fn draw_window_icon(ui: &Ui, icon: &egui::Response, color: Color32) {
+    let p = ui.painter();
+    let ink = if icon.hovered() { Tokens::current().text } else { color.gamma_multiply(0.75) };
+    let frame = Rect::from_center_size(icon.rect.center(), vec2(8.0, 7.0));
+    p.rect_stroke(frame, 1.0, Stroke::new(1.0, ink), StrokeKind::Inside);
+    p.rect_filled(frame.with_max_y(frame.min.y + 2.5), 1.0, ink);
+    show_focus(p, icon.rect, icon);
+    icon.clone().on_hover_text(crate::localization::text("Open or close the plugin's window"));
 }
 
 /// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
@@ -337,7 +387,10 @@ fn dot_focus_colour(t: &Tokens) -> Color32 {
 /// The tooltip of a used insert slot: every way to open it, change it and bypass it, and inserting
 /// on several tracks (`many`).
 fn slot_tip(name: &str, mac: bool, many: &str) -> String {
-    let mut tip = crate::localized_format!("{}: click to open or close · Shift-click to keep an extra window · right-click to change", name);
+    let mut tip = crate::localized_format!(
+        "{}: click to turn off or on · double-click or the icon at the right to open · Shift-click to keep an extra window · right-click to change",
+        name
+    );
     // A plain drag moves the plugin and an Alt drag copies it; with the bypass keys held, a drag is
     // the bypass gesture's (see `insert_drag`).
     tip.push('\n');
@@ -718,7 +771,7 @@ mod tests {
     fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let ring = dot_focus_colour(&t);
-            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
+            for face in t.slot_lit.iter().chain(&t.slot_off) {
                 let ratio = contrast(ring, *face);
                 assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
             }

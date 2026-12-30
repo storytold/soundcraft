@@ -146,7 +146,7 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
         let insert = slot(harness.output(), "EQ7");
         let palette = if light { soundcraft_ui_egui::theme::Tokens::LIGHT } else { soundcraft_ui_egui::theme::Tokens::DARK };
         let face = palette.slot_face;
-        assert!(near(insert.faces, face), "{name}: insert faces {:?}", insert.faces);
+        assert!(near(insert.faces, palette.slot_lit), "{name}: insert faces {:?}", insert.faces);
         // The empty instrument track's slot sits beside the populated one, drawn as an empty cell.
         let row = ordinary.rect.center().y;
         let empty = harness.output().shapes.iter().any(|shape| {
@@ -156,8 +156,8 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
         });
         assert!(empty, "{name}: missing the empty instrument slot");
         assert_eq!(ordinary.text, palette.text);
-        if !near(ordinary.faces, insert.faces) || ordinary.border != insert.border {
-            failures.push(format!("{name}: instrument {ordinary:?} differs from populated insert {insert:?}"));
+        if !near(ordinary.faces, face) || ordinary.border != insert.border {
+            failures.push(format!("{name}: instrument {ordinary:?} differs from a used slot beside {insert:?}"));
         }
         for hovered in [false, true] {
             if hovered {

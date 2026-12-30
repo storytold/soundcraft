@@ -99,3 +99,10 @@ synthetic input and screenshots, for tests and scripts. See `control-protocol.md
 | 2026-10-13 | trivial | delay compensation includes the master faders' inserts (#351) |
 | 2026-10-10 | minor | Added video, vst3-host and au-host to the layer diagram; documented device I/O limits and in-memory media |
 | 2026-10-05 | major | First architecture overview |
+
+## Threads that render beside the audio thread
+
+In playback the strips of a block are shared between the audio thread and up to seven helper threads (`crates/mix/src/helpers.rs`,
+half the computer's processors), once they take over 150 µs together. The audio thread takes strips from the first on and
+never waits for a helper to wake, only for a strip one is rendering. Auxes and masters follow on the audio thread, in order.
+The sound is the same to the bit. Bounces share their strips through rayon, as before.

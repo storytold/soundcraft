@@ -95,7 +95,7 @@ fn a_plugin_window_does_not_cover_the_slot_panel_it_was_picked_from() {
         engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": two_effects().1.id})).unwrap();
         let mut h = harness(engine, MainWindow::Mix);
         if first_window_open {
-            h.get_by_label("Insert A for Vox").click();
+            h.get_by_label("Window of Insert A for Vox").click();
             h.run_steps(3);
             assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
         }
@@ -113,7 +113,7 @@ fn a_plugin_window_does_not_cover_the_slot_panel_it_was_picked_from() {
         assert!(!window.intersects(search), "{window:?} covers the search at {search:?}, a window open before: {first_window_open}");
         if first_window_open {
             // Back to the first plugin, whose window stood over the panel's place before the panel was there.
-            h.get_by_label("Insert A for Vox").click();
+            h.get_by_label("Window of Insert A for Vox").click();
             h.run_steps(5);
             assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
             let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("plugin", track.0, 0usize)))).unwrap();

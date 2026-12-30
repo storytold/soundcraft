@@ -132,7 +132,7 @@ mod tests {
             assert!(std::ptr::eq(bypass_gesture(windows(g.keys)).unwrap(), g), "gesture {i} is not reached by its keys on Windows");
             assert!(!g.keys.label(false).contains("Win") && !g.keys.label(false).contains("Super"));
         }
-        assert!(bypass_gesture(Modifiers::NONE).is_none(), "a plain click opens the plugin, it doesn't bypass");
+        assert!(bypass_gesture(Modifiers::NONE).is_none(), "a plain click is the slot's own");
         assert!(bypass_gesture(windows(OPEN_EXTRA_WINDOW)).is_none(), "Shift-click stays free for opening an extra window");
     }
 }

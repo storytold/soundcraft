@@ -46,8 +46,10 @@ fn track(h: &Harness<SoundApp>, name: &str) -> TrackId {
     h.state().engine.session().track_by_name(name).unwrap().id
 }
 
+/// Clicks the window icon of `slot`, or `slot` itself with `mods` held.
 fn click(h: &mut Harness<SoundApp>, slot: &str, mods: Modifiers) {
-    h.get_by_label(slot).click_modifiers(mods);
+    let icon = format!("Window of {slot}");
+    h.get_by_label(if mods.is_none() && slot.starts_with("Insert ") { &icon } else { slot }).click_modifiers(mods);
     h.run_steps(4);
 }
 

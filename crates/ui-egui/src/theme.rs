@@ -235,13 +235,15 @@ pub struct Tokens {
     /// Mix-window section captions (INSERTS A-E, I/O…).
     pub section_label: Color32,
     /// Plugin slots, as Pro Tools draws them: the well they sit in, an empty slot, a used slot's
-    /// face (top, bottom), a bypassed one's, and the dots, letters and arrows on them.
+    /// face (top, bottom), that of an insert that is on, of one that is off with its name, and the dots, letters and arrows on them.
     pub slot_well: Color32,
     pub slot_empty: Color32,
     pub slot_face: [Color32; 2],
     /// The marker behind a pre-fader send letter or under its compact arrow.
     pub slot_pre_fader: Color32,
-    pub slot_bypassed: [Color32; 2],
+    pub slot_lit: [Color32; 2],
+    pub slot_off: [Color32; 2],
+    pub slot_off_text: Color32,
     pub slot_mark: Color32,
     /// CleanQ's editor: its own ground and band colours (see [`CleanQColours`]).
     pub cleanq: CleanQColours,
@@ -525,7 +527,9 @@ impl Tokens {
         slot_empty: Color32::from_rgb(39, 39, 39),
         slot_face: [Color32::from_rgb(74, 74, 74), Color32::from_rgb(58, 58, 58)],
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
-        slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
+        slot_lit: [Color32::from_rgb(58, 98, 158), Color32::from_rgb(44, 78, 132)],
+        slot_off: [Color32::from_rgb(52, 52, 52), Color32::from_rgb(44, 44, 44)],
+        slot_off_text: Color32::from_rgb(150, 150, 150),
         slot_mark: Color32::from_rgb(159, 159, 159),
         cleanq: CleanQColours::DARK,
         fretboard: Color32::from_rgb(160, 112, 70),
@@ -641,7 +645,9 @@ impl Tokens {
         slot_empty: Color32::from_rgb(198, 200, 205),
         slot_face: [Color32::from_rgb(244, 245, 247), Color32::from_rgb(214, 216, 220)],
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
-        slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
+        slot_lit: [Color32::from_rgb(176, 202, 242), Color32::from_rgb(150, 180, 228)],
+        slot_off: [Color32::from_rgb(226, 227, 229), Color32::from_rgb(214, 216, 218)],
+        slot_off_text: Color32::from_rgb(92, 94, 98),
         slot_mark: Color32::from_rgb(92, 95, 102),
         cleanq: CleanQColours::LIGHT,
         fretboard: Color32::from_rgb(120, 80, 48),

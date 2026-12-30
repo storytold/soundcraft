@@ -72,8 +72,10 @@ fn closing_a_window_opened_from_a_hidden_copy_focuses_the_copy_shown() {
         c.sort_by(|a, b| a.0.total_cmp(&b.0));
         c
     };
-    let top = copies(&h)[0].0;
-    h.query_all_by_label("Insert A for Vox").find(|n| n.rect().min.y == top).expect("the Instrument section's copy").click();
+    let icons =
+        |h: &egui_kittest::Harness<'_, SoundApp>| h.query_all_by_label("Window of Insert A for Vox").map(|n| n.rect().min.y).fold(f32::MAX, f32::min);
+    let top = icons(&h);
+    h.query_all_by_label("Window of Insert A for Vox").find(|n| n.rect().min.y == top).expect("the Instrument section's copy").click();
     h.run_steps(4);
     assert_eq!(h.state().ui.plugin_windows, [(vox, 0)], "the click opened the plugin's window");
     h.state_mut().run("view.mix_section", json!({"section": "instruments"})).unwrap();

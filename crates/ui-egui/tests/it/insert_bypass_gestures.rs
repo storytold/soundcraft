@@ -235,9 +235,7 @@ fn a_new_press_in_the_pass_of_a_release_starts_afresh() {
     h.run_steps(1);
     release(&mut h, c, Modifiers::NONE);
     h.run_steps(2);
-    assert_eq!(states(&h, 0)[..3], [Some(true), Some(false), Some(false)], "the plain press on C was not part of the bypass click on A");
-    let one = h.state().engine.session().tracks[0].id;
-    assert_eq!(h.state().ui.plugin_windows, vec![(one, 2)], "the plain click on C opened its plugin");
+    assert_eq!(states(&h, 0)[..3], [Some(true), Some(false), Some(true)], "the plain click on C turns C off alone");
 }
 
 #[test]
@@ -255,8 +253,11 @@ fn a_drag_whose_last_move_comes_with_its_release_and_the_next_press_is_one_undo_
     h.run_steps(1);
     release(&mut h, d, Modifiers::NONE);
     h.run_steps(2);
+    // The plain click that followed turned D on again, a step of its own.
+    assert_eq!(states(&h, 0)[..4], [Some(true), Some(true), Some(true), Some(false)]);
+    assert_eq!(undo_steps(&h), steps + 2);
+    h.state_mut().engine.undo();
     assert_eq!(states(&h, 0)[..4], [Some(true); 4]);
-    assert_eq!(undo_steps(&h), steps + 1);
     h.state_mut().engine.undo();
     assert_eq!(states(&h, 0), before);
 }
@@ -358,7 +359,7 @@ fn a_press_that_loses_its_release_is_no_click_and_leaves_clicks_alone() {
     h.run_steps(2);
     assert_eq!(states(&h, 0)[..2], [Some(false), Some(false)], "a press with no release is no click");
     click(&mut h, "Insert B for One", Modifiers::NONE);
-    assert!(!h.state().ui.plugin_windows.is_empty(), "a plain click opens the plugin again");
+    assert_eq!(states(&h, 0)[..2], [Some(false), Some(true)], "a plain click turns its plugin off again");
 }
 
 #[test]

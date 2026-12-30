@@ -419,6 +419,7 @@ fn new_engine(sr: f32) -> MixEngine {
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.audition = Vec::with_capacity(crate::audition::AUDITIONS);
     m.set_external_instances(true);
+    m.use_helpers();
     m.metronome = true;
     m.measure_loudness(true);
     m
@@ -1293,7 +1294,7 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.looped = self.looped;
         self.mix.punch = self.punch;
-        self.mix.render(&self.session, self.next, n, &mut self.pending);
+        self.mix.render_shared(&self.session, self.next, n, &mut self.pending);
         if let Some(capture) = self.capture.as_ref().filter(|_| self.playing) {
             capture.push(&self.pending, n, self.mix.latency);
         }

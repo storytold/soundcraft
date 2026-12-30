@@ -678,13 +678,17 @@ pub const MIN_DB: f32 = -144.0;
 
 /// Converts decibels to linear gain. Anything at or below -144 dB (or NaN) is silence.
 pub fn db_to_gain(db: f32) -> f32 {
+    // No change is by far the most common gain, and the power is dear.
+    if db == 0.0 {
+        return 1.0;
+    }
     if db.is_nan() || db <= MIN_DB { 0.0 } else { 10f32.powf(db.min(200.0) / 20.0) }
 }
 
 /// Converts linear gain (sign ignored) to decibels, floored at -144 dB.
 pub fn gain_to_db(g: f32) -> f32 {
     let a = g.abs();
-    if a.is_nan() {
+    if a.is_nan() || a == 0.0 {
         return MIN_DB;
     }
     if a.is_infinite() {

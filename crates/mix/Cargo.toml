@@ -23,10 +23,15 @@ rayon.workspace = true
 # How much memory the computer has, for the cache of files played from disk. craft-platform
 # already builds it with the same features.
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+# Realtime priority for the threads that render beside the audio thread.
+thread-priority.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Already in the tree through cpal, for the audio thread itself.
+audio_thread_priority = { version = "0.35", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
-thread-priority.workspace = true
 
 [lints]
 workspace = true

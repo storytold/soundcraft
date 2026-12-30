@@ -76,6 +76,8 @@ mod automation;
 mod clips;
 pub mod downmix;
 pub use clips::plays_as_recorded;
+#[cfg(not(target_arch = "wasm32"))]
+mod helpers;
 mod instances;
 mod key;
 mod lfe;
@@ -352,6 +354,11 @@ pub struct MixEngine {
     work: Vec<(usize, Strip)>,
     /// What a send with a moving level taps, with that level.
     send_buf: Vec<Vec<f32>>,
+    /// The threads that render strips beside the audio thread, and the time the strips of the last block took together.
+    #[cfg(not(target_arch = "wasm32"))]
+    helpers: Option<Arc<helpers::Helpers>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    spent: std::time::Duration,
 }
 
 /// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
@@ -457,6 +464,10 @@ impl MixEngine {
             start_values: true,
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
+            #[cfg(not(target_arch = "wasm32"))]
+            helpers: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            spent: std::time::Duration::ZERO,
         }
     }
 
@@ -466,6 +477,15 @@ impl MixEngine {
         self.external = on;
         if on {
             self.offered.reserve();
+        }
+    }
+
+    /// Has the app's helper threads render strips beside the audio thread ([`MixEngine::render_shared`]). Starts them if
+    /// need be, so not on the audio thread.
+    pub fn use_helpers(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.helpers = helpers::Helpers::of_the_app();
         }
     }
 
@@ -1057,6 +1077,15 @@ impl MixEngine {
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_block((s, None), pos, frames, out);
+    }
+
+    /// The same for the audio thread, of a session the helper threads can read as well ([`MixEngine::use_helpers`]).
+    pub fn render_shared(&mut self, s: &Arc<Session>, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_block((s, Some(s)), pos, frames, out);
+    }
+
+    fn render_block(&mut self, (s, shared): (&Session, Option<&Arc<Session>>), pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
@@ -1085,28 +1114,43 @@ impl MixEngine {
                 st.lfe.prepare(s.tracks.get(*i).map_or(0, |t| t.mixer.sends.len()), self.max_block);
             }
         }
-        let busses = std::mem::take(&mut self.busses);
         let first = std::mem::take(&mut self.start_values);
         let here = |(i, _): &(usize, Strip)| s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
-        let live_in = self.live_input(s, armed_input);
-        let wave = |(i, _): &(usize, Strip)| self.plan.waves.get(*i).copied().unwrap_or(0);
         let mut from = 0;
-        while let Some(now) = work.get(from).map(wave) {
-            let len = work.iter().skip(from).take_while(|w| wave(w) == now).count();
+        let mut spent = std::time::Duration::ZERO;
+        while let Some(now) = work.get(from).map(|w| self.wave(w)) {
+            let len = work.iter().skip(from).take_while(|w| self.wave(w) == now).count();
             let (done, rest) = work.split_at_mut(from);
             let Some(strips) = rest.get_mut(..len) else { break };
             for (_, st) in strips.iter_mut().filter(|_| now > 0) {
                 key::feed_early(s, st, done, self.pan_law, frames, |age| blk.clock(age));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(took) = shared.and_then(|s| self.render_with_helpers(s, &mut work, (from, len), armed_input, blk)) {
+                spent += took;
+                from += len;
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let began = std::time::Instant::now();
+            let live_in = self.live_input(s, armed_input);
+            let Some(strips) = work.get_mut(from..from + len) else { break };
             run_strips(strips, here, |(i, st)| {
                 if let Some(t) = s.tracks.get(*i) {
                     let blk = Block { soloed_out: st.soloed_out && !st.ghost, ..blk };
-                    process_strip(s, t, st, &busses, &live_in, blk);
+                    process_strip(s, t, st, &self.busses, &live_in, blk);
                 }
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                spent += began.elapsed();
+            }
             from += len;
         }
-        self.busses = busses;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spent = spent;
+        }
         // Delay compensation: align every strip to the slowest, except monitored inputs, which are
         // heard without waiting. Direct-to-main outputs also wait for the slowest aux return. Aux
         // latency has to be read before those outputs are routed, or the first block (and a
@@ -1123,6 +1167,50 @@ impl MixEngine {
             let peak = strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames));
             self.strips.values_mut().filter(|st| st.live.auditioning()).for_each(|st| st.live.hear(peak));
         }
+    }
+
+    /// Which wave of strips `w` renders in.
+    fn wave(&self, w: &(usize, Strip)) -> u8 {
+        self.plan.waves.get(w.0).copied().unwrap_or(0)
+    }
+
+    /// Renders `len` strips of `work` from `from` together with the helper threads, and says how long they took. `None`, and
+    /// nothing is done, where there are no helpers or it isn't worth it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_with_helpers(
+        &mut self,
+        s: &Arc<Session>,
+        work: &mut Vec<(usize, Strip)>,
+        (from, len): (usize, usize),
+        armed_input: ArmedInput,
+        blk: Block,
+    ) -> Option<std::time::Duration> {
+        let helpers = self.helpers.clone().filter(|_| helpers::Helpers::worth(self.spent, len))?;
+        let job = helpers::Job {
+            session: Arc::clone(s),
+            busses: std::mem::take(&mut self.busses),
+            ghosts: std::mem::take(&mut self.ghost_busses),
+            input: std::mem::take(&mut self.input),
+            midi: std::mem::take(&mut self.midi),
+            ports: self.midi_ports.take(),
+            midi_lost: self.midi_lost,
+            audition: std::mem::take(&mut self.audition),
+            audition_lost: self.audition_lost,
+            monitor_only: self.monitor_only,
+            recording: self.recording,
+            cycle: self.cycle(s),
+            armed_input,
+            blk,
+            hints: stream::render_round(),
+        };
+        let (job, took) = helpers.run(work, from, len, job);
+        self.busses = job.busses;
+        self.ghost_busses = job.ghosts;
+        self.input = job.input;
+        self.midi = job.midi;
+        self.midi_ports = job.ports;
+        self.audition = job.audition;
+        took
     }
 
     /// Whether an instrument holds an auditioned note, or still rings after one: a stopped host

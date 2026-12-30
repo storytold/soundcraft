@@ -1946,6 +1946,11 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Restart Now" => "Redémarrer maintenant",
         "Version {version} is available" => "La version {version} est disponible",
         "Orion-Studio was updated to version {version}" => "Orion-Studio a été mis à jour en version {version}",
+        "Window of Insert {} for {}" => "Fenêtre de l'insert {} de {}",
+        "Open or close the plugin's window" => "Ouvrir ou fermer la fenêtre du plug-in",
+        "{}: click to turn off or on · double-click or the icon at the right to open · Shift-click to keep an extra window · right-click to change" => {
+            "{} : clic pour désactiver ou activer · double-clic ou icône à droite pour ouvrir · Maj-clic pour garder une fenêtre de plus · clic droit pour changer"
+        }
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

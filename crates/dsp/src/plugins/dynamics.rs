@@ -5,7 +5,7 @@
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, Switch, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, Smoother, Switch, flush, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Channels of sidechain the compressor and the gate read.
@@ -26,10 +26,12 @@ pub(crate) fn compress_gr(level_db: f32, threshold: f32, ratio: f32, knee: f32) 
     }
 }
 
+/// Without a floor it would creep towards 0 through denormals, which cost a processor many times as much: silence would be
+/// more work than sound.
 #[inline]
 fn ballistic(state: f32, target: f32, att: f32, rel: f32) -> f32 {
     let c = if target > state { att } else { rel };
-    target + (state - target) * c
+    flush(target + (state - target) * c)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -122,9 +124,6 @@ impl Compressor {
         let ratio = if self.limiting() { 1000.0 } else { self.p.v(1) };
         let target = compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4));
         self.gr = ballistic(self.gr, target, self.att, self.rel);
-        if !self.gr.is_finite() {
-            self.gr = 0.0;
-        }
         self.gr
     }
 }
@@ -299,7 +298,7 @@ impl ExpanderGate {
     #[inline]
     pub(crate) fn tick(&mut self, level: f32) -> f32 {
         let level = if level.is_finite() { level } else { 0.0 };
-        self.env = level.max(self.env * self.env_rel);
+        self.env = level.max(flush(self.env * self.env_rel));
         let ldb = gain_to_db(self.env);
         let thr = self.p.v(0);
         let mut target = if ldb < thr { ((thr - ldb) * (self.p.v(1) - 1.0)).min(self.p.v(2)) } else { 0.0 };
@@ -311,10 +310,7 @@ impl ExpanderGate {
         }
         // Opening (less reduction) uses attack, closing uses release.
         let c = if target < self.gr { self.att } else { self.rel };
-        self.gr = target + (self.gr - target) * c;
-        if !self.gr.is_finite() {
-            self.gr = 0.0;
-        }
+        self.gr = flush(target + (self.gr - target) * c);
         self.gr
     }
 }
