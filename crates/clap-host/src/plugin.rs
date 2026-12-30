@@ -154,13 +154,20 @@ impl ClapPlugin {
     }
 }
 
-/// Drops the first `count` events, which a block had. When it failed (`ok` is false), the plugin may not have read them:
-/// the parameter changes among them stay for the next block, and its notes are gone.
+/// Removes the first `count` events, which a block had. On failure, it keeps that block's
+/// parameter changes in order at the start of the next block.
 fn finish_block(queue: &mut Vec<Event>, count: usize, ok: bool) {
     let mut i = 0;
-    queue.retain(|e| {
+    queue.retain_mut(|e| {
         i += 1;
-        i > count || (!ok && matches!(e, Event::Param { .. }))
+        if i > count {
+            return true;
+        }
+        if !ok && matches!(e, Event::Param { .. }) {
+            e.set_time(0);
+            return true;
+        }
+        false
     });
 }
 
@@ -202,9 +209,8 @@ fn queue_point(queue: &mut Vec<Event>, time: u32, id: u32, value: f64) -> ParamA
     ParamAdmission::Accepted
 }
 
-/// Queues a parameter value at the block's start. It replaces what is pending for the parameter, also
-/// at capacity: an earlier change, and points a block that was never processed left behind, which
-/// would play after it.
+/// Queues a parameter value at the block's start, replacing any pending values for that parameter
+/// even at capacity. This includes changes carried over from an earlier block.
 fn queue_param(queue: &mut Vec<Event>, cid: u32, value: f64) -> ParamAdmission {
     let pending = |e: &Event| matches!(e, Event::Param { id, .. } if *id == cid);
     if !queue.iter().any(pending) && !param_fits(queue) {
@@ -769,15 +775,17 @@ impl PluginEditor for ClapEditor {
 mod tests {
     use super::*;
 
-    /// The next block gets the parameter changes of a failed one, but not its notes.
+    /// A failed block's parameter changes are retried before newer automation points.
     #[test]
     fn a_failed_block_leaves_its_parameter_changes_for_the_next_one() {
-        let param = Event::Param { time: 0, id: 4, value: 0.5 };
-        let later = Event::NoteOff { time: 32, channel: 0, key: 60 };
-        let mut queue = vec![Event::NoteOn { time: 0, channel: 0, key: 60, velocity: 1.0 }, param, later];
-        finish_block(&mut queue, 2, false);
-        assert_eq!(queue, [param, later]);
-        finish_block(&mut queue, 1, true);
+        let initial = Event::Param { time: 0, id: 4, value: 0.25 };
+        let later = Event::NoteOff { time: 600, channel: 0, key: 60 };
+        let mut queue = Vec::with_capacity(EVENT_CAP);
+        queue.extend([initial, Event::NoteOn { time: 0, channel: 0, key: 60, velocity: 1.0 }, Event::Param { time: 500, id: 4, value: 0.5 }, later]);
+        finish_block(&mut queue, 3, false);
+        assert_eq!(queue_point(&mut queue, 200, 4, 0.75), ParamAdmission::Accepted);
+        assert_eq!(queue, [initial, Event::Param { time: 0, id: 4, value: 0.5 }, Event::Param { time: 200, id: 4, value: 0.75 }, later]);
+        finish_block(&mut queue, 3, true);
         assert_eq!(queue, [later]);
     }
 
