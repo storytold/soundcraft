@@ -357,6 +357,16 @@ pub trait Plugin: Send {
         self.admit_param(id, value)
     }
     fn param(&self, id: &str) -> Option<f32>;
+    /// Whether the plugin takes values inside a block ([`Plugin::admit_param_at`]). The mixer runs a
+    /// built-in plugin in short calls instead, and gives any other one value a block.
+    fn takes_points(&self) -> bool {
+        false
+    }
+    /// Sets a parameter from sample `offset` of the next block on, like [`Plugin::admit_param`]. Offsets
+    /// don't go back between two `process` calls.
+    fn admit_param_at(&mut self, _offset: usize, id: &str, value: f32) -> ParamAdmission {
+        self.admit_param(id, value)
+    }
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
     /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:
     /// the CLAP host answers `None` on any other thread.
@@ -544,7 +554,8 @@ pub trait PluginEditor: Send {
         None
     }
     /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa
-    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller) return false so the UI does not offer an editor button.
+    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller or one that gave no
+    /// view when asked to open) return false so the UI does not offer an editor button.
     fn has_window(&self) -> bool {
         true
     }

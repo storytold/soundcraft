@@ -343,11 +343,14 @@ pub(crate) const EVENT_LIST: &str = "MIDI Event List";
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
     let editing = win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
-        let Some(cid) = crate::midi_editor::target_clip(app) else {
+        let Some(cid) = crate::midi_editor::show_selected_clip(app) else {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };
-        app.midi.switch_clip(cid);
+        // While the editor stays on another clip, its notes keep their selection.
+        if !app.ui.show_midi_editor || crate::midi_editor::target_clip(app) == Some(cid) {
+            app.midi.switch_clip(cid);
+        }
         let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
             Some(ClipContent::Midi { sequence }) => sequence.notes,
             _ => Vec::new(),
@@ -617,7 +620,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         if !app.engine.transport.recording
             && !plays_after_queue(&app.engine)
             && let Some(p) = activated
-            && let Some(cid) = crate::midi_editor::target_clip(app)
+            && let Some(cid) = crate::midi_editor::selected_clip(app)
         {
             step_input(app, cid, p);
         }
