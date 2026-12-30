@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLED_POLICY = ROOT / ".github/nightly-signing-policy.json"
 
-NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64")
+NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64", "macos-x86_64")
 # The pinned shared registry enables Windows, Linux and macOS for SoundCraft.
 SIGNER_SECRETS = {
     "AZURE_CERT_PROFILE", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_SIGNING_ACCOUNT",
@@ -22,6 +22,7 @@ NIGHTLY_TRUST = {
                        "CN=Learning Machines Inc, O=Learning Machines Inc, L=Atlanta, S=Georgia, C=US"),
     "linux-x86_64": ("fingerprint", "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"),
     "macos-aarch64": ("apple_team_id", "DJ6XS33FX8"),
+    "macos-x86_64": ("apple_team_id", "DJ6XS33FX8"),
 }
 
 # Mirrors the storytold release-managers team (id 19837241) minus echelon-robot.
@@ -127,6 +128,8 @@ def producer_platforms(source):
         raise ValueError("platforms must be distinct known nightly targets")
     if "windows-x86_64" not in platforms:
         raise ValueError("the Windows row stays in the producer")
+    if ("macos-aarch64" in platforms) != ("macos-x86_64" in platforms):
+        raise ValueError("the producer must build both macOS architectures together")
     return platforms
 
 
@@ -164,7 +167,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
     def test_malformed_or_narrowed_platform_lists_are_rejected(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
-        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\"]'"
+        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\",\"macos-x86_64\"]'"
         self.assertIn(current, source)
         for new in ("platforms: '[\"linux-x86_64\"]'",
                     "platforms: '[\"linux-x86_64\",\"macos-aarch64\"]'",
@@ -182,8 +185,8 @@ class TrustedSourcePreparation(unittest.TestCase):
             producer_platforms(source.replace("      " + current + "\n", ""))
 
     def test_continuation_lines_of_any_scalar_form_reach_the_guard_checks(self):
-        for name, workflow in (("nightly.yml", "nightly.yml"), ("nightly-sign.yml", "nightly-sign.yml")):
-            source = (ROOT / ".github/workflows" / workflow).read_text()
+        for name in ("nightly.yml", "nightly-sign.yml", "nightly-dispatch.yml"):
+            source = (ROOT / ".github/workflows" / name).read_text()
             expected = NightlyEnabledCallers.GUARDS[name]
             guard = re.search(r"(?m)^    if: >-\n(?:      [^\n]*\n)+", source)[0]
             for replacement in (guard + "     || true\n", "    if: " + expected + "\n      || true\n"):
@@ -192,15 +195,22 @@ class TrustedSourcePreparation(unittest.TestCase):
                     (indicator, expression), = job_conditions(jobs)
                     self.assertFalse(indicator == ">-" and " ".join(expression.split()) == expected)
 
-    def test_no_nightly_schedule_is_registered(self):
-        for name, event in (("nightly.yml", "workflow_dispatch"),
-                            ("nightly-sign.yml", "workflow_dispatch")):
+    def test_nightly_triggers_and_schedule_match_review(self):
+        expected_triggers = (
+            ("nightly.yml", ["  schedule:", "  workflow_dispatch:"]),
+            ("nightly-sign.yml", ["  workflow_dispatch:"]),
+            ("nightly-dispatch.yml", ["  workflow_run:"]),
+        )
+        for name, expected in expected_triggers:
             source = (ROOT / ".github/workflows" / name).read_text()
             events = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
             triggers = [line for line in events.splitlines() if line.startswith("  ")
                         and not line.startswith("   ") and line.strip() and not line.lstrip().startswith("#")]
             with self.subTest(workflow=name):
-                self.assertEqual(triggers, [f"  {event}:"], "schedule/activation needs explicit review")
+                self.assertEqual(triggers, expected, "schedule/activation needs explicit review")
+        producer = (ROOT / ".github/workflows/nightly.yml").read_text()
+        crons = re.findall(r"(?m)^    - cron: '([^']+)'$", producer)
+        self.assertEqual(crons, ["30 5 * * *"], "nightly schedule must match the reviewed cadence")
 
     def test_signer_serialization_contract_is_enforced(self):
         assert_nightly_serialization((ROOT / ".github/workflows/nightly-sign.yml").read_text())
@@ -221,7 +231,7 @@ class TrustedSourcePreparation(unittest.TestCase):
                 assert_nightly_serialization(source.replace(old, new))
 
     def test_no_cache_actions_or_cache_setup_options_in_app_trusted_closure(self):
-        for name in ("nightly.yml", "nightly-sign.yml"):
+        for name in ("nightly.yml", "nightly-sign.yml", "nightly-dispatch.yml"):
             source = (ROOT / ".github/workflows" / name).read_text()
             executable = "\n".join(line for line in source.splitlines()
                                    if not line.lstrip().startswith("#"))
@@ -319,6 +329,7 @@ class NightlyEnabledCallers(unittest.TestCase):
                        "github.event_name == 'workflow_dispatch')",
         "nightly-sign.yml": "github.repository == 'storytold/soundcraft' && github.event_name == 'workflow_dispatch' && "
                             "github.ref == 'refs/heads/nightly-signer' && github.ref_type == 'branch'",
+        "nightly-dispatch.yml": "github.repository == 'storytold/soundcraft' && github.event_name == 'workflow_run'",
     }
 
     def test_enabled_jobs_keep_exact_context_guards(self):
@@ -335,7 +346,8 @@ class NightlyEnabledCallers(unittest.TestCase):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
         policy = json.loads(INSTALLED_POLICY.read_text())
         self.assertEqual(reviewed_manual_actors(source, policy), RELEASE_MANAGERS)
-        self.assertEqual(policy["automatic_signer_actors"], [], "no automatic signer without a schedule")
+        self.assertEqual(policy["automatic_signer_actors"], ["github-actions[bot]"],
+                         "automatic signer actor must match the scheduled dispatcher")
 
     def test_an_actor_outside_the_release_managers_is_refused(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
@@ -794,11 +806,22 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
                          "the signer guard is exactly the reviewed repository, dispatch and signer-branch expression")
         self.assertEqual(re.findall(r"(?m)^      app-name: (\S+)$", sign), ["soundcraft"],
                          "the shared signer needs the reviewed registry app")
-        self.assertFalse((ROOT / ".github/workflows/nightly-dispatch.yml").exists(),
-                         "this app has no automatic transport; adding one needs its own reviewed PR")
+        dispatch_path = ROOT / ".github/workflows/nightly-dispatch.yml"
+        self.assertTrue(dispatch_path.exists(), "scheduled nightly requires the reviewed automatic transport")
+        dispatch = dispatch_path.read_text()
+        producer_name = re.findall(r"(?m)^name: (.+)$", (ROOT / ".github/workflows/nightly.yml").read_text())
+        self.assertEqual(producer_name, ["SoundCraft unsigned nightly"])
+        self.assertIn(f"workflows: [{producer_name[0]}]", dispatch)
+        self.assertIn("branches: [main]", dispatch)
+        self.assertIn("\npermissions: {}\n", dispatch)
+        self.assertIn("'ref': 'refs/heads/" + SIGNER_BRANCH + "'", dispatch)
+        self.assertIn("https://api.github.com/repos/storytold/soundcraft/actions/workflows/nightly-sign.yml/dispatches",
+                      dispatch)
+        assert_caller_secrets(dispatch, "dispatch", set())
         policy = json.loads(INSTALLED_POLICY.read_text())
         self.assertEqual(policy["release_branch"], SIGNER_BRANCH)
-        self.assertEqual(policy["automatic_signer_actors"], [], "no automatic signer without a schedule")
+        self.assertEqual(policy["automatic_signer_actors"], ["github-actions[bot]"],
+                         "automatic signer actor must match the scheduled dispatcher")
 
 
 if __name__ == "__main__":
