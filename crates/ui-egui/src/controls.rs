@@ -40,6 +40,7 @@ pub trait EditorUi {
     fn compact_action(&mut self, text: impl Into<WidgetText>) -> Response;
     fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response;
     fn choose<V: PartialEq>(&mut self, current: &mut V, value: V, text: impl Into<WidgetText>) -> Response;
+    fn add_enabled_control(&mut self, enabled: bool, control: impl Widget) -> Response;
     fn rule(&mut self) -> Response;
     fn web_link(&mut self, text: impl Into<String>, url: impl Into<String>) -> Response;
 }
@@ -86,6 +87,15 @@ impl EditorUi for Ui {
             self.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
         link.response
+    }
+    fn add_enabled_control(&mut self, enabled: bool, control: impl Widget) -> Response {
+        // egui's add_enabled dims the painter around the control and puts it back after it; the control itself is
+        // added to this Ui, so its id and place are the ones a plain add_enabled gives it.
+        let opacity = self.opacity();
+        self.add_enabled(enabled, |ui: &mut Ui| {
+            ui.set_opacity(opacity);
+            ui.add(control)
+        })
     }
     fn rule(&mut self) -> Response {
         let horizontal = self.layout().is_horizontal();
@@ -649,6 +659,20 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
 mod number;
 pub use number::{Number, duration_slider, slider};
 
+/// `add_enabled_ui` for content drawn by Craft's controls. Craft paints a disabled control from the theme's disabled
+/// colours; egui's `disable()` also multiplies the painter's opacity, which would dim that look a second time.
+/// Keep any fade inherited from the parent.
+pub fn enabled_ui<R>(ui: &mut Ui, enabled: bool, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    ui.scope(|ui| {
+        if !enabled && ui.is_enabled() {
+            let opacity = ui.opacity();
+            ui.disable();
+            ui.set_opacity(opacity);
+        }
+        add(ui)
+    })
+}
+
 /// A single line with the width reserved by its inspector or dialog row.
 pub struct Input<'a> {
     field: craft_ui::text::TextField<'a>,
@@ -758,3 +782,38 @@ fn rich_actions_and_the_new_badge_keep_their_ink_and_type() {
 mod action_tests;
 #[cfg(test)]
 mod menu_tests;
+
+#[cfg(test)]
+mod enabled_ui_tests {
+    use super::enabled_ui;
+
+    fn inside(enabled: bool, parent_opacity: f32) -> (bool, f32, bool, f32) {
+        let mut seen = (true, 0.0, true, 0.0);
+        let mut h = egui_kittest::Harness::new_ui(|ui| {
+            ui.set_opacity(parent_opacity);
+            enabled_ui(ui, enabled, |inner| seen = (inner.is_enabled(), inner.opacity(), true, 0.0));
+            seen.3 = ui.opacity();
+            seen.2 = ui.is_enabled();
+        });
+        h.run();
+        drop(h);
+        seen
+    }
+
+    #[test]
+    fn a_disabled_scope_keeps_the_opacity_its_parent_had_so_craft_is_not_dimmed_twice() {
+        let (enabled, opacity, parent_enabled, parent_opacity) = inside(false, 1.0);
+        assert!(!enabled, "the scope refuses input");
+        assert_eq!(opacity, 1.0, "egui's disabled alpha would dim Craft's own disabled look a second time");
+        assert!(parent_enabled, "the parent stays enabled");
+        assert_eq!(parent_opacity, 1.0);
+        assert_eq!(inside(false, 0.6).1, 0.6, "a fading parent still fades its disabled child");
+    }
+
+    #[test]
+    fn an_enabled_scope_changes_nothing() {
+        let (enabled, opacity, ..) = inside(true, 1.0);
+        assert!(enabled);
+        assert_eq!(opacity, 1.0);
+    }
+}

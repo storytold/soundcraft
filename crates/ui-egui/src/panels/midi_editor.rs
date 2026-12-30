@@ -1902,7 +1902,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
                     n => crate::localized_format!("Humanize {n} selected notes", n = n),
                 }
             };
-            ui.label(egui::RichText::new(heading).strong());
+            ui.caption(egui::RichText::new(heading).strong());
             let first = humanize_controls(ui, &mut app.ops);
             if opening {
                 first.request_focus();
@@ -1915,10 +1915,10 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
             let (variation, apply) = ui
                 .horizontal(|ui| {
                     let apply = ui
-                        .add_enabled(ready, egui::Button::new(crate::localization::text("Apply")))
+                        .add_enabled_control(ready, crate::controls::Action::new(crate::localization::text("Apply")))
                         .on_disabled_hover_text(crate::localization::text("Set velocity, timing or duration above 0."));
                     let variation = ui
-                        .add_enabled(ready, egui::Button::new(crate::localization::text("New Variation")))
+                        .add_enabled_control(ready, crate::controls::Action::new(crate::localization::text("New Variation")))
                         .on_hover_text(crate::localization::text("Try another random pattern with the same amounts"));
                     (variation, apply)
                 })
@@ -1943,7 +1943,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
                 }
             }
             if let Some(e) = &app.midi.humanize_error {
-                ui.label(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec));
+                ui.caption(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec));
             }
             let p = humanize_params(&app.ops, Some(target))?;
             soundcraft_engine::cmd::humanize_preview(app.engine.session(), cid, &p).ok()
