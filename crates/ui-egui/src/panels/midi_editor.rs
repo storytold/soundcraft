@@ -1707,6 +1707,27 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
     preview.filter(|_| egui::Popup::is_id_open(&ctx, popup))
 }
 
+/// What Reverse Notes and Invert Pitches do, for their hover text. `None` for every other command: these two alone
+/// work on the selected notes or, with none selected, on the whole clip.
+fn note_op_hint(id: &str) -> Option<&'static str> {
+    match id {
+        "event.reverse_notes" => Some(crate::localization::text(
+            "Reverse the selected notes (or the whole clip). Polyphonic aftertouch moves with its note. The sustain pedal and other controllers stay where they are.",
+        )),
+        "event.invert_pitches" => {
+            Some(crate::localization::text("Turn the selected notes (or the whole clip) upside down: the highest and lowest pitches swap"))
+        }
+        _ => None,
+    }
+}
+
+/// The notes selected on the piano roll, as `{clip, indices}`, while it shows them. The Step Sequencer and the
+/// fretboard don't, so a command run from there works on the whole clip.
+pub(crate) fn selected_notes(app: &SoundApp) -> Option<Value> {
+    let cid = app.midi.clip.filter(|_| !app.midi.selected.is_empty() && crate::shortcuts::midi_editor_drawn(app))?;
+    (target_clip(app) == Some(cid)).then(|| json!({"clip": cid.0, "indices": app.midi.selected}))
+}
+
 /// Width of the strip that marks an in-scale row at the roll's left edge.
 const SCALE_STRIP_W: f32 = 4.0;
 

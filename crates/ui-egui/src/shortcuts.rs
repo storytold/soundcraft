@@ -1450,7 +1450,7 @@ fn edit_has_keys(app: &SoundApp) -> bool {
 /// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
-fn midi_editor_drawn(app: &SoundApp) -> bool {
+pub(crate) fn midi_editor_drawn(app: &SoundApp) -> bool {
     // A key pressed in a Mix window of its own never reaches the editor.
     piano_roll_shown(app) && edit_has_keys(app) && midi_editor_front(app)
 }
