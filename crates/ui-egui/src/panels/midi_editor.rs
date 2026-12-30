@@ -3120,6 +3120,7 @@ impl MidiEditorState {
         };
         self.selected.iter_mut().for_each(to);
         self.selected.sort_unstable();
+        to(&mut self.note_cursor);
         if let Some(d) = &mut self.vel_drag {
             d.targets.iter_mut().for_each(to);
         }
