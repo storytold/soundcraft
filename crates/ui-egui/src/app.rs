@@ -18,7 +18,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, PendingReopen, SignalWatch, Stall, save_left_audio_out};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -254,8 +254,8 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            unstored_plugins: Vec::new(),
             replaced_states: Default::default(),
-            editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             history_moves: Vec::new(),
             plugin_turn: None,
