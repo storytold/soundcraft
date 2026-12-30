@@ -1849,6 +1849,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Spanish" => "Španělština",
         "German" => "Němčina",
         "Finnish" => "Finština",
+        "Russian" => "Ruština",
         "Simplified Chinese" => "Zjednodušená čínština",
         "Portuguese (Brazil)" => "Portugalština (Brazílie)",
         "key:Space" => "Mezerník",
