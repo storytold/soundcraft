@@ -205,7 +205,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the clip walk the instrument path uses, on the shared MIDI output worker
   (`crates/playback/src/sync_output.rs`, `track_midi.rs`). MIDI Track Offsets and delay
   compensation apply; start and locate chase controllers and programs; Stop sends Note-Offs,
-  pedal up and All Notes Off; MIDI-track mute, solo and mute automation silence the output;
+  pedal up and All Notes Off; mute, solo and mute automation, also of a VCA Master, silence the output;
   All MIDI Notes Off reaches the ports; routing changes while playing lift a pedal left behind
   and chase the arriving track; a missing port reads "unavailable" on the selector and in the
   status line, with its tracks named, and an unplugged port is noticed and reopened. User guide:
