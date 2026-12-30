@@ -60,13 +60,13 @@ pub fn scrub_track_stereo_checked(s: &Session, track: TrackId, pos: f64) -> (f32
     let vca_db = if let Some(vid) = t.mixer.vca
         && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca)
     {
-        volume_level(vca).at(pos_i)
+        volume_level(vca).at(0, pos_i)
     } else {
         0.0
     };
     let mut master_gain = 1.0f32;
     for m in s.tracks.iter().filter(|m| m.kind == TrackKind::Master && !m.inactive) {
-        master_gain *= db_to_gain(volume_level(m).at(pos_i));
+        master_gain *= db_to_gain(volume_level(m).at(0, pos_i));
     }
     if master_gain == 0.0 {
         return (0.0, 0.0);
@@ -91,7 +91,7 @@ pub fn scrub_track_stereo_checked(s: &Session, track: TrackId, pos: f64) -> (f32
     if l == 0.0 && r == 0.0 {
         return (0.0, 0.0);
     }
-    let vol = db_to_gain((volume_level(t).at(pos_i) + t.mixer.trim_db + vca_db).min(12.0)) * master_gain;
+    let vol = db_to_gain((volume_level(t).at(0, pos_i) + t.mixer.trim_db + vca_db).min(12.0)) * master_gain;
     if track_ch > 2 {
         return (l * vol, r * vol);
     }
@@ -178,7 +178,7 @@ fn sample_clip(s: &Session, clip: &Clip, pos: f64, track_fmt: ChannelFormat) -> 
                 r = if nsrc > 1 { interp(|x| at(1, x), i0, fr) } else { l };
             }
         },
-        i0,
+        Some(i0),
     );
     if !streamed {
         if surround {

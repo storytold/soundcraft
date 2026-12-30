@@ -41,7 +41,7 @@ pub(crate) enum Level<'a> {
 
 impl Level<'_> {
     /// The level at the block's `frame`, which is at `pos`.
-    fn at(&self, frame: usize, pos: Samples) -> f32 {
+    pub(crate) fn at(&self, frame: usize, pos: Samples) -> f32 {
         match self {
             Level::Fixed(v) => *v,
             Level::Lane(l, default) => l.value_at(pos, *default),
