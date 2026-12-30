@@ -50,6 +50,8 @@ pub(crate) struct Env {
     /// (RFC-0012 rule 1.7); this one doesn't.
     pub(crate) config_dir: Option<PathBuf>,
     pub(crate) no_prefs: Switch,
+    /// The settings file could not be read at this start, so this run must not write over it.
+    pub(crate) keep_settings_file: bool,
     pub(crate) no_system_fonts: Switch,
     #[cfg(any(test, all(unix, not(target_os = "macos"))))]
     pub(crate) wayland: Switch,
@@ -69,6 +71,7 @@ impl Env {
         Env {
             config_dir: crate::config::resolve_config_dir(&get),
             no_prefs: switch(NO_PREFS),
+            keep_settings_file: false,
             no_system_fonts: switch(NO_SYSTEM_FONTS),
             #[cfg(any(test, all(unix, not(target_os = "macos"))))]
             wayland: switch(WAYLAND),

@@ -36,12 +36,17 @@ pub struct Recovery {
     pub keeper: Keeper,
     /// The running autosaver and the folder it writes under.
     saver: Option<(PathBuf, Autosaver)>,
+    /// The ones for the folders before it: what they wrote stays until `saver` has written the session too.
+    before: Vec<Autosaver>,
     /// The session and revision last looked at.
     seen: Option<(u64, u64)>,
     /// The unsaved changes last handed over, to try again when writing them failed.
     newest: Option<(Arc<Session>, Option<String>)>,
     error: Option<String>,
     tried: Option<Instant>,
+    /// The open session is recovered work that hasn't been saved since. Its autosave is the only copy,
+    /// so replacing the session keeps it.
+    recovered: bool,
 }
 
 impl Recovery {
@@ -63,8 +68,32 @@ impl Recovery {
         if let Some((_, saver)) = &self.saver {
             saver.close(false);
         }
+        self.release_before();
         self.newest = None;
         self.error = None;
+        self.recovered = false;
+    }
+
+    /// The open session is replaced, but its autosave stays for `session.recovery.open`.
+    fn leave(&mut self) {
+        self.write_last();
+        if let Some((_, saver)) = &self.saver {
+            saver.close(true);
+        }
+        if self.error.is_some() {
+            // What an earlier folder has is the newest that was written.
+            for saver in self.before.drain(..) {
+                saver.close(true);
+            }
+        }
+        self.release();
+    }
+
+    /// The autosaves in the folders used before aren't needed any more.
+    fn release_before(&mut self) {
+        for saver in self.before.drain(..) {
+            saver.close(false);
+        }
     }
 
     /// Hand over the newest changes.
@@ -82,18 +111,28 @@ impl Recovery {
             self.error = Some(e.to_string());
         }
     }
+
+    /// The newest changes, written before nobody can ask again: tried once more if that fails, or
+    /// if they only waited for the next try.
+    fn write_last(&mut self) {
+        self.check();
+        if self.error.is_none() {
+            self.settle();
+        }
+        if self.error.take().is_some() {
+            self.write();
+            self.settle();
+        }
+    }
 }
 
 impl Drop for Recovery {
     /// Unsaved changes are written, tried once more if that fails, and stay for
     /// `session.recovery.open`.
     fn drop(&mut self) {
-        self.check();
+        self.write_last();
         if self.error.is_none() {
-            self.settle();
-        }
-        if self.error.is_some() {
-            self.write();
+            self.release_before();
         }
         if let Some((folder, saver)) = self.saver.take() {
             // (waits for the write)
@@ -142,7 +181,9 @@ pub fn keep_changes(e: &mut Engine) {
     let replaced = e.recovery.seen.is_some_and(|(serial, _)| serial != now.0);
     e.recovery.seen = Some(now);
     let dirty = e.is_dirty();
-    if replaced || !dirty {
+    if replaced && e.recovery.recovered {
+        e.recovery.leave();
+    } else if replaced || (!dirty && !e.needs_recovery_copy()) {
         e.recovery.release();
     }
     if !dirty {
@@ -167,16 +208,19 @@ pub fn keep_changes(e: &mut Engine) {
     let newest = newest(e);
     let r = &mut e.recovery;
     if r.saver.as_ref().is_some_and(|(at, _)| *at != folder) {
-        r.release();
-        r.saver = None;
+        r.before.extend(r.saver.take().map(|(_, saver)| saver));
     }
     r.newest = Some(newest);
     r.saver.get_or_insert_with(|| (folder.clone(), Autosaver::new(folder)));
     r.write();
-    // After a failure, wait: only the write itself tells whether autosaving works again.
-    if failed {
+    // After a failure, wait: only the write itself tells whether autosaving works again, or
+    // whether another folder has the session now.
+    if failed || !r.before.is_empty() {
         r.error = None;
         r.settle();
+        if r.error.is_none() {
+            r.release_before();
+        }
     }
 }
 
@@ -220,7 +264,7 @@ pub(crate) fn list(e: &mut Engine) -> Result<Value> {
         .iter()
         .map(|(l, outdated)| {
             let saved = l.saved.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            json!({"dir": l.dir, "name": l.name, "session_file": l.origin, "autosaved_unix": saved,
+            json!({"dir": l.dir.to_string_lossy(), "name": l.name, "session_file": l.origin, "autosaved_unix": saved,
                 "unfinished_recording": l.recording, "session_file_newer": outdated})
         })
         .collect();
@@ -229,6 +273,7 @@ pub(crate) fn list(e: &mut Engine) -> Result<Value> {
         Keeper::Commands => target_folder(e).is_ok(),
         Keeper::Window => true,
     };
+    let searched: Vec<_> = searched.iter().map(|f| f.to_string_lossy()).collect();
     let mut answer = json!({"searched": searched, "autosaving": autosaving, "found": found});
     if let Some(why) = e.recovery.error() {
         answer["autosave_error"] = json!(why);
@@ -243,14 +288,16 @@ pub(crate) fn list(e: &mut Engine) -> Result<Value> {
 }
 
 /// The unsaved work a `session.recovery.*` command names with `dir`, as `session.recovery.list` gives
-/// it. Opening it is refused while the open session has unsaved changes, unless `replace` is true.
-pub fn target(e: &Engine, cmd: &str, p: &Value) -> Result<Leftover> {
+/// it. Opening it is refused while the open session has `unsaved` changes, unless `replace` is true.
+pub fn target(e: &Engine, cmd: &str, p: &Value, unsaved: bool) -> Result<Leftover> {
     let dir = str_param(p, "dir").ok_or_else(|| bad(cmd, "`dir` required (session.recovery.list gives it)"))?;
-    if cmd == "session.recovery.open" && !flag_param(p, cmd, "replace")? && e.is_dirty() {
+    if cmd == "session.recovery.open" && !flag_param(p, cmd, "replace")? && unsaved {
         return Err(bad(cmd, "the open session has unsaved changes: save it first, or pass `replace: true` to drop them"));
     }
     let Found { work, refused, .. } = found(e);
-    let found = work.into_iter().map(|(l, _)| l).find(|l| l.dir == Path::new(dir));
+    // The list gives a name that isn't UTF-8 with replacement characters: two that look alike are not told apart.
+    let mut named = work.into_iter().map(|(l, _)| l).filter(|l| l.dir == Path::new(dir) || l.dir.to_string_lossy() == dir);
+    let found = named.next().filter(|_| named.next().is_none());
     found.ok_or_else(|| {
         let why = refused.map(|why| format!("; {why}")).unwrap_or_default();
         bad(cmd, format!("no unsaved work at {dir}: pass a `dir` from session.recovery.list (work a running SoundCraft holds isn't listed){why}"))
@@ -261,12 +308,22 @@ pub fn target(e: &Engine, cmd: &str, p: &Value) -> Result<Leftover> {
 /// is autosaved again.
 pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     let claim = autosave::claim(left)?;
-    let (missing, kept) = autosave::recover_with_status(e, left)?;
+    // A scoped save can leave the document clean with only its autosave
+    // confirmed. Switching to another recovery does not confirm that save.
+    let keep_current = e.needs_recovery_copy();
+    let (missing, kept) = claim.recover(e)?;
+    e.recovery.recovered = keep_current;
     keep_changes(e);
+    e.recovery.recovered = e.recovery.keeper == Keeper::Commands;
     e.recovery.settle();
     let safe = e.recovery.keeper == Keeper::Commands && e.recovery.error.is_none();
-    let removed = safe && kept.is_none() && missing.is_empty() && claim.discard();
-    Ok(opened(e, left, &missing, kept, removed))
+    let replacement = e.recovery.saver.as_ref().map(|(_, writer)| writer.replacement());
+    let removed = safe && kept.is_none() && missing.is_empty() && claim.retire_replaced(e, replacement);
+    let mut answer = opened(e, left, &missing, kept, removed);
+    if let Some(why) = e.recovery.error() {
+        answer["autosave_error"] = json!(why);
+    }
+    Ok(answer)
 }
 
 /// What `session.recovery.open` answers, here and in the window.
@@ -275,9 +332,10 @@ pub fn opened(e: &Engine, left: &Leftover, missing: &[String], kept: Option<Plan
         PlanKept::Away => "a take is in a Media Folder that isn't connected: connect it, then recover this again",
         PlanKept::NotListed => "a take is in a folder that isn't one of the Media Folders: add it, then recover this again",
         PlanKept::CatalogOff => "a take is in a Media Folder and the Media Catalog is off: turn it on, then recover this again",
+        PlanKept::Unreadable => "the note about a take that was being recorded can't be read: its audio stays where it was recorded",
     });
     json!({"name": e.session().name, "path": e.path, "tracks": e.session().tracks.len(), "missing": missing,
-        "recording_not_placed": recording, "dir": left.dir, "removed": removed})
+        "recording_not_placed": recording, "dir": left.dir.to_string_lossy(), "removed": removed})
 }
 
 /// `session.recovery.discard`.
@@ -285,5 +343,5 @@ pub(crate) fn discard(left: &Leftover) -> Result<Value> {
     if !autosave::claim(left)?.discard() {
         return Err(EngineError::Io(format!("could not delete all of {}", left.dir.display())));
     }
-    Ok(json!({"removed": left.dir}))
+    Ok(json!({"removed": left.dir.to_string_lossy()}))
 }

@@ -64,16 +64,162 @@ fn a_session_that_ends_unsaved_is_recovered_with_its_audio() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn recovered_vocal(root: &Path) -> (Engine, PathBuf) {
+    let mut before = session(root);
+    run(&mut before, "track.new", json!({"name": "Vocal"}));
+    drop(before);
+    let mut e = session(root);
+    let left = found(&mut e);
+    let opened = run(&mut e, "session.recovery.open", json!({"dir": left[0]["dir"]}));
+    assert_eq!(opened["removed"], true);
+    let active = std::fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+    (e, active)
+}
+
+fn check_saved_vocal(song: &Path) {
+    let mut back = Engine::default();
+    back.execute("session.open", &json!({"path": song})).unwrap();
+    assert!(back.session().track_by_name("Vocal").is_some());
+}
+
+#[test]
+fn recovered_work_can_be_saved_when_the_active_folder_is_gone_or_its_marker_cannot_be_written() {
+    for gone in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let (mut e, active) = recovered_vocal(&root);
+        let song = dir.path().join("New/Song.scraft");
+        let dest = dir.path().canonicalize().unwrap().join("New");
+        let key = blake3::hash(dest.as_os_str().as_encoded_bytes());
+        let marker = active.join(format!("confirm-directory-{key}"));
+        if gone {
+            std::fs::remove_dir_all(&active).unwrap();
+        } else {
+            // Block creation of the marker even on Windows, without changing ACLs.
+            std::fs::write(&marker, b"unrelated").unwrap();
+        }
+        let params = json!({"path": song});
+        confine(Some(&AutomationRoots::local()), || {
+            assert!(e.execute("session.save_as", &params).is_err());
+        });
+        assert!(e.is_dirty() && !dest.exists());
+        let saved = run(&mut e, "session.save_as", params);
+        assert!(saved["warning"].as_str().unwrap().contains("recovery folder"));
+        assert!(!e.is_dirty() && e.needs_recovery_copy());
+        check_saved_vocal(&song);
+        if !gone {
+            assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated");
+            std::fs::remove_file(marker).unwrap();
+        }
+        run(&mut e, "session.save", json!({}));
+        if !gone {
+            assert!(!e.needs_recovery_copy());
+        }
+        drop(e);
+        assert!(leftovers(&root).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovered_work_can_be_saved_to_another_folder_when_the_autosave_is_read_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let (mut e, active) = recovered_vocal(&root);
+    let original = active.metadata().unwrap().permissions();
+    std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let song = dir.path().join("New/Song.scraft");
+    let saved = e.execute("session.save_as", &json!({"path": song}));
+    std::fs::set_permissions(&active, original).unwrap();
+    saved.unwrap();
+    assert!(!e.is_dirty());
+    check_saved_vocal(&song);
+    run(&mut e, "session.save", json!({}));
+    drop(e);
+    assert!(leftovers(&root).is_empty());
+}
+
+#[test]
+fn scoped_save_keeps_the_replacement_until_an_unscoped_save_confirms_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let (mut e, _) = recovered_vocal(&root);
+    let song = dir.path().join("New/Song.scraft");
+    confine(Some(&AutomationRoots::local()), || {
+        run(&mut e, "session.save_as", json!({"path":song}));
+    });
+    assert!(!e.is_dirty() && e.needs_recovery_copy());
+    drop(e);
+    let mut e = session(&root);
+    let left = found(&mut e);
+    assert_eq!(left.len(), 1);
+    let opened = run(&mut e, "session.recovery.open", json!({"dir":left[0]["dir"]}));
+    assert_eq!(opened["removed"], false);
+    assert!(e.session().track_by_name("Vocal").is_some());
+    run(&mut e, "session.save_as", json!({"path":song,"replace":true}));
+    drop(e);
+    assert!(leftovers(&root).is_empty());
+}
+
+#[test]
+fn opening_a_second_recovery_keeps_the_first_after_a_scoped_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let (mut e, _) = recovered_vocal(&root);
+    confine(Some(&AutomationRoots::local()), || {
+        run(&mut e, "session.save_as", json!({"path": dir.path().join("Song.scraft")}));
+    });
+    assert!(!e.is_dirty() && e.needs_recovery_copy());
+
+    let mut other = session(&root);
+    run(&mut other, "track.new", json!({"name": "Drums"}));
+    drop(other);
+    let drums = found(&mut e);
+    assert_eq!(drums.len(), 1);
+    run(&mut e, "session.recovery.open", json!({"dir": drums[0]["dir"]}));
+    assert!(e.session().track_by_name("Drums").is_some());
+
+    let mut next = session(&root);
+    let vocal = found(&mut next);
+    assert_eq!(vocal.len(), 1);
+    run(&mut next, "session.recovery.open", json!({"dir": vocal[0]["dir"]}));
+    assert!(next.session().track_by_name("Vocal").is_some());
+}
+
 #[test]
 fn a_replaced_session_leaves_nothing_and_the_new_one_is_autosaved() {
     let dir = folder("replaced");
     let mut e = session(&dir);
     run(&mut e, "track.new", json!({"name": "Old"}));
-    run(&mut e, "session.new", json!({"name": "Second"}));
+    run(&mut e, "session.new", json!({"name": "Second", "replace": true}));
     run(&mut e, "track.new", json!({"name": "New"}));
     drop(e);
     let left = leftovers(&dir);
     assert_eq!(left.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Second"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovered_work_can_be_recovered_again_until_it_is_saved() {
+    let dir = folder("again");
+    let root = dir.join("Autosave");
+    let mut e = session(&root);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    drop(e);
+    let mut e = session(&root);
+    let left = found(&mut e)[0]["dir"].clone();
+    run(&mut e, "session.recovery.open", json!({"dir": left}));
+    run(&mut e, "track.new", json!({"name": "Drums"}));
+    run(&mut e, "session.new", json!({"replace": true}));
+    let left = found(&mut e);
+    assert_eq!(left.len(), 1);
+    run(&mut e, "session.recovery.open", json!({"dir": left[0]["dir"]}));
+    assert!(["Vocal", "Drums"].iter().all(|name| e.session().track_by_name(name).is_some()));
+    run(&mut e, "session.save", json!({"path": dir.join("Song.scraft")}));
+    run(&mut e, "track.new", json!({"name": "Bass"}));
+    run(&mut e, "session.new", json!({"replace": true}));
+    assert!(found(&mut e).is_empty(), "the work is in its session file now");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -120,6 +266,33 @@ fn listing_keeps_work_older_than_its_session_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Automation folders can change during a session. The autosave in the old one goes once the new one has the work.
+#[test]
+fn the_autosave_in_the_old_folder_stays_until_the_new_one_has_the_work() {
+    let dir = folder("moved");
+    let (old, new) = (dir.join("Old"), dir.join("New"));
+    // Which of the two tracks each autosave under a folder has.
+    let kept = |root: &Path| -> Vec<[bool; 2]> {
+        let sessions = std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("session.scraft"));
+        let sessions = sessions.filter_map(|file| std::fs::read(file).ok()).map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
+        sessions.map(|s| ["Vocal", "Drums"].map(|name| s["tracks"].as_array().unwrap().iter().any(|t| t["name"] == name))).collect()
+    };
+    let mut e = session(&old);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    run(&mut e, "session.recovery.list", json!({}));
+    assert_eq!(kept(&old), [[true, false]]);
+    std::fs::write(&new, "a file where the folder should go").unwrap();
+    e.recovery.folder = Some(new.clone());
+    run(&mut e, "track.new", json!({"name": "Drums"}));
+    run(&mut e, "session.recovery.list", json!({}));
+    assert_eq!(kept(&old), [[true, false]], "nothing else holds the work");
+    std::fs::remove_file(&new).unwrap();
+    // The end of the session tries once more.
+    drop(e);
+    assert_eq!((kept(&old), kept(&new)), (vec![], vec![[true, true]]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_failing_autosave_is_reported_until_it_works() {
     let dir = folder("failing");
@@ -156,6 +329,36 @@ fn an_autosave_that_failed_is_written_when_the_session_ends() {
     std::fs::remove_file(&root).unwrap();
     drop(e);
     assert_eq!(leftovers(&root).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Edits to recovered work that only waited for the next try are in what stays when another session
+/// takes its place.
+#[test]
+fn edits_waiting_after_a_failed_autosave_stay_when_the_session_is_replaced() {
+    let dir = folder("waiting-edit");
+    let root = dir.join("Autosave");
+    let mut e = session(&root);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    drop(e);
+    let mut e = session(&root);
+    let left = found(&mut e).remove(0);
+    run(&mut e, "session.recovery.open", json!({"dir": left["dir"]}));
+
+    // A folder in the session's place can't be replaced by a file.
+    let file = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path().join("session.scraft");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    run(&mut e, "track.new", json!({"name": "Bass"}));
+    assert!(run(&mut e, "session.recovery.list", json!({}))["autosave_error"].is_string());
+    run(&mut e, "track.new", json!({"name": "Drums"}));
+    std::fs::remove_dir(&file).unwrap();
+    run(&mut e, "session.new", json!({"replace": true}));
+
+    let left = found(&mut e).remove(0);
+    run(&mut e, "session.recovery.open", json!({"dir": left["dir"]}));
+    assert!(e.session().track_by_name("Drums").is_some(), "the edit that waited");
+    drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -252,9 +455,51 @@ fn work_being_recovered_is_not_opened_or_deleted_by_another() {
     drop(e);
     let left = leftovers(&dir).remove(0);
     let claim = autosave::claim(&left).unwrap();
-    assert!(autosave::claim(&left).is_err() && !autosave::discard(&left) && left.dir.join("session.scraft").is_file());
+    assert!(autosave::claim(&left).is_err() && autosave::discard(&left).is_err() && left.dir.join("session.scraft").is_file());
     assert!(claim.discard() && !left.dir.exists());
     assert!(autosave::claim(&left).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saving_leaves_no_autosave_folder_in_an_agents_write_root() {
+    let dir = folder("saved");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut e = session(&dir);
+    confine(AutomationRoots::new(&[&work], &[&work]).unwrap().as_ref(), || {
+        run(&mut e, "track.new", json!({"name": "Vocal"}));
+        // (waits for the write)
+        found(&mut e);
+        assert!(work.join(AGENT_FOLDER).is_dir());
+        run(&mut e, "session.save", json!({"path": work.join("Song.scraft")}));
+        let gone = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            !work.join(AGENT_FOLDER).exists()
+        });
+        assert!(gone, "while the session is still open");
+    });
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Linux allows any bytes in a folder's name.
+#[cfg(target_os = "linux")]
+#[test]
+fn work_in_a_folder_whose_name_is_not_text_is_listed_and_discarded() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = folder("not-text");
+    let mut e = session(&dir);
+    run(&mut e, "track.new", json!({"name": "Vocal"}));
+    drop(e);
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"Vocal \xff"));
+    std::fs::rename(&leftovers(&dir)[0].dir, &odd).unwrap();
+    let mut e = session(&dir);
+    let left = found(&mut e);
+    assert_eq!(left.len(), 1);
+    run(&mut e, "session.recovery.discard", json!({"dir": left[0]["dir"]}));
+    assert!(!odd.exists());
+    drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
