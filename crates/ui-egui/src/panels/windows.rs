@@ -394,9 +394,10 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
             let col_note = header_w("Note").max(measure("C#-1".into()) + 8.0);
             let col_vel = header_w("Vel").max(ui.spacing().interact_size.x + 12.0);
             let col_len = header_w("Length").max(mono_digit * 8.0) + 4.0;
-            let col_del = ui.spacing().interact_size.y + 4.0;
+            let close = crate::widgets::close_button_size(ui);
+            let col_del = close.x.max(ui.spacing().interact_size.y) + 4.0;
             let cols = [col_start, col_note, col_vel, col_len, col_del];
-            let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+            let row_height = close.y.max(ui.spacing().interact_size.y).max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
             ui.horizontal(|ui| {
                 for (h, w) in ["Start (ticks)", "Note", "Vel", "Length", ""].into_iter().zip(cols) {
                     fixed_cell(ui, w, row_height, |ui| {
@@ -405,46 +406,50 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
             ui.rule();
-            egui::ScrollArea::vertical().id_salt("evl_rows").show_rows(ui, row_height, notes.len(), |ui, range| {
-                for i in range {
-                    let n = &notes[i];
-                    ui.push_id(i, |ui| {
-                        let bg = (i % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
-                        let row = ui.horizontal(|ui| {
-                            fixed_cell(ui, col_start, row_height, |ui| {
-                                ui.caption(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
-                            });
-                            fixed_cell(ui, col_note, row_height, |ui| {
-                                ui.caption(soundcraft_midi::note_name(n.pitch));
-                            });
-                            fixed_cell(ui, col_vel, row_height, |ui| {
-                                let mut v = i64::from(n.velocity);
-                                let velocity =
-                                    ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
-                                if velocity.changed() {
-                                    actions.push(EventListAction::EditVelocity { index: i, velocity: v });
-                                }
-                                // Selecting typed text with the mouse is a drag too, but not the end of the edit. The step of
-                                // something else, such as an automation pass, goes on.
-                                let ended = velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus());
-                                if ended {
-                                    actions.push(EventListAction::EndMerge { index: i });
-                                }
-                            });
-                            fixed_cell(ui, col_len, row_height, |ui| {
-                                ui.caption(n.length.to_string());
-                            });
-                            fixed_cell(ui, col_del, row_height, |ui| {
-                                if crate::widgets::close_button(ui, "Delete note").clicked() {
-                                    actions.push(EventListAction::Delete { index: i });
-                                }
-                            });
+            let area = egui::ScrollArea::vertical().id_salt("evl_rows");
+            crate::widgets::long_list(ui, area, row_height, notes.len(), |ui, i| {
+                let n = &notes[i];
+                let mut focused = false;
+                ui.push_id(i, |ui| {
+                    let bg = (i % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
+                    let row = ui.horizontal(|ui| {
+                        fixed_cell(ui, col_start, row_height, |ui| {
+                            ui.caption(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
                         });
-                        if let Some(bg) = bg {
-                            ui.painter().set(bg, egui::Shape::rect_filled(row.response.rect, 0.0, ui.visuals().faint_bg_color));
-                        }
+                        fixed_cell(ui, col_note, row_height, |ui| {
+                            ui.caption(soundcraft_midi::note_name(n.pitch));
+                        });
+                        fixed_cell(ui, col_vel, row_height, |ui| {
+                            let mut v = i64::from(n.velocity);
+                            let velocity =
+                                ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                            focused |= crate::widgets::follow_focus(&velocity);
+                            if velocity.changed() {
+                                actions.push(EventListAction::EditVelocity { index: i, velocity: v });
+                            }
+                            // Selecting typed text with the mouse is a drag too, but not the end of the edit. The step of
+                            // something else, such as an automation pass, goes on.
+                            let ended = velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus());
+                            if ended {
+                                actions.push(EventListAction::EndMerge { index: i });
+                            }
+                        });
+                        fixed_cell(ui, col_len, row_height, |ui| {
+                            ui.caption(n.length.to_string());
+                        });
+                        fixed_cell(ui, col_del, row_height, |ui| {
+                            let delete = crate::widgets::close_button(ui, "Delete note");
+                            focused |= crate::widgets::follow_focus(&delete);
+                            if delete.clicked() {
+                                actions.push(EventListAction::Delete { index: i });
+                            }
+                        });
                     });
-                }
+                    if let Some(bg) = bg {
+                        ui.painter().set(bg, egui::Shape::rect_filled(row.response.rect, 0.0, ui.visuals().faint_bg_color));
+                    }
+                });
+                focused
             });
         }
         for action in actions {

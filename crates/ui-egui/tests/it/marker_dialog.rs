@@ -1030,3 +1030,112 @@ fn memory_locations_show_how_long_a_selection_is() {
         assert_eq!(h.query_all_by_label(length).count(), 1, "{format:?}");
     }
 }
+
+/// The list is scrolled while a name is typed: the name is kept once something else is clicked.
+#[test]
+fn a_name_typed_in_memory_locations_survives_a_scroll() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    for i in 2..60 {
+        app.run("markers.add", json!({"name": format!("Loc {i}"), "at": i * 48_000})).unwrap();
+    }
+    app.run("window.memory_locations", json!({"value": true})).unwrap();
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 900.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let name = |h: &Harness<'_, SoundApp>, nth| h.get_all_by_role_and_label(Role::TextInput, "Name").nth(nth).unwrap().rect().center();
+    let at = name(&h, 1);
+    let click = |h: &mut Harness<'_, SoundApp>, pos| {
+        h.event(Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+    };
+    click(&mut h, at);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("Door slam".into()));
+    h.run_steps(2);
+    let modifiers = Modifiers::NONE;
+    let (unit, phase, source) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move, egui::MouseWheelSource::Unknown);
+    h.event(Event::MouseWheel { unit, delta: vec2(0.0, -600.0), phase, source, modifiers });
+    h.run_steps(20);
+    click(&mut h, at);
+    let names: Vec<_> = h.state().engine.session().markers.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(names[1], "Door slam", "the typed name is kept: {names:?}");
+}
+
+/// Scrolling Memory Locations across row boundaries moves rows steadily without jumping or overlapping.
+#[test]
+fn scrolling_memory_locations_across_a_row_boundary_does_not_jump() {
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    for i in 2..=40 {
+        app.run("markers.add", json!({"name": format!("Loc {i}"), "at": i * 48_000})).unwrap();
+    }
+    app.run("window.memory_locations", json!({"value": true})).unwrap();
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 900.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let deletes: Vec<_> = h.query_all_by_label_contains("Delete marker #").map(|n| n.rect()).collect();
+    assert!(deletes.len() >= 4);
+    for pair in deletes.windows(2) {
+        assert!(pair[1].top() >= pair[0].bottom(), "adjacent delete buttons must not overlap: {pair:?}");
+    }
+    let row_y = |h: &Harness<'_, SoundApp>, value: &str| {
+        h.query_all_by_role_and_label(Role::TextInput, "Name")
+            .find(|n| n.value().as_deref() == Some(value))
+            .expect("tracked row stays visible")
+            .rect()
+            .top()
+    };
+    let hover = h.get_all_by_role_and_label(Role::TextInput, "Name").nth(2).unwrap().rect().center();
+    h.event(Event::PointerMoved(hover));
+    h.run_steps(2);
+    let mut prev = row_y(&h, "Loc 6");
+    let mut deltas = Vec::new();
+    for _ in 0..10 {
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -5.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(10);
+        let now = row_y(&h, "Loc 6");
+        deltas.push(prev - now);
+        prev = now;
+    }
+    for (step, delta) in deltas.iter().enumerate() {
+        assert!((*delta - 5.0).abs() < 0.75, "step {step} jumped instead of scrolling 5 pt: deltas={deltas:?}");
+    }
+}
+
+/// Long selections (e.g. 20+ minutes) keep the Type, Track and action columns aligned across every row.
+#[test]
+fn memory_locations_columns_stay_aligned_with_a_long_selection() {
+    use soundcraft_time::TimeFormat;
+    let mut app = SoundApp::new(engine(), None, Services::default());
+    app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
+    app.run("markers.add", json!({"name": "Short", "kind": "selection", "start": 0, "end": 48_000 * 10})).unwrap();
+    app.run("markers.add", json!({"name": "Long", "kind": "selection", "start": 0, "end": 48_000 * 60 * 25})).unwrap();
+    let mut h = harness(app);
+    for format in [TimeFormat::BarsBeats, TimeFormat::MinSecs, TimeFormat::Timecode, TimeFormat::Samples] {
+        h.state_mut().engine.session_mut().edit.main_counter = format;
+        h.run_steps(3);
+        let edit_x = |label: &str| h.get_by_role_and_label(Role::Button, label).rect().left();
+        let x1 = edit_x("Edit #1 Verse");
+        let x2 = edit_x("Edit #2 Short");
+        let x3 = edit_x("Edit #3 Long");
+        assert!((x1 - x2).abs() < 0.5 && (x1 - x3).abs() < 0.5, "{format:?}: action column shifted: Verse={x1}, Short={x2}, Long={x3}");
+    }
+}

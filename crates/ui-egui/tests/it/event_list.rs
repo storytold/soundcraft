@@ -179,3 +179,96 @@ fn a_large_event_list_builds_only_visible_rows() {
     let shown = h.query_all_by_role_and_label(Role::SpinButton, "Note velocity").count();
     assert!(shown > 0 && shown < 50, "expected only visible rows to be built, built {shown} of 300");
 }
+
+/// Tab goes through all notes, also those out of sight, and Shift+Tab back.
+#[test]
+fn tab_reaches_every_note_of_a_long_event_list() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "midi", "name": "Keys"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 960_000})).unwrap()["clip"].clone();
+    for i in 0..40 {
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": i * 240, "velocity": i + 1})).unwrap();
+    }
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    app.run("window.event_list", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    assert!(h.query_all_by_role_and_label(Role::SpinButton, "Note velocity").count() < 40, "some notes are out of sight");
+    h.get_all_by_role_and_label(Role::SpinButton, "Note velocity").next().unwrap().focus();
+    h.run_steps(3);
+    let on = |h: &Harness<'_, SoundApp>, note: i32| {
+        let shown = (note + 1).to_string();
+        let mut fields = h.query_all(egui_kittest::kittest::By::new().label("Note velocity"));
+        fields.any(|n| n.is_focused() && n.value().is_some_and(|v| v == shown))
+    };
+    // Two stops a note: its velocity and its delete button.
+    for (note, modifiers) in (1..40).map(|n| (n, Modifiers::NONE)).chain((0..39).rev().map(|n| (n, Modifiers::SHIFT))) {
+        for _ in 0..2 {
+            h.key_press_modifiers(modifiers, Key::Tab);
+            h.run_steps(2);
+        }
+        assert!(on(&h, note), "the focus is on note {note}, {modifiers:?}");
+    }
+}
+
+/// Scrolling across row boundaries moves visible rows steadily without jumping or overlapping.
+#[test]
+fn scrolling_a_long_event_list_across_a_row_boundary_does_not_jump() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "midi", "name": "Keys"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 960_000})).unwrap()["clip"].clone();
+    for i in 0..40 {
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": i * 240, "velocity": i + 1})).unwrap();
+    }
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    app.run("window.event_list", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let deletes: Vec<_> = h.query_all_by_role_and_label(Role::Button, "Delete note").map(|n| n.rect()).collect();
+    assert!(deletes.len() >= 4);
+    for pair in deletes.windows(2) {
+        assert!(pair[1].top() >= pair[0].bottom(), "adjacent delete buttons must not overlap: {pair:?}");
+    }
+    let row_y = |h: &Harness<'_, SoundApp>, value: &str| {
+        h.query_all_by_role_and_label(Role::SpinButton, "Note velocity")
+            .find(|n| n.value().as_deref() == Some(value))
+            .expect("tracked row stays visible")
+            .rect()
+            .top()
+    };
+    let hover = h.get_all_by_role_and_label(Role::SpinButton, "Note velocity").nth(2).unwrap().rect().center();
+    h.event(Event::PointerMoved(hover));
+    h.run_steps(2);
+    let mut prev = row_y(&h, "6");
+    let mut deltas = Vec::new();
+    for _ in 0..10 {
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -5.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(10);
+        let now = row_y(&h, "6");
+        deltas.push(prev - now);
+        prev = now;
+    }
+    for (step, delta) in deltas.iter().enumerate() {
+        assert!((*delta - 5.0).abs() < 0.75, "step {step} jumped instead of scrolling 5 pt: deltas={deltas:?}");
+    }
+}

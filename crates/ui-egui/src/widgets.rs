@@ -273,6 +273,51 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
+/// The rendered size of [`close_button`] in `ui`, for aligning fixed-height list rows and columns.
+pub(crate) fn close_button_size(ui: &Ui) -> egui::Vec2 {
+    use craft_ui::contract::Show as _;
+    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).measure_in(ui, craft_behavior::Proposal::Ideal)
+}
+
+/// A long list in `area` that builds only the rows in sight, each `height` high. `add` draws a row and says whether the
+/// keyboard focus is in it. That row and its neighbors are built out of sight too: Tab goes on through the whole list,
+/// and scrolling doesn't take the focus from a field while something is typed there.
+pub(crate) fn long_list(ui: &mut Ui, area: egui::ScrollArea, height: f32, count: usize, mut add: impl FnMut(&mut Ui, usize) -> bool) {
+    let gap = ui.spacing().item_spacing.y;
+    area.show_viewport(ui, |ui, view| {
+        ui.set_height(((height + gap) * count as f32 - gap).max(0.0));
+        let key = ui.scope_id().with("focused_rows");
+        let first = (view.min.y / (height + gap)).floor().max(0.0) as usize;
+        let last = ((view.max.y / (height + gap)).ceil().max(0.0) as usize + 1).min(count);
+        let mut rows: Vec<usize> = (first.min(last)..last).collect();
+        // Two while the focus moves: the row that loses it is built once more, to take over what was typed.
+        for row in ui.data(|d| d.get_temp::<Vec<usize>>(key)).unwrap_or_default() {
+            rows.extend(row.saturating_sub(1)..(row + 2).min(count));
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let list = ui.max_rect();
+        let mut focused = Vec::new();
+        for row in rows {
+            let place = Rect::from_min_size(pos2(list.left(), list.top() + row as f32 * (height + gap)), vec2(list.width(), height));
+            // An id of its own: which rows are built must not change those of the others.
+            let builder = egui::UiBuilder::new().scope_id(ui.scope_id().with(row)).max_rect(place);
+            if ui.scope_builder(builder, |ui| add(ui, row)).inner {
+                focused.push(row);
+            }
+        }
+        ui.data_mut(|d| if focused.is_empty() { d.remove::<Vec<usize>>(key) } else { _ = d.insert_temp(key, focused) });
+    });
+}
+
+/// A control the keyboard moves to is scrolled into view, sideways too. Says whether it has the focus.
+pub(crate) fn follow_focus(resp: &Response) -> bool {
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    resp.has_focus()
+}
+
 /// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
 pub(crate) fn primary_button(label: &str) -> crate::controls::Action {
     let t = Tokens::current();
