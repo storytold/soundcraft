@@ -214,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Commit...",
             ["Track"],
             Some("Alt+Shift+C"),
-            "{tracks?} → tracks; a warning and failed_plugins as file.bounce_mix gives them",
+            "{tracks?} → tracks; a warning, failed_plugins and missing_plugins as file.bounce_mix gives them",
             has_selection,
             commit
         ),
@@ -340,7 +340,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
+                crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
                 Ok(json!({"clips": ids}))
             }
         ),
@@ -448,7 +448,7 @@ pub fn can_create_track(kind: TrackKind) -> bool {
 }
 
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
-fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
+pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
     let kind = match str_param(p, "kind") {
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
@@ -475,7 +475,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
         Some(value) => {
             let id = value.as_str().ok_or_else(|| bad("track.new", "`instrument` must be a plugin id string"))?;
             if kind == TrackKind::Instrument {
-                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", format!("unknown plugin `{id}`")))?;
+                let info = super::clap::plugin_info(id).ok_or_else(|| bad("track.new", super::clap::no_plugin(id)))?;
                 if !info.is_instrument {
                     return Err(bad("track.new", format!("`{id}` is not an instrument")));
                 }
@@ -485,8 +485,9 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             }
         }
     };
+    let device_inputs = e.device_inputs;
     let s = e.session_mut();
-    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count)).into_iter().flatten();
+    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count, device_inputs)).into_iter().flatten();
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
@@ -1115,7 +1116,6 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let s = e.session_mut();
-    let gain_bypassed = crate::clip_effects::bypassed_gains(s);
     let folders = summing_folders(s, &tracks);
     let mut out = Vec::new();
     let mut copies = Vec::new();
@@ -1133,9 +1133,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
-                    let bypassed = gain_bypassed.contains(&c.id);
-                    c.id = s.new_clip_id();
-                    crate::clip_effects::bypass_gain(s, c.id, bypassed);
+                    c.id = crate::clip_effects::id_for_copy(s, c.id);
                 }
             }
         }
@@ -1154,6 +1152,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
         s.edit.values.extend(midi);
+        let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt.id);
+        s.edit.flags.extend(key_names);
         // The copy plays to the same MIDI output as the original.
         if let Some(midi) = soundcraft_model::MidiOutput::of(&s.edit, t).map(|o| (o.device.to_string(), o.channel)) {
             soundcraft_model::MidiOutput::store(&mut s.edit, nt.id, Some(soundcraft_model::MidiOutput { device: &midi.0, channel: midi.1 }));
@@ -1637,7 +1637,7 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
 /// The bus the members of `folder` sum through: a routing folder's own. A basic folder has none,
 /// whatever its input says, so its members play into the nearest routing folder around it (walks at
 /// most 64 levels), and through their own outputs when there is none.
-fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
+pub(super) fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
     let mut folder = s.track(folder)?;
     for _ in 0..64 {
         if folder.kind != TrackKind::BasicFolder {
@@ -1885,6 +1885,7 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // A track's own markers go with it.
     s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
+    super::key_names::drop_key_names_without_a_track(s);
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
         reroute_deleted_bus(s, bus, &replacement);
@@ -2183,14 +2184,15 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    let (mut out, mut failed, mut missing) = (Vec::new(), Vec::new(), Vec::new());
     for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
+        if let Some(id) = crate::io::commit_track(e, t, &mut failed, &mut missing)? {
             out.push(id);
         }
     }
     let mut reply = json!({"tracks": out});
     crate::io::report_failed_plugins(&mut reply, &failed);
+    crate::io::report_missing_plugins(&mut reply, &missing);
     Ok(reply)
 }
 
@@ -2419,6 +2421,11 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
     let id = if input { "track.input" } else { "track.output" };
     let tracks = tracks_required(e, "track.route", p)?;
+    // An audio track being recorded keeps its input to the end of the pass (as Undo and Redo do).
+    let records_audio = |t: &TrackId| e.session().track(*t).is_some_and(crate::keeps_input_in_pass);
+    if input && e.transport.recording && tracks.iter().any(records_audio) {
+        return Err(crate::EngineError::Disabled("track.input".into(), "can't change an input while recording".into()));
+    }
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", false);
     let cascade = crate::cmd::flag_param(p, id, "cascade")?;

@@ -155,7 +155,13 @@ fn a_change_made_just_before_the_window_closed_is_kept() {
     song.run(3);
     song.pick(NEW);
     song.window.store(false, Ordering::Relaxed);
-    song.run(3);
+    // Closing triggers a read. The confirming read waits longer if the first
+    // took longer on this computer. Advance frames until it reaches the song.
+    assert!((0..100).any(|_| {
+        song.run(5);
+        song.modified()
+    }));
+    song.run(1);
     assert!(song.brings_back(NEW));
 }
 

@@ -1,8 +1,8 @@
 //! The Edit window toolbar.
 
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
-use crate::theme::{Tokens, bold, mono, regular};
-use crate::widgets::show_focus;
+use crate::theme::{Tokens, bold, paint_numerals, regular};
+use crate::widgets::{expose_menu_button, expose_toggle, show_focus};
 use crate::{SoundApp, icons};
 use craft_ui::buttons::ButtonOutput;
 use craft_ui::contract::{Props as _, Show as _};
@@ -14,7 +14,7 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, NoteValue, TimeForm
 
 pub(crate) mod keys;
 
-use keys::{face, frame_face, icon_key, lit_fill, off_fill, readout_key, solid_face, text_key};
+use keys::{face, frame_face, icon_key, lit_fill, off_fill, preset_key, readout_key, solid_face, text_key};
 
 pub const HEIGHT: f32 = 85.0;
 
@@ -139,9 +139,13 @@ fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Toke
     if m == EditMode::Shuffle && state.locked {
         icons::draw(p, Rect::from_center_size(cell.center(), vec2(15.0, 15.0)), "lock", fg);
     } else {
-        let txt = if m == EditMode::Grid && state.cur == EditMode::GridRelative { "REL GRID" } else { label };
-        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(txt), bold(10.5), fg);
+        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(mode_text(m, state.cur, label)), bold(10.5), fg);
     }
+}
+
+/// The English word on the cell of mode `m` while `cur` is the edit mode: Grid's cell tells Relative Grid apart.
+fn mode_text(m: EditMode, cur: EditMode, label: &str) -> &str {
+    if m == EditMode::Grid && cur == EditMode::GridRelative { "REL GRID" } else { label }
 }
 
 /// The Shuffle, Spot, Slip and Grid mode selector with its keyboard hints and relative-grid state.
@@ -180,11 +184,13 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
             let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
             // The first of its keys that was not given to another command, or a dash.
             let key = keys.into_iter().find(|k| !given_away(k)).unwrap_or("–");
-            let button = keys::button(ui.scope_id().with(("mode", label)), label).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
+            // The word on the cell, in the interface language; the id stays with the English one.
+            let name = crate::localization::text(mode_text(m, state.cur, label));
+            let button = keys::button(ui.scope_id().with(("mode", label)), name).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
             let resp = button.show_at(ui, cell).response;
             draw_mode_cell(ui.painter(), cell, &resp, &t, m, &state, label);
             // One of four, where craft-ui's button is a switch.
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             if resp.clicked() {
                 mode_click(app, m, ui.input(|i| i.modifiers));
             }
@@ -260,7 +266,7 @@ fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
             if i > 0 {
                 top.add_space(-1.0);
             }
-            let resp = icon_key(&mut top, vec2(width, LARGE[1]), icon, false, &tip);
+            let resp = icon_key(&mut top, vec2(width, LARGE[1]), icon, None, &tip);
             if resp.clicked() {
                 let _ = app.run(command, params);
             }
@@ -273,7 +279,9 @@ fn zoom_group(app: &mut SoundApp, ui: &mut Ui) {
                 presets.add_space(-1.0);
             }
             let tip = "Zoom preset (click to recall, Cmd-click to store)";
-            let resp = text_key(&mut presets, vec2(width, SMALL[1]), &i.to_string(), false, tip);
+            // Each preset is named by its number, so the five are told apart.
+            let name = format!("{} {i}", crate::localization::text("Zoom Preset"));
+            let resp = preset_key(&mut presets, vec2(width, SMALL[1]), &i.to_string(), &name, tip);
             if resp.clicked() {
                 let store = ui.input(|x| x.modifiers.command);
                 let _ = app.run("view.zoom_preset", json!({"preset": i, "store": store}));
@@ -336,6 +344,7 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             drawn.push(resp);
         }
         show_joined_focus(ui, &drawn);
+        expose_toggle(&smart, crate::localization::text("Smart Tool"), cur == Tool::Smart);
         // All four sides of it: the toolbar cuts off what sticks out at the top.
         show_focus(ui.painter(), smart.rect.intersect(ui.clip_rect()), &smart);
         if smart.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
@@ -396,12 +405,14 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         // The readouts keep their places; the clear-solos key takes a column at the right edge.
         let r = Rect::from_min_max(whole.min, pos2(whole.max.x - SOLO_COLUMN, whole.max.y));
         clear_solos_key(app, ui, Rect::from_min_size(pos2(r.max.x, whole.min.y + 6.0), vec2(SOLO_COLUMN - 6.0, SMALL[1])));
-        let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 178.0, r.min.y + 35.0));
+        // Down to the rule above the sub counter, so the counter is centred in its space.
+        let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 178.0, r.max.y - 23.0));
         let txt = fmt_pos(app, pos, main_fmt);
-        ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
+        paint_numerals(ui.painter(), pos2(main_r.max.x - 18.0, main_r.center().y), txt, 24.0, t.counter_text);
         let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
         icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
         show_focus(ui.painter(), main_r, &resp);
+        expose_menu_button(&resp, crate::localization::text("Main Counter"));
         format_menu(app, &resp, main_fmt, "view.main_counter");
         ui.painter().vline(r.min.x + 177.5, r.min.y + 6.0..=r.min.y + 44.0, Stroke::new(1.0, t.counter_rule));
         // Start / End / Length.
@@ -414,17 +425,18 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         for (i, (label, val)) in rows.iter().enumerate() {
             let y = r.min.y + 12.5 + i as f32 * 12.0;
             ui.painter().text(pos2(r.min.x + 219.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
-            ui.painter().text(pos2(r.max.x - 8.0, y), Align2::RIGHT_CENTER, val, mono(11.0), t.counter_text);
+            paint_numerals(ui.painter(), pos2(r.max.x - 8.0, y), val, 10.5, t.counter_text);
         }
         // Sub counter row.
         let y = r.max.y - 12.0;
         ui.painter().line_segment([pos2(r.min.x + 6.0, r.max.y - 22.0), pos2(r.max.x - 6.0, r.max.y - 22.0)], Stroke::new(1.0, t.counter_rule));
         ui.painter().text(pos2(r.min.x + 10.0, y), Align2::LEFT_CENTER, crate::localization::text("Sub"), regular(11.0), t.counter_label);
-        ui.painter().text(pos2(r.min.x + 150.0, y), Align2::RIGHT_CENTER, fmt_pos(app, pos, sub_fmt), mono(11.0), t.counter_text);
+        paint_numerals(ui.painter(), pos2(r.min.x + 150.0, y), fmt_pos(app, pos, sub_fmt), 11.0, t.counter_text);
         let sub_r = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 21.0), pos2(r.min.x + 164.0, r.max.y - 3.0));
         let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
         icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
         show_focus(ui.painter(), sub_r, &sub_resp);
+        expose_menu_button(&sub_resp, crate::localization::text("Sub Counter"));
         format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
         let st = if app.engine.is_dirty() { "modified" } else { "saved" };
         let dev = app.player().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
@@ -507,15 +519,13 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         if !clips_markers {
             draw_compact_note_icon(ui.painter(), gr, grid, t.counter_text);
         }
-        ui.painter().text(
-            pos2(gr.max.x - 14.0, gr.center().y),
-            Align2::RIGHT_CENTER,
-            crate::localization::text(&grid_label),
-            mono(11.0),
-            t.counter_text,
-        );
+        let grid_text = crate::localization::text(&grid_label);
+        paint_numerals(ui.painter(), pos2(gr.max.x - 14.0, gr.center().y), grid_text, 11.0, t.counter_text);
         let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
         show_focus(ui.painter(), gr, &gresp);
+        expose_menu_button(&gresp, crate::localization::text("Grid Value"));
+        // The value is only painted: a screen reader gets it as the description.
+        gresp.ctx.accesskit_node_builder(gresp.id, |node| node.set_description(grid_text));
         value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
         ui.painter().text(
             pos2(r.min.x + 8.0, r.min.y + 33.5),
@@ -526,16 +536,13 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         );
         let nr = Rect::from_min_max(pos2(r.min.x + 50.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
         draw_compact_note_icon(ui.painter(), nr, nudge, t.counter_text);
-        ui.painter().text(
-            pos2(nr.max.x - 14.0, nr.center().y),
-            Align2::RIGHT_CENTER,
-            compact_grid_label(app.engine.session(), nudge),
-            mono(11.0),
-            t.counter_text,
-        );
+        let nudge_text = compact_grid_label(app.engine.session(), nudge);
+        paint_numerals(ui.painter(), pos2(nr.max.x - 14.0, nr.center().y), &nudge_text, 11.0, t.counter_text);
         ui.painter().hline(r.min.x + 6.0..=r.max.x - 6.0, r.min.y + 22.5, Stroke::new(1.0, t.counter_rule));
         let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
         show_focus(ui.painter(), nr, &nresp);
+        expose_menu_button(&nresp, crate::localization::text("Nudge Value"));
+        nresp.ctx.accesskit_node_builder(nresp.id, |node| node.set_description(nudge_text));
         value_menu(app, &nresp, "view.nudge", nudge, nudge_follow, false, false);
         for rr in [gr, nr] {
             icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
@@ -810,7 +817,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
     } else {
-        icons::draw(ui.painter(), r.shrink(5.0), "play", ink);
+        icons::draw(ui.painter(), r.shrink(3.0), "play", ink);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
@@ -879,7 +886,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         let resp = keys::button(id, &tip("Stop (Space)", "transport.stop", mac)).show_at(&mut top, r).response;
         face(ui.painter(), r, &resp, off_fill(&t, resp.hovered()));
         show_focus(ui.painter(), r, &resp);
-        icons::draw(ui.painter(), r.shrink(5.0), "stop", if playing { t.text } else { t.accent });
+        icons::draw(ui.painter(), r.shrink(3.0), "stop", if playing { t.text } else { t.accent });
         if resp.clicked() {
             let _ = app.run("transport.stop", json!({}));
         }
@@ -890,7 +897,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         let resp = keys::button(id, &name).selected(recording).show_at(&mut top, r).response;
         face(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { off_fill(&t, resp.hovered()) });
         show_focus(ui.painter(), r, &resp);
-        icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
+        icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
         if let Some(why) = app.record_hint() {
             // Below the whole group, so the hint covers none of its buttons.
             let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));
@@ -908,7 +915,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             ("ffwd", "transport.fast_forward", "Fast Forward"),
             ("end", "transport.go_to_end", "Go to End (End)"),
         ] {
-            let resp = icon_key(&mut bottom, SMALL_KEY, icon, false, &tip(name, cmd, mac));
+            let resp = icon_key(&mut bottom, SMALL_KEY, icon, None, &tip(name, cmd, mac));
             // Once when let go, also after a long hold, which `clicked` leaves out.
             if resp.clicks > 0 {
                 let _ = app.run(cmd, json!({}));
@@ -938,13 +945,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         if readout_key(ui, button, co.expand(NEAR), co, name, 10.0, countoff).clicked() {
             let _ = app.run("options.countoff", json!({}));
         }
-        ui.painter().text(
-            pos2(r.max.x - 8.0, co.center().y),
-            Align2::RIGHT_CENTER,
-            crate::localized_format!("{bars} bars", bars = bars),
-            mono(11.0),
-            t.counter_text,
-        );
+        paint_numerals(ui.painter(), pos2(r.max.x - 8.0, co.center().y), crate::localized_format!("{bars} bars", bars = bars), 11.0, t.counter_text);
         ui.painter().text(
             pos2(r.min.x + 60.0, r.min.y + 23.0),
             Align2::RIGHT_CENTER,
@@ -952,7 +953,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
             regular(11.0),
             t.counter_label,
         );
-        ui.painter().text(pos2(r.max.x - 8.0, r.min.y + 23.0), Align2::RIGHT_CENTER, meter, mono(11.0), t.counter_text);
+        paint_numerals(ui.painter(), pos2(r.max.x - 8.0, r.min.y + 23.0), meter, 11.0, t.counter_text);
         ui.painter().text(
             pos2(r.min.x + 60.0, r.min.y + 35.0),
             Align2::RIGHT_CENTER,
@@ -974,12 +975,17 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
 /// or click and type.
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
-    let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), mono(11.0), t.counter_text).size().x;
+    // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
+    let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
+    let w = ui.painter().layout_no_wrap(widest, regular(11.0), t.counter_text).size().x;
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 10.0), pos2(right + 8.0, y + 10.0));
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    c.style_mut().override_font_id = Some(mono(11.0));
+    // The value fills the box and ends at `right`, under the numbers above it, however narrow its digits are.
+    let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_align(egui::Align::Max);
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    c.spacing_mut().button_padding.x = 8.0;
+    c.style_mut().override_font_id = Some(regular(11.0));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.counter_text);
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
@@ -989,7 +995,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.counter_border);
     let mut value = bpm;
     let resp = c
-        .add_sized(rect.size(), egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
+        .add(egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
         .accessible_name(crate::localization::text("Tempo (BPM)"));
     let step = "toolbar_tempo";
     if resp.changed() {
