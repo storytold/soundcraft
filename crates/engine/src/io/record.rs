@@ -726,17 +726,15 @@ struct TakeLoad {
     stream: bool,
 }
 
-/// A take file's audio at the session's rate `hz` (converted at `quality`), and whether it was
-/// recorded at another rate.
-fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, bool), EngineError> {
+/// A take file's audio at the session's rate `hz` (converted at `quality`), and what the file says about itself.
+fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, craft_audio::AudioInfo), EngineError> {
     let bytes = read_file(path)?;
-    let (_, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
-    let resampled = buf.sample_rate != hz && buf.sample_rate > 0;
-    if resampled {
+    let (info, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+    if buf.sample_rate != hz && buf.sample_rate > 0 {
         buf.channels = soundcraft_dsp::offline::resample_with(&buf.channels, buf.sample_rate, hz, quality);
         buf.sample_rate = hz;
     }
-    Ok((buf, resampled))
+    Ok((buf, info))
 }
 
 /// A take file's audio at the session's rate `hz`, and whether it was recorded at another rate.
@@ -753,8 +751,10 @@ fn load_take(path: &Path, hz: u32, load: TakeLoad) -> Result<(Arc<SourceAudio>, 
     {
         return Ok((audio, false));
     }
-    let (buf, resampled) = decode_take(path, hz, load.quality)?;
-    Ok((Arc::new(SourceAudio::new(buf)), resampled))
+    let (buf, info) = decode_take(path, hz, load.quality)?;
+    let audio = Arc::new(SourceAudio::new(buf));
+    super::in_memory::note(&audio, &info, hz);
+    Ok((audio, info.sample_rate != hz && info.sample_rate > 0))
 }
 
 #[cfg(test)]
@@ -3257,6 +3257,8 @@ mod record_tests {
         let (src, streamed) = last_take(&e);
         assert!(!streamed && src.unsaved, "{src:?}");
         assert!(src.frames > frames, "converted up to the session's rate: {}", src.frames);
+        let audio = e.session().pool.get(src.id).expect("its audio");
+        assert_eq!(crate::io::noted(audio), Some(crate::io::InMemory::Rate { file: 44_100, session: 48_000 }), "and the report says so");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

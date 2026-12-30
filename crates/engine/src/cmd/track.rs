@@ -1152,6 +1152,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
         s.edit.values.extend(midi);
+        let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt.id);
+        s.edit.flags.extend(key_names);
         // The copy plays to the same MIDI output as the original.
         if let Some(midi) = soundcraft_model::MidiOutput::of(&s.edit, t).map(|o| (o.device.to_string(), o.channel)) {
             soundcraft_model::MidiOutput::store(&mut s.edit, nt.id, Some(soundcraft_model::MidiOutput { device: &midi.0, channel: midi.1 }));
@@ -1883,6 +1885,7 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // A track's own markers go with it.
     s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
+    super::key_names::drop_key_names_without_a_track(s);
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
         reroute_deleted_bus(s, bus, &replacement);

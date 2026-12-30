@@ -1143,6 +1143,11 @@ impl PluginEditor for Vst3Editor {
         self.link.set_aside(aside);
     }
 
+    /// False without an edit controller, or once the controller gave no view when asked to open.
+    fn has_window(&self) -> bool {
+        self.window && !self.link.viewless()
+    }
+
     fn service_window(&mut self) {
         self.link.service_window();
     }
@@ -1163,10 +1168,6 @@ impl PluginEditor for Vst3Editor {
 
     fn shows_host_values(&self) -> bool {
         true
-    }
-
-    fn has_window(&self) -> bool {
-        self.window
     }
 
     fn set_param(&mut self, id: &str, value: f32) {
