@@ -3,6 +3,7 @@
 mod auto_pan;
 mod cleanq;
 mod fuzz;
+mod multi_reverb;
 mod offline_meters;
 mod offline_normalize;
 mod param_text;

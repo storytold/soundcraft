@@ -32,6 +32,7 @@ pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
 pub use plugins::dynamics::compressed_level_db;
 pub use plugins::eq::{eq1_response, eq7_response};
+pub use plugins::multi_reverb::reverb_seconds;
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
