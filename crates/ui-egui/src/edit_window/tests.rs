@@ -752,14 +752,14 @@ fn continuous_scrolling_resumes_when_the_playhead_catches_up_with_the_middle() {
     let mut h = harness(2);
     h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
     h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    // Freeze before playback so rendering the setup frames cannot move the playhead during the pan.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
     h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
     h.run_steps(4);
     let tl = timeline(&h);
     let x_of_playhead = |h: &Harness<SoundApp>| x_of(h.state().engine.session(), tl, h.state().position());
     let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
     let held = |h: &Harness<SoundApp>| h.state().edit_layout.follow_hold;
-    // The playhead moves with the app clock: freeze it, then one 60 Hz frame at a time.
-    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
     let tick = |h: &mut Harness<SoundApp>| {
         h.state_mut().advance_test_clock(std::time::Duration::from_micros(16_667));
         h.step();
@@ -3993,7 +3993,9 @@ fn pencil_cursor_follows_the_pointer_and_leaves_the_lane() {
     let end = start + vec2(55.0, -7.0);
     let check = |h: &Harness<SoundApp>, at: Pos2| {
         assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
-        assert!(h.output().shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Path(path) if path.fill==egui::Color32::WHITE && path.points.len()==3 && path.points[0].distance(at)<0.01)));
+        // The pencil's point is drawn rounded, so its outline stops just short of the corner at the pointer.
+        assert!(h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path)
+            if path.fill == egui::Color32::WHITE && Rect::from_points(&path.points).left_bottom().distance(at) < 0.5)));
     };
     h.hover_at(start);
     h.step();

@@ -554,13 +554,14 @@ mod native {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let enabled = |app: &SoundApp| menus::item_state(app, "File > Bounce Mix...", Some("file.bounce_mix")).0;
         assert!(enabled(&app));
-        app.leftovers.push(soundcraft_engine::autosave::Leftover {
-            dir: std::env::temp_dir().join("soundcraft-test-not-a-session"),
-            name: "Song".into(),
-            origin: None,
-            saved: std::time::SystemTime::now(),
-            recording: false,
-        });
+        let dir = tempfile::tempdir().unwrap();
+        let writer = soundcraft_engine::autosave::Autosaver::new(dir.path().to_path_buf());
+        writer.write(app.engine.session_arc(), None, None);
+        writer.close(true);
+        writer.flush().unwrap();
+        drop(writer);
+        app.leftovers.extend(soundcraft_engine::autosave::leftovers(dir.path()));
+        assert_eq!(app.leftovers.len(), 1);
         frames(&ctx, &mut app, vec![]);
         assert_ne!(FRONT.get(), ViewportId::ROOT);
         assert!(!enabled(&app));
