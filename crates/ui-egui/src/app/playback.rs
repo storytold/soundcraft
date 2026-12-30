@@ -468,6 +468,9 @@ impl SoundApp {
         if self.stop_play_following()
             && let Some((at, false)) = moved
         {
+            if let Some((_, left)) = self.take_tail.as_mut().and_then(|tail| tail.end.followed.as_mut()) {
+                *left = Range::point(at);
+            }
             self.engine.follow_playback(at);
         }
     }
@@ -6337,6 +6340,49 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// So does a range marked in the Edit window alone, while the selections aren't linked. The timeline goes back to the punch.
+    #[test]
+    fn undo_of_a_take_placed_after_its_tail_keeps_an_edit_selection_made_meanwhile() {
+        let (range, stopped, other) = (Range::new(48_000, 96_000), Range::point(96_000), Range::new(480_000, 960_000));
+        let (mut app, _, dir) = app_after_packets("tail-undo-edit", -142, 100);
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = (range, range);
+        (edit.link_timeline_edit, edit.insertion_follows_playback) = (false, true);
+        app.stop_play();
+        app.run("edit.select", json!({"start": other.start, "end": other.end})).unwrap();
+        assert!(app.take_tail.is_some());
+        finish_tail(&mut app);
+        for (id, at) in [("edit.undo", range), ("edit.redo", stopped), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            let edit = &app.engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (other, at), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Stop and a locate inside the punch range handled in the same frame while the take is in its tail:
+    /// Stop follows playback twice, and Undo still goes back to the punch range rather than the locate point.
+    #[test]
+    fn undo_after_stop_and_locate_inside_the_punch_in_one_frame_goes_back_to_the_punch() {
+        let (range, located) = (Range::new(48_000, 96_000), 60_000);
+        let (mut app, _, dir) = app_after_packets("tail-undo-locate", -142, 100);
+        let edit = &mut app.engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = (range, range);
+        (edit.link_timeline_edit, edit.insertion_follows_playback) = (true, true);
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.engine.transport_requests.push(TransportRequest::Locate(located));
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some());
+        assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::point(located));
+        finish_tail(&mut app);
+        for (id, at) in [("edit.undo", range), ("edit.redo", Range::point(located)), ("edit.undo", range)] {
+            app.run(id, json!({})).unwrap();
+            let edit = &app.engine.session().edit;
+            assert_eq!((edit.selection, edit.timeline_selection), (at, at), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// With no round trip to wait for (no latency reported, record offset 0, no compensation), a

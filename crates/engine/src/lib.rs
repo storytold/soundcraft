@@ -2182,7 +2182,11 @@ impl Engine {
         }
         if let Some(step) = self.undo.last_mut().filter(|step| step.doc.edit.timeline_selection == left) {
             let edit = &mut Arc::make_mut(&mut step.doc).edit;
-            (edit.selection, edit.timeline_selection) = covered;
+            // An edit selection made since Stop stays: unlinked, the timeline's doesn't move with it.
+            if edit.selection == left {
+                edit.selection = covered.0;
+            }
+            edit.timeline_selection = covered.1;
             step.played_to = Some(left);
         }
     }
