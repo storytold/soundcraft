@@ -294,9 +294,8 @@ SoundCraft is **pre-alpha**: it covers 94 % of the incumbent's menu items (measu
 its features by presence, and is roughly 40 % of the way to replacing it for real work: record,
 edit, mix and bounce work end to end, but choosing an audio interface and buffer size,
 recording MIDI from a controller and broader session interchange remain on the alpha checklist.
-[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV or selected
-tracks with embedded packed PCM. When a composition uses embedded audio, its external WAV tracks
-are unavailable for import. AAF export, OMF import/export and native Pro Tools session (.ptx)
+[Desktop-only AAF audio import](docs/file-format-parity.md) supports external PCM WAV and
+embedded packed PCM, also in one composition. AAF export, OMF import/export and native Pro Tools session (.ptx)
 exchange are unavailable.
 
 **Translations:** the Brazilian Portuguese (`pt-BR`) catalog is **100 % complete** for every fixed

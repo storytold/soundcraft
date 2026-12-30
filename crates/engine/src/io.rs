@@ -4362,12 +4362,10 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
-    let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem, session_rate };
-    let audio_folder = std::fs::canonicalize(&base).is_ok_and(|own| own == media_dir).then(|| format!("{stem}{AAF_AUDIO_FOLDER}"));
-    let mut media = BesideAaf { media_dir, audio_folder };
+    let mut media = BesideAaf::new(&aaf, media_dir)?;
     let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover_from(reader, &options, &mut media) {
         Ok(plan) => Ok(plan),
@@ -4386,7 +4384,7 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
 /// own folder, each file is also looked for in the audio folder beside the AAF: the one its locator
 /// names, which stays right when the AAF is renamed, or the one named after the AAF.
 #[cfg(not(target_arch = "wasm32"))]
-struct BesideAaf {
+pub(crate) struct BesideAaf {
     /// Canonical.
     media_dir: PathBuf,
     /// The name of the folder named after the AAF, when `media_dir` is where the AAF is.
@@ -4395,6 +4393,14 @@ struct BesideAaf {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BesideAaf {
+    /// For the AAF at `aaf` and the media folder chosen for it.
+    pub(crate) fn new(aaf: &Path, media_dir: &str) -> Result<Self> {
+        let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        let beside = std::fs::canonicalize(aaf.parent().unwrap_or(Path::new(""))).is_ok_and(|own| own == media_dir);
+        let audio_folder = beside.then(|| format!("{}{AAF_AUDIO_FOLDER}", aaf.file_stem().unwrap_or_default().to_string_lossy()));
+        Ok(Self { media_dir, audio_folder })
+    }
+
     /// The audio folder `name` in the media folder, unless it is a link or leads elsewhere.
     fn folder(&self, name: &str) -> Option<LocalMedia> {
         Some(LocalMedia { media_dir: Some(aaf_audio_folder(&self.media_dir, OsStr::new(name))?) })
