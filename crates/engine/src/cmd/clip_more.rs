@@ -108,19 +108,30 @@ fn same_content(a: &Clip, b: &Clip) -> bool {
     }
 }
 
-fn same_material(a: &Clip, b: &Clip) -> bool {
-    a.length == b.length && (a.loop_id.is_some() && a.loop_id == b.loop_id || same_content(a, b))
+/// How much longer clip `a` is than clip `b`, 0 when they are the same. MIDI is measured in ticks, as its notes are: copies
+/// of a loop at two tempos differ in samples, and so by one can copies at one tempo where a bar is no whole number of them.
+fn longer(s: &Session, a: &Clip, b: &Clip) -> f64 {
+    if a.length == b.length || !matches!((&a.content, &b.content), (ClipContent::Midi { .. }, ClipContent::Midi { .. })) {
+        return a.length.saturating_sub(b.length) as f64;
+    }
+    let ticks = |c: &Clip| s.tempo.samples_to_ticks_f(c.end(), s.sample_rate) - s.tempo.samples_to_ticks_f(c.start, s.sample_rate);
+    let by = ticks(a) - ticks(b);
+    if by.abs() < 1.0 { 0.0 } else { by }
+}
+
+fn same_material(s: &Session, a: &Clip, b: &Clip) -> bool {
+    longer(s, a, b) == 0.0 && (a.loop_id.is_some() && a.loop_id == b.loop_id || same_content(a, b))
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
 /// it is shorter, and no clip of the loop starts where it ends, as the other half of a split clip
 /// does. When `full` is a whole copy (an iteration of the same length ends where it starts), that is
 /// enough. When `full` is the loop's origin alone, `short` also has to hold `full`'s material.
-fn cut_short(clips: &[Clip], full: &Clip, short: &Clip) -> bool {
-    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(x, full));
+fn cut_short(s: &Session, clips: &[Clip], full: &Clip, short: &Clip) -> bool {
+    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(s, x, full));
     full.loop_id.is_some()
         && full.loop_id == short.loop_id
-        && short.length < full.length
+        && longer(s, full, short) > 0.0
         && !clips.iter().any(|x| x.loop_id == short.loop_id && x.start == short.end())
         && (whole_copy() || same_content(full, short))
 }
@@ -132,7 +143,8 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
     let clips = tr.clips();
     let Some(mut cur) = clips.iter().find(|c| c.id == id) else { return Vec::new() };
     let mut guard = 0;
-    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(x, cur) || cut_short(clips, x, cur))) {
+    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(s, x, cur) || cut_short(s, clips, x, cur)))
+    {
         cur = prev;
         guard += 1;
         if guard > clips.len() {
@@ -140,11 +152,11 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
         }
     }
     let mut chain = vec![cur.id];
-    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(x, cur)) {
+    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(s, x, cur)) {
         chain.push(next.id);
         cur = next;
     }
-    if let Some(last) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && cut_short(clips, cur, x)) {
+    if let Some(last) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && cut_short(s, clips, cur, x)) {
         chain.push(last.id);
     }
     chain

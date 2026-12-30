@@ -333,7 +333,6 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         if c.length <= 0 {
             continue;
         }
-        let len = c.length;
         // Where the looped clip ends: the next clip or the session end, or `length` after the start.
         let end = if fill {
             let next = s.track(tid).and_then(|t| t.clips().iter().filter(|x| x.id != c.id && x.start >= c.end()).map(|x| x.start).min());
@@ -341,41 +340,37 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             total.map(|l| c.start.saturating_add(l))
         };
-        // Whole iterations, then one cut short to reach `end` exactly.
-        let (reps, last) = match end {
-            Some(end) => {
-                let span = end.saturating_sub(c.end()).max(0);
-                let (whole, rest) = (span / len, span % len);
-                let reps = whole.saturating_add(i64::from(rest > 0));
-                if reps > MAX_LOOPS {
-                    return Err(bad(
-                        "clip.loop",
-                        format!("“{}” would need {reps} loops to fill that; a clip loops at most {MAX_LOOPS} times", c.name),
-                    ));
-                }
-                (reps, if rest > 0 { rest } else { len })
+        // Whole iterations, each at the tempo where it starts, then one cut short to reach `end` exactly.
+        let place = crate::edit::TickSpan::of(s, c.range(), c.start);
+        let mut copies: Vec<soundcraft_model::Clip> = Vec::new();
+        let mut at = c.end();
+        while end.map_or((copies.len() as i64) < count - 1, |end| at < end) {
+            let mut nc = c.clone();
+            nc.start = at;
+            place.fit(s, tid, &mut nc, at);
+            if copies.len() as i64 >= MAX_LOOPS {
+                let left = end.unwrap_or(at).saturating_sub(at);
+                let reps = MAX_LOOPS.saturating_add(left / nc.length).saturating_add(i64::from(left % nc.length > 0));
+                return Err(bad("clip.loop", format!("“{}” would need {reps} loops to fill that; a clip loops at most {MAX_LOOPS} times", c.name)));
             }
-            None => ((count - 1).clamp(0, MAX_LOOPS), len),
-        };
-        if reps > 0 && c.loop_id.is_none() {
+            at = nc.end();
+            if let Some(end) = end.filter(|end| at > *end) {
+                // The trim also shortens the fades to fit and removes a sync point past the cut.
+                nc.trim_end_to(end);
+            }
+            copies.push(nc);
+        }
+        if !copies.is_empty() && c.loop_id.is_none() {
             let lid = s.alloc();
             if let Some(src) = s.find_clip_mut(id) {
                 src.loop_id = Some(lid);
             }
             c.loop_id = Some(lid);
         }
-        let mut copies = Vec::new();
-        for k in 1..=reps {
-            let mut nc = c.clone();
+        for mut nc in copies {
+            let (at, length) = (nc.start, nc.length);
             nc.start = 0;
-            if k == reps && last < c.length {
-                // `start` is 0 here, so the end is the length; the trim also shortens the fades to fit and removes a sync point past the cut.
-                nc.trim_end_to(last);
-            }
-            copies.push((c.start + c.length * k, nc));
-        }
-        for (at, nc) in copies {
-            let length = nc.length;
+            nc.loop_id = c.loop_id;
             let _ = crate::edit::paste(s, tid, at, &[nc], length, false);
             made += 1;
         }

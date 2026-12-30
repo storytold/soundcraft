@@ -424,21 +424,14 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let follow = s.edit.automation_follows_edit;
     let replace = Some(s.edit.selection).filter(|r| sh && given.is_none() && !r.is_empty());
     let s = e.session_mut();
-    let (mut pasted, mut skipped_lanes, mut length) = (0, 0, cb.length);
+    let (mut pasted, mut skipped_lanes) = (0, 0);
+    let (clips, length) = cb.clips_at(s, &tracks, at);
     for (i, t) in tracks.iter().enumerate() {
-        let Some(clips) = cb.tracks.get(i) else { continue };
+        let Some(clips) = clips.get(i) else { continue };
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
-        let mut clips = clips.clone();
-        // Shuffle lays the clips after a paste out in samples, so there they keep the length they had.
-        for (c, place) in clips.iter_mut().filter(|_| !sh).filter_map(|c| cb.midi_places.get(&c.id).map(|place| (c, place))) {
-            c.start = c.start.saturating_add(at);
-            place.fit(s, *t, c, at);
-            c.start = c.start.saturating_sub(at);
-            length = length.max(c.end());
-        }
-        pasted += ops::paste(s, *t, at, &clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
+        pasted += ops::paste(s, *t, at, clips, length, sh).map_err(|why| bad("edit.paste", why))?.len();
         if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i), s.track_mut(*t)) {
             for l in lanes {
                 if super::not_automatable(tr, &l.param).is_some() {
@@ -565,7 +558,6 @@ fn clear_automation(e: &mut Engine, p: &Value, which: Option<&str>) -> Result<Va
 
 fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let range = range_param(e, "edit.paste_repeat_to_fill", p)?;
-    let len = e.clipboard.length.max(1);
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
     // Only the clips the first repeat places count (a later repeat starts further right), and none when
     // the range is empty. Refused before the session is taken mutably, as in `paste`.
@@ -577,8 +569,10 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut at = range.start;
     let mut n = 0;
     while at < range.end && n < 10_000 {
+        let (clips, len) = cb.clips_at(s, &tracks, at);
+        let len = len.max(1);
         for (i, t) in tracks.iter().enumerate() {
-            if let Some(clips) = cb.tracks.get(i) {
+            if let Some(clips) = clips.get(i) {
                 let trimmed: Vec<_> = clips
                     .iter()
                     .filter(|c| at + c.start < range.end)

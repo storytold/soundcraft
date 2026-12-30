@@ -52,6 +52,13 @@ impl TickSpan {
         TickSpan { start: ticks(range.start) - ticks(origin), length: ticks(range.end) - ticks(range.start) }
     }
 
+    /// How long it is in samples from `at` on, or `length` where that is the same but for a sample of rounding.
+    pub fn length_at(self, s: &Session, at: Samples, length: Samples) -> Samples {
+        let t = TimeCtx::of(s);
+        let new = t.sample_at(t.tempo.samples_to_ticks_f(at, t.sr) + self.length).min(MAX_POSITION).saturating_sub(at);
+        if new.abs_diff(length) <= 1 { length } else { new }
+    }
+
     /// Fits MIDI clip `c`, already moved in samples, to the tempo where it is now. Its notes are timed in ticks, so it
     /// keeps its length in ticks: at a slower tempo its last notes would lie past its end otherwise, and not play. On a
     /// track with a ticks timebase it also keeps its distance from `origin` in ticks, so clips that move together stay
@@ -1269,6 +1276,14 @@ fn copy_automation(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam,
         .collect()
 }
 
+/// Clip `c` on `track`, moved with others so that what was at `from` is at `to`; MIDI fits the tempo there.
+fn landed(s: &Session, track: TrackId, c: &Clip, from: Samples, to: Samples) -> Clip {
+    let mut there = c.clone();
+    there.start = to.saturating_add(c.start.saturating_sub(from));
+    TickSpan::of(s, c.range(), from).fit(s, track, &mut there, to);
+    there
+}
+
 /// Copy clips in Shuffle mode, leaving the originals in place: the copies bound for each track
 /// land together, the earliest on the [`shuffle_slot`] nearest `delta` away (the originals stay,
 /// so they keep their slots), pushing later clips right. A track whose copies would land back on
@@ -1290,13 +1305,12 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
         if at == first && block.iter().all(|l| l.0 == d) {
             continue;
         }
-        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
+        let clips: Vec<Clip> = block.iter().map(|l| landed(s, d, &l.2, first, at)).collect();
+        let len = clips.iter().map(Clip::end).max().unwrap_or(at).saturating_sub(at);
         make_room(s, d, at, len)?;
         let mut placed = Vec::with_capacity(block.len());
-        for (t, _, c, points) in block {
-            let mut c = c.clone();
+        for ((t, _, _, points), mut c) in block.into_iter().zip(clips) {
             c.id = s.new_clip_id();
-            c.start = at.saturating_add(c.start.saturating_sub(first));
             leave_out(s, (*t, d), points, &mut left_out);
             put_automation(s, d, c.start, points);
             out.push(c.id);
@@ -1528,12 +1542,11 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
     let mut left_out = LeftOut::new();
     for (d, first, at) in groups {
         let block: Vec<&mut (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = lifted.iter_mut().filter(|l| l.1 == d).collect();
-        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
+        let clips: Vec<Clip> = block.iter().map(|l| landed(s, d, &l.2, first, at)).collect();
+        let len = clips.iter().map(Clip::end).max().unwrap_or(at).saturating_sub(at);
         make_room(s, d, at, len)?;
         let mut placed = Vec::new();
-        for (t, _, c, points) in block {
-            let mut c = c.clone();
-            c.start = at.saturating_add(c.start.saturating_sub(first));
+        for ((t, _, _, points), c) in block.into_iter().zip(clips) {
             // On its own track a clip keeps the automation that is there already.
             if *t != d {
                 leave_out(s, (*t, d), points, &mut left_out);
