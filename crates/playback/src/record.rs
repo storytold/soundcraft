@@ -1477,7 +1477,7 @@ impl Recorder {
         let cut = std::mem::take(&mut self.cut_short).then(|| {
             let ms = self.shared.period.load(Ordering::Relaxed).saturating_mul(1000) / u64::from(self.sample_rate.max(1));
             let what = if ms > 0 { format!("up to {ms} ms of input") } else { "the last block of input".into() };
-            format!("{what} at the end of the take is missing: the audio input did not finish its last callback in time")
+            format!("{what} at the end of the take may be missing: the audio input did not finish its last callback in time")
         });
         self.silent_in_take = silent.into_iter().filter(|&channel| channel < self.channels).collect();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
@@ -2534,7 +2534,7 @@ mod tests {
         let (done, problem) = r.finish();
         assert_eq!(done.len(), 1, "what was taken in is kept");
         let problem = problem.unwrap_or_default();
-        assert!(problem.contains("10 ms") && problem.contains("missing"), "{problem}");
+        assert!(problem.contains("10 ms") && problem.contains("may be missing"), "{problem}");
         r.shared.inside.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r.finish().1, None, "said once");
         let _ = std::fs::remove_dir_all(&dir);

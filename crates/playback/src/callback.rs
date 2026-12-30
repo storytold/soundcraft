@@ -493,8 +493,9 @@ pub(crate) struct AudioState {
     /// When the queue was last read to its end, on the clock of the stamps: what the take holds
     /// (`midi_reach`) arrived before then.
     midi_read_at: i64,
-    /// Where the player was hearing as the queue was last read, while the transport ran and did not
-    /// loop (`Samples::MIN`: unknown, or moved since): what arrived since was heard from there on.
+    /// Where the player was hearing as the queue was last read, while the transport ran
+    /// (`Samples::MIN`: unknown, or moved since): what arrived since was heard from there on, unless
+    /// a loop went round since.
     midi_heard_last: Samples,
     /// The record pass a command of this callback ended, to be confirmed once the MIDI that
     /// arrived up to that command is written down.
@@ -1315,11 +1316,9 @@ impl AudioState {
         // it would have written the place down), and a first callback that runs late finds the
         // press older by its lateness, though playback did not go on meanwhile.
         let begin = feed.record_from();
-        let before = if pass.playing && pass.looped.is_none() && begin != i64::MIN && !feed.heard_begin_known(begin) {
-            self.midi_heard_last
-        } else {
-            Samples::MIN
-        };
+        // In a loop, only while the playhead has not gone round since (the loop start bounds it then).
+        let last = self.midi_heard_last;
+        let before = if pass.playing && begin != i64::MIN && !feed.heard_begin_known(begin) && last < pass.pos { last } else { Samples::MIN };
         let mut take = TakeWriter {
             feed,
             before,
@@ -1452,6 +1451,14 @@ impl AudioState {
         // played later goes before it, also when a later callback has a longer output latency or
         // runs late (its events look older): the take is written on from there in its round,
         // until the transport moves.
+        // A pass the UI began while the queue was read: its start is written down now, with no
+        // bound from the last read (the press may have come before it ended).
+        let now_begin = feed.record_from();
+        let late_begin = now_begin != begin;
+        if late_begin {
+            take.before = Samples::MIN;
+        }
+        let begin = now_begin;
         if begin != i64::MIN && take.writing() && !feed.heard_begin_known(begin) {
             // A punch on the fly begun at a move the audio thread had not read: from there, where
             // what was played since the press went.
@@ -1464,7 +1471,7 @@ impl AudioState {
         let heard = take.heard();
         self.midi_reach = take.reach;
         self.midi_read_at = feed.clock();
-        self.midi_heard_last = if pass.playing && pass.looped.is_none() { take.pos.saturating_sub(take.lag).max(take.floor) } else { Samples::MIN };
+        self.midi_heard_last = if pass.playing && !late_begin { take.pos.saturating_sub(take.lag).max(take.floor) } else { Samples::MIN };
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
         // again (by its mark in the queue, or by a flag raised while the queue was read) is
         // not news.
@@ -2326,8 +2333,8 @@ impl TakeWriter<'_> {
         self.running || (self.playing && (self.begun || self.feed.begin_pending()))
     }
 
-    /// Where the player was hearing as a pass began `age` session frames ago, in a pass that does
-    /// not loop: never before the floor, nor before where it was hearing at the last read of the
+    /// Where the player was hearing as a pass began `age` session frames ago, within the round being
+    /// heard: never before the floor, nor before where it was hearing at the last read of the
     /// queue (`before`), nor at the playhead itself.
     fn begin_heard_at(&self, age: i64) -> Samples {
         self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).max(self.floor).max(self.before).min(self.pos.saturating_sub(1))
@@ -2373,7 +2380,7 @@ impl TakeWriter<'_> {
                 // and in the first round, which began where the transport started. The others
                 // began at the loop start.
                 let at = if round == i64::from(self.rounds) {
-                    at.max(self.floor)
+                    at.max(self.floor).max(self.before)
                 } else if round == 0 {
                     at.max(self.first_floor)
                 } else {
@@ -2381,7 +2388,7 @@ impl TakeWriter<'_> {
                 };
                 (at.min(l.end.saturating_sub(1).max(l.start)), round)
             }
-            None => (heard.max(self.floor), 0),
+            None => (heard.max(self.floor).max(self.before), 0),
         };
         // Not before what the take held in that round when this read began, all from before the
         // message began. What this read wrote since may be from after it (a note played on
@@ -2467,7 +2474,7 @@ impl TakeWriter<'_> {
         }
         self.wrapped(self.wraps - back);
         self.wraps = back;
-        let at = if back > 0 { at.saturating_add(i64::from(back).saturating_mul(len)).max(l.start) } else { at.max(self.floor) };
+        let at = if back > 0 { at.saturating_add(i64::from(back).saturating_mul(len)).max(l.start) } else { at.max(self.floor).max(self.before) };
         // The playhead stands at the end of the loop until the next block takes it round (and
         // stays there if the pass is stopped first): what is played now is the last thing of
         // this round, not the first of a round that may never start.

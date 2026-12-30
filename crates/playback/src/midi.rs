@@ -997,9 +997,9 @@ impl MidiFeed {
         self.begin_pass_at(i64::MIN);
     }
 
-    /// UI thread: like [`Self::begin_pass`], for a pass that starts the transport at `start`.
-    /// The audio thread may take a while to start it: what is played meanwhile belongs to the
-    /// pass and goes to its start.
+    /// UI thread: like [`Self::begin_pass`], for a pass that starts the transport at `start`, or a
+    /// punch on the fly behind a Play or Locate to `start` that the audio thread has not read yet.
+    /// What is played until the audio thread starts the pass belongs to it and goes to `start`.
     pub fn begin_pass_from(&self, start: Samples) {
         self.begin_pass_at(start);
     }
@@ -1074,8 +1074,8 @@ impl MidiFeed {
         self.pass_start()
     }
 
-    /// Audio thread: where the transport starts for the pass last begun; `None` when it was
-    /// running already.
+    /// Audio thread: where the transport starts, or a move goes, for the pass last begun ([`Self::begin_pass_from`]);
+    /// `None` for one begun with the transport running and no move ahead of it.
     pub(crate) fn pass_start(&self) -> Option<Samples> {
         Some(self.pass_start.load(Ordering::Acquire)).filter(|at| *at != i64::MIN)
     }

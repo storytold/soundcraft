@@ -634,6 +634,7 @@ impl SoundApp {
             return;
         } else if !midi_tracks {
             // Everything record-enabled records neither: a connected MIDI device wouldn't help.
+            self.cancel_midi_take();
             self.ui.status = crate::localization::text(
                 "Cannot record: no record-enabled track can take audio or MIDI (an inactive track or a Basic Folder records nothing)",
             )
@@ -650,7 +651,7 @@ impl SoundApp {
             self.begin_midi_take(self.pending_move());
         } else if self.is_playing() {
             // Asked for again by `poll_arming` after Play started the transport during the wait.
-            self.stop_for_pass_from_stop();
+            self.stop_for_pass_from_stop(asked);
         }
         self.begin_recording(takes, armed_at, asked, from_stop);
     }
@@ -742,7 +743,7 @@ impl SoundApp {
                 if !waiting.from_stop {
                     self.begin_midi_take(self.pending_move());
                 } else if self.is_playing() {
-                    self.stop_for_pass_from_stop();
+                    self.stop_for_pass_from_stop(waiting.asked);
                 }
                 self.begin_recording(waiting.takes, Some(at), waiting.asked, waiting.from_stop);
             }
@@ -761,7 +762,7 @@ impl SoundApp {
     /// start as from stop, and times the take from where it starts, not from where playback was.
     /// The insertion point and the selection the pass records into stay; an automation pass of
     /// that playback ends, as at a Stop.
-    fn stop_for_pass_from_stop(&mut self) {
+    fn stop_for_pass_from_stop(&mut self, asked: Option<Range>) {
         if let Some(p) = &self.player {
             p.stop();
             p.set_speed(1.0);
@@ -771,6 +772,10 @@ impl SoundApp {
         self.sim = None;
         self.play_loop = None;
         self.play_end = None;
+        // The Play replaced the cues read at the press (a pass asked for again read none): the disk
+        // is read again for where the pass starts.
+        let pass = self.pass_from_stop(asked);
+        self.cue_disk(pass.from, pass.looped);
     }
 
     /// Record pressed (into `asked`, see `start_recording`): start a pass, or end the one

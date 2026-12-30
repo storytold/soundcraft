@@ -6171,29 +6171,35 @@ fn a_note_played_after_a_punch_on_the_fly_is_not_placed_before_the_press() {
 /// at the callback before the press, and a key played before the late callback is inside it.
 #[test]
 fn a_late_first_callback_of_a_punch_does_not_start_its_midi_take_earlier_than_was_heard() {
-    let (mut st, tx, feed, ..) = keyboard_session();
-    tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped: None }).unwrap();
-    // Callbacks of 512 frames, 10 667 us apart.
-    let mut out = vec![0.0f32; 1024];
-    for k in 0..3 {
-        feed.set_clock(k * 10_667);
+    // Also in loop playback, in the round being heard.
+    for looped in [None, Some(Range::new(0, 480_000))] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        tx.send(Cmd::Play { id: 0, from: 100_000, end: None, looped }).unwrap();
+        // Callbacks of 512 frames, 10 667 us apart.
+        let mut out = vec![0.0f32; 1024];
+        for k in 0..3 {
+            feed.set_clock(k * 10_667);
+            st.fill(&mut out, 2);
+        }
+        let read = st.shared.position.load(Ordering::Relaxed);
+        // Record a little after the last callback; the next one runs 100 ms late.
+        feed.set_clock(25_000);
+        feed.begin_pass();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(110_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(125_000);
         st.fill(&mut out, 2);
+        let start = feed.heard_at_begin().expect("the start is written down");
+        assert!(
+            start >= read - 512,
+            "{looped:?}: the take starts where the player was hearing at the last callback at the earliest: {start}, read {read}"
+        );
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let key = rec.iter().find(|e| e.status == 0x90).map(|e| e.at);
+        assert!(key.is_some_and(|at| at >= start && at < read + 512), "{looped:?}: the key is inside the take: {key:?} from {start}");
     }
-    let read = st.shared.position.load(Ordering::Relaxed);
-    // Record a little after the last callback; the next one runs 100 ms late.
-    feed.set_clock(25_000);
-    feed.begin_pass();
-    tx.send(Cmd::Recording(true, 0)).unwrap();
-    feed.set_clock(110_000);
-    feed.receive(0, &[0x90, 60, 100]);
-    feed.set_clock(125_000);
-    st.fill(&mut out, 2);
-    let start = feed.heard_at_begin().expect("the start is written down");
-    assert!(start >= read - 512, "the take starts where the player was hearing at the last callback at the earliest: {start}, read {read}");
-    let mut rec = Vec::new();
-    feed.take_recorded(&mut rec);
-    let key = rec.iter().find(|e| e.status == 0x90).map(|e| e.at);
-    assert!(key.is_some_and(|at| at >= start && at < read + 512), "the key is inside the take: {key:?} from {start}");
 }
 
 /// Keys played after a punch on the fly whose Locate the audio thread has not read yet, and
