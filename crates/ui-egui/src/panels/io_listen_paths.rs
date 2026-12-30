@@ -231,7 +231,10 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
             // A screen reader sets the level in dB, not the fader's travel: its request is taken before
             // the slider reads it as travel. The slider's id is known from the pass before.
             let mut asked: Option<f32> = None;
-            if let Some(fader_id) = ui.data(|d| d.get_temp::<egui::Id>(fader_key)) {
+            // Only the fader of this mode and session: a request queued for another's is not this one's.
+            let fader_of = (mode, app.doc_epoch);
+            let before = ui.data(|d| d.get_temp::<(egui::Id, (ListenMode, u64))>(fader_key)).filter(|(_, of)| *of == fader_of);
+            if let Some((fader_id, _)) = before {
                 use egui::accesskit::{Action, ActionData};
                 ui.input_mut(|i| {
                     i.events.retain(|e| match e {
@@ -252,7 +255,7 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
                 set = Some(json!({"mode": mode.id(), "db": db}));
             }
             let fader = ui.add(egui::Slider::new(&mut pos, 0.0..=soundcraft_model::fader_db_to_pos(high)).show_value(false));
-            ui.data_mut(|d| d.insert_temp(fader_key, fader.id));
+            ui.data_mut(|d| d.insert_temp(fader_key, (fader.id, fader_of)));
             let name = crate::localization::text(title);
             let level = soundcraft_model::fader_pos_to_db(pos);
             fader.widget_info(|| egui::WidgetInfo::slider(true, f64::from(level), name));
@@ -656,6 +659,28 @@ mod tests {
         app.run("setup.main_format", json!({"format": "5.1"})).unwrap();
         assert_eq!(app.engine.session().outputs[0].name, "Out 1-6");
         assert_eq!(app.ui.status, "a newer line", "the main path renamed");
+    }
+
+    /// As above, with no device open too, and Undo and Redo of the main format's rename (from
+    /// autocraft-bot's bbd770ab7): nothing is said over a newer line.
+    #[test]
+    fn a_rename_undone_redone_or_made_by_the_main_format_says_nothing() {
+        for outputs in [8, 0] {
+            let mut app = on_device(outputs);
+            app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+            app.run("setup.io", json!({"action": "rename_output", "name": "Phones", "new_name": "Cans"})).unwrap();
+            for command in ["edit.undo", "edit.redo"] {
+                app.ui.say("a newer line".into());
+                app.run(command, json!({})).unwrap();
+                assert!(!app.ui.status.contains("Solo Mode"), "{outputs} outputs, {command}: {}", app.ui.status);
+            }
+            app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
+            for (command, params) in [("setup.main_format", json!({"format": "5.1"})), ("edit.undo", json!({})), ("edit.redo", json!({}))] {
+                app.ui.say("a newer line".into());
+                app.run(command, params).unwrap();
+                assert!(!app.ui.status.contains("Solo Mode"), "{outputs} outputs, {command}: {}", app.ui.status);
+            }
+        }
     }
 
     /// The main path widened to the name a stored PFL holds: PFL comes in and the line says the solos
@@ -1107,6 +1132,7 @@ mod tests {
         use egui_kittest::kittest::{NodeT, Queryable};
         let mut app = app();
         app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("mix.afl_pfl_level", json!({"mode": "pfl", "db": -3})).unwrap();
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
         app.ui.show_listen_level = true;
         let mut h = Harness::builder()
@@ -1124,10 +1150,16 @@ mod tests {
             target_tree,
             data: Some(egui::accesskit::ActionData::NumericValue(-12.0)),
         };
-        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set));
+        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set.clone()));
         h.run_steps(3);
         let db = soundcraft_mix::listen_level_db(h.state().engine.session(), ListenMode::Afl);
         assert!((db + 12.0).abs() < 0.01, "{db}");
+        // Still queued when the mode changes (from autocraft-bot's bbd770ab7), it sets nothing: it
+        // was for the AFL fader.
+        h.state_mut().run("options.solo_mode", json!({"mode": "pfl"})).unwrap();
+        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set));
+        h.run_steps(3);
+        assert_eq!(soundcraft_mix::listen_level_db(h.state().engine.session(), ListenMode::Pfl), -3.0, "PFL's level kept");
     }
 
     /// From the keyboard in the Mix window on its own: the main window, where the level fader is,

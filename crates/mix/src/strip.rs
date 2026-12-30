@@ -593,13 +593,20 @@ impl DelayLine {
         self.held
     }
     /// Copy `frames` of the input that came `back` frames before the newest, oldest first, into `dst`
-    /// (each channel is cleared first). Stays within what the line holds and what `dst` has room for.
+    /// (each channel is cleared first). Frames older than what the line holds are silent, the rest
+    /// come through. Stays within what `dst` has room for.
     pub(crate) fn read_back(&self, dst: &mut [Vec<f32>], back: usize, frames: usize) {
         for (ring, out) in self.bufs.iter().zip(dst) {
             out.clear();
             let cap = ring.len();
-            if cap == 0 || back > self.held.min(cap) || frames > back {
+            if cap == 0 || frames > back {
                 out.resize(frames, 0.0);
+                continue;
+            }
+            let lost = back.saturating_sub(self.held.min(cap)).min(frames);
+            let (back, frames) = (back - lost, frames - lost);
+            out.resize(lost, 0.0);
+            if frames == 0 {
                 continue;
             }
             let start = (self.idx % cap + cap - back) % cap;
@@ -611,6 +618,11 @@ impl DelayLine {
 
     /// Replaces what the line holds with what `past` writes: the `len` samples before this block,
     /// into silent buffers.
+    /// Makes the line hold `value` all the way back, as far as its delay is long.
+    pub(crate) fn fill(&mut self, value: f32) {
+        self.refill(|bufs, n| bufs.iter_mut().for_each(|ring| ring.iter_mut().take(n).for_each(|x| *x = value)));
+    }
+
     fn refill(&mut self, past: impl FnOnce(&mut [Vec<f32>], usize)) {
         for ring in &mut self.bufs {
             ring.iter_mut().take(self.len).for_each(|x| *x = 0.0);
