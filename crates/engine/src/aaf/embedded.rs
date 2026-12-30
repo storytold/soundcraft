@@ -18,6 +18,7 @@ use soundcraft_model::{
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
     sync::Arc,
 };
 
@@ -385,9 +386,15 @@ fn uses_embedded(preview: &Media, c: &Composition) -> bool {
     c.tracks.iter().filter(|t| t.kind == CKind::Sound).flat_map(|t| &t.items).any(|i| matches!(i, CItem::Clip(cl) if clip(preview, cl, 0, &mut seen)))
 }
 
-fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
+/// The composition's name or, when it has none, the file's, as the external reader does.
+fn song_name(c: &Composition, path: &str) -> String {
+    let stem = || Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned());
+    if c.name.trim().is_empty() { stem().unwrap_or_default() } else { c.name.clone() }
+}
+
+fn session(c: &Composition, path: &str, warnings: &mut Vec<String>) -> Result<Session> {
     let sr = SampleRate::new(c.sample_rate).map_err(|e| bad(e.to_string()))?;
-    let mut s = Session::new(&c.name, sr);
+    let mut s = Session::new(song_name(c, path), sr);
     // With no picture or timecode slot the reader takes a sound slot's edit rate, the sample rate,
     // as the composition's. That is no frame clock: keep the session's default one, as the external
     // reader does for a composition without timecode.
@@ -414,7 +421,7 @@ fn session(c: &Composition, warnings: &mut Vec<String>) -> Result<Session> {
         })
         .ok_or_else(|| bad("unsupported composition frame rate"))?;
     s.timecode_start = Rational(c.start_tc.checked_mul(rate.den).ok_or_else(|| bad("timecode overflow"))?, rate.num)
-        .samples(c.sample_rate)
+        .first_sample(c.sample_rate)
         .map_err(|e| bad(e.to_string()))?;
     Ok(s)
 }
@@ -441,7 +448,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         }
         return Ok(Analysis::External(c.aaf_mob_id.as_deref().and_then(mob_urn_from_hex)));
     }
-    let mut s = session(c, &mut opened.warnings)?;
+    let mut s = session(c, path, &mut opened.warnings)?;
     // The names the import shortens.
     let mut long = usize::from(shorten_name(&mut s.name));
     let mut named = HashSet::new();
@@ -708,7 +715,7 @@ fn leaf<'a>(doc: &'a Document, outer: &'a CClip, rate: u32) -> Result<Leaf<'a>> 
 
 /// Builds and checks the selected tracks from the AAF's metadata and returns them with the step
 /// that reads their sources' audio, which the caller runs only after its own destination checks.
-pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::Decode)> {
+pub(super) fn import(token: &Value, params: &Value, quality: crate::SrcQuality) -> Result<(Imported, super::Decode)> {
     let path = token["path"].as_str().ok_or_else(|| bad("missing AAF path"))?;
     let dir = params["media_dir"].as_str().ok_or_else(|| bad("missing media folder"))?;
     let mut opened = open(path, dir)?.ok_or_else(|| bad("embedded AAF changed since analysis"))?;
@@ -727,7 +734,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     let mut builder = Builder {
         reader: &opened.preview,
         session: {
-            let mut s = session(c, &mut opened.warnings)?;
+            let mut s = session(c, path, &mut opened.warnings)?;
             if with_markers {
                 s.markers = markers(c);
             }
@@ -760,7 +767,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
     shorten_names(&mut session, &mut report);
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session, stopped: &dyn Fn() -> bool| {
         for (index, id) in sources {
-            let buffer = crate::io::at_rate(decode(&preview, index, stopped)?, rate, crate::io::MAX_IMPORT_SAMPLES)
+            let buffer = crate::io::at_rate(decode(&preview, index, stopped)?, rate, quality, crate::io::MAX_IMPORT_SAMPLES)
                 .map_err(|e| bad(e.message("an embedded recording is too long to convert")))?;
             incoming.pool.insert(id, Arc::new(SourceAudio::new(buffer)));
         }

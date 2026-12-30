@@ -136,7 +136,7 @@ fn escape_drops_a_drag() {
 fn a_drag_of_the_old_session_sets_nothing_in_the_new_one() {
     let (mut h, synth, _) = window();
     let to = drag_synth(&mut h, 60.0);
-    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
     for (kind, name) in [("audio", "Voice"), ("instrument", "Synth")] {
         h.state_mut().engine.execute("track.new", &json!({"kind": kind, "name": name})).unwrap();
     }
@@ -151,7 +151,7 @@ fn a_drag_of_the_old_session_sets_nothing_in_the_new_one() {
 fn a_drag_held_through_a_session_replacement_sets_nothing_when_it_goes_on() {
     let (mut h, synth, _) = window();
     let to = drag_synth(&mut h, 60.0);
-    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
     for (kind, name) in [("audio", "Voice"), ("instrument", "Synth")] {
         h.state_mut().engine.execute("track.new", &json!({"kind": kind, "name": name})).unwrap();
     }
