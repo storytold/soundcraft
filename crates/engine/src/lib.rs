@@ -2103,7 +2103,8 @@ impl Engine {
     /// recorded, for a Cancel Take after a punch-out has placed it: the step goes, and the clips and sources it
     /// added leave the document and those Undo and Redo hold, while the edits made since stay. A take Undo has
     /// taken back leaves Redo, with what was undone after it. False, changing nothing, when the step has left the
-    /// history, or a later edit changed the clips of a playlist the take went on, or used its audio elsewhere.
+    /// history, or a later edit changed the clips of a playlist the take went on, changed the stored timing
+    /// of a MIDI clip the take cut or added, or used its audio elsewhere.
     pub fn discard_take(&mut self, step: u64) -> bool {
         if let Some(at) = self.redo.iter().position(|h| h.step == step) {
             // The last entry is the next Redo: those before it were undone earlier, so they come after the take.
@@ -2123,7 +2124,17 @@ impl Engine {
             let Some(was) = before.track(track.id) else { continue };
             for (i, (was, now)) in was.playlists.iter().zip(&track.playlists).enumerate() {
                 if was.clips != now.clips {
-                    lists.push((track.id, i, &was.clips, &now.clips));
+                    // Flatten Performance and Step Swing can change timing kept outside the playlist.
+                    // Check both halves of a cut, including the piece that got a new id.
+                    let mut timing = Vec::new();
+                    let midi = |c: &&Clip| matches!(c.content, soundcraft_model::ClipContent::Midi { .. });
+                    let prior: HashMap<_, _> = was.clips.iter().filter(midi).map(|c| (c.id, c)).collect();
+                    for c in now.clips.iter().filter(midi) {
+                        if prior.get(&c.id).copied() != Some(c) {
+                            timing.push((c.id.0, clip_effects::step_swing_key(c.id)));
+                        }
+                    }
+                    lists.push((track.id, i, &was.clips, &now.clips, timing));
                 }
             }
         }
@@ -2131,7 +2142,12 @@ impl Engine {
             let kept = lists.iter().all(|(id, i, ..)| doc.track(*id).is_none_or(|t| t.playlists.len() > *i));
             kept && doc.tracks.iter().all(|t| {
                 t.playlists.iter().enumerate().all(|(i, p)| match lists.iter().find(|(id, list, ..)| (*id, *list) == (t.id, i)) {
-                    Some((.., now)) => p.clips == **now,
+                    Some((.., now, timing)) => {
+                        p.clips == **now
+                            && timing.iter().all(|(id, key)| {
+                                doc.midi_originals.get(id) == after.midi_originals.get(id) && doc.edit.values.get(key) == after.edit.values.get(key)
+                            })
+                    }
                     None => !p.clips.iter().any(|c| c.source().is_some_and(|source| sources.contains(&source))),
                 })
             })
@@ -2143,11 +2159,13 @@ impl Engine {
         let strip = |arc: &mut Arc<Session>| {
             let with_take = Arc::clone(arc);
             let doc = Arc::make_mut(arc);
-            for (id, i, was, now) in &lists {
+            for (id, i, was, now, _) in &lists {
                 if let Some(playlist) = doc.track_mut(*id).and_then(|t| t.playlists.get_mut(*i)) {
                     playlist.clips.clone_from(was);
-                    clip_effects::bring_back(&before, doc, was, now);
                 }
+                // The take's stored performance can outlive a deleted track. Remove it here too.
+                // forget_gone below drops settings for clips that are still absent.
+                clip_effects::bring_back(&before, doc, was, now);
             }
             doc.sources.retain(|s| !sources.contains(&s.id));
             for id in &sources {
