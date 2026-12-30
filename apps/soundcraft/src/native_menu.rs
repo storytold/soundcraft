@@ -66,9 +66,9 @@ impl Leaf {
     }
 }
 
-/// The key equivalent of the shortcut `command` has in `shortcuts`, where it can be one.
+/// The key equivalent of the shortcut `command` has in `shortcuts` on the Mac (⌘, is Preferences'), where it can be one.
 fn key_equivalent(shortcuts: &keymap::Rebinds, command: Option<&str>) -> Option<((egui::Modifiers, egui::Key), Accelerator)> {
-    let shortcut = shortcuts.shortcut_of(command?)?;
+    let shortcut = shortcuts.shortcut_on(command?, true)?;
     Some((shortcuts::menu_key_equivalent(&shortcut)?, shortcut.parse().ok()?))
 }
 
@@ -256,7 +256,7 @@ impl NativeMenu {
         };
         let app_menu = Submenu::new("SoundCraft", true);
         native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
-        native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
+        native.add_item(app, &app_menu, menus::SETTINGS_MENU_LABEL, "", Some("setup.preferences".into()))?;
         native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
         native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
@@ -270,7 +270,7 @@ impl NativeMenu {
         native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
         native.menu.append(&app_menu)?;
         let aliases = menus::ui_aliases();
-        for root in menus::tree() {
+        for root in menus::menu_tree(true) {
             let submenu = native.add_branch(app, &root, &aliases)?;
             if root.path == "Window" {
                 // The check rows the in-window menu bar draws by hand below the tree's entries.
@@ -283,7 +283,7 @@ impl NativeMenu {
         }
         native.menu.init_for_nsapp();
         let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             // AppKit calls this on the main thread from the event that chose the item: a key
             // equivalent is a key-down, a click a mouse-up (or Return inside the open menu).
             let current = MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent());
@@ -303,7 +303,7 @@ impl NativeMenu {
             if tx.send(Chosen { id: event.id, key_down }).is_ok() {
                 ctx.request_repaint();
             }
-        }));
+        })));
         Ok(native)
     }
 
@@ -330,6 +330,7 @@ impl NativeMenu {
         let (enabled, checked) = menus::item_state(app, path, command.as_deref());
         // The shortcut the in-window menus show, where it can be a key equivalent.
         let (chord, accelerator) = key_equivalent(&self.shortcuts, command.as_deref()).unzip();
+        let label = if command.as_deref() == Some("setup.preferences") { app.ui.language.text(label) } else { label };
         let item = CheckMenuItem::new(label, enabled, checked, accelerator);
         parent.append(&item)?;
         let field_key = chord.is_some_and(field_key);
@@ -438,7 +439,7 @@ impl NativeMenu {
         });
         // A text field in the window that has the keyboard: the main window's, or another one's
         // (egui keeps focus per window, and a field keeps it while its window is in the back).
-        let elsewhere = app.ui.mix_separate && app.text_focused_in_other_window;
+        let elsewhere = (app.ui.mix_separate && app.text_focused_in_other_window) || soundcraft_ui_egui::dialog_text_focused(&self.ctx);
         self.others.text_focused.store(elsewhere, Ordering::Relaxed);
         let text_focused = (self.ctx.input(|i| i.focused) && self.ctx.text_edit_focused()) || elsewhere;
         let label_selected = self.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
@@ -565,6 +566,6 @@ fn append(parent: &Submenu, entries: &[Entry], actions: &mut Vec<(MenuId, Action
 impl Drop for NativeMenu {
     fn drop(&mut self) {
         self.menu.remove_for_nsapp();
-        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        MenuEvent::set_event_handler(None);
     }
 }

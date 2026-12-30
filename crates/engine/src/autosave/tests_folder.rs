@@ -59,7 +59,7 @@ fn an_opened_folder_stays_the_same_one() {
     for parent in [false, true] {
         let (_base, dir, other) = start("soundcraft-opened");
         let claim = Claim::take(&dir).unwrap();
-        let folder = Folder::open(&dir, &claim.lock).unwrap();
+        let folder = Folder::open(&dir, &claim.lock, LOCK).unwrap();
         let replaced = if parent { replace(dir.parent().unwrap(), other.parent().unwrap()) } else { replace(&dir, &other) };
         assert_eq!(replaced, cfg!(unix), "parent: {parent}");
         assert!(folder.remove(SESSION) && folder.clear() && folder.remove(LOCK));
@@ -74,7 +74,7 @@ fn a_link_to_a_folder_is_not_opened() {
     let way = base.path().join("way");
     assert!(replace(&dir, &other) && link(other.parent().unwrap(), &way));
     let claim = Claim::take(&way.join("work")).unwrap();
-    assert!(Folder::open(&dir, &claim.lock).is_none());
+    assert!(Folder::open(&dir, &claim.lock, LOCK).is_none());
     assert!(claim.discard() && !other.exists());
 }
 

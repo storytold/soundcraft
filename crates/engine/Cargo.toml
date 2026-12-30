@@ -29,6 +29,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
+blake3 = "1"
 # Compares file names as macOS does, in either Unicode form.
 icu_normalizer = "2"
 
@@ -36,7 +37,6 @@ icu_normalizer = "2"
 [target.'cfg(any(unix, windows))'.dependencies]
 craft-media-catalog.workspace = true
 craft-media = { workspace = true, features = ["mxf"] }
-blake3 = "1"
 same-file.workspace = true
 tempfile = "3"
 
@@ -63,7 +63,7 @@ zip.workspace = true
 winsafe = { version = "0.0.29", features = ["psapi"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-nix = { version = "0.31", features = ["resource"] }
+nix = { version = "0.32", features = ["resource"] }
 
 [lints]
 workspace = true
