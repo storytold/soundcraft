@@ -296,6 +296,11 @@ fn a_set_renamed_in_the_dialog_is_not_a_commands_to_change_until_ok() {
         assert_eq!(h.state().ui.shortcut_sets, renamed, "{call}");
         assert_eq!(shortcut(h.state(), "session.save").as_deref(), Some("F9"), "{call}");
     }
+    // Writing it to a file changes nothing in either state.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sound.json");
+    set(h.state_mut(), json!({"set": "Sound", "export": path}));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("\"Sound\""));
     h.run_steps(3);
     click(&mut h, "OK");
     assert_eq!(set(h.state_mut(), json!({"set": "Sound", "rename": "Music"}))["sets"], json!(["SoundCraft", "Music"]));

@@ -10,7 +10,7 @@
 //! [`Sets::follow`] takes the edited ones back. The names, how many sets there can be and the form of a set in a file are
 //! the shared library's.
 
-use super::{Rebinds, chord_here, default_of, known, on_mac, on_platform, registry_form, takes_keys};
+use super::{Rebinds, chord_here, has_default_somewhere, known, on_mac, on_platform, registry_form, takes_keys};
 use crate::SoundApp;
 use craft_keymap::{Builtins, Overrides, ProfileError, Profiles};
 use serde_json::{Value, json};
@@ -195,7 +195,7 @@ fn from_file(overrides: &Overrides, mac: bool) -> Result<(Rebinds, Vec<String>),
             }
         }
         // With no keys in the file it has none. With none of them left it has its default, as before the change.
-        if !chords.is_empty() || texts.is_empty() && default_of(id).is_some() {
+        if !chords.is_empty() || texts.is_empty() && has_default_somewhere(id) {
             set.0.insert(id.to_owned(), chords);
         }
     }
@@ -379,6 +379,26 @@ mod tests {
             assert_eq!(read.overrides(mac), film.overrides(mac));
             let kept = read.overrides(mac).iter().map(|(id, _)| id.to_owned()).collect::<Vec<_>>();
             assert!(kept.iter().any(|id| id == holder), "{mac}: {kept:?}");
+        }
+    }
+
+    /// Preferences has keys by default on a Mac only, another command elsewhere only. A set that leaves such a command
+    /// without any still does after a way through a file of the other system.
+    #[test]
+    fn a_command_left_without_keys_stays_so_on_the_way_through_another_system() {
+        for (mac, holder) in [(true, "setup.preferences"), (false, "clip.identify_sync_point")] {
+            let film = set(json!({holder: []}));
+            let through = |set: &Rebinds, mac: bool| {
+                let sets = Sets { active: "Film".into(), sets: [("Film".into(), set.clone())].into() };
+                let file = sets.profiles(mac).export("Film", &builtins()).unwrap();
+                let (file, _) = checked_file(&file, !mac).unwrap();
+                let mut read = Sets::default();
+                read.edit(&Rebinds::default(), !mac, |profiles, builtins| profiles.import(&file, builtins)).unwrap();
+                read.get("Film").unwrap()
+            };
+            let back = through(&through(&film, mac), !mac);
+            assert_eq!(back, film);
+            assert_eq!(back.shortcut_on(holder, mac), None);
         }
     }
 }

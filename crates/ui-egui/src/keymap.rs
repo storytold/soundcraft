@@ -112,6 +112,12 @@ pub fn default_of(id: &str) -> Option<&'static str> {
     default_for(id, MAC.get())
 }
 
+/// Whether `id` has keys by default on some system. Having none is then a change to keep, also where it has none by
+/// default: the changes can go on to a system where it has (Cmd+, is Preferences on a Mac only).
+fn has_default_somewhere(id: &str) -> bool {
+    [true, false].into_iter().any(|mac| default_for(id, mac).is_some())
+}
+
 /// The defaults that stand for several keys, which [`parse`] cannot read, and those keys. "Period + n + Period" is not
 /// here: it is typed, one key after the other.
 const FAMILIES: [(&str, &[&str]); 8] = [
@@ -370,8 +376,7 @@ impl Rebinds {
             if !(shared && default(other)) {
                 chords.retain(|c| !same_chord(c, chord));
             }
-            // An empty override still matters for a Mac's Preferences shortcut, including on a round trip through another OS.
-            !chords.is_empty() || default_of(other).is_some() || other == "setup.preferences"
+            !chords.is_empty() || has_default_somewhere(other)
         });
     }
 
@@ -453,7 +458,7 @@ impl Rebinds {
             }
             let chords: Vec<String> =
                 chords.iter().filter_map(|c| Binding::parse(c).ok()?.trigger.chord()).map(|chord| registry_chord(&chord, mac)).collect();
-            if chords.is_empty() && default_of(id).is_none() {
+            if chords.is_empty() && !has_default_somewhere(id) {
                 self.0.remove(id);
             } else {
                 self.0.insert(id.to_owned(), chords);
