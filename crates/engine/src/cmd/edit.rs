@@ -616,28 +616,37 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         let curve = !sh && !cb.automation_curves.is_empty();
         let from = if curve { &cb.automation_curves } else { &cb.automation };
         if follow && let Some(lanes) = from.get(i) {
-            for l in lanes.iter().filter(|l| !l.points.is_empty()) {
-                if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
-                    // A curve covers every lane with any breakpoint; only a lane with a breakpoint
-                    // inside the copied range had automation to leave out.
-                    let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));
-                    if !curve || inside {
-                        skipped_lanes += 1;
+            let mut write_lanes = |s: &mut Session| {
+                for l in lanes.iter().filter(|l| !l.points.is_empty()) {
+                    if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
+                        // A curve covers every lane with any breakpoint; only a lane with a breakpoint
+                        // inside the copied range had automation to leave out.
+                        let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));
+                        if !curve || inside {
+                            skipped_lanes += 1;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if !curve {
-                    let Some(tr) = s.track_mut(*t) else { continue };
-                    let dst = tr.lane_mut(&l.param);
-                    dst.clear_range(at, at + cb.length);
-                    for pt in &l.points {
-                        dst.set_point(pt.at + at, pt.value);
+                    if !curve {
+                        let Some(tr) = s.track_mut(*t) else { continue };
+                        let dst = tr.lane_mut(&l.param);
+                        dst.clear_range(at, at + cb.length);
+                        for pt in &l.points {
+                            dst.set_point(pt.at + at, pt.value);
+                        }
+                    } else {
+                        // The curve around the pasted range plays as it did, and a locked clip the paste
+                        // lands over keeps the curve it hears.
+                        ops::paste_curve(s, *t, l, at, &cb, (copied, &clips), &placed);
                     }
-                } else {
-                    // The curve around the pasted range plays as it did, and a locked clip the paste
-                    // lands over keeps the curve it hears.
-                    ops::paste_curve(s, *t, l, at, &cb, (copied, &clips), &placed);
                 }
+            };
+            if sh {
+                let length = cb.length.max(end(&clips).unwrap_or(0));
+                let room = Range::new(at, at.saturating_add(length));
+                ops::keep_shuffle_insert_levels(s, *t, room, write_lanes);
+            } else {
+                write_lanes(s);
             }
         }
     }
