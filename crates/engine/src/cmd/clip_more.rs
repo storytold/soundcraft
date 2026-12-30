@@ -134,7 +134,9 @@ fn same_material(s: &Session, clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     match a.length.abs_diff(b.length) {
         _ if longer(s, a, b) == 0.0 => {
             if same_loop {
-                !pieces(s, clips, a, b)
+                // As long in samples, but not in beats: an import can do that to a copy, and a cut to a piece of one.
+                let same_beats = (size(s, a) - size(s, b)).abs() < ROUNDED_TICKS;
+                (same_beats || same_content(a, b)) && !pieces(s, clips, a, b)
             } else {
                 same_content(a, b)
             }

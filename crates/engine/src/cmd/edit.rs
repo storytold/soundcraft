@@ -775,10 +775,11 @@ fn clear_automation(e: &mut Engine, p: &Value, which: Option<&str>) -> Result<Va
 fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let range = range_param(e, "edit.paste_repeat_to_fill", p)?;
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
-    // Only the clips the first repeat places count (a later repeat starts further right), and none when
-    // the range is empty. Refused before the session is taken mutably, as in `paste`.
-    check_paste_targets(e.session(), &e.clipboard, &tracks, |c| range.start < range.end && range.start + c.start < range.end)
-        .map_err(|why| bad("edit.paste_repeat_to_fill", why))?;
+    // Only the clips the first repeat places count (a later repeat starts further right), where they are at the tempo there,
+    // and none when the range is empty. Refused before the session is taken mutably, as in `paste`.
+    let first: Vec<Clip> = e.clipboard.clips_at(e.session(), &tracks, range.start).0.into_iter().flatten().collect();
+    let placed = |c: &Clip| range.start < range.end && first.iter().any(|f| f.id == c.id && range.start + f.start < range.end);
+    check_paste_targets(e.session(), &e.clipboard, &tracks, placed).map_err(|why| bad("edit.paste_repeat_to_fill", why))?;
     // The first repeat places the most: the clips that start inside the range.
     let cb = clipboard_for_paste(e, "edit.paste_repeat_to_fill", tracks.len(), range.len())?;
     let s = e.session_mut();

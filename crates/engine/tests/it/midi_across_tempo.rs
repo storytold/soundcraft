@@ -772,3 +772,33 @@ fn a_loop_that_goes_on_in_a_slower_part_is_unlooped_whole() {
     e.execute("clip.unloop", &json!({"clip": second})).unwrap();
     assert_eq!(json!(clips(&e, 0).iter().map(|c| c.id).collect::<Vec<_>>()), json!([first, second]));
 }
+
+/// Cut where its first piece is just as long in samples as the clip it was looped from, a copy at the slower tempo is no
+/// copy any more: Unloop leaves both pieces.
+#[test]
+fn unloop_leaves_the_pieces_of_a_copy_that_was_split_in_a_slower_part() {
+    let (mut e, [_, second]) = two_bars(true);
+    e.execute("edit.move_clips", &json!({"clips": [second], "to": SLOW - 2 * SECOND})).unwrap();
+    e.execute("clip.loop", &json!({"clip": second, "count": 2})).unwrap();
+    let copy = clips(&e, SLOW)[0].clone();
+    assert_eq!(copy.length, 4 * SECOND);
+    e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": SLOW + 2 * SECOND})).unwrap();
+    let split = clips(&e, 0);
+    let _ = e.execute("clip.unloop", &json!({"clip": second}));
+    assert_eq!(clips(&e, 0), split);
+}
+
+/// The clip starts behind the end of the range as it was copied, and inside it at the faster tempo there.
+#[test]
+fn repeat_to_fill_puts_no_midi_clip_on_an_audio_track_at_a_faster_tempo() {
+    let (mut e, _) = two_bars(true);
+    e.execute("event.tempo", &json!({"bpm": 240, "at": SLOW})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Vox", "format": "mono"})).unwrap();
+    e.execute("track.timebase", &json!({"tracks": ["Vox"], "ticks": true})).unwrap();
+    // The copy starts with a rest of two seconds.
+    e.execute("edit.clear", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+    assert_eq!(clips(&e, 0).len(), 1);
+    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 4 * SECOND})).unwrap();
+    let _ = e.execute("edit.paste_repeat_to_fill", &json!({"tracks": ["Vox"], "start": SLOW, "end": SLOW + 3 * SECOND / 2}));
+    assert!(e.session().track_by_name("Vox").unwrap().clips().is_empty());
+}
