@@ -416,7 +416,7 @@ pub(crate) fn slot_value(slot: usize) -> Value {
     if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
 }
 
-/// The params doc of the `window.plugin` commands.
+/// The params doc of the `window.plugin` commands and `ui.plugin_thumbnail`.
 pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
         "window.plugin" => concat!(
@@ -438,6 +438,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "{track: id|name, slot} — ask a plugin for its settings again after it once never came back from that. Until then a save, ",
             "bounce or move keeps the last ones known. It can hold SoundCraft up again. Needs the open window. ",
             "Reply: {track, slot, answered: bool, windows}"
+        ),
+        "ui.plugin_thumbnail" => concat!(
+            "{track?: id|name, slot: 0..|\"instrument\"} — keep a picture of the slot's open plugin editor as that plugin's tile ",
+            "(Windows only so far; track defaults to the selected one). Needs the open window. Reply: {plugin, thumbnail: path}"
         ),
         _ => return None,
     })

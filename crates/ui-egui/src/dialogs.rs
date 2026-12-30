@@ -114,6 +114,8 @@ pub enum Dialog {
         shown: String,
         plugins: Vec<(TrackId, String)>,
     },
+    // Options › Solo Mode › AFL or PFL with no AFL/PFL path: offers to open I/O Setup to choose one.
+    AflPflPathPrompt,
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop {
         clips: Vec<ClipId>,
@@ -425,6 +427,7 @@ impl Dialogs {
             Dialog::RenamePath { .. } => "rename_path",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
+            Dialog::AflPflPathPrompt => "afl_pfl_path_prompt",
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
@@ -491,6 +494,7 @@ impl Dialogs {
                     | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
+                    | Dialog::AflPflPathPrompt
                     | Dialog::DeleteTracks { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
@@ -1466,6 +1470,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::RelinkAudio { .. } => "Relink Missing Audio",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
+        Dialog::AflPflPathPrompt => "AFL/PFL Path",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
@@ -1789,6 +1794,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 });
             }
+            Dialog::AflPflPathPrompt => keep = afl_pfl_path_prompt(app, ui, enter),
             Dialog::PathPrompt { cmd, path, key, .. } => {
                 if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
                     action = Some(c);
@@ -2484,6 +2490,22 @@ fn group_params(
         params["attributes"] = json!(names);
     }
     params
+}
+
+/// The AFL/PFL path prompt's body. OK opens I/O Setup on the AFL/PFL Path row; Cancel leaves the
+/// solo mode as it is. Whether the prompt stays open.
+fn afl_pfl_path_prompt(app: &mut SoundApp, ui: &mut egui::Ui, enter: bool) -> bool {
+    ui.set_max_width(340.0);
+    ui.label(crate::localization::text("AFL and PFL need an AFL/PFL path. Open I/O Setup to choose one?"));
+    let ok = buttons(ui, "OK", enter);
+    if ok {
+        // The focus goes to the AFL/PFL Path row, not back to what had it when the prompt opened.
+        app.dialogs.focused_at_open = None;
+        app.dialogs.return_focus = None;
+        app.ui.show_io_setup = true;
+        app.focus_afl_pfl_path = true;
+    }
+    !ok
 }
 
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
