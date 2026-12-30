@@ -159,6 +159,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some(recover) = recover {
         let chosen = if recover { selected } else { &left };
         match soundcraft_engine::autosave::claim(chosen) {
+            // Another SoundCraft was faster, also when it has let go since this frame began: the next one offers
+            // what is left.
+            _ if left.gone() => {}
             Ok(claim) if recover => {
                 let epoch = app.doc_epoch;
                 // The status line says how it went; work that wasn't recovered stays on offer.
@@ -176,8 +179,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.announcements += 1;
                 }
             },
-            // Another SoundCraft was faster: the next frame offers what is left.
-            Err(_) if left.gone() => {}
             // It is still offered, as the other SoundCraft may crash before it has recovered it.
             Err(_) => {
                 dismiss = false;

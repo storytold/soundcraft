@@ -18,7 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 mod history {
     //! Immutable, numbered crash checkpoints. Only the writer that allocated a
     //! generation can retire it. A directory rename publishes all its parts together.
-    use super::{Anchor, LINKS, Leftover, ORIGIN, ORIGIN_LEN, RECORDING, SESSION, io_error, saved_name, saved_since, write_synced};
+    use super::{
+        Anchor, LINKS, Leftover, Mark, ORIGIN, ORIGIN_LEN, RECORDING, RECOVERED, RECOVERED_TMP, SESSION, io_error, saved_name, saved_since,
+        write_synced,
+    };
     use crate::{EngineError, Result};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fs;
@@ -479,6 +482,17 @@ mod history {
         (s.len() as u64 <= max).then_some(s)
     }
 
+    /// The token in [`RECOVERED`] in `dir`, `Some(None)` when nothing marked it, and `None` when
+    /// that can't be told.
+    pub(super) fn recovery_mark(dir: &Path) -> Option<Option<String>> {
+        let file = dir.join(RECOVERED);
+        match file.try_exists() {
+            Ok(false) => Some(None),
+            Ok(true) => read_small(&file).map(Some),
+            Err(_) => None,
+        }
+    }
+
     struct Checkpoint {
         origin: String,
         origin_len: Option<u64>,
@@ -710,6 +724,7 @@ mod history {
                     let known = name == marker
                         || (writer.is_none() && name == super::DISCARDED || super::sync_marker(name)) && super::empty_marker(&self.dir, name)
                         || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | LINKS | super::TAKE_FOLDERS | ".DS_Store")
+                        || matches!(name, RECOVERED | RECOVERED_TMP)
                         || marker == "lock" && matches!(name, "saved" | ".saved.tmp")
                         || self.number != 0
                             && matches!(
@@ -817,6 +832,7 @@ mod history {
                 }
             }
             ids.sort_unstable_by(|a, b| b.cmp(a));
+            let seen = Mark(recovery_mark(&dir));
             let candidate = |(index, number): (usize, u64)| {
                 let path = if number == 0 { dir.clone() } else { dir.join(format!("version-{number:016}")) };
                 let mut copy = index != 0;
@@ -848,6 +864,7 @@ mod history {
                     number,
                     copy,
                     earlier: Vec::new(),
+                    seen: seen.clone(),
                 };
                 left.copy = left.requires_copy();
                 Some(left)
@@ -892,6 +909,11 @@ const STOPPED_PLAN: &str = "stopped";
 /// The folders that recording's session has recorded into since it started: saving the session
 /// somewhere else meanwhile leaves the running takes where they were begun.
 const TAKE_FOLDERS: &str = "take-folders.json";
+/// A new token each time the work in the folder is recovered: a SoundCraft that found the folder
+/// before stops offering it. The folder itself can stay, to be offered at a later start.
+const RECOVERED: &str = "recovered";
+/// [`RECOVERED`] while it is written.
+const RECOVERED_TMP: &str = "recovered.tmp";
 
 /// Keep the recording's own folders under the checkpoint checksum. The flat
 /// list changes on the next recording, even if an earlier plan still needs it.
@@ -2099,6 +2121,18 @@ pub struct Leftover {
     latest: bool,
     copy: bool,
     earlier: Vec<Self>,
+    seen: Mark,
+}
+
+/// What [`history::recovery_mark`] said when the folder was looked at.
+#[derive(Debug, Clone)]
+struct Mark(Option<Option<String>>);
+
+/// Recovering the work changes the mark and nothing of the work, so it doesn't tell offers apart.
+impl PartialEq for Mark {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 pub(crate) enum Recovery {
@@ -2180,10 +2214,28 @@ impl Recovery {
 }
 
 impl Leftover {
-    /// Its session is no longer there: another SoundCraft recovered or discarded it since it was
-    /// found. When that can't be told, it counts as still there.
+    /// Another SoundCraft recovered, saved or discarded it since it was found: its session is no
+    /// longer there, or the folder that stays says so. When that can't be told, it counts as still
+    /// there.
     pub fn gone(&self) -> bool {
         matches!(self.location().join(SESSION).try_exists(), Ok(false))
+            || self.handled()
+            || matches!((&self.seen.0, history::recovery_mark(&self.dir)), (Some(then), Some(Some(now))) if then.as_ref() != Some(&now))
+    }
+
+    /// Say that the work has been recovered, to whoever else offers it. The folder is claimed.
+    fn mark_recovered(&self) {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let tmp = self.dir.join(RECOVERED_TMP);
+        // One a crash left behind would stop the write.
+        if crate::file_access::check_write(&tmp).is_ok() {
+            remove_file_logged(&tmp);
+        }
+        let token = format!("{:016x}{:016x}", random(), random());
+        if write_atomically(&self.dir.join(RECOVERED), token.as_bytes()).is_err() {
+            log::warn!("autosave: a recovery couldn't be marked, so another SoundCraft may still offer it");
+        }
     }
 
     /// The newest published checkpoint or a complete, unnumbered legacy autosave.
@@ -2491,7 +2543,8 @@ fn holds_no_work(dir: &Path) -> bool {
         let name = entry.file_name();
         let empty = match name.to_str() {
             Some(
-                LOCK | "lock" | ORIGIN | ORIGIN_LEN | LINKS | TAKE_FOLDERS | "origin.tmp" | "origin-length.tmp" | "links.tmp" | "take-folders.tmp",
+                LOCK | "lock" | ORIGIN | ORIGIN_LEN | LINKS | TAKE_FOLDERS | RECOVERED | RECOVERED_TMP | "origin.tmp" | "origin-length.tmp"
+                | "links.tmp" | "take-folders.tmp",
             ) => entry.file_type().is_ok_and(|t| t.is_file()),
             Some(DISCARDED | RECORDING | "session.tmp" | "recording.tmp" | "saved" | ".saved.tmp" | ".DS_Store") if discarded => {
                 entry.file_type().is_ok_and(|t| t.is_file())
@@ -2577,7 +2630,9 @@ impl Claim {
     /// Keep the same lock through validation, reading the audio, and any replacement autosave.
     pub fn recover(&self, e: &mut Engine) -> Result<(Vec<String>, Option<PlanKept>)> {
         let left = self.selected.as_ref().ok_or_else(|| EngineError::Io("No recovery version selected".into()))?;
-        recover_with_reader(e, left, open_session_linked)
+        let done = recover_with_reader(e, left, open_session_linked)?;
+        left.mark_recovered();
+        Ok(done)
     }
 
     /// Only replace a single, complete checkpoint once a fresh autosave holds all its audio.

@@ -523,6 +523,37 @@ fn work_another_copy_took_is_no_longer_offered() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A history of several versions stays on disk when it is recovered. Another copy that had it on offer stops offering
+/// it all the same, and a later start offers it again.
+#[test]
+fn a_kept_history_another_copy_recovered_is_no_longer_offered() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-two-copies-history");
+    let root = dir.join("Autosave");
+    let mut crashed = launch(&root);
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.clone());
+    for name in ["Vocal", "Bass"] {
+        crashed.run("track.new", json!({"name": name})).unwrap();
+        writer.write(crashed.engine.session_arc(), None, None);
+        writer.flush().unwrap();
+    }
+    drop(writer);
+    let mut other = launch(&root);
+    let mut h = window(&root);
+    h.run_steps(3);
+    let left = h.state().leftovers[0].clone();
+    assert_eq!(left.earlier().len(), 1);
+    other.recover(&left);
+    h.run_steps(3);
+    assert!(h.state().leftovers.is_empty() && h.query_by_label("Recover").is_none());
+    let later = leftovers(&root);
+    assert_eq!(later, [left]);
+    assert!(!later[0].gone(), "the recovery was before this start");
+    soundcraft_engine::autosave::discard(&later[0]).unwrap();
+    assert!(!later[0].dir.exists(), "all of it can still be deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Work another copy is still recovering stays on offer, so it isn't lost when that copy crashes
 /// halfway.
 #[test]
