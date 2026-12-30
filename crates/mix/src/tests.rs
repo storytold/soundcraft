@@ -2062,6 +2062,42 @@ fn a_moved_offset_skips_note_killing_messages_when_live_controllers_are_restored
     }
 }
 
+/// What a clip set after live input is what the instrument keeps when the offset moves: the old live value does not go
+/// on top of it again. One that live input set after the clip does. A program or a bank is not sent again at all.
+#[test]
+fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() {
+    let kinds = [
+        (CtrlKind::PitchBend, 4096, [0xE0, 0, 96], [0xE0, 0, 64]),
+        (CtrlKind::Cc(7), 100, [0xB0, 7, 100], [0xB0, 7, 0]),
+        (CtrlKind::Cc(1), 35, [0xB0, 1, 35], [0xB0, 1, 90]),
+        (CtrlKind::Cc(0), 3, [0xB0, 0, 3], [0xB0, 0, 1]),
+        (CtrlKind::Program, 9, [0xC0, 9, 0], [0xC0, 5, 0]),
+    ];
+    // The clip's value sounds at sample 750, the live one before it in an earlier block or in the same one, or after it.
+    // Skipped: the clip's is at 1750, and the offset moves past it at 1536.
+    for (kind, value, clip, live) in kinds {
+        for (at, tick, offset, clip_wins) in [(0, 30, -10.0, true), (600, 30, -10.0, true), (800, 30, -10.0, false), (600, 70, -512.0, true)] {
+            let s = one_midi_clip(&[(60, 10, 400)], &[(tick, kind, value)]);
+            let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
+                s.tracks[0].mixer.input_monitor = true;
+                if pos == at / 512 * 512 {
+                    let [status, data1, data2] = live;
+                    eng.midi.push(LiveMidi { offset: (at % 512) as u32, port: 0, status, data1, data2 });
+                }
+                if pos == 3 * 512 {
+                    set_offset(s, offset);
+                }
+            });
+            let sent: Vec<_> = heard.into_iter().filter(|(_, message)| !matches!(message[0], 0x80 | 0x90)).map(|(_, message)| message).collect();
+            if matches!(kind, CtrlKind::Program | CtrlKind::Cc(0)) {
+                assert_eq!(sent, Vec::<[u8; 3]>::new(), "{kind:?}, live at {at}");
+            } else {
+                assert_eq!(sent.last(), Some(if clip_wins { &clip } else { &live }), "{kind:?}, live at {at}: {sent:?}");
+            }
+        }
+    }
+}
+
 /// A pedal down that playback sends after a one-sample note of its sample comes after a reset on that sample too, where
 /// the offset moves past both and where a seek sends them again.
 #[test]

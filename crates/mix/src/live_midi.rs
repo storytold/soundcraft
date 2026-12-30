@@ -78,6 +78,8 @@
 //! ([`LiveNotes::audition_rendered`]). Record-enabled and monitored tracks are watched the same
 //! way: whether a device keeps them rendering is not known here.
 
+use super::CtrlKind;
+use super::midi::{CHASE_PER_CHANNEL, chase_slot, cleared_by_reset, replays_without_reset};
 use soundcraft_dsp::Plugin;
 use soundcraft_model::{MidiInput, Track, TrackId};
 use std::sync::OnceLock;
@@ -318,6 +320,8 @@ struct LiveCtrl {
     msg: LiveMidi,
     /// When it arrived, among the others ([`LiveNotes::ctrl_order`]).
     order: u64,
+    /// The clips set this controller later: the instrument has their value.
+    replaced: bool,
 }
 
 impl LiveCtrl {
@@ -325,6 +329,17 @@ impl LiveCtrl {
     /// controller number counts for control changes only).
     fn is(&self, e: &LiveMidi, data1: u8) -> bool {
         self.msg.status != 0 && self.msg.port == e.port && self.msg.status == e.status && (e.status & 0xF0 != 0xB0 || self.msg.data1 == data1)
+    }
+}
+
+/// Which controller a message of live input or of the clips sets. `None` for notes and poly pressure.
+fn ctrl_kind(status: u8, data1: u8) -> Option<CtrlKind> {
+    match status & 0xF0 {
+        0xB0 => Some(CtrlKind::Cc(data1)),
+        0xC0 => Some(CtrlKind::Program),
+        0xD0 => Some(CtrlKind::ChannelPressure),
+        0xE0 => Some(CtrlKind::PitchBend),
+        _ => None,
     }
 }
 
@@ -365,6 +380,9 @@ pub(crate) struct LiveNotes {
     ctrls: [LiveCtrl; MAX_LIVE_CTRLS],
     /// Counts the controller messages kept, to tell their order.
     ctrl_order: u64,
+    /// Where in this block the clips last set each controller ([`chase_slot`]) on the channel live input plays: the
+    /// sample offset plus one, 0 when they did not.
+    clip_ctrls: [usize; CHASE_PER_CHANNEL],
     /// The ports ([`midi_port_bit`]) and channels (bit `n` for channel `n`) of the values the
     /// full table forgot: the instrument may still have a value of theirs.
     forgotten_ports: u64,
@@ -416,6 +434,7 @@ impl Default for LiveNotes {
             controllers: false,
             ctrls: [LiveCtrl::default(); MAX_LIVE_CTRLS],
             ctrl_order: 0,
+            clip_ctrls: [0; CHASE_PER_CHANNEL],
             forgotten_ports: 0,
             forgotten_channels: 0,
             kept_last: [None; 2],
@@ -471,6 +490,22 @@ impl LiveNotes {
     pub(crate) fn begin_block(&mut self) {
         self.clip_offs_len = 0;
         self.clip_events_len = 0;
+        self.clip_ctrls.fill(0);
+    }
+
+    /// The clips sent the controller `message` at sample `offset` of this block, on the channel live input plays, or a
+    /// moved offset skipped it. It replaces what live input gave that controller before.
+    pub(crate) fn clip_controller(&mut self, message: [u8; 3], offset: usize) {
+        let [status, data1, _] = message;
+        let Some(slot) = ctrl_kind(status, data1).and_then(chase_slot) else { return };
+        // Reset All Controllers sets every controller it clears.
+        let sets = |other: usize| other == slot || slot == 121 && cleared_by_reset(other);
+        for (_, at) in self.clip_ctrls.iter_mut().enumerate().filter(|(other, _)| sets(*other)) {
+            *at = (*at).max(offset.saturating_add(1));
+        }
+        for c in self.ctrls.iter_mut().filter(|c| c.msg.status != 0) {
+            c.replaced |= ctrl_kind(c.msg.status, c.msg.data1).and_then(chase_slot).is_some_and(sets);
+        }
     }
 
     /// The clips' note-off for `pitch` at sample `offset` of this block was not sent, as a live
@@ -819,9 +854,12 @@ impl LiveNotes {
     }
 
     /// Keep `e` (a controller, bend, channel pressure or program message with masked data
-    /// `d1`, `d2`) as the last value its owner gave that controller. When the table is full
-    /// the oldest value goes.
-    fn keep_controller(&mut self, e: &LiveMidi, d1: u8, d2: u8) {
+    /// `d1`, `d2`), played at sample `at` of the block, as the last value its owner gave that
+    /// controller. When the table is full the oldest value goes.
+    fn keep_controller(&mut self, e: &LiveMidi, at: usize, d1: u8, d2: u8) {
+        // The clips' controllers of this block were sent already: one of them may come after this.
+        let slot = ctrl_kind(e.status, d1).and_then(chase_slot);
+        let replaced = slot.and_then(|slot| self.clip_ctrls.get(slot)).is_some_and(|clips| *clips > at.saturating_add(1));
         if let Some(last) = kept_index(&LiveMidi { data1: d1, ..*e }).and_then(|i| self.kept_last.get_mut(i)) {
             *last = Some((e.port, e.channel()));
         }
@@ -837,17 +875,32 @@ impl LiveNotes {
             Some(i)
         });
         if let Some(c) = at.and_then(|i| self.ctrls.get_mut(i)) {
-            *c = LiveCtrl { msg: LiveMidi { offset: 0, data1: d1, data2: d2, ..*e }, order };
+            *c = LiveCtrl { msg: LiveMidi { offset: 0, data1: d1, data2: d2, ..*e }, order, replaced };
         }
+    }
+
+    /// Whether live input gave the controller of this [`chase_slot`] a value.
+    pub(crate) fn has_set(&self, slot: usize) -> bool {
+        self.ctrls.iter().any(|c| c.msg.status != 0 && ctrl_kind(c.msg.status, c.msg.data1).and_then(chase_slot) == Some(slot))
     }
 
     /// Send the instrument the controller values of the live sources that are left, after its
     /// controllers were reset to what the clips say: in the order they arrived, so that a
     /// controller several sources set ends at the newest of their values.
     pub(crate) fn resend_controllers(&self, inst: &mut dyn Plugin) {
+        self.resend(inst, |_| true);
+    }
+
+    /// The same after the clips' controllers were sent again at a moved offset, without a reset. The values that the
+    /// clips replaced since stay replaced, and nothing that changes a patch is sent again.
+    pub(crate) fn resend_after_move(&self, inst: &mut dyn Plugin) {
+        self.resend(inst, |c| !c.replaced && ctrl_kind(c.msg.status, c.msg.data1).is_some_and(replays_without_reset));
+    }
+
+    fn resend(&self, inst: &mut dyn Plugin, which: impl Fn(&LiveCtrl) -> bool) {
         let mut after = 0u64;
         // The table is small: take the next oldest each time instead of sorting a copy.
-        while let Some(c) = self.ctrls.iter().filter(|c| c.msg.status != 0 && c.order > after).min_by_key(|c| c.order) {
+        while let Some(c) = self.ctrls.iter().filter(|c| c.msg.status != 0 && c.order > after && which(c)).min_by_key(|c| c.order) {
             inst.midi(0, [c.msg.status & 0xF0, c.msg.data1, c.msg.data2]);
             after = c.order;
         }
@@ -1013,7 +1066,7 @@ impl LiveNotes {
                     self.controllers = true;
                     // Poly aftertouch belongs to a key and is not kept.
                     if status != 0xA0 {
-                        self.keep_controller(e, d1, d2);
+                        self.keep_controller(e, at, d1, d2);
                     }
                 }
                 _ => {}

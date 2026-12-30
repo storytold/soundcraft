@@ -243,6 +243,9 @@ pub(crate) fn schedule_notes(
                     // note-off (pass 3), not before its note-on: the pedal must not sustain it.
                     if (pass == 3) == follows_instant_note(s, t, message, tick, multichannel.then_some(channel)) {
                         inst.plugin.midi(frame(at), on_channel(message, channel));
+                        if held_channel == 0 {
+                            live.clip_controller(message, frame(at));
+                        }
                     }
                 }
             }
@@ -377,7 +380,7 @@ const PRESSURE: usize = 129;
 const PROGRAM: usize = 130;
 const PROGRAM_BANK_MSB: usize = 131;
 const PROGRAM_BANK_LSB: usize = 132;
-const CHASE_PER_CHANNEL: usize = PROGRAM_BANK_LSB + 1;
+pub(crate) const CHASE_PER_CHANNEL: usize = PROGRAM_BANK_LSB + 1;
 const CHASE_SLOTS: usize = 16 * CHASE_PER_CHANNEL;
 
 /// Set in [`ChaseEvent::order`] of an event that playback sends after the others of its sample
@@ -393,7 +396,7 @@ pub(crate) struct ChaseEvent {
 
 /// Whether a channel that keeps its controller state takes this event again. Program change,
 /// bank select, data entry and channel mode messages (CC 120 and up) could change a patch or cut notes.
-fn replays_without_reset(kind: CtrlKind) -> bool {
+pub(crate) fn replays_without_reset(kind: CtrlKind) -> bool {
     match kind {
         CtrlKind::PitchBend | CtrlKind::ChannelPressure => true,
         CtrlKind::Cc(n) => !matches!(n & 0x7F, 0 | 6 | 32 | 38 | 96..=101 | 120..),
@@ -464,7 +467,7 @@ pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut(Samp
 
 /// Whether Reset All Controllers clears the value of this slot of [`ChaseEvent`]s (pitch bend,
 /// channel pressure, mod wheel, expression and the pedals), as opposed to volume, pan and the like.
-fn cleared_by_reset(slot: usize) -> bool {
+pub(crate) fn cleared_by_reset(slot: usize) -> bool {
     matches!(slot, BEND | PRESSURE | 1 | 11 | 64..=69)
 }
 
@@ -478,7 +481,7 @@ fn default_message(slot: usize) -> Option<[u8; 3]> {
     })
 }
 
-fn chase_slot(kind: CtrlKind) -> Option<usize> {
+pub(crate) fn chase_slot(kind: CtrlKind) -> Option<usize> {
     match kind {
         CtrlKind::Cc(n) => Some(usize::from(n & 0x7F)),
         CtrlKind::PitchBend => Some(BEND),
@@ -592,6 +595,10 @@ pub(crate) fn chase_controllers(
         }
         let index = channel * CHASE_PER_CHANNEL + slot;
         let message = ctrl_message(c.kind, c.value, 0);
+        // Playback would have sent what the move skipped by now, after what live input set before.
+        if played_to.is_some_and(|from| from <= at) && (c.channel == 0 || !multichannel) {
+            live.clip_controller(message, 0);
+        }
         let late = has_instant_notes && follows_instant_note(s, t, message, tick, multichannel.then_some(c.channel));
         let order = order.saturating_add(1) | if late { AFTER_NOTES } else { 0 };
         if let Some(event) = last.get_mut(index)
@@ -609,7 +616,9 @@ pub(crate) fn chase_controllers(
             // owes the same defaults, sent individually so the channel keeps its other state.
             let skipped = played_to.is_some_and(|from| from <= reset.time);
             for (slot, event) in row.iter_mut().enumerate().filter(|(slot, _)| cleared_by_reset(*slot)) {
-                if event.order != 0 && (event.time, event.order) < (reset.time, reset.order) {
+                // Live input may have set one that the clips have not.
+                let set = event.order != 0 || channel == 0 && live.has_set(slot);
+                if set && (event.time, event.order) < (reset.time, reset.order) {
                     *event = ChaseEvent::default();
                     if skipped && let Some(message) = default_message(slot) {
                         *event = ChaseEvent { message: on_channel(message, channel as u8), ..reset };
