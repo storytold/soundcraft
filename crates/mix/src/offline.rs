@@ -514,12 +514,12 @@ fn commit_alignment(s: &Session, track: TrackId, range: Range) -> Alignment {
         let has_plugins = |t: &soundcraft_model::Track| t.instrument.is_some() || t.mixer.inserts.iter().any(Option::is_some);
         let mut others = s.clone();
         for t in &mut others.tracks {
-            // Keep the returns, even an empty one between two buses.
-            t.inactive |= t.id == track || t.kind == soundcraft_model::TrackKind::Master || (!super::is_aux(t) && !has_plugins(t));
+            // An empty return or an audio track monitoring its bus can carry another strip's delay.
+            t.inactive |= t.id == track || t.kind == soundcraft_model::TrackKind::Master || (!super::plays_its_bus(t) && !has_plugins(t));
         }
         if others.tracks.iter().any(|t| !t.inactive && has_plugins(t)) {
-            let eng = Alignment::measure(&others, range);
-            if let Some(plan) = &eng.path_pdc
+            let mut eng = Alignment::measure(&others, range);
+            if let Some(plan) = &mut eng.path_pdc
                 && eng.path_pdc_active
             {
                 (alignment.tracks, alignment.commit_wait) = plan.commit_wait(s, source);

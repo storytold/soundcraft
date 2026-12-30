@@ -407,3 +407,114 @@ fn an_unconnected_return_cannot_change_the_wait_on_main() {
     run(&mut before, &[("track.output", json!({"tracks": ["Return"], "output": "none"}))]);
     check_commit_clock(&before);
 }
+
+fn parallel_return() -> Engine {
+    use soundcraft_model::OutputPath;
+    let mut e = session(ChannelFormat::Stereo);
+    let s = e.session_mut();
+    s.outputs = vec![
+        OutputPath { name: "Main".into(), first_channel: 0, format: ChannelFormat::Stereo },
+        OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Stereo },
+    ];
+    // Two quiet pulses on each track, one on each side of the lookahead change.
+    for (name, at) in [("Vox", 3000), ("Band", 3200)] {
+        let track = s.track_by_name(name).unwrap();
+        let id = track.id;
+        let mut samples = vec![0.0; FRAMES];
+        samples[at - 2304] = 0.06;
+        samples[at] = -0.05;
+        let data = AudioBuffer { sample_rate: 8000, channels: vec![samples; track.format.channels()] };
+        let src = io::add_source(s, name, data, None, FileFormat::Wav);
+        let clip = Clip::audio(s.new_clip_id(), name, src, 0, 0, FRAMES as i64);
+        s.track_mut(id).unwrap().playlist_mut().unwrap().clips = vec![clip];
+    }
+    run(
+        &mut e,
+        &[
+            ("setup.playback_engine", json!({"delay_compensation": true})),
+            ("mix.send_remove", json!({"track": "Vox", "slot": 0})),
+            ("track.output", json!({"tracks": ["Band"], "output": "Verb"})),
+            ("mix.insert", json!({"track": "Return", "slot": 0, "plugin": "compressor"})),
+            ("automation.set_point", json!({"track": "Return", "param": "plugin:a:lookahead", "at": 0, "value": 10.0})),
+            ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "compressor"})),
+            ("automation.set_point", json!({"track": "Vox", "param": "plugin:b:lookahead", "at": 2047, "value": 0.0})),
+            ("automation.set_point", json!({"track": "Vox", "param": "plugin:b:lookahead", "at": 2048, "value": 8.0})),
+        ],
+    );
+    e
+}
+
+#[track_caller]
+fn check_commit_outputs(before: &Engine, vocal_channel: usize, pulses: [usize; 2]) {
+    let mut after = Engine::new(before.session().clone());
+    run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+    for block in [64, 1024] {
+        let render = |e: &Engine| {
+            let mut mix = soundcraft_mix::MixEngine::new(8000.0, block);
+            mix.set_hardware_channels(4);
+            let mut main = vec![vec![0.0; block]; 2];
+            let mut out = vec![Vec::new(); 6];
+            for pos in (0..FRAMES).step_by(block) {
+                mix.render(e.session(), pos as i64, block, &mut main);
+                for (dest, src) in out.iter_mut().zip(main.iter().chain(mix.hardware_output())) {
+                    dest.extend_from_slice(src);
+                }
+            }
+            out
+        };
+        let original = render(before);
+        assert!(pulses.iter().all(|&at| original[vocal_channel][at].abs() > 1e-3), "Missing Vox at {pulses:?}, block {block}");
+        assert!(original == render(&after), "Commit changed an output at block size {block}");
+    }
+}
+
+#[test]
+fn commit_follows_a_return_through_a_monitored_audio_track() {
+    for on in [false, true] {
+        let mut e = parallel_return();
+        run(
+            &mut e,
+            &[
+                ("mix.new_bus", json!({"name": "Monitor input"})),
+                ("track.output", json!({"tracks": ["Return"], "output": "Monitor input"})),
+                ("track.new", json!({"name": "Monitor", "kind": "audio", "format": "stereo"})),
+                ("track.input", json!({"tracks": ["Monitor"], "input": "Monitor input"})),
+                ("mix.input_monitor", json!({"tracks": ["Monitor"], "value": on})),
+            ],
+        );
+        check_commit_outputs(&e, 0, if on { [776, 3080] } else { [696, 3064] });
+    }
+}
+
+#[test]
+fn commit_follows_the_output_that_plays_the_track() {
+    let mut e = parallel_return();
+    check_commit_outputs(&e, 0, [776, 3080]);
+    run(&mut e, &[("track.output", json!({"tracks": ["Vox"], "output": "Cue"}))]);
+    // Main's 80-sample wait covers the 64-sample change only if the paths overlap.
+    e.session_mut().outputs[1].first_channel = 0;
+    check_commit_outputs(&e, 2, [776, 3080]);
+    e.session_mut().outputs[1].first_channel = 2;
+    check_commit_outputs(&e, 4, [696, 3064]);
+    run(
+        &mut e,
+        &[
+            ("mix.send", json!({"track": "Vox", "slot": 0, "output": "Main", "level_db": 0.0})),
+            ("mix.send_level", json!({"track": "Vox", "slot": 0, "mute": true})),
+        ],
+    );
+    check_commit_outputs(&e, 4, [696, 3064]);
+}
+
+#[test]
+fn commit_follows_an_audible_cue_send_on_a_muted_track() {
+    let mut e = parallel_return();
+    run(
+        &mut e,
+        &[
+            ("mix.mute", json!({"track": "Vox", "value": true})),
+            ("mix.send", json!({"track": "Vox", "slot": 0, "output": "Cue", "pre_fader": true, "level_db": 0.0})),
+        ],
+    );
+    check_commit_outputs(&e, 4, [696, 3064]);
+}
