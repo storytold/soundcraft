@@ -123,6 +123,8 @@ pub struct NativeMenu {
     submenus: Vec<(Submenu, String)>,
     /// The custom Hide items (plain `MenuItem`s, not check entries) and their English source labels.
     plain_items: Vec<(MenuItem, String)>,
+    /// muda's Services and Show All items and their English source labels.
+    predefined_items: Vec<(PredefinedMenuItem, String)>,
     /// The interface language the menu bar is currently labelled in.
     labelled_in: localization::Language,
     dynamic: Vec<Dynamic>,
@@ -254,6 +256,7 @@ impl NativeMenu {
             entries: Vec::new(),
             submenus: Vec::new(),
             plain_items: Vec::new(),
+            predefined_items: Vec::new(),
             labelled_in: app.ui.language,
             dynamic: Vec::new(),
             events,
@@ -274,7 +277,9 @@ impl NativeMenu {
         native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
         native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
-        app_menu.append(&PredefinedMenuItem::services(None))?;
+        let services = PredefinedMenuItem::services(Some(localization::text("Services")));
+        app_menu.append(&services)?;
+        native.predefined_items.push((services, "Services".into()));
         app_menu.append(&PredefinedMenuItem::separator())?;
         // muda's own Hide items take ⌘H and ⌥⌘H, which are Heal Separation and Copy to Send.
         for (id, label) in [("hide", "Hide SoundCraft"), ("hide_others", "Hide Others")] {
@@ -282,7 +287,9 @@ impl NativeMenu {
             app_menu.append(&item)?;
             native.plain_items.push((item, label.into()));
         }
-        app_menu.append(&PredefinedMenuItem::show_all(None))?;
+        let show_all = PredefinedMenuItem::show_all(Some(localization::text("Show All")));
+        app_menu.append(&show_all)?;
+        native.predefined_items.push((show_all, "Show All".into()));
         app_menu.append(&PredefinedMenuItem::separator())?;
         native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
         native.menu.append(&app_menu)?;
@@ -293,7 +300,7 @@ impl NativeMenu {
                 // The check rows the in-window menu bar draws by hand below the tree's entries.
                 submenu.append(&PredefinedMenuItem::separator())?;
                 for (command, label) in menus::WINDOW_TOGGLES {
-                    native.add_item(app, &submenu, app.ui.language.text(label), "", Some((*command).into()))?;
+                    native.add_item(app, &submenu, label, "", Some((*command).into()))?;
                 }
             }
             native.menu.append(&submenu)?;
@@ -492,6 +499,9 @@ impl NativeMenu {
             for (item, key) in &self.plain_items {
                 item.set_text(localization::text(key));
             }
+            for (item, key) in &self.predefined_items {
+                item.set_text(localization::text(key));
+            }
         }
         for entry in &mut self.entries {
             let (mut enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
@@ -517,10 +527,11 @@ impl NativeMenu {
                 Some("edit.redo") if text_focused => Some(soundcraft_ui_egui::localization::text("Redo").to_owned()),
                 command => menus::live_label(app, command),
             };
-            if let Some(label) = label
-                && entry.item.text() != label
-            {
-                entry.item.set_text(label);
+            // A live label is already in the interface language, also when it did not change.
+            if let Some(label) = label {
+                if entry.item.text() != label {
+                    entry.item.set_text(label);
+                }
             } else if relabel {
                 entry.item.set_text(localization::text(&entry.label));
             }
