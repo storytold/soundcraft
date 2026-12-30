@@ -57,16 +57,24 @@ to the shared repository when SoundCraft takes that step.
 
 ## Choosing the language
 
-The desktop app starts in the language its session asks for. On a first run, when there is no
-`ui.json` yet, it reads the locale variables — `LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, then `LANG` —
-and the first one set to a nonempty value decides: within it, the first entry naming a catalog this
-build ships wins (`LANGUAGE` is a colon-separated list, tried in order), and a variable naming none
-starts in English. `zh_CN.UTF-8`, `zh-CN` and `zh-Hans-CN` mean Simplified Chinese, `pt_BR` means
-Portuguese (Brazil), and `fr_FR` or `es_ES` mean French and Spanish. A `C` or `POSIX` session starts
-in English, as does a Traditional Chinese one (`zh_TW`, `zh-Hant`), which would otherwise draw
-Simplified characters; an explicit script wins over the region, so `zh-Hans-TW` is Simplified. The
-choice is saved with the UI state, so after the first run it changes only through the menu or
-`ui.language`; delete `ui.json` to ask the desktop again.
+The desktop app starts in the language the desktop asks for. On a first run, when there is no
+`ui.json` yet:
+
+- On macOS and Windows it reads the system's preferred languages and takes the first one naming a
+  catalog this build ships, as `craft-i18n` matches them.
+- On Linux and FreeBSD it reads the locale variables. The effective locale is the first of
+  `LC_ALL`, `LC_MESSAGES` and `LANG` set to a nonempty value; a `C` or `POSIX` locale starts in
+  English. Otherwise a nonempty `LANGUAGE` (a colon-separated list, tried in order) decides, and
+  without one the effective locale does.
+
+When nothing names a shipped catalog, the app starts in English. `zh_CN.UTF-8`, `zh-CN` and
+`zh-Hans-CN` mean Simplified Chinese, `pt_BR` means Portuguese (Brazil), `fr_FR` and `es_ES` mean
+French and Spanish, and `de_DE`, `fi_FI` and `cs_CZ` mean German, Finnish and Czech. A Traditional
+Chinese tag (`zh_TW`, `zh-Hant`) names no catalog, so it never selects Simplified characters; an
+explicit script wins over the region, so `zh-Hans-TW` is Simplified. In the locale variables, a
+plain `zh` that follows a Traditional Chinese locale or list entry does not count either, so
+`LANGUAGE=zh_TW:zh` starts in English. The choice is saved with the UI state, so after the first
+run it changes only through the menu or `ui.language`; delete `ui.json` to ask the desktop again.
 
 `Setup ▸ Appearance ▸ Language` (or the `ui.language` command) selects it while the app runs, and
 the choice is a global preference saved with the UI state:

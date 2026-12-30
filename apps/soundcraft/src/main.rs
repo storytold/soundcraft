@@ -42,7 +42,8 @@ mod x11_errors;
 use env::Env;
 use soundcraft_dsp::plugin_activity;
 use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, localization, os_window, video_window};
+use soundcraft_ui_egui::localization::{self, Language};
+use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
 /// The window's app, its logger, the environment, the settings notice that a file still loading at
 /// launch may have replaced on the status line (put back once it is done), on macOS the menu, the
@@ -293,22 +294,21 @@ fn prefs_path(env: &Env) -> Option<std::path::PathBuf> {
     env.config_dir.as_ref().map(|b| b.join("ui.json"))
 }
 
-/// A run with no saved profile starts in the language the desktop session asks for, so a Chinese
+/// A run with no saved profile starts in the language the desktop asks for, so a Chinese
 /// desktop opens in Chinese instead of English; the choice is then saved with the rest of the UI
 /// state and changes only through the menu or `ui.language`.
-fn fresh_state(lookup: impl Fn(&str) -> Option<String>) -> UiState {
-    let language = localization::language_from_locale_env(lookup);
+fn fresh_state(language: Language) -> UiState {
     log::info!("no saved settings: interface language `{}` from the desktop locale", language.id());
     UiState { language, ..UiState::default() }
 }
 
 /// Runs without preferences (`SOUNDCRAFT_NO_PREFS`, agents' test runs) neither read nor write them.
 fn load_prefs(env: &Env) -> Option<config::Start> {
-    load_prefs_from(env, |name| std::env::var(name).ok())
+    load_prefs_from(env, localization::desktop_language)
 }
 
-/// [`load_prefs`] with the locale lookup passed in, so a test can stand in for the desktop.
-fn load_prefs_from(env: &Env, lookup: impl Fn(&str) -> Option<String>) -> Option<config::Start> {
+/// [`load_prefs`] with the desktop's language passed in, so a test can stand in for the desktop.
+fn load_prefs_from(env: &Env, desktop: impl FnOnce() -> Language) -> Option<config::Start> {
     if !env.prefs_enabled() {
         return None;
     }
@@ -316,7 +316,7 @@ fn load_prefs_from(env: &Env, lookup: impl Fn(&str) -> Option<String>) -> Option
     let first_run = matches!(path.try_exists(), Ok(false));
     let mut start = config::start_ui(&path);
     if first_run {
-        start.ui = fresh_state(lookup);
+        start.ui = fresh_state(desktop());
     }
     Some(start)
 }
@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn a_profile_without_saved_settings_starts_in_the_desktop_language() {
-        let state = fresh_state(|name| (name == "LANG").then(|| "zh_CN.UTF-8".to_owned()));
+        let state = fresh_state(Language::SimplifiedChinese);
         assert_eq!(state.language, Language::SimplifiedChinese);
         // Only the language follows the locale; the rest is the ordinary default.
         assert_eq!(state.show_tracks_list, UiState::default().show_tracks_list);
@@ -932,7 +932,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let env = super::Env { config_dir: Some(directory.clone()), ..Default::default() };
-        let chinese_desktop = |name: &str| (name == "LANG").then(|| "zh_CN.UTF-8".to_owned());
+        let chinese_desktop = || Language::SimplifiedChinese;
         // A profile with no ui.json yet follows the desktop...
         assert_eq!(super::load_prefs_from(&env, chinese_desktop).map(|start| start.ui.language), Some(Language::SimplifiedChinese));
         // ...and once settings exist their saved choice wins, including English on a Chinese desktop.
