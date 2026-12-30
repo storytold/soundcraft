@@ -347,6 +347,23 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
 /// The MIDI Event List's title in English, which is also its id.
 pub(crate) const EVENT_LIST: &str = "MIDI Event List";
 
+/// Action collected from the virtualized MIDI Event List while borrowing the clip's notes.
+enum EventListAction {
+    EditVelocity { index: usize, velocity: i64 },
+    EndMerge { index: usize },
+    Delete { index: usize },
+}
+
+/// Fixed-width cell for virtualized table rows.
+fn fixed_cell<R>(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        add(ui)
+    })
+    .inner
+}
+
 /// MIDI Event List for the target clip: velocity is editable, start/pitch/length are read-only, and notes can be
 /// deleted.
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
@@ -357,40 +374,94 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         };
         app.midi.switch_clip(cid);
-        let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
-            Some(ClipContent::Midi { sequence }) => sequence.notes,
-            _ => Vec::new(),
-        };
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("evl").num_columns(5).striped(true).show(ui, |ui| {
-                for h in ["Start (ticks)", "Note", "Vel", "Length", ""] {
-                    ui.caption(egui::RichText::new(crate::localization::text(h)).strong());
-                }
-                ui.end_row();
-                for (i, n) in notes.iter().enumerate() {
-                    ui.caption(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
-                    ui.caption(soundcraft_midi::note_name(n.pitch));
-                    let mut v = i64::from(n.velocity);
-                    let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
-                    let step = || format!("event_velocity:{}:{i}", cid.0);
-                    if velocity.changed() {
-                        let params = json!({"clip": cid.0, "index": i, "velocity": v});
-                        let _ = app.engine.execute_merged("midi.note_edit", &params, &step());
-                    }
-                    // Selecting typed text with the mouse is a drag too, but not the end of the edit. The step of
-                    // something else, such as an automation pass, goes on.
-                    let ended = velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus());
-                    if ended && app.engine.merge_key() == Some(step().as_str()) {
-                        app.engine.end_merge();
-                    }
-                    ui.caption(n.length.to_string());
-                    if crate::widgets::close_button(ui, "Delete note").clicked() {
-                        let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": [i]}));
-                    }
-                    ui.end_row();
+        let mut actions = Vec::new();
+        {
+            let notes = match app.engine.session().find_clip(cid) {
+                Some((_, clip)) => match &clip.content {
+                    ClipContent::Midi { sequence } => sequence.notes.as_slice(),
+                    _ => &[],
+                },
+                None => &[],
+            };
+            let measure =
+                |text: egui::WidgetText| text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
+            let header_w = |label: &str| measure(egui::RichText::new(crate::localization::text(label)).strong().into());
+            let mono_digit = ui.fonts_mut(|f| f.glyph_width(&mono(11.0), '0'));
+            let col_start = header_w("Start (ticks)").max(mono_digit * 10.0) + 4.0;
+            let col_note = header_w("Note").max(measure("C#-1".into()) + 8.0);
+            let col_vel = header_w("Vel").max(ui.spacing().interact_size.x + 12.0);
+            let col_len = header_w("Length").max(mono_digit * 8.0) + 4.0;
+            let col_del = ui.spacing().interact_size.y + 4.0;
+            let cols = [col_start, col_note, col_vel, col_len, col_del];
+            let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+            ui.horizontal(|ui| {
+                for (h, w) in ["Start (ticks)", "Note", "Vel", "Length", ""].into_iter().zip(cols) {
+                    fixed_cell(ui, w, row_height, |ui| {
+                        ui.caption(egui::RichText::new(crate::localization::text(h)).strong());
+                    });
                 }
             });
-        });
+            ui.rule();
+            egui::ScrollArea::vertical().id_salt("evl_rows").show_rows(ui, row_height, notes.len(), |ui, range| {
+                for i in range {
+                    let n = &notes[i];
+                    ui.push_id(i, |ui| {
+                        let bg = (i % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
+                        let row = ui.horizontal(|ui| {
+                            fixed_cell(ui, col_start, row_height, |ui| {
+                                ui.caption(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
+                            });
+                            fixed_cell(ui, col_note, row_height, |ui| {
+                                ui.caption(soundcraft_midi::note_name(n.pitch));
+                            });
+                            fixed_cell(ui, col_vel, row_height, |ui| {
+                                let mut v = i64::from(n.velocity);
+                                let velocity =
+                                    ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                                if velocity.changed() {
+                                    actions.push(EventListAction::EditVelocity { index: i, velocity: v });
+                                }
+                                // Selecting typed text with the mouse is a drag too, but not the end of the edit. The step of
+                                // something else, such as an automation pass, goes on.
+                                let ended = velocity.lost_focus() || (velocity.drag_stopped() && !velocity.has_focus());
+                                if ended {
+                                    actions.push(EventListAction::EndMerge { index: i });
+                                }
+                            });
+                            fixed_cell(ui, col_len, row_height, |ui| {
+                                ui.caption(n.length.to_string());
+                            });
+                            fixed_cell(ui, col_del, row_height, |ui| {
+                                if crate::widgets::close_button(ui, "Delete note").clicked() {
+                                    actions.push(EventListAction::Delete { index: i });
+                                }
+                            });
+                        });
+                        if let Some(bg) = bg {
+                            ui.painter().set(bg, egui::Shape::rect_filled(row.response.rect, 0.0, ui.visuals().faint_bg_color));
+                        }
+                    });
+                }
+            });
+        }
+        for action in actions {
+            match action {
+                EventListAction::EditVelocity { index, velocity } => {
+                    let step = format!("event_velocity:{}:{index}", cid.0);
+                    let params = json!({"clip": cid.0, "index": index, "velocity": velocity});
+                    let _ = app.engine.execute_merged("midi.note_edit", &params, &step);
+                }
+                EventListAction::EndMerge { index } => {
+                    let step = format!("event_velocity:{}:{index}", cid.0);
+                    if app.engine.merge_key() == Some(step.as_str()) {
+                        app.engine.end_merge();
+                    }
+                }
+                EventListAction::Delete { index } => {
+                    let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": [index]}));
+                }
+            }
+        }
     });
     app.wants_keyboard |= editing;
     app.ui.show_event_list = open;

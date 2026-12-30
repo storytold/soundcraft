@@ -156,3 +156,26 @@ fn a_velocity_dragged_in_the_event_list_during_an_automation_pass_joins_its_undo
     undo(&mut h);
     assert_eq!(velocities(&h), [100, 100]);
 }
+
+#[test]
+fn a_large_event_list_builds_only_visible_rows() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "midi", "name": "Keys"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 960_000})).unwrap()["clip"].clone();
+    for i in 0..300 {
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": i * 240, "velocity": 100})).unwrap();
+    }
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    app.run("window.event_list", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let shown = h.query_all_by_role_and_label(Role::SpinButton, "Note velocity").count();
+    assert!(shown > 0 && shown < 50, "expected only visible rows to be built, built {shown} of 300");
+}

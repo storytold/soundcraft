@@ -1,8 +1,24 @@
 use super::{SoundApp, Ui, json, mono};
 use crate::controls::EditorUi as _;
 
-/// Id, number, name, location, length, kind and track of one memory location.
-type Row = (soundcraft_model::MarkerId, u32, String, String, String, String, String);
+/// Deferred engine action triggered from a visible memory-location row.
+enum MemoryAction {
+    Recall(u32),
+    Rename(u32, String),
+    Edit(soundcraft_model::MarkerId),
+    Delete(u32),
+}
+
+/// Fixed column widths for the virtualized Memory Locations list.
+struct Columns {
+    num: f32,
+    name: f32,
+    loc: f32,
+    len: f32,
+    kind: f32,
+    track: f32,
+    actions: f32,
+}
 
 /// A control the keyboard moves to is scrolled into view: the list may be wider than its window.
 fn into_view(resp: &egui::Response) {
@@ -11,44 +27,157 @@ fn into_view(resp: &egui::Response) {
     }
 }
 
-/// One recallable memory-location row: number button, editable name, time, length, kind, the
-/// track a track marker belongs to, then Edit (the full memory-location dialog) and delete.
-/// Returns how wide the row is without its name field, which is `width` wide.
-fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row, width: f32) -> f32 {
-    let (id, n, name, loc, len, kind, track) = (row.0, row.1, row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_str(), row.6.as_str());
-    // The recall button's name says which memory location it is, and the track a track marker is on.
-    let recall = ui.action(n.to_string());
-    let a11y = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
-    let row_left = recall.rect.left();
-    recall.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
-    into_view(&recall);
-    if recall.on_hover_text(crate::localization::text("Recall")).clicked() {
-        let _ = app.run("markers.recall", json!({"number": n}));
-    }
-    let key = egui::Id::unique(("mem_name", n));
-    let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.to_string());
-    let r = crate::widgets::named_text_field(
-        // The grid offers a cell only what the column was, so the width has to be a minimum.
-        ui.add(egui::TextEdit::singleline(&mut edit).desired_width(width).min_size(egui::vec2(width, 0.0))),
-        crate::localization::text("Name"),
-    );
-    into_view(&r);
-    if r.changed() {
-        ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
-    }
-    if r.lost_focus() {
-        if edit != name {
-            let _ = app.run("markers.edit", json!({"number": n, "rename": edit}));
+/// Fixed-width cell for virtualized memory-location rows.
+fn cell<R>(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        add(ui)
+    })
+    .inner
+}
+
+/// Fixed column widths derived from font metrics, the active time counter, and distinct track names
+/// referenced by track markers — without formatting every memory location.
+fn column_widths(ui: &mut Ui, s: &soundcraft_model::Session, avail: f32) -> Columns {
+    let measure_body = |text: egui::WidgetText| text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
+    let measure_btn = |text: &str| {
+        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x
+            + 2.0 * ui.spacing().button_padding.x
+    };
+    let header_w = |label: &str| measure_body(egui::RichText::new(crate::localization::text(label)).strong().into());
+
+    let mut max_num = 1u32;
+    let mut has_selection = false;
+    let mut has_none = false;
+    let mut tracks = Vec::new();
+    for m in &s.markers {
+        max_num = max_num.max(m.number);
+        has_selection |= m.kind == soundcraft_model::MarkerKind::Selection;
+        has_none |= m.kind == soundcraft_model::MarkerKind::None;
+        if let Some(tid) = m.track
+            && !tracks.contains(&tid)
+        {
+            tracks.push(tid);
         }
-        // Drop the typed text even when it ended as it was, so a later rename shows here.
-        ui.ctx().memory_mut(|m| m.data.remove::<String>(key));
     }
-    let after = ui.caption(egui::RichText::new(loc).font(mono(11.0))).rect.left();
-    let before = r.rect.left() - row_left + ui.spacing().item_spacing.x;
-    ui.caption(egui::RichText::new(len).font(mono(11.0)));
-    ui.caption(crate::localization::text(kind));
-    ui.caption(track);
-    let buttons = ui.horizontal(|ui| {
+
+    let num_sample = if max_num >= 1000 {
+        "9999"
+    } else if max_num >= 100 {
+        "999"
+    } else {
+        "99"
+    };
+    let num = header_w("#").max(measure_btn(num_sample));
+
+    // Representative width for the active counter format.
+    let counter = s.edit.main_counter;
+    let sample_pos = s.format_position(s.sample_rate.samples(3600.0), counter);
+    let loc = header_w("Location").max(measure_body(egui::RichText::new(sample_pos).font(mono(11.0)).into()));
+
+    let len = if has_selection {
+        let sample_len = soundcraft_time::format_length(0, s.sample_rate.samples(60.0), counter, s.sample_rate, &s.tempo, s.frame_rate);
+        header_w("Length").max(measure_body(egui::RichText::new(sample_len).font(mono(11.0)).into()))
+    } else {
+        header_w("Length")
+    };
+
+    let mut kind = header_w("Type").max(measure_body(crate::localization::text("marker").into()));
+    if has_selection {
+        kind = kind.max(measure_body(crate::localization::text("selection").into()));
+    }
+    if has_none {
+        kind = kind.max(measure_body(crate::localization::text("none").into()));
+    }
+
+    let mut track = header_w("Track");
+    for tid in tracks {
+        if let Some(t) = s.track(tid) {
+            track = track.max(measure_body(t.name.as_str().into()));
+        }
+    }
+
+    let gap = ui.spacing().item_spacing.x;
+    let close_w = ui.spacing().interact_size.y + 4.0;
+    let actions = measure_btn(crate::localization::text("Edit")) + gap + close_w;
+
+    // The name field gives way when the row wouldn't fit the window, but keeps room for a short name,
+    // also where the system's font is a wide one.
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let least = (ui.fonts_mut(|f| f.glyph_width(&font, 'n')) * 7.0 + 12.0).clamp(64.0, 140.0);
+    let fixed_and_gaps = num + loc + len + kind + track + actions + 6.0 * gap;
+    let name = (avail - fixed_and_gaps).floor().clamp(least, 140.0);
+
+    Columns { num, name, loc, len, kind, track, actions }
+}
+
+/// One visible memory-location row: number button, editable name, time, length, kind, track, Edit and delete.
+fn draw_row(
+    ui: &mut Ui,
+    s: &soundcraft_model::Session,
+    m: &soundcraft_model::MemoryLocation,
+    cols: &Columns,
+    row_height: f32,
+    actions: &mut Vec<MemoryAction>,
+) {
+    let n = m.number;
+    let name = m.name.as_str();
+    let track = m.track.and_then(|t| s.track(t)).map_or("", |t| t.name.as_str());
+    let loc = s.format_position(m.start, s.edit.main_counter);
+    let len = if m.kind == soundcraft_model::MarkerKind::Selection {
+        soundcraft_time::format_length(m.start, m.end - m.start, s.edit.main_counter, s.sample_rate, &s.tempo, s.frame_rate)
+    } else {
+        String::new()
+    };
+    let kind = match m.kind {
+        soundcraft_model::MarkerKind::Marker => "marker",
+        soundcraft_model::MarkerKind::Selection => "selection",
+        soundcraft_model::MarkerKind::None => "none",
+    };
+
+    cell(ui, cols.num, row_height, |ui| {
+        // The recall button's name says which memory location it is, and the track a track marker is on.
+        let recall = ui.action(n.to_string());
+        let a11y = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
+        recall.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+        into_view(&recall);
+        if recall.on_hover_text(crate::localization::text("Recall")).clicked() {
+            actions.push(MemoryAction::Recall(n));
+        }
+    });
+    cell(ui, cols.name, row_height, |ui| {
+        let key = egui::Id::unique(("mem_name", n));
+        let mut edit: String = ui.ctx().memory(|mem| mem.data.get_temp(key)).unwrap_or_else(|| name.to_string());
+        let r = crate::widgets::named_text_field(
+            ui.add(egui::TextEdit::singleline(&mut edit).desired_width(cols.name).min_size(egui::vec2(cols.name, 0.0))),
+            crate::localization::text("Name"),
+        );
+        into_view(&r);
+        if r.changed() {
+            ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, edit.clone()));
+        }
+        if r.lost_focus() {
+            if edit != name {
+                actions.push(MemoryAction::Rename(n, edit));
+            }
+            // Drop the typed text even when it ended as it was, so a later rename shows here.
+            ui.ctx().memory_mut(|mem| mem.data.remove::<String>(key));
+        }
+    });
+    cell(ui, cols.loc, row_height, |ui| {
+        ui.caption(egui::RichText::new(loc).font(mono(11.0)));
+    });
+    cell(ui, cols.len, row_height, |ui| {
+        ui.caption(egui::RichText::new(len).font(mono(11.0)));
+    });
+    cell(ui, cols.kind, row_height, |ui| {
+        ui.caption(crate::localization::text(kind));
+    });
+    cell(ui, cols.track, row_height, |ui| {
+        ui.caption(track);
+    });
+    cell(ui, cols.actions, row_height, |ui| {
         // Every field of the location, track markers included, from the keyboard.
         let label = crate::localization::text("Edit");
         let edit = ui.action(label);
@@ -56,18 +185,16 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row, width: f32) -
         edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
         into_view(&edit);
         if edit.clicked() {
-            let _ = app.dialogs.open_edit_marker(&app.engine, id);
+            actions.push(MemoryAction::Edit(m.id));
         }
         let delete = crate::widgets::close_button(ui, "Delete marker");
         let a11y = format!("{} #{n} {name}", crate::localization::text("Delete marker"));
         delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
         into_view(&delete);
         if delete.clicked() {
-            let _ = app.run("markers.delete", json!({"number": n}));
+            actions.push(MemoryAction::Delete(n));
         }
     });
-    ui.end_row();
-    before + buttons.response.rect.right() - after
 }
 
 pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
@@ -80,51 +207,82 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
             app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Selection, None, 1);
         }
     });
-    let rows: Vec<Row> = {
+    let mut actions = Vec::new();
+    {
         let s = app.engine.session();
-        let f = |x: i64| s.format_position(x, s.edit.main_counter);
-        s.markers
-            .iter()
-            .map(|m| {
-                let kind = match m.kind {
-                    soundcraft_model::MarkerKind::Marker => "marker",
-                    soundcraft_model::MarkerKind::Selection => "selection",
-                    soundcraft_model::MarkerKind::None => "none",
-                };
-                let len = if m.kind == soundcraft_model::MarkerKind::Selection {
-                    soundcraft_time::format_length(m.start, m.end - m.start, s.edit.main_counter, s.sample_rate, &s.tempo, s.frame_rate)
-                } else {
-                    String::new()
-                };
-                let track = m.track.and_then(|t| s.track(t)).map_or_else(String::new, |t| t.name.clone());
-                (m.id, m.number, m.name.clone(), f(m.start), len, kind.to_string(), track)
-            })
-            .collect()
-    };
-    // The name field gives way when the row wouldn't fit the window, but keeps room for a short name,
-    // also where the system's font is a wide one.
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let least = (ui.fonts_mut(|f| f.glyph_width(&font, 'n')) * 7.0 + 12.0).clamp(64.0, 140.0);
-    let key = ui.scope_id().with("mem_name_room");
-    let room: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(least);
-    let width = room.clamp(least, 140.0);
-    let list = egui::ScrollArea::both().show(ui, |ui| {
-        let mut rest = 0.0_f32;
-        egui::Grid::new("mem_grid").striped(true).num_columns(7).show(ui, |ui| {
-            for h in ["#", "Name", "Location", "Length", "Type", "Track", ""] {
-                ui.caption(egui::RichText::new(crate::localization::text(h)).strong());
-            }
-            ui.end_row();
-            for row in &rows {
-                rest = rest.max(memory_location_row(app, ui, row, width));
+        let avail = ui.available_width();
+        let cols = column_widths(ui, s, avail);
+        let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+        let headers = [
+            ("#", cols.num),
+            ("Name", cols.name),
+            ("Location", cols.loc),
+            ("Length", cols.len),
+            ("Type", cols.kind),
+            ("Track", cols.track),
+            ("", cols.actions),
+        ];
+        let total_width = cols.num + cols.name + cols.loc + cols.len + cols.kind + cols.track + cols.actions + 6.0 * ui.spacing().item_spacing.x;
+        egui::ScrollArea::both().id_salt("mem_scroll").show_rows(ui, row_height, s.markers.len() + 1, |ui, range| {
+            ui.set_min_width(total_width);
+            for row_index in range {
+                if row_index == 0 {
+                    ui.horizontal(|ui| {
+                        for (h, w) in headers {
+                            cell(ui, w, row_height, |ui| {
+                                ui.caption(egui::RichText::new(crate::localization::text(h)).strong());
+                            });
+                        }
+                    });
+                    continue;
+                }
+                let index = row_index - 1;
+                let m = &s.markers[index];
+                ui.push_id(m.id, |ui| {
+                    let bg = (index % 2 == 1).then(|| ui.painter().add(egui::Shape::Noop));
+                    let row = ui.horizontal(|ui| draw_row(ui, s, m, &cols, row_height, &mut actions));
+                    if let Some(bg) = bg {
+                        ui.painter().set(bg, egui::Shape::rect_filled(row.response.rect, 0.0, ui.visuals().faint_bg_color));
+                    }
+                });
             }
         });
-        rest
-    });
-    // What the rest of the row leaves for the name, for the next frame.
-    let left = (list.inner_rect.width() - list.inner).floor();
-    if left != room {
-        ui.data_mut(|d| d.insert_temp(key, left));
-        ui.ctx().request_repaint();
+    }
+    for action in actions {
+        match action {
+            MemoryAction::Recall(n) => {
+                let _ = app.run("markers.recall", json!({"number": n}));
+            }
+            MemoryAction::Rename(n, edit) => {
+                let _ = app.run("markers.edit", json!({"number": n, "rename": edit}));
+            }
+            MemoryAction::Edit(id) => {
+                let _ = app.dialogs.open_edit_marker(&app.engine, id);
+            }
+            MemoryAction::Delete(n) => {
+                let _ = app.run("markers.delete", json!({"number": n}));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn a_large_memory_locations_list_builds_only_visible_rows() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        for i in 1..=300u32 {
+            app.run("markers.add", json!({"number": i, "name": format!("Loc {i}"), "at": i64::from(i) * 48_000})).unwrap();
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(480.0, 280.0))
+            .build_ui_state(|ui, app: &mut SoundApp| memory_locations(app, ui), app);
+        h.run_steps(4);
+        let shown = h.query_all_by_role_and_label(egui::accesskit::Role::TextInput, "Name").count();
+        assert!(shown > 0 && shown < 40, "expected only visible memory rows to be built, built {shown} of 300");
     }
 }

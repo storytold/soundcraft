@@ -5,6 +5,7 @@
 
 use crate::controls::EditorUi as _;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use egui::RichText;
 
@@ -255,12 +256,137 @@ fn contributors_grab_bag(ui: &mut egui::Ui, list: &[&Contributor], names: NameMo
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SortCacheKey {
+    names: NameMode,
+    key: SortKey,
+    ascending: bool,
+}
+
+#[derive(Clone)]
+struct SortedCache {
+    key: SortCacheKey,
+    list: Arc<Vec<&'static Contributor>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FontCacheKey {
+    family: egui::FontFamily,
+    size_bits: u32,
+    glyph_m_bits: u32,
+    glyph_0_bits: u32,
+    row_height_bits: u32,
+    button_pad_x_bits: u32,
+    scale_bits: u32,
+    language: crate::localization::Language,
+}
+
+impl FontCacheKey {
+    fn of(ui: &egui::Ui) -> Self {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let (glyph_m, glyph_0, row_height) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.glyph_width(&font, '0'), f.row_height(&font)));
+        Self {
+            family: font.family,
+            size_bits: font.size.to_bits(),
+            glyph_m_bits: glyph_m.to_bits(),
+            glyph_0_bits: glyph_0.to_bits(),
+            row_height_bits: row_height.to_bits(),
+            button_pad_x_bits: ui.spacing().button_padding.x.to_bits(),
+            scale_bits: ui.ctx().pixels_per_point().to_bits(),
+            language: crate::localization::current_language(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ContributorTableCache {
+    sort: SortCacheKey,
+    font: FontCacheKey,
+    rows: Arc<Vec<[String; 9]>>,
+    widths: Arc<Vec<f32>>,
+}
+
+#[derive(Clone)]
+struct ModelsTableCache {
+    font: FontCacheKey,
+    rows: Arc<Vec<[String; 6]>>,
+    widths: Arc<Vec<f32>>,
+}
+
+fn cached_sorted(ui: &egui::Ui, key: SortCacheKey) -> Arc<Vec<&'static Contributor>> {
+    let cache_id = egui::Id::unique("credits_sorted_cache");
+    if let Some(cached) = ui.data(|d| d.get_temp::<SortedCache>(cache_id))
+        && cached.key == key
+    {
+        return cached.list;
+    }
+    let list = Arc::new(sorted(CONTRIBUTORS, key.names, key.key, key.ascending));
+    ui.data_mut(|d| d.insert_temp(cache_id, SortedCache { key, list: Arc::clone(&list) }));
+    list
+}
+
+fn cached_contributor_table(ui: &egui::Ui, sort: SortCacheKey, list: &[&'static Contributor]) -> ContributorTableCache {
+    let font = FontCacheKey::of(ui);
+    let cache_id = egui::Id::unique("credits_contributor_table_cache");
+    if let Some(cached) = ui.data(|d| d.get_temp::<ContributorTableCache>(cache_id))
+        && cached.sort == sort
+        && cached.font == font
+    {
+        return cached;
+    }
+    let rows: Vec<[String; 9]> = list.iter().map(|c| cells(c)).collect();
+    let widths: Vec<f32> = SortKey::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| match i.checked_sub(1) {
+            None => natural(ui, header_text(k), list.iter().map(|c| c.name(sort.names))),
+            Some(col) => natural(ui, header_text(k), rows.iter().filter_map(|r| r.get(col).cloned())),
+        })
+        .collect();
+    let built = ContributorTableCache { sort, font, rows: Arc::new(rows), widths: Arc::new(widths) };
+    ui.data_mut(|d| d.insert_temp(cache_id, built.clone()));
+    built
+}
+
+fn cached_models_table(ui: &egui::Ui, titles: [&str; 6]) -> ModelsTableCache {
+    let font = FontCacheKey::of(ui);
+    let cache_id = egui::Id::unique("credits_models_table_cache");
+    if let Some(cached) = ui.data(|d| d.get_temp::<ModelsTableCache>(cache_id))
+        && cached.font == font
+    {
+        return cached;
+    }
+    let assisted: u64 = MODELS.iter().map(|m| m.commits).max().unwrap_or(0).max(1);
+    let rows: Vec<[String; 6]> = MODELS
+        .iter()
+        .map(|m| {
+            [
+                m.company.to_string(),
+                m.model.to_string(),
+                m.version.to_string(),
+                group(m.commits),
+                format!("{:.0}%", 100.0 * m.commits as f64 / TOTAL_COMMITS.max(assisted) as f64),
+                format!("+{} / −{}", group(m.lines_added), group(m.lines_deleted)),
+            ]
+        })
+        .collect();
+    let widths: Vec<f32> = titles
+        .iter()
+        .enumerate()
+        .map(|(i, title)| natural(ui, RichText::new(crate::localization::text(title)).strong(), rows.iter().filter_map(|r| r.get(i).cloned())))
+        .collect();
+    let built = ModelsTableCache { font, rows: Arc::new(rows), widths: Arc::new(widths) };
+    ui.data_mut(|d| d.insert_temp(cache_id, built.clone()));
+    built
+}
+
 /// About › Contributors: a name toggle, a sort, and the list as a grab bag or a table.
 pub fn contributors_ui(ui: &mut egui::Ui) {
     let id = egui::Id::unique("credits_view");
     let mut v = ui.data_mut(|d| d.get_temp::<View>(id)).unwrap_or_default();
     contributors_toolbar(ui, &mut v);
-    let list = sorted(CONTRIBUTORS, v.names, v.key, v.ascending);
+    let sort_key = SortCacheKey { names: v.names, key: v.key, ascending: v.ascending };
+    let list = cached_sorted(ui, sort_key);
     ui.caption(RichText::new(crate::localized_format!("{} contributors · {} commits", list.len(), group(TOTAL_COMMITS))).small().weak());
     ui.rule();
     if list.is_empty() {
@@ -268,7 +394,7 @@ pub fn contributors_ui(ui: &mut egui::Ui) {
     } else if v.table {
         // The table scrolls vertically itself, under a fixed header; it only scrolls sideways
         // once its columns are dragged wider than the dialog.
-        egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| table(ui, &list, &mut v));
+        egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| table(ui, sort_key, &list, &mut v));
     } else {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             contributors_grab_bag(ui, &list, v.names);
@@ -376,18 +502,11 @@ fn header_text(k: SortKey) -> RichText {
     RichText::new(crate::localization::text(k.label().1)).strong()
 }
 
-fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View) {
+fn table(ui: &mut egui::Ui, sort_key: SortCacheKey, list: &[&'static Contributor], v: &mut View) {
     let h = row_height(ui);
-    let rows: Vec<[String; 9]> = list.iter().map(|c| cells(c)).collect();
-    let widths: Vec<f32> = SortKey::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, &k)| match i.checked_sub(1) {
-            None => natural(ui, header_text(k), list.iter().map(|c| c.name(v.names))),
-            Some(col) => natural(ui, header_text(k), rows.iter().filter_map(|r| r.get(col).cloned())),
-        })
-        .collect();
-    fitted_table(ui, "credits_table", &widths, &CONTRIBUTOR_GROW)
+    let cached = cached_contributor_table(ui, sort_key, list);
+    let names = v.names;
+    fitted_table(ui, "credits_table", &cached.widths, &CONTRIBUTOR_GROW)
         .header(h + 4.0, |mut header| {
             for k in SortKey::ALL {
                 header.col(|ui| {
@@ -405,19 +524,20 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View) {
                 });
             }
         })
-        .body(|mut body| {
-            for (c, cells) in list.iter().zip(rows) {
-                body.row(h, |mut row| {
-                    row.col(|ui| {
-                        aligned(ui, false, |ui| ui.web_link(c.name(v.names), format!("https://github.com/{}", c.login))).on_hover_text(c.summary());
-                    });
-                    for text in cells {
-                        row.col(|ui| {
-                            aligned(ui, true, |ui| ui.caption(text));
-                        });
-                    }
+        .body(|body| {
+            body.rows(h, list.len(), |mut row| {
+                let index = row.index();
+                let c = list[index];
+                let cells = &cached.rows[index];
+                row.col(|ui| {
+                    aligned(ui, false, |ui| ui.web_link(c.name(names), format!("https://github.com/{}", c.login))).on_hover_text(c.summary());
                 });
-            }
+                for text in cells {
+                    row.col(|ui| {
+                        aligned(ui, true, |ui| ui.caption(text.as_str()));
+                    });
+                }
+            });
         });
 }
 
@@ -427,31 +547,13 @@ pub fn models_ui(ui: &mut egui::Ui) {
         ui.caption(crate::localization::text("No model credits were built into this copy."));
         return;
     }
-    let assisted: u64 = MODELS.iter().map(|m| m.commits).max().unwrap_or(0).max(1);
     let h = row_height(ui);
     let titles = ["Company", "Model", "Version", "Commits", "% of all commits", "Lines +/−"];
     // Company, Model and Version read as text; the counts line up on the right.
     let right = [false, false, false, true, true, true];
-    let rows: Vec<[String; 6]> = MODELS
-        .iter()
-        .map(|m| {
-            [
-                m.company.to_string(),
-                m.model.to_string(),
-                m.version.to_string(),
-                group(m.commits),
-                format!("{:.0}%", 100.0 * m.commits as f64 / TOTAL_COMMITS.max(assisted) as f64),
-                format!("+{} / −{}", group(m.lines_added), group(m.lines_deleted)),
-            ]
-        })
-        .collect();
-    let widths: Vec<f32> = titles
-        .iter()
-        .enumerate()
-        .map(|(i, title)| natural(ui, RichText::new(crate::localization::text(title)).strong(), rows.iter().filter_map(|r| r.get(i).cloned())))
-        .collect();
+    let cached = cached_models_table(ui, titles);
     egui::ScrollArea::horizontal().id_salt("credits_models").auto_shrink([false, false]).show(ui, |ui| {
-        fitted_table(ui, "credits_models", &widths, &MODEL_GROW)
+        fitted_table(ui, "credits_models", &cached.widths, &MODEL_GROW)
             .header(h + 4.0, |mut header| {
                 for (title, r) in titles.into_iter().zip(right) {
                     header.col(|ui| {
@@ -459,16 +561,15 @@ pub fn models_ui(ui: &mut egui::Ui) {
                     });
                 }
             })
-            .body(|mut body| {
-                for cells in rows {
-                    body.row(h, |mut row| {
-                        for (text, r) in cells.into_iter().zip(right) {
-                            row.col(|ui| {
-                                aligned(ui, r, |ui| ui.caption(text));
-                            });
-                        }
-                    });
-                }
+            .body(|body| {
+                body.rows(h, cached.rows.len(), |mut row| {
+                    let cells = &cached.rows[row.index()];
+                    for (text, r) in cells.iter().zip(right) {
+                        row.col(|ui| {
+                            aligned(ui, r, |ui| ui.caption(text.as_str()));
+                        });
+                    }
+                });
             });
     });
 }
@@ -675,5 +776,60 @@ mod tests {
             let scrolled = scrolled_frame(&ctx, WINDOW, &NATURAL, offset, Vec::new());
             assert!((scrolled[0].width() - dragged[0].width()).abs() < 1.0, "scrolled {offset}: {scrolled:?}");
         }
+    }
+
+    #[test]
+    fn contributor_sort_and_table_widths_are_cached_until_inputs_change() {
+        let ctx = egui::Context::default();
+        let mut sort_key = SortCacheKey { names: NameMode::Username, key: SortKey::FirstCommit, ascending: true };
+        let mut scale = 1.0_f32;
+        let mut font_bump = 0.0_f32;
+        let run = |ctx: &egui::Context, sort_key: SortCacheKey, scale: f32, font_bump: f32| {
+            let mut list_ptr = 0usize;
+            let mut widths_ptr = 0usize;
+            let raw =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0))), ..Default::default() };
+            ctx.set_pixels_per_point(scale);
+            let out = ctx.run_ui(raw, |ui| {
+                if font_bump > 0.0
+                    && let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Body)
+                {
+                    font.size += font_bump;
+                }
+                let list = cached_sorted(ui, sort_key);
+                let table = cached_contributor_table(ui, sort_key, &list);
+                list_ptr = Arc::as_ptr(&list) as usize;
+                widths_ptr = Arc::as_ptr(&table.widths) as usize;
+            });
+            out.drop_without_applying_deltas();
+            (list_ptr, widths_ptr)
+        };
+        let first = run(&ctx, sort_key, scale, font_bump);
+        let second = run(&ctx, sort_key, scale, font_bump);
+        assert_eq!(first, second, "steady frames reuse cached sorted list and measured widths");
+
+        // Changing name style rebuilds both.
+        sort_key.names = NameMode::DisplayName;
+        let third = run(&ctx, sort_key, scale, font_bump);
+        assert_ne!(third.0, second.0, "name style change rebuilds sorted list");
+        assert_ne!(third.1, second.1, "name style change rebuilds measured widths");
+
+        // Changing sort order rebuilds both.
+        sort_key.ascending = false;
+        let reordered = run(&ctx, sort_key, scale, font_bump);
+        assert_ne!(reordered.0, third.0, "sort order change rebuilds sorted list");
+        assert_ne!(reordered.1, third.1, "sort order change rebuilds measured widths");
+
+        // Changing font size keeps the sorted list but rebuilds widths.
+        font_bump = 2.0;
+        let resized = run(&ctx, sort_key, scale, font_bump);
+        assert_eq!(resized.0, reordered.0, "font change keeps sorted list");
+        assert_ne!(resized.1, reordered.1, "font change rebuilds measured widths");
+
+        // Changing scale keeps the sorted list but rebuilds widths.
+        scale = 1.5;
+        let fourth = run(&ctx, sort_key, scale, font_bump);
+        assert_eq!(fourth.0, resized.0, "scale change keeps sorted list");
+        assert_ne!(fourth.1, resized.1, "scale change rebuilds measured widths");
     }
 }
