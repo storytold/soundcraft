@@ -197,7 +197,13 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
                     "gain" if soundcraft_dsp::plugin_info("gain").is_none() || params.iter().any(|(k, _)| k == "db") => {
                         &|audio| soundcraft_dsp::offline::gain(audio, get("db", 0.0))
                     }
-                    plugin => return apply(plugin, &params, channels, frames, srf, &tempo_at(e.session(), clip.start), each, out),
+                    plugin => {
+                        return apply(
+                            &PluginJob { id: plugin, params: &params, channels, frames, srf, transport: &tempo_at(e.session(), clip.start) },
+                            each,
+                            out,
+                        );
+                    }
                 };
                 let mut changed = Vec::new();
                 each(&mut |block, n| {
@@ -381,7 +387,13 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
             let block = vec![vec![0.0; RENDER_BLOCK]; channels];
             (0..frames).step_by(RENDER_BLOCK).try_for_each(|at| f(&block, RENDER_BLOCK.min(frames - at)))
         };
-        let run = |out: &mut RenderOut| apply(name, params, channels, frames, sr.as_f64() as f32, &tempo_at(e.session(), r.start), silence, out);
+        let run = |out: &mut RenderOut| {
+            apply(
+                &PluginJob { id: name, params, channels, frames, srf: sr.as_f64() as f32, transport: &tempo_at(e.session(), r.start) },
+                silence,
+                out,
+            )
+        };
         let render = Render { name: &clip_name, channels, frames, run: &run };
         let audio = part(i as f32 / all, (i + 1) as f32 / all, || crate::io::render_audio(e.session(), folder.as_ref(), &render))?;
         let s = e.session_mut();
@@ -405,27 +417,26 @@ fn tempo_at(s: &Session, at: Samples) -> Transport {
     Transport { tempo: s.tempo.tempo_at_tick(tick), numerator: meter.numerator, denominator: meter.denominator, ..Transport::default() }
 }
 
-/// Runs plugin `id` with `params` and the tempo in `transport` over the audio `input` hands over,
-/// `frames` of it in all, and hands the result to `out`.
-#[allow(clippy::too_many_arguments)]
-fn apply(
-    id: &str,
-    params: &[(String, f32)],
+/// What [`apply`] runs on the audio it is handed.
+struct PluginJob<'a> {
+    id: &'a str,
+    params: &'a [(String, f32)],
     channels: usize,
     frames: usize,
     srf: f32,
-    transport: &Transport,
-    input: impl FnOnce(&mut RenderOut) -> Result<()>,
-    out: &mut RenderOut,
-) -> Result<()> {
-    let Some(mut pl) = soundcraft_dsp::create(id) else { return Err(bad("audiosuite.process", format!("cannot create `{id}`"))) };
-    pl.prepare(srf, 1024, channels);
-    for (k, v) in params {
+    transport: &'a Transport,
+}
+
+/// Runs plugin `job` over the audio `input` hands over, and hands the result to `out`.
+fn apply(job: &PluginJob<'_>, input: impl FnOnce(&mut RenderOut) -> Result<()>, out: &mut RenderOut) -> Result<()> {
+    let Some(mut pl) = soundcraft_dsp::create(job.id) else { return Err(bad("audiosuite.process", format!("cannot create `{}`", job.id))) };
+    pl.prepare(job.srf, 1024, job.channels);
+    for (k, v) in job.params {
         pl.set_param(k, *v);
     }
-    pl.set_transport(transport);
-    let mut run = soundcraft_dsp::offline::PluginRun::new(pl.as_mut(), channels, srf, frames);
-    let mut done = vec![Vec::new(); channels];
+    pl.set_transport(job.transport);
+    let mut run = soundcraft_dsp::offline::PluginRun::new(pl.as_mut(), job.channels, job.srf, job.frames);
+    let mut done = vec![Vec::new(); job.channels];
     input(&mut |block, n| {
         run.push(block, n, &mut done);
         out(&done, done.first().map_or(0, Vec::len))?;

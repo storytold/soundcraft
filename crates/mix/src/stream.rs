@@ -809,7 +809,7 @@ impl StreamedAudio {
             }
             return Ok(());
         }
-        let mut dec = self.open_decoder()?;
+        let mut dec = self.open_decoder().map_err(|e| format!("{}: could not be read: {e}", self.path.display()))?;
         let mut left = self.frames;
         while left > 0 {
             let Some(b) = dec.next_block().map_err(|e| format!("{}: could not be read: {e}", self.path.display()))? else { break };

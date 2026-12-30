@@ -1279,13 +1279,15 @@ mod long_render_tests {
         type Stop = fn() -> Result<()>;
         let stops: [Stop; 3] = [|| Err(EngineError::Io("the source is gone".into())), || panic!("a plugin fell over"), || Ok(())];
         for (n, stop) in stops.into_iter().enumerate() {
+            let during = std::cell::Cell::new(0);
             let run = |out: &mut RenderOut| {
                 out(&[vec![0.5; 4_000]], 4_000)?;
-                assert_eq!(dir.audio_files("Song").len(), files + 1, "it is written as it is made");
+                during.set(dir.audio_files("Song").len());
                 stop()
             };
             let render = Render { name: "Vox", channels: 1, frames: 8_000, run: &run };
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_audio(e.session(), folder.as_ref(), &render).map(|_| ())));
+            assert_eq!(during.get(), files + 1, "stop {n}: it is written as it is made");
             assert!(!matches!(made, Ok(Ok(()))), "stop {n}");
             assert_eq!(dir.audio_files("Song").len(), files, "stop {n}");
         }
