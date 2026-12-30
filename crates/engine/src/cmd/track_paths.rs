@@ -194,6 +194,13 @@ fn within_reach(index: &HashMap<TrackId, &Track>, t: &Track) -> bool {
     false
 }
 
+/// Whether track `id` can ever be shown, by the rule of `within_reach`: a hidden track, or one in
+/// a closed folder, still can, once revealed; one nested too deeply or in a cycle never can.
+pub(super) fn can_be_shown(s: &Session, id: TrackId) -> bool {
+    let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
+    index.get(&id).is_some_and(|t| within_reach(&index, t))
+}
+
 /// The tracks in `users`, in session order, that no Show can show (see `within_reach`). Show
 /// reports them; Show only refuses when there is any, rather than hide the other tracks, and the
 /// menu offers it disabled then. One check for all three, so they agree.
@@ -282,7 +289,7 @@ mod tests {
     fn engine() -> (Engine, [u64; 5]) {
         let mut e = Engine::default();
         let ids = ["Kick", "Snare", "Verb", "Vox", "Pad"].map(|n| new_track(&mut e, n, if n == "Verb" { "aux" } else { "audio" }));
-        e.execute("track.output", &json!({"tracks": [ids[0], ids[1]], "output": "Drums"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [ids[0], ids[1]], "output": "Drums", "create_bus": true})).unwrap();
         e.execute("track.input", &json!({"tracks": [ids[2]], "input": "Drums"})).unwrap();
         e.execute("track.output", &json!({"tracks": [ids[3], ids[4]], "output": "main"})).unwrap();
         (e, ids)
@@ -529,7 +536,7 @@ mod tests {
     #[test]
     fn a_bus_can_be_renamed_to_its_own_name_in_another_case() {
         let (mut e, [kick, ..]) = engine();
-        e.execute("track.output", &json!({"tracks": [kick], "output": "Keys"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [kick], "output": "Keys", "create_bus": true})).unwrap();
         assert!(e.execute("setup.io", &json!({"action": "rename_bus", "name": "Keys", "new_name": "drums"})).is_err());
         e.execute("setup.io", &json!({"action": "rename_bus", "name": "Drums", "new_name": "DRUMS"})).unwrap();
         assert!(e.session().busses.iter().any(|b| b.name == "DRUMS"), "{:?}", e.session().busses);
