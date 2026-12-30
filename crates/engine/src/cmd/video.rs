@@ -366,6 +366,21 @@ mod tests {
             assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("already in the session")), "{r}");
             assert_eq!((e.session().videos.len(), e.session().sources.len()), (1, 0));
         }
+        // With no folder to convert into, the refusal says why, whether it comes from reading or from placing.
+        let why = "the disk is full";
+        let prepare = |room| crate::io::prepare_movie(&path, 48_000, crate::SrcQuality::Better, room, None).unwrap().without_a_folder(why);
+        let refused = prepare(100).audio.unwrap_err().to_string();
+        assert!(refused.contains("already in the session") && refused.contains(why), "{refused}");
+        let mut e = Engine::default();
+        e.offer_movie(prepare(u64::MAX));
+        let r = e.execute("file.import_video", &json!({"path": path})).unwrap();
+        assert!(r["audio_error"].as_str().is_some_and(|said| said.contains(why)), "{r}");
+        // So does audio read for an import of its own that no longer fits when it is placed.
+        let read = crate::io::decode_import(&path, 48_000, crate::SrcQuality::Better, u64::MAX).unwrap();
+        let mut e = Engine::default();
+        e.offer_import(read.without_a_folder(why));
+        let refused = e.execute("file.import_audio", &json!({"path": path})).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -782,9 +782,13 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
         // the path is checked the same way either way.
         crate::file_access::check_read(file).map_err(crate::EngineError::Io)?;
         // The session may hold more by now than it did when that began: then it is read again.
-        let d = match e.take_import(file, to).filter(|d| d.fits(e.session())) {
-            Some(d) => d,
-            None => decode_for(e, path, to)?,
+        let d = match e.take_import(file, to) {
+            Some(d) if d.fits(e.session()) => d,
+            // (dropped before the file is read again, so its audio is not held twice)
+            stale => {
+                let no_folder = stale.and_then(|d| d.no_folder);
+                decode_for(e, path, to).map_err(|err| crate::io::why_unconverted(err, no_folder.as_deref()))?
+            }
         };
         if to == ImportTo::Link
             && let Some(why) = d.link.as_ref().and_then(|l| l.refusal(e.path.as_deref()))

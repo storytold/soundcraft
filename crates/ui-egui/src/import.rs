@@ -466,7 +466,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     // A file too long to hold in memory is converted into the session's media folder (#675).
     // When that folder can't be made, a file that fits in memory still imports; one that doesn't
     // is refused as too large, with the reason there is nowhere to convert it. A movie's soundtrack is
-    // converted the same way, and without the folder the movie comes in without a long one.
+    // converted the same way, and without the folder the movie comes in without one that doesn't fit.
     // An import linked, or copied into a Media Folder, is never converted.
     let into_media_folder = params.get("media_folder").is_some_and(Value::is_string);
     let (unsaved, no_folder) = if app.engine.path.is_some() || linking(params) || into_media_folder {
@@ -502,7 +502,12 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
                     };
                     #[cfg(not(any(unix, windows)))]
                     let decoded = soundcraft_engine::io::decode_import_into(&path, rate, quality, room, large.as_ref());
-                    decoded.map(|d| Ready::Audio(Box::new(d)))
+                    decoded.map(|d| {
+                        Ready::Audio(Box::new(match &no_folder {
+                            Some(why) => d.without_a_folder(why),
+                            None => d,
+                        }))
+                    })
                 }
                 Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate, quality, room, large.as_ref()).map(|m| {
                     Ready::Movie(Box::new(match &no_folder {

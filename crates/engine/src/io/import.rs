@@ -134,6 +134,17 @@ fn size_refusal<'a>(reason: &str, why: &'a str) -> &'a str {
 /// Why audio is refused that the computer has no memory left for.
 const NO_MEMORY: &str = "too large for the memory this computer has left";
 
+/// `refused`, saying `why` there was nowhere to convert the audio to, when that is known and it is refused for
+/// its length or for lack of room or memory, which a file to play it from gets round.
+pub(crate) fn why_unconverted(mut refused: EngineError, why: Option<&str>) -> EngineError {
+    if let (EngineError::Io(e), Some(why)) = (&mut refused, why)
+        && [TOO_LARGE, NO_ROOM, NO_MEMORY].iter().any(|r| e.contains(r))
+    {
+        e.push_str(&format!(" (nowhere to convert it to: {why})"));
+    }
+    refused
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_IMPORT_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -538,6 +549,8 @@ pub struct DecodedImport {
     converted: Option<Arc<Converted>>,
     /// The session plays the original until a save copies it ([`decode_in_place`]).
     in_place: Option<InPlace>,
+    /// Why there was nowhere to convert it to ([`DecodedImport::without_a_folder`]).
+    pub(crate) no_folder: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -656,7 +669,14 @@ impl DecodedImport {
 
     /// Refuses audio that `s` has no room for in memory by now, though it had when this was made.
     pub(crate) fn fit_in(&self, s: &Session) -> Result<()> {
-        if self.fits(s) { Ok(()) } else { Err(EngineError::Io(NO_ROOM.into())) }
+        if self.fits(s) { Ok(()) } else { Err(why_unconverted(EngineError::Io(NO_ROOM.into()), self.no_folder.as_deref())) }
+    }
+
+    /// This import, which had no folder to be converted into because of `why`: a session that has no room for it
+    /// by the time it is placed says so too.
+    pub fn without_a_folder(mut self, why: &str) -> DecodedImport {
+        self.no_folder = Some(why.to_owned());
+        self
     }
 
     /// The copy to publish once its clip is placed. An error when a clone of this import already
@@ -754,6 +774,7 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, room: u64,
             copy: None,
             converted: file.map(Converted::new),
             in_place: None,
+            no_folder: None,
         })
     };
     if plays_from_disk(Path::new(path), rate) {
@@ -797,6 +818,7 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, room: u64,
             copy: None,
             converted: None,
             in_place: None,
+            no_folder: None,
         }),
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLong(_) | Decoded::NoRoom(_)), Some(large)) => {
@@ -846,6 +868,7 @@ fn decode_in_place(path: &str, rate: u32, quality: SrcQuality, warning: Option<S
         copy: None,
         converted: None,
         in_place: Some(InPlace { digest: loaded.digest, warning }),
+        no_folder: None,
     })
 }
 
@@ -919,6 +942,7 @@ pub fn decode_into(
         copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
         converted: None,
         in_place: None,
+        no_folder: None,
     })
 }
 
@@ -945,6 +969,7 @@ pub fn decode_link(path: &str, rate: u32, quality: SrcQuality, room: u64, folder
         copy: None,
         converted: None,
         in_place: None,
+        no_folder: None,
     })
 }
 
@@ -979,14 +1004,14 @@ impl PreparedMovie {
         self.audio.as_ref().ok().is_none_or(|d| d.fits_beside_disk(s))
     }
 
-    /// This movie, whose soundtrack had nowhere to be converted to because of `why`: when it is missing because it is
-    /// too long to hold in memory, or there is no memory left for it, its error says so.
+    /// This movie, whose soundtrack had nowhere to be converted to because of `why`: when it is left out because it is
+    /// too long to hold in memory, or there is no room or memory left for it, its error says so, whether that is
+    /// found on reading it or on placing it.
     pub fn without_a_folder(mut self, why: &str) -> PreparedMovie {
-        if let Err(EngineError::Io(e)) = &mut self.audio
-            && (e.contains(TOO_LARGE) || e.contains(NO_MEMORY))
-        {
-            e.push_str(&format!(" (nowhere to convert it to: {why})"));
-        }
+        self.audio = match self.audio {
+            Ok(d) => Ok(d.without_a_folder(why)),
+            Err(e) => Err(why_unconverted(e, Some(why))),
+        };
         self
     }
 
@@ -1046,6 +1071,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, room: u64, large: Opti
         copy: None,
         converted: converted.map(Converted::new),
         in_place: None,
+        no_folder: None,
     });
     // A movie half read is not one without a soundtrack.
     if large.is_some_and(|l| l.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -1067,6 +1093,7 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, room: u64, _: Option<&
         link: None,
         converted: None,
         in_place: None,
+        no_folder: None,
     });
     Ok((soundcraft_video::Movie::open(bytes), audio))
 }

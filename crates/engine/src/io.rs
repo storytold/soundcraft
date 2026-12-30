@@ -43,7 +43,7 @@ pub(crate) use import::RenderFolder;
 use import::soundtrack_name;
 pub(crate) use import::{
     DecodedAudioUse, MAX_IMPORT_SAMPLES, Placed, at_rate, decode_whole, limit_within, new_track_format, place_decoded, response_at_rate,
-    stamp_at_rate,
+    stamp_at_rate, why_unconverted,
 };
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, frames_on_disk, import_audio_bytes,
