@@ -66,7 +66,10 @@ you can still save to a working drive. SoundCraft places a small
 `.soundcraft-confirm-…` file beside each new folder on that drive.
 Leave these files in place if the save is interrupted. When you recover
 and save again, SoundCraft checks the folders before removing its markers.
-It keeps any remaining recovery copy until a save can be confirmed.
+An incomplete marker from an interrupted save stays in place and does
+not block another attempt. If SoundCraft can write the project but cannot
+confirm a new folder, it reports the error and keeps the recovery copy.
+Try saving again when the folder is available.
 If a streamed copy cannot be opened or is shorter
 than the recovered audio, SoundCraft keeps playing the original stream.
 

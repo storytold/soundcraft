@@ -2168,7 +2168,7 @@ impl DestinationNotes {
         // The filesystem can return another case or Unicode spelling on retry.
         let name = child.file_name().unwrap_or_default();
         let folded = name.to_str().map(crate::io::fold_case);
-        let key = blake3::hash(folded.as_deref().map_or_else(|| name.as_encoded_bytes(), str::as_bytes));
+        let key = blake3::hash(folded.as_deref().map_or(name.as_encoded_bytes(), str::as_bytes));
         child.with_file_name(format!(".soundcraft-confirm-{key}"))
     }
 
@@ -2186,20 +2186,29 @@ impl DestinationNotes {
         })
     }
 
-    pub(crate) fn prepare(base: &Path, missing: &Path, fallback: bool, parents: &mut Vec<PathBuf>) -> Result<Self> {
+    pub(crate) fn prepare(base: &Path, missing: &Path, fallback: bool, parents: &mut Vec<PathBuf>, confirm: fn(&Path) -> Result<()>) -> Result<Self> {
         let dest = base.join(missing);
         let mut notes = Vec::new();
         if fallback {
             let new: Vec<_> = dest.ancestors().take_while(|d| *d != base).collect();
             for child in new.into_iter().rev() {
                 let path = Self::marker(child);
-                match write_synced(&path, Self::CONTENTS) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && Self::identify(&path).is_some() => {}
+                // A stop after create_new can leave an empty note. Any entry requires
+                // confirmation below, but only an intact, recognized note may be removed.
+                match std::fs::File::create_new(&path) {
+                    Ok(mut file) => {
+                        // Never unlink by name on a write failure. A retry can use the partial note.
+                        file.write_all(Self::CONTENTS).and_then(|()| file.sync_all()).map_err(|e| io_error(&path, e))?;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(err) => return Err(io_error(&path, err)),
                 }
                 let parent = child.parent().ok_or_else(|| EngineError::Io("Missing session folder".into()))?;
-                history::sync(parent)?;
+                // A directory can accept writes even when it cannot be opened for sync.
+                // Confirmation after writing the session is still mandatory.
+                if let Err(err) = confirm(parent) {
+                    log::warn!("could not confirm the note for a new folder: {err}");
+                }
                 std::fs::create_dir(child).map_err(|e| io_error(child, e))?;
                 parents.push(parent.to_owned());
             }
@@ -2232,6 +2241,23 @@ impl DestinationNotes {
     }
 }
 
+#[test]
+fn an_interrupted_destination_note_still_requires_confirmation_but_does_not_block_a_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let missing = Path::new("New");
+    let child = base.join(missing);
+    let note = DestinationNotes::marker(&child);
+    // The writer stopped after creating the note, before writing its contents or making the folder.
+    std::fs::File::create_new(&note).unwrap();
+    let mut parents = Vec::new();
+    let notes = DestinationNotes::prepare(&base, missing, true, &mut parents, history::sync).unwrap();
+    assert!(child.is_dir());
+    assert_eq!(parents, std::slice::from_ref(&base));
+    notes.confirmed();
+    assert!(std::fs::read(&note).unwrap().is_empty());
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn directory_notes_follow_normalized_names_and_never_delete_a_replacement() {
@@ -2242,7 +2268,7 @@ fn directory_notes_follow_normalized_names_and_never_delete_a_replacement() {
     // A previous save stopped after recording the intent, before mkdir.
     write_synced(&marker, DestinationNotes::CONTENTS).unwrap();
     let mut parents = Vec::new();
-    let notes = DestinationNotes::prepare(&base, missing, false, &mut parents).unwrap();
+    let notes = DestinationNotes::prepare(&base, missing, false, &mut parents, history::sync).unwrap();
     assert_eq!(parents, std::slice::from_ref(&base));
     std::fs::rename(&marker, base.join("old")).unwrap();
     write_synced(&marker, DestinationNotes::CONTENTS).unwrap();

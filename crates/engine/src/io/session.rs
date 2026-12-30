@@ -48,7 +48,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
             Err(err) => return Err(err),
         }
         if !scoped {
-            notes = Some(crate::autosave::DestinationNotes::prepare(&base, &missing, warning.is_some(), &mut pending)?);
+            notes = Some(crate::autosave::DestinationNotes::prepare(&base, &missing, warning.is_some(), &mut pending, sync)?);
         }
     }
     // Every save must protect recovered streams, even when the caller
@@ -1575,6 +1575,39 @@ mod save_tests {
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(parent.join("Created")).unwrap().count(), 1);
         assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn failed_parent_confirmation_keeps_both_the_written_audio_and_the_recovery_copy() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-no-sync");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        let held = claim(&left).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir(&parent).unwrap();
+        let project = parent.join("Created/Song.scraft");
+        let name = project.to_str().unwrap();
+        // This parent accepts new entries but cannot be synced, before or after writing the session.
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("cannot confirm parent".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("cannot confirm parent"));
+        assert!(e.is_dirty() && e.recovered.is_some());
+        assert_eq!(levels_at(name), [0.5]);
+        drop(held);
+        drop(e);
+        let mut back = Engine::default();
+        assert!(recover(&mut back, &leftovers(&root).remove(0)).unwrap().is_empty());
+        save_session(&mut back, name).unwrap();
+        assert_eq!(levels_at(name), [0.5]);
+        assert!(leftovers(&root).is_empty() && back.recovered.is_none());
     }
 
     #[test]
