@@ -373,3 +373,24 @@ fn alt_ctrl_scroll_zooms_midi_vertically_on_mac_and_pc_modifiers() {
         assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "{name}: vertical scroll must stay unchanged");
     }
 }
+
+/// egui smooths a mouse wheel's notch out over the frames after it, which have no wheel event of their own.
+#[test]
+fn a_midi_zoom_notch_of_a_mouse_wheel_never_reaches_the_timeline() {
+    use egui::{MouseWheelSource::Wheel, MouseWheelUnit::Line, TouchPhase::Move};
+    for (name, command) in [("mac", false), ("pc", true)] {
+        let mods = Modifiers { alt: true, ctrl: true, command, ..Modifiers::NONE };
+        let (mut r, _, scroll_y) = zoomable();
+        let view = r.view();
+        r.frame(vec![
+            Event::ModifiersChanged(mods),
+            Event::MouseWheel { unit: Line, delta: vec2(0.0, 1.0), phase: Move, source: Wheel, modifiers: mods },
+        ]);
+        let first = soundcraft_engine::midi_zoom(&r.app.engine.session().edit);
+        r.frames(20);
+        assert_eq!(r.view(), view, "{name}: the notch zoomed the timeline");
+        assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "{name}: the notch scrolled the tracks");
+        let all = soundcraft_engine::midi_zoom(&r.app.engine.session().edit);
+        assert!(first > 1.0 && all > first, "{name}: the rest of the notch zooms the notes too: {first} -> {all}");
+    }
+}

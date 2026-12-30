@@ -11638,3 +11638,54 @@ fn midi_zoom_scales_notes_vertically_in_the_edit_window() {
     assert!((r0_reset.center().y - r0_base.center().y).abs() < 0.1);
     assert!((r1_reset.center().y - r1_base.center().y).abs() < 0.1);
 }
+
+/// A note at pitch 0 keeps symmetric lower padding so zooming in leaves it centered and visible.
+#[test]
+fn midi_zoom_keeps_pitch_zero_centered_when_zoomed_in() {
+    let mut h = harness(1);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let clip_start = sample_at(s, tl, tl.min.x + 50.0);
+    let base = s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    let at = sample_at(s, tl, tl.min.x + 120.0);
+    let t0 = s.tempo.samples_to_ticks(at, s.sample_rate) - base;
+    let x0 = x_of(s, tl, s.tempo.tick_to_samples(base + t0, s.sample_rate));
+    let s = h.state_mut().engine.session_mut();
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.push(soundcraft_midi::Note { pitch: 0, velocity: 100, release_velocity: 64, channel: 0, start: t0, length: 40 });
+    let clip = Clip::midi(s.new_clip_id(), "Low", clip_start, 480_000, seq);
+    let track = s.tracks[0].id;
+    s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips.push(clip);
+    h.run_steps(3);
+
+    let note_rect = |h: &Harness<SoundApp>, x: f32| {
+        h.output()
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|c| match &c.shape {
+                Shape::Rect(r)
+                    if r.fill.a() > 0
+                        && r.rect.height() <= 13.0
+                        && r.rect.width() < 60.0
+                        && r.rect.min.x <= x + 1.0
+                        && r.rect.max.x >= x + 1.0
+                        && r.rect.min.y >= tl.min.y =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("pitch-0 MIDI note rect drawn")
+    };
+
+    let base_rect = note_rect(&h, x0);
+    h.state_mut().engine.execute("view.midi_zoom", &json!({"factor": 2.0})).unwrap();
+    h.run_steps(3);
+    let zoom_rect = note_rect(&h, x0);
+    assert!(
+        (zoom_rect.center().y - base_rect.center().y).abs() < 0.1,
+        "pitch 0 should stay centered: {} -> {}",
+        base_rect.center().y,
+        zoom_rect.center().y
+    );
+}

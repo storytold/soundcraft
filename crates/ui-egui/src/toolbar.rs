@@ -1410,5 +1410,20 @@ mod tests {
         drag_button(&mut h, "MIDI zoom in (Cmd+Shift+])", vec2(0.0, 44.0), false);
         let m2 = soundcraft_engine::midi_zoom(&h.state().engine.session().edit);
         assert!((m2 - 1.0).abs() < 0.05, "MIDI drag down should smoothly return near 1.0, got {m2}");
+
+        // A quick drag whose movement arrives in the same frame as the release must still apply.
+        let _ = h.state_mut().run("view.waveform_zoom", json!({"value": 1.0}));
+        h.run_steps(2);
+        let start = h.get_by_role_and_label(Role::Button, "Waveform zoom in (Cmd+Alt+])").rect().center();
+        let mods = egui::Modifiers::NONE;
+        h.event(egui::Event::PointerMoved(start));
+        h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+        h.step();
+        let end = start + vec2(0.0, -44.0);
+        h.event(egui::Event::PointerMoved(end));
+        h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+        h.run_steps(2);
+        let wf_quick = h.state().engine.session().edit.zoom.waveform_zoom;
+        assert!((1.3..=1.5).contains(&wf_quick), "same-frame move and release should still smoothly zoom to ~sqrt(2), got {wf_quick}");
     }
 }

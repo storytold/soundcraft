@@ -185,42 +185,47 @@ fn zoom_drag(ui: &Ui, resp: &Response, horizontal: bool) -> (bool, f32, bool) {
     }
     let key = resp.id.with("zoom_drag");
     let mut state = ui.data(|d| d.get_temp::<ZoomDrag>(key)).unwrap_or_default();
-    let (primary_down, alt, pos) = ui.input(|i| (i.pointer.primary_down(), i.modifiers.alt, i.pointer.latest_pos()));
-    if resp.is_pointer_button_down_on() && primary_down {
+    let (primary_down, primary_released, alt, pos) =
+        ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.modifiers.alt, i.pointer.latest_pos()));
+    let had_pos = state.last_pos.is_some();
+    let apply_move = |state: &mut ZoomDrag, pos: egui::Pos2| -> f32 {
         let mut delta = 0.0;
-        if let Some(pos) = pos {
-            if let Some(prev) = state.last_pos
-                && !alt
-            {
-                let move_vec = pos - prev;
-                let step = if horizontal { move_vec.x } else { -move_vec.y };
-                delta = if state.active {
-                    step
+        if let Some(prev) = state.last_pos
+            && !alt
+        {
+            let move_vec = pos - prev;
+            let step = if horizontal { move_vec.x } else { -move_vec.y };
+            delta = if state.active {
+                step
+            } else {
+                state.accum += step;
+                if state.accum.abs() >= ZOOM_DRAG_THRESHOLD {
+                    state.active = true;
+                    let excess = state.accum - state.accum.signum() * ZOOM_DRAG_THRESHOLD;
+                    state.accum = 0.0;
+                    excess
                 } else {
-                    state.accum += step;
-                    if state.accum.abs() >= ZOOM_DRAG_THRESHOLD {
-                        state.active = true;
-                        let excess = state.accum - state.accum.signum() * ZOOM_DRAG_THRESHOLD;
-                        state.accum = 0.0;
-                        excess
-                    } else {
-                        0.0
-                    }
-                };
-            }
-            state.last_pos = Some(pos);
+                    0.0
+                }
+            };
         }
+        state.last_pos = Some(pos);
+        delta
+    };
+    if resp.is_pointer_button_down_on() && primary_down {
+        let delta = pos.map_or(0.0, |p| apply_move(&mut state, p));
         if state.active {
             ui.ctx().set_cursor_icon(if horizontal { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
         }
         ui.data_mut(|d| d.insert_temp(key, state));
         (false, delta, state.active)
     } else {
+        let delta = if primary_released && had_pos { pos.map_or(0.0, |p| apply_move(&mut state, p)) } else { 0.0 };
         let was_drag = state.active;
         if state.active || state.accum != 0.0 || state.last_pos.is_some() {
             ui.data_mut(|d| d.remove_temp::<ZoomDrag>(key));
         }
-        (resp.clicked() && !was_drag, 0.0, false)
+        (resp.clicked() && !was_drag, delta, false)
     }
 }
 

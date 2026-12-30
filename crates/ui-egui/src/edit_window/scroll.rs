@@ -342,7 +342,12 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     // holds only through the frames without a wheel event (the smoothing tail of the last notch), and
     // a frame with wheel events takes its own modifiers. Inertia keeps what the swipe itself decided.
     let prev_zoom = app.edit_layout.wheel_zoom;
-    let pinch_or_cmd_zoom = zoom != 1.0 && wheel_frame_zoom != WheelZoom::Midi && !(momentum && app.edit_layout.wheel_zoom_swipe == WheelZoom::Midi);
+    // Control is one of egui's zoom keys, so a MIDI notch comes as zoom, also in the frames after it, which have no wheel
+    // event and only smooth the notch out.
+    let midi_wheel = wheel_frame_zoom == WheelZoom::Midi
+        || (momentum && app.edit_layout.wheel_zoom_swipe == WheelZoom::Midi)
+        || (scrolling && !wheel.any && prev_zoom == WheelZoom::Midi);
+    let pinch_or_cmd_zoom = zoom != 1.0 && !midi_wheel;
     let wheel_zoom = if wheel_has_other_mod || pinch_or_cmd_zoom {
         WheelZoom::None
     } else if momentum {

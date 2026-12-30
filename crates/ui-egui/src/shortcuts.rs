@@ -1229,8 +1229,8 @@ fn roll_zoom(app: &SoundApp, Press { key, physical, mods }: Press, mac: bool) ->
         "view.zoom_in" => Some("ui.midi_zoom_in"),
         "view.zoom_out" => Some("ui.midi_zoom_out"),
         "view.zoom_fit" => Some("ui.midi_fit"),
-        // The waveform zoom's keys change the height of the rows.
-        "view.waveform_zoom" => {
+        // The vertical zooms' keys change the height of the rows.
+        "view.waveform_zoom" | "view.midi_zoom" => {
             Some(if params["factor"].as_f64().is_some_and(|f| f < 1.0) { "ui.midi_zoom_out_vertical" } else { "ui.midi_zoom_in_vertical" })
         }
         _ => None,
