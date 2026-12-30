@@ -437,6 +437,10 @@ fn rebind_streams(
             )),
         }
     }
+    // Once every copy is open: opening them can take longer than what is read ahead lasts.
+    for (old, new) in &moved {
+        soundcraft_mix::hand_over(old, new);
+    }
     (moved, stuck)
 }
 
