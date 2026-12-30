@@ -1216,6 +1216,23 @@ mod tests {
     }
 
     #[test]
+    fn a_band_plays_the_same_wherever_in_a_long_response_it_sounds() {
+        // The response is split a stretch at a time: a sound where two meet has to come out like any other.
+        let of = |at: usize| {
+            let mut h = vec![0.0; 60_000];
+            h[at] = 1.0;
+            let mut r = reverb(vec![h], 48_000.0, 1);
+            r.set_param("lmf_level", -12.0);
+            run(&mut r, &[vec![0.0; 144_000]], 512);
+            click(&mut r)[at - 4000..at + 4000].to_vec()
+        };
+        let middle = of(10_000);
+        for at in (12_000..43_000).step_by(1900) {
+            close(&of(at), &middle, 1e-3);
+        }
+    }
+
+    #[test]
     fn a_band_that_moves_does_not_click() {
         let turn = std::f32::consts::TAU * 100.0 / 48_000.0;
         let tone: Vec<f32> = (0..144_000).map(|i| 0.25 * (turn * i as f32).sin()).collect();

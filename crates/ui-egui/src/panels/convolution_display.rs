@@ -3,7 +3,7 @@
 //! band to drag its Decay.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_ui::primitives::textures::{
     LoadFailure, LoaderOptions, Priority, Revision, TextureBudget, TextureLoader, TextureState, TextureStoreOptions,
@@ -34,6 +34,8 @@ const PICTURE_KINDS: [&str; 3] = ["jpg", "jpeg", "png"];
 const MOST_FILES: usize = 5000;
 /// How long the answer to where the picture is holds, in seconds.
 const LOOK_AGAIN: f64 = 2.0;
+/// For how long the display waits for the first answer before it draws the response's sound, in seconds.
+const LOOK_FIRST: f64 = 0.3;
 const MOST_PICTURES: usize = 2000;
 
 /// What the reverb plays of its response.
@@ -371,7 +373,8 @@ fn picture(app: &mut SoundApp, ui: &mut Ui, ins: &Insert, (heard, ringing): (&He
         let label = format!("{}: {name}", text(what));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
     };
-    if let Some((file, changed)) = picture_file(app, ui, ins) {
+    let Some(found) = picture_file(app, ui, ins) else { return };
+    if let Some((file, changed)) = found {
         let budget = TextureBudget::new(64 * 1024 * 1024, 16).uploads(1, 64 * 1024 * 1024);
         let options = LoaderOptions::new().store(TextureStoreOptions::thumbnails().budget(budget));
         let loader: TextureLoader<PathBuf> = TextureLoader::in_context(ui.ctx(), "impulse pictures", options);
@@ -448,37 +451,72 @@ fn read_picture(file: &Path) -> Option<ColorImage> {
     Some(ColorImage::from_rgb([all.width() as usize, all.height() as usize], all.as_raw()))
 }
 
-/// The image file that belongs to the response `ins` plays, and when it was changed.
-fn picture_file(app: &mut SoundApp, ui: &Ui, ins: &Insert) -> Option<(PathBuf, Option<std::time::SystemTime>)> {
-    type Found = Option<(PathBuf, Option<std::time::SystemTime>)>;
-    let source = ins.sample.and_then(|id| app.engine.session().source(id))?;
+/// An image file, and when it was changed.
+type Found = Option<(PathBuf, Option<std::time::SystemTime>)>;
+
+/// The search for the image that belongs to a response. A drive that doesn't answer holds up its thread, not the window.
+#[derive(Default)]
+struct Search {
+    /// When it was first asked for, and when a thread last set out.
+    first: Option<f64>,
+    begun: f64,
+    running: bool,
+    /// What was found last; `None` before the first answer.
+    found: Option<Found>,
+}
+
+/// The image file that belongs to the response `ins` plays; `None` while the first look for it is new.
+fn picture_file(app: &mut SoundApp, ui: &Ui, ins: &Insert) -> Option<Found> {
+    let Some(source) = ins.sample.and_then(|id| app.engine.session().source(id)) else { return Some(None) };
     let key = format!("{}|{}|{}", source.name, source.frames, source.channels);
     let id = egui::Id::unique(("impulse picture", &source.path, &key, &app.ui.impulse_folder));
     let now = ui.input(|i| i.time);
-    if let Some((at, found)) = ui.data(|d| d.get_temp::<(f64, Found)>(id))
-        && now - at < LOOK_AGAIN
-    {
-        return found;
+    let search = ui.data_mut(|d| Arc::clone(d.get_temp_mut_or_default::<Arc<Mutex<Search>>>(id)));
+    let mut state = search.lock().unwrap_or_else(PoisonError::into_inner);
+    let first = *state.first.get_or_insert(now);
+    if !state.running && (state.found.is_none() || now - state.begun >= LOOK_AGAIN) {
+        let session = app.engine.path.as_ref().and_then(|p| Path::new(p).parent()).unwrap_or(Path::new(""));
+        let mut files = vec![session.join(&source.path)];
+        if !app.ui.impulse_folder.is_empty() {
+            files.push(Path::new(&app.ui.impulse_folder).join(format!("{}.wav", source.name)));
+        }
+        let remembered = app.ui.impulse_pictures.get(&key).map(PathBuf::from);
+        let (answer, ctx) = (Arc::clone(&search), ui.ctx().clone());
+        let work = move || {
+            let file = files.iter().find_map(|f| beside(f)).or(remembered.filter(|p| p.is_file()));
+            let found = file.map(|f| {
+                let changed = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+                (f, changed)
+            });
+            let mut state = answer.lock().unwrap_or_else(PoisonError::into_inner);
+            state.running = false;
+            if state.found.as_ref() != Some(&found) {
+                state.found = Some(found);
+                ctx.request_repaint();
+            }
+        };
+        (state.begun, state.running) = (now, true);
+        // Where there are no threads (the browser) there are no folders to look in either.
+        if std::thread::Builder::new().name("impulse-picture".into()).spawn(work).is_err() {
+            (state.running, state.found) = (false, Some(None));
+        }
     }
-    let session = app.engine.path.as_ref().and_then(|p| Path::new(p).parent()).unwrap_or(Path::new(""));
-    let mut files = vec![session.join(&source.path)];
-    if !app.ui.impulse_folder.is_empty() {
-        files.push(Path::new(&app.ui.impulse_folder).join(format!("{}.wav", source.name)));
-    }
-    let remembered = app.ui.impulse_pictures.get(&key).map(PathBuf::from).filter(|p| p.is_file());
-    let file = files.iter().find_map(|f| beside(f)).or(remembered);
-    if let Some(path) = file.as_ref().and_then(|f| f.to_str())
+    let Some(found) = state.found.clone() else {
+        // The response's sound is drawn meanwhile, but not for a blink.
+        let left = first + LOOK_FIRST - now;
+        if left <= 0.0 {
+            return Some(None);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return None;
+    };
+    if let Some(path) = found.as_ref().and_then(|(f, _)| f.to_str())
         && app.ui.impulse_pictures.get(&key).is_none_or(|known| known != path)
         && app.ui.impulse_pictures.len() < MOST_PICTURES
     {
         app.ui.impulse_pictures.insert(key, path.to_owned());
     }
-    let found = file.map(|f| {
-        let changed = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
-        (f, changed)
-    });
-    ui.data_mut(|d| d.insert_temp(id, (now, found.clone())));
-    found
+    Some(found)
 }
 
 /// The image beside the audio file `file`: the one with its name, or else the only one in its folder, unless that has

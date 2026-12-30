@@ -21,6 +21,8 @@ const FRAME: usize = 2048;
 const HOP: usize = 512;
 /// At most this many frames are kept of a response: a longer one is measured at wider steps.
 const MOST_FRAMES: usize = 1200;
+/// How long the filters between the bands are heard to ring, before a sound and after it, in seconds.
+const RINGS: f32 = 0.08;
 /// The response sets in where it first comes this close to its loudest sample: before that it's a gap.
 const ONSET: f32 = 0.1;
 /// Nothing is measured below this, against the loudest frame.
@@ -189,39 +191,45 @@ fn below(i: usize, hz: f32) -> f32 {
 }
 
 impl Split {
-    /// Splits one or two responses at `sr`. Allocates and transforms.
+    /// Splits one or two responses at `sr`, a stretch at a time: one transform as long as the response would take several
+    /// times as long. Allocates and transforms.
     pub fn new(responses: Vec<Vec<f32>>, sr: f32) -> Vec<Self> {
         let longest = responses.iter().map(Vec::len).max().unwrap_or(0);
-        // Room for what the filters ring, so that the end doesn't wrap around to the start.
-        let room = (0.05 * sr) as usize;
-        let size = (longest + 2 * room).next_power_of_two();
+        // The filters ring this long before a sound and after it, so a stretch is good without that much at both its ends.
+        let room = (RINGS * sr) as usize;
+        let size = (8 * room).max(16).next_power_of_two();
+        let good = size - 2 * room;
         let mut planner = FftPlanner::<f32>::new();
         let (forward, inverse) = (planner.plan_fft_forward(size), planner.plan_fft_inverse(size));
-        let mut spectrum = vec![Complex32::default(); size];
-        let of = |c: usize, i: usize| responses.get(c).and_then(|r| r.get(i)).copied().map_or(0.0, sane);
-        // Two real signals in one transform: the filters are even, so they stay apart.
-        for (i, v) in spectrum.iter_mut().enumerate().take(longest) {
-            *v = Complex32::new(of(0, i), of(1, i));
-        }
-        forward.process(&mut spectrum);
-        let mut out: Vec<Self> = responses.into_iter().map(|whole| Self { whole, lower: Default::default() }).collect();
-        for band in 0..BANDS - 1 {
-            let mut part = spectrum.clone();
-            for (i, v) in part.iter_mut().enumerate() {
-                let hz = i.min(size - i) as f32 * sr / size as f32;
-                let under = if band == 0 { 0.0 } else { below(band - 1, hz) };
-                *v *= (below(band, hz) - under) / size as f32;
+        let filters: Vec<Vec<f32>> = (0..BANDS - 1)
+            .map(|band| {
+                let hz = (0..size).map(|i| i.min(size - i) as f32 * sr / size as f32);
+                hz.map(|hz| (below(band, hz) - if band == 0 { 0.0 } else { below(band - 1, hz) }) / size as f32).collect()
+            })
+            .collect();
+        let empty = |whole: &Vec<f32>| std::array::from_fn(|_| vec![0.0; whole.len()]);
+        let mut out: Vec<Self> = responses.into_iter().map(|whole| Self { lower: empty(&whole), whole }).collect();
+        let (mut spectrum, mut part) = (vec![Complex32::default(); size], vec![Complex32::default(); size]);
+        // The first stretch begins with what the filters ring before the response.
+        for at in (0..longest + room).step_by(good) {
+            // Two real signals in one transform: the filters are even, so they stay apart.
+            let of = |c: usize, k: usize| out.get(c).and_then(|s| s.whole.get(k)).copied().map_or(0.0, sane);
+            for (i, v) in spectrum.iter_mut().enumerate() {
+                *v = (at + i).checked_sub(2 * room).map_or(Complex32::default(), |k| Complex32::new(of(0, k), of(1, k)));
             }
-            inverse.process(&mut part);
-            for (c, split) in out.iter_mut().enumerate() {
-                let len = split.whole.len();
-                let side = |v: &Complex32| if c == 0 { v.re } else { v.im };
-                if let Some(slot) = split.lower.get_mut(band) {
-                    *slot = part.iter().take(len).map(side).collect();
-                    // The filters ring before a sound as well as after it. What they ring before the response begins
-                    // would be lost, and with it half of each band of a direct sound at its start: it's folded over.
-                    let before = part.iter().skip(size - room).rev().map(side);
-                    slot.iter_mut().skip(1).zip(before).for_each(|(v, b)| *v += b);
+            forward.process(&mut spectrum);
+            for (band, filter) in filters.iter().enumerate() {
+                part.iter_mut().zip(&spectrum).zip(filter).for_each(|((p, v), gain)| *p = *v * *gain);
+                inverse.process(&mut part);
+                for (c, split) in out.iter_mut().enumerate() {
+                    let Some(slot) = split.lower.get_mut(band) else { continue };
+                    for (i, v) in part.iter().skip(room).take(good).enumerate() {
+                        // What falls before the response begins would be lost, and with it half of each band of a direct
+                        // sound at its start: it's folded over.
+                        if let Some(slot) = slot.get_mut((at + i).abs_diff(room)) {
+                            *slot += if c == 0 { v.re } else { v.im };
+                        }
+                    }
                 }
             }
         }
