@@ -92,8 +92,13 @@ impl Panel<'_> {
             self.row(ui, id, label, &Row { x: INSET, y, field: 62.0, knob: 111.0, radius: 14.0 }, |k| k);
         }
         if let Some(p) = self.info.param("limiter") {
-            self.words(ui, (self.inside(INSET, 162.0), Align2::LEFT_CENTER), text(p.name), regular(11.5), Tokens::current().text, 56.0);
-            self.segments(ui, p, Rect::from_center_size(self.inside(105.0, 162.0), vec2(66.0, 20.0)));
+            let end = self.words(ui, (self.inside(INSET, 162.0), Align2::LEFT_CENTER), text(p.name), regular(11.5), Tokens::current().text, 56.0);
+            let mut row = Rect::from_center_size(self.inside(105.0, 162.0), vec2(66.0, 20.0));
+            if self.skin.is_some_and(|skin| skin.hardware) {
+                // The word the lever is set to stands beside the name.
+                row.min.x = end + 10.0;
+            }
+            self.segments(ui, p, row);
         }
     }
 
@@ -108,7 +113,10 @@ impl Panel<'_> {
         self.row(ui, "sc_hpf_freq", text("Low cut"), &row, |k| k.ticks());
         self.lit = true;
         let t = Tokens::current();
-        let says = ui.painter().layout(text("Keeps the low end from working the compressor").to_owned(), self.font(regular(11.0)), t.text, 150.0);
+        let says = text("Keeps the low end from working the compressor").to_owned();
+        let mut job = egui::text::LayoutJob::simple(says, self.font(regular(11.0)), t.text, 150.0);
+        job.sections.iter_mut().for_each(|s| s.format.line_height = Some(16.0));
+        let says = ui.painter().layout_job(job);
         ui.painter().galley(self.inside(INSET, 134.0), says, t.text);
     }
 

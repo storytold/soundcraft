@@ -104,13 +104,14 @@ impl Panel<'_> {
         self.skin.map_or(font.clone(), |skin| skin.font(font))
     }
 
-    /// Words centred at `at`, cut short at `width`.
-    pub(super) fn words(&self, ui: &Ui, (at, align): (Pos2, Align2), words: &str, font: egui::FontId, color: Color32, width: f32) {
+    /// Words at `at`, cut short at `width`. Returns where they end.
+    pub(super) fn words(&self, ui: &Ui, (at, align): (Pos2, Align2), words: &str, font: egui::FontId, color: Color32, width: f32) -> f32 {
         let mut job = egui::text::LayoutJob::simple_singleline(words.to_owned(), self.font(font), color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
         let galley = ui.painter().layout_job(job);
         let rect = align.anchor_size(at, galley.size());
         ui.painter().galley(rect.min, galley, color);
+        rect.right()
     }
 
     /// A caption under a knob.
@@ -187,9 +188,9 @@ impl Panel<'_> {
         let last = choices.len().saturating_sub(1);
         let width = row.width() / choices.len().max(1) as f32;
         // In the Hardware look two choices are a lever between them, which points at the chosen one. A toggle's is up while it
-        // is on, and stands right of the word it is set to.
+        // is on, and stands at the end of the row, which starts with the word it is set to.
         let lever = self.skin.filter(|skin| skin.hardware && choices.len() == 2);
-        let grip = row.center() + vec2(if toggle { 14.0 } else { -20.0 }, 0.0);
+        let grip = if toggle { row.right_center() - vec2(29.0, 0.0) } else { row.center() - vec2(20.0, 0.0) };
         match self.skin {
             Some(skin) if lever.is_some() => skin.lever(ui.painter(), grip, (now == 0) != toggle),
             Some(skin) if skin.hardware => {
@@ -203,7 +204,8 @@ impl Panel<'_> {
         for (i, choice) in choices.iter().enumerate() {
             let cell = if lever.is_some() {
                 let y = row.center().y;
-                Rect::from_x_y_ranges(row.center().x - 40.0..=row.center().x + 40.0, if (i == 0) != toggle { y - 17.0..=y } else { y..=y + 17.0 })
+                let across = if toggle { row.x_range() } else { (row.center().x - 40.0..=row.center().x + 40.0).into() };
+                Rect::from_x_y_ranges(across, if (i == 0) != toggle { y - 17.0..=y } else { y..=y + 17.0 })
             } else {
                 Rect::from_min_size(row.min + vec2(width * i as f32, 0.0), vec2(width, row.height()))
             };
@@ -227,7 +229,7 @@ impl Panel<'_> {
             if lever.is_some() {
                 // Two kinds both stand beside the lever, the chosen one bold. A toggle says only what it is set to.
                 let font = if on { bold(11.5) } else { regular(11.5) };
-                let (at, room) = if toggle { (row.center() - vec2(28.0, 0.0), 26.0) } else { (pos2(row.center().x, cell.center().y), 46.0) };
+                let (at, room) = if toggle { (row.left_center(), grip.x - 12.0 - row.left()) } else { (pos2(row.center().x, cell.center().y), 46.0) };
                 if on || !toggle {
                     self.words(ui, (at, Align2::LEFT_CENTER), text(choice), font, t.text, room);
                 }
