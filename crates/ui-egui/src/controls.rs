@@ -92,13 +92,13 @@ impl EditorUi for Ui {
         if craft_ui::runtime::measure::active(self.ctx()) || (!self.is_rect_visible(rect) && !self.memory(|m| m.has_focus(id))) {
             let response = self.interact(rect, id, egui::Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, self.is_enabled(), &label));
+            self.ctx().accesskit_node_builder(id, |node| node.set_url(url.clone()));
+            if response.clicked() {
+                craft_ui::runtime::open::request_open(self.ctx(), craft_ui::runtime::open::OpenRequest::url(url, false));
+            }
             return response;
         }
-        let link = link.id(id).show_at(self, rect);
-        if link.clicked() {
-            self.ctx().open_url(egui::OpenUrl::new_tab(url));
-        }
-        link.response
+        link.url(url).id(id).show_at(self, rect).response
     }
     fn add_enabled_control(&mut self, enabled: bool, control: impl Widget) -> Response {
         // egui's add_enabled dims the painter around the control and puts it back after it; the control itself is
@@ -173,24 +173,6 @@ fn font_ref(family: &egui::FontFamily) -> FontRef {
         egui::FontFamily::Proportional => FontRef::proportional(),
         egui::FontFamily::Name(name) => FontRef::named(name),
     }
-}
-
-fn text_runs(galley: &egui::Galley, ink: Color32) -> Vec<DocRun<'_>> {
-    galley
-        .job
-        .sections
-        .iter()
-        .map(|section| {
-            let f = &section.format;
-            let face = font_ref(&f.font_id.family);
-            let ink = if f.color == Color32::PLACEHOLDER { ink } else { f.color };
-            let mut span = DocRun::new(&galley.job.text[section.byte_range.start.0..section.byte_range.end.0], face, f.font_id.size, ink.into());
-            span.italic = f.italics;
-            span.underline = !f.underline.is_empty();
-            span.strikethrough = !f.strikethrough.is_empty();
-            span
-        })
-        .collect()
 }
 
 pub struct Action {
@@ -357,7 +339,7 @@ impl Action {
             if response.enabled()
                 && let Some(rows) = ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<PickerRows>("picker_rows"))
             {
-                rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((response.clone(), self.selected == Some(true)));
+                rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(&response, self.selected == Some(true));
             }
             if response.enabled() && ui.data_mut(|data| data.remove_temp::<u64>(next_menu_item_id())) == Some(ui.ctx().cumulative_pass_nr()) {
                 response.request_focus();
@@ -373,18 +355,9 @@ impl Action {
                     ui.painter().rect_filled(rect, style.corner_radius, style.weak_bg_fill);
                 }
                 let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
-                if choices.is_some() {
-                    ui.painter().galley(start, text, ink);
-                    return response;
-                }
-                // Keep the row's trailing padding available for glyphs that overhang their advance.
-                let area = egui::Rect::from_min_size(start, egui::vec2((rect.right() - start.x).max(text.size().x), text.size().y));
-                // The row owns the accessible name and selection. Draw its document runs directly
-                // so each item has one focus stop and needs no second, hidden text component.
-                let env = craft_ui::runtime::env::Env::of(ui);
-                let painter = craft_ui::primitives::ContentPainterCx::new(ui.painter().clone(), &env, Default::default());
-                let runs = text_runs(&text, ink);
-                painter.with_draw(|draw| draw.doc(area, &craft_ui::primitives::DocText::new(&runs)));
+                // The row owns the accessible name and the focus stop. Reuse
+                // its measured line breaks even when the hit box is wider.
+                ui.painter().galley(start, text, ink);
             }
             return response;
         }
@@ -482,7 +455,62 @@ impl Action {
         }
     }
 }
-type PickerRows = std::sync::Arc<std::sync::Mutex<Vec<(Response, bool)>>>;
+type PickerRows = std::sync::Arc<std::sync::Mutex<PickerFocus>>;
+
+/// Only the current focus, its neighbors and the initial targets are needed,
+/// even when a marker list offers thousands of choices.
+#[derive(Default)]
+struct PickerFocus {
+    first: Option<PickerTarget>,
+    selected: Option<PickerTarget>,
+    previous: Option<PickerTarget>,
+    focused: Option<PickerTarget>,
+    next: Option<PickerTarget>,
+    gained: bool,
+    clicked: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PickerTarget {
+    id: egui::Id,
+    rect: egui::Rect,
+}
+
+impl PickerFocus {
+    fn observe(&mut self, row: &Response, selected: bool) {
+        let target = PickerTarget { id: row.id, rect: row.rect };
+        self.clicked |= row.clicked();
+        self.first.get_or_insert(target);
+        if selected {
+            self.selected.get_or_insert(target);
+        }
+        if self.focused.is_some() {
+            self.next.get_or_insert(target);
+        } else if row.has_focus() {
+            self.focused = Some(target);
+            self.gained = row.gained_focus();
+        } else {
+            self.previous = Some(target);
+        }
+    }
+
+    fn target(&self, ui: &Ui, pending: egui::Id) -> Option<PickerTarget> {
+        if self.first.is_some() && ui.data_mut(|d| d.remove_temp::<bool>(pending)).unwrap_or(false) {
+            return self.selected.or(self.first);
+        }
+        let current = self.focused?;
+        ui.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                Some(self.next.unwrap_or(current))
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                Some(self.previous.unwrap_or(current))
+            } else {
+                // Tab and assistive focus can enter a row without the arrow filter.
+                self.gained.then_some(current)
+            }
+        })
+    }
+}
 
 /// Craft draws the picker. The host popup shares the dialog's input pass,
 /// so the dialog can also handle the Escape that dismisses the list.
@@ -542,7 +570,7 @@ impl Picker {
         }
         let (_, rect) = ui.allocate_space(size);
         let open = egui::Popup::is_id_open(ui.ctx(), list);
-        if !open && !ui.is_rect_visible(rect) && !ui.memory(|m| m.has_focus(id)) {
+        let (response, activated) = if !open && !ui.is_rect_visible(rect) && !ui.memory(|m| m.has_focus(id)) {
             let response = ui.interact(rect, id, egui::Sense::click());
             response.widget_info(|| {
                 let mut info = egui::WidgetInfo::new(egui::Role::ComboBox);
@@ -552,36 +580,18 @@ impl Picker {
             });
             ui.ctx().accesskit_node_builder(id, |node| {
                 node.set_role(egui::accesskit::Role::ComboBox);
-                node.set_value(value);
+                node.set_value(value.clone());
                 node.set_expanded(false);
             });
-            return egui::InnerResponse { response, inner: None };
-        }
-        let button = Button::new(value.clone())
-            .variant(craft_ui::buttons::FILLED)
-            .id(id)
-            .frame(craft_ui::buttons::ButtonFrame::Dropdown)
-            .tight()
-            .align(craft_ui::primitives::HAlign::Start)
-            .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
-            .popup(craft_ui::contract::PopupKind::Listbox)
-            .expanded(open)
-            .show_at(ui, rect);
-        let keyed = button.response.enabled()
-            && button.response.has_focus()
-            && ui.input_mut(|input| {
-                let activation = input.events.iter().find_map(|event| match event {
-                    egui::Event::Key { key: key @ (egui::Key::Enter | egui::Key::Space), pressed: true, repeat: false, modifiers, .. }
-                        if modifiers.is_none() =>
-                    {
-                        Some(*key)
-                    }
-                    _ => None,
-                });
-                activation.is_some_and(|key| input.consume_key(egui::Modifiers::NONE, key))
-            });
-        let activated = button.clicked() || button.response.clicked() || keyed;
-        let response = button.response;
+            if !response.clicked() {
+                return egui::InnerResponse { response, inner: None };
+            }
+            // A screen reader can activate a control under a scroller.
+            response.scroll_to_me(None);
+            (response, true)
+        } else {
+            Self::button(ui, id, rect, &value, open)
+        };
         // The first popup pass can be invisible while it measures the list.
         // Defer the focus handoff until an enabled row has registered.
         let focus_pending = list.with("focus_pending");
@@ -613,34 +623,16 @@ impl Picker {
                         let rows = rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         // The popup handles outside clicks. A keyboard choice has no pointer click
                         // to dismiss it, and focus must leave the disappearing row on either exit.
-                        if rows.iter().any(|(row, _)| row.clicked()) || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        if rows.clicked || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                             ui.close();
                             if ui.data_mut(|d| d.remove_temp::<bool>(return_focus)).unwrap_or(false) {
                                 response.request_focus();
                             }
                             return result;
                         }
-                        let target = if !rows.is_empty() && ui.data_mut(|d| d.remove_temp::<bool>(focus_pending)).unwrap_or(false) {
-                            rows.iter().find(|(_, selected)| *selected).or_else(|| rows.first())
-                        } else if let Some(i) = rows.iter().position(|(row, _)| row.has_focus()) {
-                            let step = ui.input_mut(|input| {
-                                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                                    1
-                                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                                    -1
-                                } else {
-                                    0
-                                }
-                            });
-                            // Tab and assistive focus can enter a row without the
-                            // arrow filter. Install it before the next key arrives.
-                            if step != 0 || rows[i].0.gained_focus() { rows.get(i.saturating_add_signed(step).min(rows.len() - 1)) } else { None }
-                        } else {
-                            None
-                        };
-                        if let Some((row, _)) = target {
+                        if let Some(row) = rows.target(ui, focus_pending) {
                             ui.memory_mut(|m| m.request_focus_with_filter(row.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
-                            row.scroll_to_me(None);
+                            ui.scroll_to_rect(row.rect, None);
                         }
                         result
                     })
@@ -655,7 +647,41 @@ impl Picker {
             node.set_value(value);
             node.set_expanded(inner.is_some());
         });
+        if (open || activated) && !egui::Popup::is_id_open(ui.ctx(), list) {
+            ui.data_mut(|d| {
+                d.remove::<bool>(focus_pending);
+                d.remove::<bool>(return_focus);
+            });
+        }
         egui::InnerResponse { response, inner }
+    }
+
+    fn button(ui: &mut Ui, id: egui::Id, rect: egui::Rect, value: &str, open: bool) -> (Response, bool) {
+        let button = Button::new(value.to_owned())
+            .variant(craft_ui::buttons::FILLED)
+            .id(id)
+            .frame(craft_ui::buttons::ButtonFrame::Dropdown)
+            .tight()
+            .align(craft_ui::primitives::HAlign::Start)
+            .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
+            .popup(craft_ui::contract::PopupKind::Listbox)
+            .expanded(open)
+            .show_at(ui, rect);
+        let keyed = button.response.enabled()
+            && button.response.has_focus()
+            && ui.input_mut(|input| {
+                let activation = input.events.iter().find_map(|event| match event {
+                    egui::Event::Key { key: key @ (egui::Key::Enter | egui::Key::Space), pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.is_none() =>
+                    {
+                        Some(*key)
+                    }
+                    _ => None,
+                });
+                activation.is_some_and(|key| input.consume_key(egui::Modifiers::NONE, key))
+            });
+        let activated = button.clicked() || button.response.clicked() || keyed;
+        (button.response, activated)
     }
 }
 
@@ -747,12 +773,18 @@ pub fn enabled_ui<R>(ui: &mut Ui, enabled: bool, add: impl FnOnce(&mut Ui) -> R)
 /// A single line with the width reserved by its inspector or dialog row.
 pub struct Input<'a> {
     field: craft_ui::text::TextField<'a>,
+    value: &'a mut String,
     width: Option<f32>,
     id: Option<egui::Id>,
 }
 impl<'a> Input<'a> {
     pub fn new(value: &'a mut String) -> Self {
-        Self { field: craft_ui::text::TextField::new("", Bind::bound(value)).limit(None).keeps_on_escape().submits(), width: None, id: None }
+        Self {
+            field: craft_ui::text::TextField::new("", Bind::given(value.clone())).limit(None).keeps_on_escape().submits(),
+            value,
+            width: None,
+            id: None,
+        }
     }
     pub fn desired_width(mut self, width: f32) -> Self {
         self.width = Some(width);
@@ -784,7 +816,13 @@ impl Widget for Input<'_> {
         let field = if asked || window_focus { self.field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { self.field };
         let edit = field.id(id).show_at(ui, rect);
         let mut response = edit.response;
-        if edit.events.landed().is_some() {
+        // Ending a live edit can report the same text again. Treating a
+        // commit as a change would discard fresh analysis results.
+        response.flags.remove(egui::response::Flags::CHANGED);
+        if let Some(next) = edit.events.landed()
+            && next != self.value
+        {
+            self.value.clone_from(next);
             response.mark_changed();
         }
         if edit.submitted {
@@ -853,6 +891,8 @@ fn rich_actions_and_the_new_badge_keep_their_ink_and_type() {
 mod action_tests;
 #[cfg(test)]
 mod menu_tests;
+#[cfg(test)]
+mod picker_and_link_tests;
 
 #[cfg(test)]
 mod enabled_ui_tests {
