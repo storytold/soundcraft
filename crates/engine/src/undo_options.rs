@@ -94,24 +94,24 @@ impl TrackMidi {
     }
 }
 
-/// As [`fold_change`], for each setting by its name.
-fn fold_changes<T: Clone + PartialEq>(
-    start: &mut BTreeMap<String, T>,
-    end: &mut BTreeMap<String, T>,
-    before: &BTreeMap<String, T>,
-    after: &BTreeMap<String, T>,
+/// As [`fold_change`], for each setting by its key.
+fn fold_changes<K: Clone + Ord, T: Clone + PartialEq>(
+    start: &mut BTreeMap<K, T>,
+    end: &mut BTreeMap<K, T>,
+    before: &BTreeMap<K, T>,
+    after: &BTreeMap<K, T>,
 ) {
     if before == after {
         return;
     }
-    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-    for name in names {
-        let (mut first, mut last) = (start.get(name).cloned(), end.get(name).cloned());
-        fold_change(&mut first, &mut last, &before.get(name).cloned(), &after.get(name).cloned());
+    let keys: BTreeSet<&K> = before.keys().chain(after.keys()).collect();
+    for key in keys {
+        let (mut first, mut last) = (start.get(key).cloned(), end.get(key).cloned());
+        fold_change(&mut first, &mut last, &before.get(key).cloned(), &after.get(key).cloned());
         for (map, v) in [(&mut *start, first), (&mut *end, last)] {
             match v {
-                Some(v) => map.insert(name.clone(), v),
-                None => map.remove(name),
+                Some(v) => map.insert(key.clone(), v),
+                None => map.remove(key),
             };
         }
     }
@@ -125,12 +125,21 @@ enum Named {
     Number(f64),
 }
 
+/// Which of the [`Named`] settings one is. A name can hold one of each at once (`setup.peripherals`
+/// stores them apart), so each is a setting of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    On,
+    Text,
+    Number,
+}
+
 /// The session's MIDI Input Quantize, Input Filter, Input Devices, Beat Clock and MIDI Studio
 /// settings, its click sound, Video Track Online, its video, timecode and feet+frames positions,
 /// and its hardware, disk, peripherals and transcription settings (`setup.*`, `video.online` and
-/// `event.input_quantize`), by their names in the edit flags and values.
+/// `event.input_quantize`), by their names in the edit flags and values and their [`Kind`].
 #[derive(Debug, Clone, PartialEq)]
-struct Setup(BTreeMap<String, Named>);
+struct Setup(BTreeMap<(String, Kind), Named>);
 
 impl Setup {
     const PREFIXES: [&str; 14] = [
@@ -156,17 +165,17 @@ impl Setup {
 
     fn of(ed: &EditState) -> Self {
         let flags = ed.flags.iter().filter(|f| Self::holds(f)).map(|f| match f.split_once('=') {
-            Some((name, text)) => (name.to_string(), Named::Text(text.to_string())),
-            None => (f.clone(), Named::On),
+            Some((name, text)) => ((name.to_string(), Kind::Text), Named::Text(text.to_string())),
+            None => ((f.clone(), Kind::On), Named::On),
         });
-        let values = ed.values.iter().filter(|(name, _)| Self::holds(name)).map(|(name, v)| (name.clone(), Named::Number(*v)));
+        let values = ed.values.iter().filter(|(name, _)| Self::holds(name)).map(|(name, v)| ((name.clone(), Kind::Number), Named::Number(*v)));
         Setup(flags.chain(values).collect())
     }
 
     fn apply(&self, ed: &mut EditState) {
         ed.flags.retain(|f| !Self::holds(f));
         ed.values.retain(|name, _| !Self::holds(name));
-        for (name, v) in &self.0 {
+        for ((name, _), v) in &self.0 {
             match v {
                 Named::On => drop(ed.flags.insert(name.clone())),
                 Named::Text(text) => drop(ed.flags.insert(format!("{name}={text}"))),
@@ -184,15 +193,15 @@ impl Setup {
     /// `doc` holds for it, as [`TrackMidi::across`] does.
     fn across(&self, from: &Self, now: &Self, left: &Session, doc: &Session) -> Self {
         let held = Self::of(&doc.edit);
-        let names: BTreeSet<&String> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
-        let value = |name: &String| {
-            if Self::track(name).is_none_or(|t| left.track(t).is_some() && doc.track(t).is_some()) {
-                pick(&self.0.get(name), &from.0.get(name), &now.0.get(name)).cloned()
+        let keys: BTreeSet<&(String, Kind)> = [self, from, now, &held].into_iter().flat_map(|m| m.0.keys()).collect();
+        let value = |key: &(String, Kind)| {
+            if Self::track(&key.0).is_none_or(|t| left.track(t).is_some() && doc.track(t).is_some()) {
+                pick(&self.0.get(key), &from.0.get(key), &now.0.get(key)).cloned()
             } else {
-                held.0.get(name).cloned()
+                held.0.get(key).cloned()
             }
         };
-        Setup(names.into_iter().filter_map(|name| Some((name.clone(), value(name)?))).collect())
+        Setup(keys.into_iter().filter_map(|key| Some((key.clone(), value(key)?))).collect())
     }
 }
 

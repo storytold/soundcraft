@@ -265,3 +265,25 @@ fn a_new_track_does_not_take_over_the_record_folder_of_one_undo_removed() {
     assert_eq!(new, t, "Undo freed the number");
     assert_eq!(run(&mut e, "setup.disk_allocation", json!({}))["tracks"][0]["path"], "Audio Files");
 }
+
+#[test]
+fn a_peripherals_name_keeps_its_flag_text_and_number_through_undo_and_redo() {
+    let mut e = Engine::default();
+    let t = new_audio_track(&mut e);
+    for value in [json!(true), json!(1), json!("USB")] {
+        run(&mut e, "setup.peripherals", json!({"settings": {"surface.port": value}}));
+    }
+    let set = run(&mut e, "setup.peripherals", json!({}));
+    run(&mut e, "track.rename", json!({"track": t, "name": "Lead"}));
+
+    // Another setting changed since the step makes Undo and Redo put the settings back.
+    run(&mut e, "video.online", json!({"value": false}));
+    undo(&mut e);
+    assert_ne!(e.session().tracks[0].name, "Lead");
+    assert_eq!(run(&mut e, "setup.peripherals", json!({})), set, "Undo");
+
+    run(&mut e, "video.online", json!({"value": true}));
+    redo(&mut e);
+    assert_eq!(e.session().tracks[0].name, "Lead");
+    assert_eq!(run(&mut e, "setup.peripherals", json!({})), set, "Redo");
+}
