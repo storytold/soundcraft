@@ -527,8 +527,29 @@ fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     if resp.has_focus() {
         ui.painter().rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
     }
+    // Its right-click menu picks the solo mode and Latch or X-OR, as Options › Solo Mode does.
+    resp.context_menu(|ui| solo_mode_items(app, ui));
     if resp.clicked() {
         let _ = app.run("mix.clear_solos", json!({}));
+    }
+}
+
+/// The Options › Solo Mode items, enabled and ticked as there, for the Solo key's right-click menu.
+fn solo_mode_items(app: &mut SoundApp, ui: &mut Ui) {
+    const LEAVES: [&str; 5] = ["SIP (Solo In Place)", "AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "X-OR (Cancels Previous Solo)", "Latch"];
+    for (i, leaf) in LEAVES.iter().enumerate() {
+        if i == 3 {
+            ui.separator();
+        }
+        let path = format!("Options > Solo Mode > {leaf}");
+        let Some(id) = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()) else { continue };
+        let (enabled, checked) = crate::menus::item_state(app, &path, Some(&id));
+        let label = crate::localization::text(leaf);
+        let item = ui.add_enabled(enabled, egui::Button::selectable(checked, label));
+        if item.clicked() {
+            crate::menus::invoke_menu(app, &id, &path);
+            ui.close();
+        }
     }
 }
 
@@ -1108,6 +1129,26 @@ mod tests {
     use super::*;
     use crate::Services;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    /// The Solo key's right-click menu offers the solo modes as Options › Solo Mode does: AFL and PFL
+    /// once the session has an AFL/PFL path, and picking one switches the mode.
+    #[test]
+    fn the_solo_keys_menu_switches_the_solo_mode() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(400.0, 300.0))
+            .build_ui_state(|ui, app: &mut SoundApp| solo_mode_items(app, ui), app);
+        harness.run_steps(2);
+        harness.get_by_label("AFL (After Fader Listen)").click();
+        harness.run_steps(2);
+        assert_eq!(soundcraft_mix::listen_mode(harness.state().engine.session()), Some(soundcraft_mix::ListenMode::Afl));
+        harness.get_by_label("X-OR (Cancels Previous Solo)").click();
+        harness.run_steps(2);
+        assert!(harness.state().engine.session().edit.solo_mode.contains("xor"));
+    }
 
     /// Builds a compact Grid/Nudge toolbar test harness.
     fn harness() -> Harness<'static, SoundApp> {

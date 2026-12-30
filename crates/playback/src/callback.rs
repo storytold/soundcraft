@@ -1710,6 +1710,7 @@ impl AudioState {
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
         self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        self.unsent.accumulate_listen(&self.mix.listen_peaks());
         // Monitoring an input with the transport stopped comes through here too.
         self.unsent.loudness = if self.playing { self.mix.main_loudness } else { self.mix.main_loudness.while_stopped() };
         self.forget_meters();
@@ -1718,6 +1719,7 @@ impl AudioState {
             && let Ok(mut m) = self.shared.meters.try_lock()
         {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
+            m.accumulate_listen(&self.unsent.listen.0);
             m.loudness = self.unsent.loudness;
             m.loudness_resets_done = self.unsent.loudness_resets_done;
             self.unsent.reset_levels();
@@ -1828,6 +1830,11 @@ impl AudioState {
     /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        let mut unplayable: soundcraft_mix::OutputMask = [0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64];
+        for (bits, word) in unplayable.iter_mut().zip(&self.shared.unplayable) {
+            *bits = word.load(Ordering::Relaxed);
+        }
+        self.mix.set_unplayable_outputs(unplayable);
         self.fill_session(out, channels, device_frames);
         let main = self.mix.main_device_outputs(channels.max(1));
         self.preview.mix(&self.shared.preview, out, channels, main);
@@ -2982,6 +2989,7 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
         out.tracks.entry(*id).or_default().copy_from(meter);
     }
     out.main.copy_from(&source.main);
+    out.listen = source.listen;
     out.loudness = source.shown_loudness();
 }
 

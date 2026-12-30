@@ -13,7 +13,7 @@ const PLUGIN_COLUMN_W: f32 = 75.0;
 /// The track colour strip at the left of each track header.
 pub(super) const STRIP_W: f32 = 14.0;
 
-/// The row under the rulers that holds the column titles, when any column is shown.
+/// The strip under the rulers that holds the view selector and the column titles.
 pub(super) const COLUMN_TITLES_H: f32 = 16.0;
 
 /// An optional Edit-window column: view id, menu label, title and width.
