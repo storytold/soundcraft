@@ -312,7 +312,7 @@ impl SoundApp {
         self.injected_events.clear();
     }
 
-    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point, place
+    /// Load dropped audio into the Convolution Reverb window or the sampler track under the drop point, place
     /// audio dropped on the Edit window's tracks where it was released, and leave everything else
     /// for the native/browser shell to open or import.
     pub(super) fn route_dropped_files(&mut self, ctx: &egui::Context, flip_snap: bool) {
@@ -330,7 +330,7 @@ impl SoundApp {
             let claim = !claimed && !self.opening.pending() && sampler_window::is_audio_name(file.path());
             let sampler = self.drop_track_in_front(pos).filter(|_| claim);
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
-            // Where an IR Reverb window and a sampler target are both under the pointer, the one
+            // Where a Convolution Reverb window and a sampler target are both under the pointer, the one
             // drawn in front takes the drop.
             let reverb = self
                 .drop_reverb_in_front(pos)
@@ -364,7 +364,7 @@ impl SoundApp {
         }
     }
 
-    /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one
+    /// Makes the dropped file at `path` the response of the Convolution Reverb in `slot` of `track`, as one
     /// undo step; a refusal goes to the status line.
     fn drop_response(&mut self, track: soundcraft_model::TrackId, slot: usize, path: &std::path::Path) {
         match crate::dialogs::unicode(path) {

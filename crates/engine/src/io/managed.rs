@@ -736,7 +736,7 @@ impl Refresh {
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
         // apply() also restores audio in saved and historical sessions. Undo can bring a
-        // cleared Sampler back, and the instrument needs the full buffer (as an IR Reverb does of
+        // cleared Sampler back, and the instrument needs the full buffer (as a Convolution Reverb does of
         // its response); so can a cancelled drag, with the history it puts back.
         let samples = std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).flat_map(crate::plugin_sources).collect();
         Ok(Self {

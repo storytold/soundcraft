@@ -1,4 +1,4 @@
-//! The IR Reverb's plugin window: Load Impulse Response… picks an audio file and the
+//! The Convolution Reverb's plugin window: Load Impulse Response… picks an audio file and the
 //! reverb plays it, the window names what is loaded, and Clear takes it away, each one undo step.
 //! An audio file dropped on the window loads the same way. Previous and Next go through a folder of
 //! responses that is chosen once.
@@ -23,7 +23,7 @@ fn response(path: &Path) {
     std::fs::write(path, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
 }
 
-/// The demo app with the IR Reverb in the Kick's first insert slot and its window open.
+/// The demo app with the Convolution Reverb in the Kick's first insert slot and its window open.
 /// The file chooser answers `picked`, or is absent.
 fn harness(picked: Option<PathBuf>) -> (Harness<'static, SoundApp>, TrackId) {
     let pick_open: Option<Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>>> = picked.map(|p| {

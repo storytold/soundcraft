@@ -292,7 +292,7 @@ pub struct UiState {
     pub video_fullscreen: bool,
     pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
-    /// The folder of impulse responses that the IR Reverb's window goes through: one for all
+    /// The folder of impulse responses that the Convolution Reverb's window goes through: one for all
     /// sessions, and not part of the layout.
     pub impulse_folder: String,
     /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
@@ -1142,7 +1142,7 @@ pub struct SoundApp {
     /// on the previous pass's stale input.
     pointer_down: bool,
     wants_keyboard: bool,
-    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    /// Where a dropped audio file becomes a Convolution Reverb's response: its window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
