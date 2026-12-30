@@ -454,7 +454,7 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
             strip.bounce_skip_source = true;
         }
 
-        let block = Block { pos, frames: n, start: Some(processing_start), soloed_out: false };
+        let block = Block { pos, frames: n, start: Some(processing_start), soloed_out: false, pre_tap: false, solo_ramp: None };
         process_strip(s, t, &mut strip, &empty_busses, &live(pos), block);
         // Realtime mixing silences a failed plugin's block. File delivery must still fail,
         // rather than publish that contained silence as a successful source render.
