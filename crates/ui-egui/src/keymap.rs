@@ -375,7 +375,8 @@ impl Rebinds {
             if was.get(id) == Some(chords) && (!chords.is_empty() || self.0.contains_key(id)) {
                 continue;
             }
-            let chords: Vec<String> = chords.iter().filter_map(|c| Binding::parse(c).ok()).map(|b| registry_chord(&b.trigger.chord, mac)).collect();
+            let chords: Vec<String> =
+                chords.iter().filter_map(|c| Binding::parse(c).ok()?.trigger.chord()).map(|chord| registry_chord(&chord, mac)).collect();
             if chords.is_empty() && default_of(id).is_none() {
                 self.0.remove(id);
             } else {
@@ -787,7 +788,8 @@ mod tests {
                 let Some(default) = default.filter(|d| !crate::shortcuts::shortcut_label(d, mac).is_empty()) else { continue };
                 let bindings = shared.bindings(&id.into());
                 let [binding] = bindings.as_slice() else { panic!("{id}: {default} is {bindings:?}") };
-                assert!(same_chord(&registry_chord(&binding.trigger.chord, mac), default), "{id}: {default} came back as {binding}");
+                let chord = binding.trigger.chord().unwrap();
+                assert!(same_chord(&registry_chord(&chord, mac), default), "{id}: {default} came back as {binding}");
             }
         }
     }

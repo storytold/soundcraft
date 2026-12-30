@@ -706,7 +706,7 @@ impl MixEngine {
             retired: &mut self.retired,
             offered: &mut self.offered,
         };
-        for (id, mut st) in self.strips.extract_if(|id, _| s.track(*id).is_none()) {
+        for (id, mut st) in self.strips.extract_if(|id, _| !s.track(*id).is_some_and(has_strip)) {
             if let Some(m) = self.meters.remove(&id) {
                 cx.offered.hand_back_meter(m);
             }
@@ -717,7 +717,7 @@ impl MixEngine {
             cx.offered.hand_back_strip(st);
         }
         let lfe_hz = lfe_lowpass_hz(s);
-        for t in &s.tracks {
+        for t in s.tracks.iter().filter(|t| has_strip(t)) {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(|| {
                 if let Some((strip, meter)) = cx.offered.strip(t.id) {
@@ -1499,12 +1499,20 @@ std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is, and a VCA
-/// passes no audio at all.
-pub fn has_pan_and_sends(kind: TrackKind) -> bool {
-    !matches!(kind, TrackKind::Master | TrackKind::Vca)
+/// Tracks the engine keeps a strip for (buffers, meters, plugin instances). A basic folder only
+/// groups tracks and has no audio path: it gets none, and its members play through their own
+/// outputs.
+pub(crate) fn has_strip(t: &Track) -> bool {
+    t.kind != TrackKind::BasicFolder
 }
 
+/// Whether a track of this kind has a pan and sends. A master fader processes the main mix where it is; a VCA and a
+/// basic folder pass no audio at all.
+pub fn has_pan_and_sends(kind: TrackKind) -> bool {
+    !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder)
+}
+
+/// Tracks whose strip renders this block.
 fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
 }
