@@ -1,4 +1,4 @@
-//! The rename forms: Rename Track, Rename Clip and Auto Rename's Rename Selected Clips, as craft-ui's shared parameter
+//! The rename forms: Rename Track, Rename Clip, Name Key and Auto Rename's Rename Selected Clips, as craft-ui's shared parameter
 //! dialog on the app's dialog host, opened and answered by [`setup_forms`](super::setup_forms). This module holds their
 //! rows, values and commands.
 
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 /// Whether `d` is one of the rename forms.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::RenameTrack { .. } | Dialog::RenameClip { .. } | Dialog::AutoRename { .. })
+    matches!(d, Dialog::RenameTrack { .. } | Dialog::RenameClip { .. } | Dialog::NameKey { .. } | Dialog::AutoRename { .. })
 }
 
 /// The command the rename form `d` runs: the key of its shared dialog.
@@ -16,16 +16,18 @@ pub(super) fn command(d: &Dialog) -> &'static str {
     match d {
         Dialog::RenameTrack { .. } => "track.rename",
         Dialog::RenameClip { .. } => "clip.rename",
+        Dialog::NameKey { .. } => "midi.key_names",
         _ => "clip.auto_rename",
     }
 }
 
-/// Which track or clips the rename form `d` is for, so a rename of another one set in its place opens anew.
+/// Which track, clips or key the rename form `d` is for, so a rename of another one set in its place opens anew.
 pub(super) fn instance(d: &Dialog) -> u64 {
     use std::hash::{Hash, Hasher};
     match d {
         Dialog::RenameTrack { id, .. } => id.0,
         Dialog::RenameClip { id, .. } => id.0,
+        Dialog::NameKey { track, key, .. } => track.0.wrapping_mul(128).wrapping_add(u64::from(*key)),
         Dialog::AutoRename { clips, .. } => {
             let mut h = std::hash::DefaultHasher::new();
             clips.hash(&mut h);
@@ -41,6 +43,10 @@ pub(super) fn params(d: &Dialog) -> Vec<Param> {
     match d {
         Dialog::RenameTrack { name, .. } | Dialog::RenameClip { name, .. } => {
             vec![Param::new("name", text("Name"), ParamKind::text(name.clone())).select_on_focus()]
+        }
+        Dialog::NameKey { key, name, .. } => {
+            let label = crate::localized_format!("Name for {key}", key = soundcraft_midi::note_name(*key));
+            vec![Param::new("name", label, ParamKind::text(name.clone())).select_on_focus()]
         }
         Dialog::AutoRename { names, .. } => {
             let [number, zeros] = super::AUTO_NAME_LABELS;
@@ -76,7 +82,9 @@ pub(super) fn example(fields: &DialogFields) -> Param {
 /// The dialog's values as the form's fields.
 pub(super) fn fields(d: &Dialog) -> DialogFields {
     match d {
-        Dialog::RenameTrack { name, .. } | Dialog::RenameClip { name, .. } => DialogFields::from_pairs([("name", FieldValue::Text(name.clone()))]),
+        Dialog::RenameTrack { name, .. } | Dialog::RenameClip { name, .. } | Dialog::NameKey { name, .. } => {
+            DialogFields::from_pairs([("name", FieldValue::Text(name.clone()))])
+        }
         Dialog::AutoRename { names, .. } => DialogFields::from_pairs([
             ("name", FieldValue::Text(names.name.clone())),
             ("number", FieldValue::Int(max_i64(names.number))),
@@ -106,7 +114,7 @@ fn store_names(names: &mut StripNames, fields: &DialogFields) {
 /// Writes the form's edited `fields` back into `d`.
 pub(super) fn store(d: &mut Dialog, fields: &DialogFields) {
     match d {
-        Dialog::RenameTrack { name, .. } | Dialog::RenameClip { name, .. } => {
+        Dialog::RenameTrack { name, .. } | Dialog::RenameClip { name, .. } | Dialog::NameKey { name, .. } => {
             if let Some(s) = fields.text("name") {
                 s.clone_into(name);
             }
@@ -121,6 +129,7 @@ pub(super) fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::RenameTrack { id, name } => Some(("track.rename".into(), json!({"track": id.0, "name": name}))),
         Dialog::RenameClip { id, name } => Some(("clip.rename".into(), json!({"clip": id.0, "name": name}))),
+        Dialog::NameKey { track, key, name } => Some(("midi.key_names".into(), json!({"track": track.0, "names": {key.to_string(): name}}))),
         Dialog::AutoRename { clips, names } => Some(super::auto_rename_action(clips, names)),
         _ => None,
     }
