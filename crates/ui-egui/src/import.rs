@@ -22,9 +22,8 @@ pub fn midi_tempo_replaced() -> &'static str {
 #[derive(Default)]
 pub struct Imports {
     queue: VecDeque<Queued>,
-    /// What the files imported since the queue was last empty could not do (one that failed, a damaged
-    /// one), with the session each went into: said until the queue is empty again, not only until the
-    /// next file lands.
+    /// What the files of this batch could not do (one that failed, a damaged one), with the session each went into:
+    /// said until the batch is over ([`end_batch`]), not only until the next file lands.
     warnings: Vec<(u64, String)>,
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
@@ -410,10 +409,6 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         // decoding when the other session opened and was put back in the queue above.
         let open = app.doc_epoch;
         app.imports.queue.retain(|q| q.doc.is_none_or(|doc| doc == open));
-        // Not as soon as a file is placed: several dropped together, with their audio ready, are placed one by one.
-        if !app.imports.busy() {
-            app.imports.warnings.clear();
-        }
         // A cancelled decode still running holds its memory (an in-memory one can't stop early):
         // the next waits for it, so cancelling and importing again never runs two at once.
         // A file whose audio is ready is placed at once, so the ones behind it need not wait a frame.
@@ -434,9 +429,6 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        if !app.imports.busy() {
-            app.imports.warnings.clear();
-        }
         while let Some(mut job) = app.imports.queue.pop_front() {
             match job.ready.take() {
                 Some(decoded) => place_ready(app, job, *decoded),
@@ -446,6 +438,25 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
+    // Here, after the files were placed: the last of the queue can be placed at once, and another can be asked for
+    // before the next step.
+    end_batch(app);
+}
+
+/// Forgets what the files of a batch could not do, once nothing is imported or waiting. Not as soon as a file is placed:
+/// several dropped together, with their audio ready, are placed one by one, and those the window left to the shell
+/// ([`SoundApp::take_dropped_files`]) are part of the drop until the shell has opened them.
+pub(crate) fn end_batch(app: &mut SoundApp) {
+    if !app.imports.busy() && app.host_drops.is_empty() {
+        app.imports.warnings.clear();
+    }
+}
+
+/// The shell has opened the files of a drop the window left to it ([`crate::dialogs::open_dropped_files`]). What one
+/// said of itself at once does not hide what a file the window placed from the same drop could not do.
+pub(crate) fn drop_opened(app: &mut SoundApp) {
+    keep_warnings(app);
+    end_batch(app);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -663,26 +674,46 @@ fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
     }
 }
 
-/// Shows what earlier files of the queue could not do again after the status line of the latest one,
-/// and forgets it with the session. [`step`] forgets it once the queue is empty.
+/// Shows what earlier files of the batch could not do again after the status line of the latest one,
+/// and forgets it with the session. [`end_batch`] forgets it once the batch is over.
 fn keep_warnings(app: &mut SoundApp) {
     let session = app.engine.session_serial();
     app.imports.warnings.retain(|(s, _)| *s == session);
     // (compared whole: the name of one file can end like another's)
     let mut earlier: Vec<&str> = Vec::new();
     for (_, w) in &app.imports.warnings {
-        if *w != app.ui.status && !earlier.contains(&w.as_str()) {
+        if !says(&app.ui.status, w) && !earlier.contains(&w.as_str()) {
             earlier.push(w);
         }
     }
+    // A status line just announced is announced as it now reads: another text would silence it.
+    let announced = app.ui.announcement == app.ui.status;
     if !earlier.is_empty() {
-        // A status line just announced is announced as it now reads: another text would silence it.
-        let announced = app.ui.announcement == app.ui.status;
         app.ui.status = format!("{} · {}", app.ui.status, earlier.join(" · "));
         if announced {
             app.ui.announce_status();
         }
     }
+    if announced && !app.imports.warnings.is_empty() {
+        keep_announcement(&mut app.ui);
+    }
+}
+
+/// Whether the status line `line` says `part`, whole: alone, or among what is joined with " · " (the name of one file
+/// can end like another's).
+fn says(line: &str, part: &str) -> bool {
+    format!(" · {line} · ").contains(&format!(" · {part} · "))
+}
+
+/// Keeps the announcement just made until a UI pass has published it: another file placed in the same frame takes the
+/// status line before then. It takes the place of those not published yet that it says again.
+fn keep_announcement(ui: &mut crate::UiState) {
+    let (number, message) = (ui.announcements, ui.announcement.clone());
+    if ui.kept_announcements.iter().any(|kept| kept.number == number && kept.until.is_some()) {
+        return;
+    }
+    ui.kept_announcements.retain(|kept| kept.until.is_some() || !kept.message.split(" · ").all(|part| says(&message, part)));
+    ui.kept_announcements.push(crate::KeptAnnouncement { number, message, until: None });
 }
 
 fn file_name(path: &str) -> String {
@@ -1123,6 +1154,48 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 2);
         assert!(app.ui.status.contains("threadless-damaged.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
+        // The queue can end in such a file: a batch asked for before the next step starts clean.
+        start(&mut app, json!({"path": damaged_flac("threadless-last.flac")}));
+        NO_WORKER.set(true);
+        step(&mut app, &ctx);
+        NO_WORKER.set(false);
+        assert!(!app.imports.busy() && app.ui.status.contains("threadless-last.flac"), "{}", app.ui.status);
+        start(&mut app, json!({"path": tone_wav("threadless-next.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported threadless-next.wav");
+    }
+
+    /// What screen readers find in the status line's live region in the next frame.
+    fn heard(app: &mut SoundApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(Default::default(), |ui| crate::app::status_live_region(ui, &mut app.ui, false));
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.into_iter().flat_map(|update| update.nodes);
+        nodes.filter_map(|(_, node)| node.label().map(str::to_owned)).collect()
+    }
+
+    /// Issue #550: a damaged file a worker finished and a clean one whose audio waited behind it are placed in one
+    /// step. Screen readers still hear the warning, once, and a batch asked for before the next step starts clean.
+    #[test]
+    fn a_ready_file_placed_in_the_same_step_does_not_silence_a_warning() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let rate = app.engine.session().sample_rate.hz();
+        let decode = |path: &str| soundcraft_engine::io::decode_import(path, rate).unwrap();
+        let (damaged, intact) = (damaged_flac("same-step-damaged.flac"), tone_wav("same-step-intact.wav"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        place(&mut app, json!({"path": damaged}), Prepared::Decoding { rate, rx });
+        place(&mut app, json!({"path": intact}), Prepared::Ready(Box::new(decode(&intact))));
+        tx.send(Ok(decode(&damaged))).unwrap();
+        step(&mut app, &ctx);
+        assert!(!app.imports.busy(), "both were placed in one step");
+        assert!(app.ui.status.contains("same-step-damaged.flac: damaged"), "{}", app.ui.status);
+        let said = heard(&mut app);
+        assert_eq!(said.iter().filter(|line| line.contains("same-step-damaged.flac: damaged")).count(), 1, "{said:?}");
+        start(&mut app, json!({"path": tone_wav("same-step-next.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported same-step-next.wav");
     }
 
     /// Issue #550: a damaged file whose audio was ready when it was dropped warns too, and an intact one

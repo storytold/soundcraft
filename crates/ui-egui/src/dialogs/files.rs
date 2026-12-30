@@ -111,6 +111,21 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
     }
 }
 
+/// Opens the dropped files the window did not take ([`SoundApp::take_dropped_files`]), each as [`open_path`] does. For
+/// the desktop shell, after [`SoundApp::logic`].
+pub fn open_dropped_files(app: &mut SoundApp) {
+    let files = app.take_dropped_files();
+    if files.is_empty() {
+        return;
+    }
+    for f in files {
+        if !f.path().as_os_str().is_empty() {
+            open_path(app, f.path());
+        }
+    }
+    crate::import::drop_opened(app);
+}
+
 /// What `SaveChanges` carries on with to open the session the browser read.
 pub(super) const OPEN_PENDING: &str = "ui.open_pending_session";
 
