@@ -1,4 +1,4 @@
-use super::audio::{age_meters, feed_meter};
+use super::audio::{age_meters, feed_inserts, feed_meter};
 use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
 use crate::{TakeEnd, TakeTail};
@@ -2677,6 +2677,7 @@ impl SoundApp {
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
                 feed_meter(d, m.peak, &m.peaks, m.gain_reduction_db, dt);
+                feed_inserts(d, Some(m), dt);
                 if m.plugin_failures.count != d.plugin_failures {
                     d.plugin_failures = m.plugin_failures.count;
                     if let Some(msg) = failed_plugin_status(self.engine.session(), *id, m.plugin_failures.last) {
@@ -2708,6 +2709,7 @@ impl SoundApp {
         if !self.meters_live() {
             for d in self.meters.values_mut() {
                 feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
+                feed_inserts(d, None, dt);
             }
             feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
         }
