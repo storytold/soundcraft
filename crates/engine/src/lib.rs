@@ -2527,18 +2527,30 @@ impl Engine {
         }
     }
 
-    /// Whether a take runs once the requests already waiting for the host have run.
+    /// Whether a take runs once the requests already waiting for the host have run. A Play or Space
+    /// in Record Ready (on now, or turned on by a Record button waiting before it) starts one.
     pub(crate) fn records_on(&self) -> bool {
         use TransportRequest as R;
-        self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
-            R::Record | R::RecordInto(_) => !recording,
-            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+        let start = (self.transport.recording, self.transport.record_ready, self.transport.playing);
+        let (recording, ..) = self.transport_requests.iter().fold(start, |(recording, ready, playing), r| match r {
+            R::Record | R::RecordInto(_) => (!recording, false, playing || !recording),
+            // The Record buttons from stop arm or disarm; otherwise they record as Record does.
+            R::RecordReady if !recording && !playing => (false, !ready, false),
+            R::RecordReady => (!recording, false, true),
+            R::Play | R::PlayFrom(_) if ready => (true, false, true),
+            R::Play | R::PlayFrom(_) => (recording, ready, true),
+            R::TogglePlay if !playing && ready => (true, false, true),
+            R::TogglePlay if !playing => (false, false, true),
+            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => (false, false, false),
+            // These play without recording: they end Record Ready.
+            R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => (recording, false, true),
             // Destructive Record refuses to cancel, so that take goes on.
-            R::CancelTake => recording && self.session().edit.record_mode == "destructive",
+            R::CancelTake => (recording && self.session().edit.record_mode == "destructive", ready, playing),
             // A jump ends the take. A cue leaves it running.
-            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
-            _ => recording,
-        })
+            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, ready, playing),
+            _ => (recording, ready, playing),
+        });
+        recording
     }
 
     /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run

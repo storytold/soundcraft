@@ -32,6 +32,25 @@ fn what_starts_playback_over() -> [(&'static str, serde_json::Value); 4] {
     ]
 }
 
+/// A script can queue all three commands before the host takes any of them.
+#[test]
+fn record_ready_queued_play_protects_the_take_from_a_restart() {
+    for (id, params) in what_starts_playback_over() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("mix.record_arm", &json!({"value": true})).unwrap();
+        e.execute("transport.record_ready", &json!({})).unwrap();
+        assert!(!e.blocked_while_recording(id), "armed only: {id}");
+        e.execute("transport.play", &json!({})).unwrap();
+        let before = e.transport_requests.clone();
+        let result = e.execute(id, &params);
+        assert!(matches!(result, Err(EngineError::Disabled(_, why)) if why == "stop recording first"), "{id}");
+        assert_eq!(e.transport_requests, before, "{id} must not queue a restart");
+        e.execute("transport.stop", &json!({})).unwrap();
+        assert!(e.execute(id, &params).is_ok(), "{id} after Stop");
+    }
+}
+
 #[test]
 fn what_starts_playback_over_waits_for_the_take() {
     let mut e = Engine::default();

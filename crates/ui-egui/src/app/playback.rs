@@ -8412,6 +8412,45 @@ mod tests {
 
     const THEN: &str = "Reconnect it, then use Reconnect audio device in Setup.";
 
+    #[test]
+    fn record_ready_play_timeline_disarms_and_uses_the_timeline_range() {
+        for linked in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"kind": "audio"})).unwrap();
+            app.run("mix.record_arm", json!({"value": true})).unwrap();
+            let selection = Range::new(12_000, 24_000);
+            let timeline = if linked { selection } else { Range::new(48_000, 96_000) };
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.link_timeline_edit, edit.selection, edit.timeline_selection) = (linked, selection, timeline);
+            app.run("transport.record_ready", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert_eq!(app.run("transport.status", json!({})).unwrap()["record_ready"], true);
+            app.run("edit.play_timeline", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert_eq!(app.run("transport.status", json!({})).unwrap()["record_ready"], false);
+            assert!(app.is_playing() && !app.engine.transport.recording);
+            assert_eq!(app.engine.transport.position, timeline.start);
+            assert_eq!(app.play_end, Some(timeline.end));
+            assert_eq!(app.engine.session().edit.selection, selection);
+            assert!(app.take_plan.is_none());
+        }
+    }
+
+    #[test]
+    fn record_ready_refuses_to_arm_over_an_unplaced_take() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.record_start = 24_000;
+        app.plan_recording(Vec::new(), None);
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.run("transport.status", json!({})).unwrap()["record_ready"], false);
+        assert!(!app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(app.take_plan.as_ref().unwrap().start, 24_000);
+        assert!(app.ui.status.contains("waiting to be placed"), "{}", app.ui.status);
+    }
+
     /// On a lost output Record Ready is not entered: the button would flash for a pass that
     /// cannot start. The refusal is the one Record gets there.
     #[test]
