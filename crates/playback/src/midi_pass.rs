@@ -1,9 +1,9 @@
 //! The MIDI of a record pass, without a window: collecting what the audio thread wrote down, where
 //! the pass started and stopped, and the clips it makes. [`crate::headless`] records with it.
 
-use crate::midi::{MidiFeed, RecordedMidi};
+use crate::midi::{MidiFeed, RecordedMidi, RecordedSysex};
 use soundcraft_engine::Engine;
-use soundcraft_engine::io::{MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent};
+use soundcraft_engine::io::{MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeData, MidiTakeEvent};
 use soundcraft_time::{Range, Samples};
 
 /// What was played during the record pass under way.
@@ -11,6 +11,8 @@ use soundcraft_time::{Range, Samples};
 pub struct PassTake {
     /// What the audio thread wrote down so far.
     pub events: Vec<RecordedMidi>,
+    /// SysEx messages collected so far, referenced by [`RecordedMidi::SYSEX`] entries in `events`.
+    pub sysex: RecordedSysex,
     /// Entries that never reached `events`.
     pub lost: u64,
     /// The tracks that record, as they were when the pass started.
@@ -18,20 +20,21 @@ pub struct PassTake {
 }
 
 impl PassTake {
-    /// A record pass starts: whatever was played before is not part of it. From here on what is
-    /// played belongs to the pass, also what the audio thread takes in before it hears of it.
-    pub fn begin(engine: &Engine, feed: &MidiFeed) -> PassTake {
+    /// A record pass starts from `start`: whatever was played before is not part of it. From here
+    /// on what is played belongs to the pass, also what the audio thread takes in before the
+    /// transport starts (placed at `start`).
+    pub fn begin(engine: &Engine, feed: &MidiFeed, start: Samples) -> PassTake {
         feed.take_recorded(&mut Vec::new());
         feed.take_recorded_lost();
         let inputs = soundcraft_engine::io::midi_record_inputs(engine);
-        feed.begin_pass();
+        feed.begin_pass_from(start);
         PassTake { inputs, ..PassTake::default() }
     }
 
     /// Collect what was played since the last call. Often enough that the audio thread's queue
     /// does not fill up.
     pub fn collect(&mut self, feed: &MidiFeed) {
-        feed.take_recorded(&mut self.events);
+        feed.take_recorded_sysex(&mut self.events, &mut self.sysex);
         self.lost = self.lost.saturating_add(u64::from(feed.take_recorded_lost()));
         // A take longer than the engine keeps: say so instead of growing without end.
         if self.events.len() > MAX_MIDI_TAKE_EVENTS {
@@ -43,7 +46,7 @@ impl PassTake {
     /// Turn the take into clips on the tracks that were record-enabled when the pass started, over
     /// `range` as `pass` says ([`midi_take_span`]). `limit`: the punch-out, past which a pass in a
     /// line keeps nothing. `same_step`: audio takes of this pass already made its undo step.
-    /// Returns the take, and how many entries never reached it.
+    /// Returns the take, how many entries never reached it, and how many SysEx messages were dropped.
     pub fn finish(
         mut self,
         engine: &mut Engine,
@@ -52,13 +55,20 @@ impl PassTake {
         limit: Option<Samples>,
         pass: MidiPass,
         same_step: bool,
-    ) -> (MidiTake, u64) {
+    ) -> (MidiTake, u64, u32) {
         self.collect(feed);
-        let events: Vec<MidiTakeEvent> = self.events.iter().map(take_event).collect();
+        let sysex_dropped = feed.take_sysex_dropped();
+        feed.let_go_of_sysex();
+        // Stopped before the audio engine had started the transport: there is no take, and the
+        // keys pressed meanwhile make no clip over what the range holds.
+        let never_ran = feed.stopped_before_it_ran();
+        let events: Vec<MidiTakeEvent> = if never_ran { Vec::new() } else { self.events.iter().map(take_event).collect() };
+        let sysex = if never_ran { &[][..] } else { &self.sysex.messages };
         let pass = pass_with_known_stop(pass, self.lost);
         let range = span_keeping_captured(range, pass, limit, &events);
-        let take = soundcraft_engine::io::add_midi_recording_from(engine, range, pass, &events, &device_names(feed), &self.inputs, same_step);
-        (take, self.lost)
+        let data = MidiTakeData { events: &events, sysex };
+        let take = soundcraft_engine::io::add_midi_take(engine, range, pass, data, &device_names(feed), &self.inputs, same_step);
+        (take, self.lost, sysex_dropped)
     }
 }
 

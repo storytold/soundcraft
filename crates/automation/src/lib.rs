@@ -23,8 +23,8 @@ pub mod mcp;
 pub mod profile;
 
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
 use soundcraft_engine::file_access::{self, AutomationRoots};
+use soundcraft_engine::{Engine, EngineError};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -42,10 +42,7 @@ pub trait Backend {
 /// Runs the commands that need the machine's audio and MIDI devices for a [`Headless`] engine.
 pub trait DeviceCommands {
     /// `None` for a command that needs no devices.
-    fn execute(&mut self, e: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, String>>;
-
-    /// The session is over, as its client is gone: the last chance to keep what `e` holds.
-    fn session_ends(&mut self, _e: &Engine) {}
+    fn execute(&mut self, e: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, EngineError>>;
 }
 
 /// An in-process engine (no UI).
@@ -98,7 +95,7 @@ impl Headless {
                 let id = params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).ok_or("`command` required")?;
                 let none = json!({});
                 if let Some(done) = self.devices.as_mut().and_then(|d| d.execute(&mut self.engine, id, params.get("params").unwrap_or(&none))) {
-                    return done;
+                    return done.map_err(|e| e.to_string());
                 }
                 if soundcraft_engine::cmd::needs_window(id) {
                     return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
@@ -118,14 +115,6 @@ impl Headless {
             agents::FOLDERS_METHOD => Ok(agents::folders_answer(self.roots.as_deref())),
             m if m.starts_with("ui.") => Err(format!("`{m}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP })),
             other => Err(format!("unknown method `{other}`")),
-        }
-    }
-}
-
-impl Drop for Headless {
-    fn drop(&mut self) {
-        if let Some(devices) = &mut self.devices {
-            devices.session_ends(&self.engine);
         }
     }
 }
@@ -621,7 +610,7 @@ mod tests {
     fn a_session_with_devices_runs_their_commands() {
         struct Recorder;
         impl DeviceCommands for Recorder {
-            fn execute(&mut self, _: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, String>> {
+            fn execute(&mut self, _: &mut Engine, id: &str, p: &Value) -> Option<Result<Value, EngineError>> {
                 (id == "transport.record").then(|| Ok(p.clone()))
             }
         }

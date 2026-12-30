@@ -40,11 +40,6 @@ pub(crate) const CONNECT_DEPRECATED: &str = "soundcraft-cli: --connect is deprec
 plain `soundcraft-cli mcp` works in the open SoundCraft window once it lets agents in (without the suite's AI-MCP flag, \
 Settings › AI Agents › Let AI agents use this window; with it, the ArtCraft Launcher's Settings › AI agents switch)";
 
-/// The app's autosave folder, which the window looks in for unsaved work when it starts.
-fn autosaves() -> Option<PathBuf> {
-    super::session::settings_dir().map(|dir| dir.join("Autosave"))
-}
-
 /// Serves on the process's real stdin and stdout; only the notes go to `err`.
 pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let Setup { connect, demo, roots, live } = setup(args)?;
@@ -65,7 +60,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
                 let mut e = Engine::default();
                 super::session::with_user_settings(&mut e);
                 e.recovery.keeper = Keeper::Commands;
-                Ok(Headless::new(e).with_devices(super::devices::for_mcp(autosaves())))
+                Ok(Headless::new(e).with_devices(super::devices::for_mcp()))
             }),
         );
         cfg.when_closed = args.when_closed;
@@ -80,9 +75,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
         super::session::with_user_settings(&mut e);
         // An agent's session can run for hours: a crash or a closed client must not lose its work.
         e.recovery.keeper = Keeper::Commands;
-        // Confined to the roots, the process can't reach the app's folder.
-        let folder = roots.as_ref().map_or_else(autosaves, |r| r.write_folders().next().map(|dir| dir.join("SoundCraft Autosave")));
-        let mut h = Headless::new(e).with_devices(super::devices::for_mcp(folder));
+        let mut h = Headless::new(e).with_devices(super::devices::for_mcp());
         if let Some(roots) = roots {
             // Every thread of this process, not only the server's: nothing reaches past the roots.
             file_access::confine_process(roots.clone());

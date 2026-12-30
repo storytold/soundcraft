@@ -6,9 +6,6 @@ pub(crate) use soundcraft_playback::headless::Devices;
 #[cfg(feature = "devices")]
 use soundcraft_playback::headless::StopSwitch;
 use std::io::{BufReader, Read};
-#[cfg(feature = "devices")]
-use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "devices")]
@@ -17,7 +14,7 @@ use std::sync::{LazyLock, OnceLock};
 /// Ends what this process plays or records.
 #[cfg(feature = "devices")]
 static STOP: LazyLock<StopSwitch> = LazyLock::new(StopSwitch::default);
-/// Whether an MCP client gives the commands. Its take has no `--save` to go to, so [`keep`] saves it.
+/// Whether an MCP client gives the commands. Its take is autosaved by the engine's recovery.
 #[cfg(feature = "devices")]
 static SERVES: AtomicBool = AtomicBool::new(false);
 /// Ends what the MCP client sends, as if it had left ([`ClientInput::new`]).
@@ -26,10 +23,11 @@ static END_INPUT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// Make Ctrl+C, and a request to end this process, act as Stop while a command plays or records.
 /// `run` and `script` then go on, so the take is saved; a second Ctrl+C ends the program at once.
-/// While nothing runs they end it as before.
+/// While nothing runs they end it as before. Uses `try_set_handler` so a signal ignored by the
+/// parent (such as `SIGHUP` under `nohup`) stays ignored.
 pub fn stop_on_ctrl_c() {
     #[cfg(feature = "devices")]
-    if let Err(e) = ctrlc::set_handler(|| {
+    if let Err(e) = ctrlc::try_set_handler(|| {
         if SERVES.load(Ordering::Acquire) {
             STOP.close();
             if let Some(end) = END_INPUT.get() {
@@ -122,16 +120,6 @@ impl Read for ClientInput {
     }
 }
 
-/// Autosave the session with a take whose client is gone, so that the window offers it when it
-/// starts. `folder` holds the autosaves.
-#[cfg(feature = "devices")]
-fn keep(e: &soundcraft_engine::Engine, folder: Option<&Path>) -> Result<(), String> {
-    let folder = folder.ok_or("this run keeps no settings, so there is no folder for it")?;
-    let saver = soundcraft_engine::autosave::Autosaver::new(folder.to_owned());
-    saver.write(e.session_arc(), e.path.clone(), None);
-    saver.flush().map_err(|e| e.to_string())
-}
-
 /// The devices for `run` and `script`.
 pub(crate) fn new() -> Devices {
     #[cfg(feature = "devices")]
@@ -161,24 +149,28 @@ impl Devices {
 #[cfg(feature = "devices")]
 const MCP_SECONDS: f64 = 600.0;
 
-/// The devices as headless MCP runs them. A take the client left without saving is kept in
-/// `folder`, with the window's autosaves.
-pub(crate) fn for_mcp(folder: Option<PathBuf>) -> Box<dyn soundcraft_automation::DeviceCommands> {
+/// The devices as headless MCP runs them. Unsaved takes are kept by the engine's own
+/// `Keeper::Commands` recovery, which respects the session's confinement roots.
+pub(crate) fn for_mcp() -> Box<dyn soundcraft_automation::DeviceCommands> {
     #[cfg(feature = "devices")]
     {
         SERVES.store(true, Ordering::Release);
-        Box::new(McpDevices { devices: new().at_most(MCP_SECONDS), folder, took: false })
+        Box::new(McpDevices { devices: new().at_most(MCP_SECONDS) })
     }
     #[cfg(not(feature = "devices"))]
     {
-        let _ = folder;
         Box::new(new())
     }
 }
 
 #[cfg(not(feature = "devices"))]
 impl soundcraft_automation::DeviceCommands for Devices {
-    fn execute(&mut self, _: &mut soundcraft_engine::Engine, _: &str, _: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
+    fn execute(
+        &mut self,
+        _: &mut soundcraft_engine::Engine,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value, soundcraft_engine::EngineError>> {
         None
     }
 }
@@ -186,49 +178,45 @@ impl soundcraft_automation::DeviceCommands for Devices {
 #[cfg(feature = "devices")]
 struct McpDevices {
     devices: Devices,
-    folder: Option<PathBuf>,
-    /// The session got a take that [`keep`] has not written.
-    took: bool,
 }
 
 #[cfg(feature = "devices")]
-impl McpDevices {
-    /// Keep a take that wasn't saved. When that fails, the session's end tries again.
-    fn keep_take(&mut self, e: &soundcraft_engine::Engine) -> Result<(), String> {
-        if self.took && e.is_dirty() {
-            keep(e, self.folder.as_deref()).map_err(|why| format!("the take is not saved and could not be kept for later: {why}"))?;
+fn report_recovery_error(e: &soundcraft_engine::Engine, done: &mut Result<serde_json::Value, soundcraft_engine::EngineError>) {
+    if !e.is_dirty() {
+        return;
+    }
+    let Some(why) = e.recovery.error() else { return };
+    let note = format!("the take is not saved and could not be kept for later: {why}");
+    match done {
+        Ok(r) => {
+            if let Some(problems) = r["problems"].as_array_mut() {
+                problems.push(note.into());
+            }
         }
-        self.took = false;
-        Ok(())
+        Err(err) => *err = soundcraft_engine::EngineError::Io(format!("{err}; {note}")),
     }
 }
 
 #[cfg(feature = "devices")]
 impl soundcraft_automation::DeviceCommands for McpDevices {
-    fn execute(&mut self, e: &mut soundcraft_engine::Engine, id: &str, p: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
-        let mut done = self.devices.execute(e, id, p)?.map_err(|e| e.to_string());
-        self.took |= id == "transport.record" && done.as_ref().is_ok_and(|r| r["clips"].as_array().is_some_and(|c| !c.is_empty()));
-        // Not only when the session ends: a client may still read this answer.
-        if STOP.is_closed()
-            && let Err(why) = self.keep_take(e)
-        {
-            match &mut done {
-                Ok(r) => {
-                    if let Some(problems) = r["problems"].as_array_mut() {
-                        problems.push(why.into());
-                    }
-                }
-                Err(said) => *said = format!("{said}; {why}"),
+    fn execute(
+        &mut self,
+        e: &mut soundcraft_engine::Engine,
+        id: &str,
+        p: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value, soundcraft_engine::EngineError>> {
+        let mut done = self.devices.execute(e, id, p)?;
+        let took = id == "transport.record" && done.as_ref().is_ok_and(|r| r["clips"].as_array().is_some_and(|c| !c.is_empty()));
+        // Tell a client that is still reading when the engine's autosave failed; flush synchronously
+        // once the input has closed so the answer reflects the final write attempt.
+        if took || STOP.is_closed() {
+            soundcraft_engine::recovery::keep_changes(e);
+            if STOP.is_closed() {
+                let _ = e.recovery.flush();
             }
+            report_recovery_error(e, &mut done);
         }
         Some(done)
-    }
-
-    /// A take from before the client left, or one whose answer it never read.
-    fn session_ends(&mut self, e: &soundcraft_engine::Engine) {
-        if let Err(why) = self.keep_take(e) {
-            log::error!("{why}");
-        }
     }
 }
 
@@ -247,17 +235,22 @@ mod tests {
 
     #[cfg(feature = "devices")]
     #[test]
-    fn the_take_of_a_client_that_left_is_offered_for_recovery() {
+    fn the_take_of_a_client_that_left_is_offered_for_recovery_once() {
+        use soundcraft_automation::Backend;
+        use soundcraft_engine::recovery::Keeper;
         let root = std::env::temp_dir().join(format!("sc-mcp-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut e = soundcraft_engine::Engine::default();
-        e.execute("track.new", &serde_json::json!({"name": "Keys"})).unwrap();
-        keep(&e, Some(&root)).unwrap();
+        e.recovery.folder = Some(root.clone());
+        e.recovery.keeper = Keeper::Commands;
+        let mut h = soundcraft_automation::Headless::new(e).with_devices(Box::new(McpDevices { devices: Devices::default() }));
+        h.call("engine.execute", serde_json::json!({"command": "track.new", "params": {"name": "Keys"}})).unwrap();
+        drop(h);
         let left = soundcraft_engine::autosave::leftovers(&root);
+        assert_eq!(left.len(), 1);
         let mut back = soundcraft_engine::Engine::default();
         soundcraft_engine::autosave::recover(&mut back, &left[0]).unwrap();
         assert_eq!(back.session().tracks[0].name, "Keys");
-        assert!(keep(&e, None).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -281,7 +274,8 @@ mod tests {
 
     #[cfg(feature = "devices")]
     #[test]
-    fn a_take_that_cannot_be_kept_is_tried_again() {
+    fn a_failed_engine_autosave_is_reported_to_a_reading_client() {
+        use soundcraft_engine::recovery::Keeper;
         let mut e = soundcraft_engine::Engine::default();
         e.execute("track.new", &serde_json::json!({"name": "Keys"})).unwrap();
         let root = std::env::temp_dir().join(format!("sc-mcp-kept-later-{}", std::process::id()));
@@ -290,10 +284,18 @@ mod tests {
         // A file where the folder goes: nothing can be written there.
         let folder = root.join("Autosave");
         std::fs::write(&folder, b"").unwrap();
-        let mut devices = McpDevices { devices: Devices::default(), folder: Some(folder.clone()), took: true };
-        assert!(devices.keep_take(&e).is_err());
+        e.recovery.folder = Some(folder.clone());
+        e.recovery.keeper = Keeper::Commands;
+        soundcraft_engine::recovery::keep_changes(&mut e);
+        assert!(e.recovery.flush().is_err());
+        let mut done = Ok(serde_json::json!({"problems": []}));
+        report_recovery_error(&e, &mut done);
+        let problems = done.unwrap()["problems"].to_string();
+        assert!(problems.contains("could not be kept for later"), "{problems}");
         std::fs::remove_file(&folder).unwrap();
-        devices.keep_take(&e).unwrap();
+        soundcraft_engine::recovery::keep_changes(&mut e);
+        assert!(e.recovery.flush().is_ok());
+        drop(e);
         assert_eq!(soundcraft_engine::autosave::leftovers(&folder).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -301,22 +303,52 @@ mod tests {
     #[cfg(feature = "devices")]
     #[test]
     fn a_take_from_before_the_client_left_is_kept_unless_it_was_saved() {
+        use soundcraft_automation::Backend;
+        use soundcraft_engine::recovery::Keeper;
         let root = std::env::temp_dir().join(format!("sc-mcp-earlier-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let autosaves = root.join("Autosave");
         let session = |save: bool| {
             let mut e = soundcraft_engine::Engine::default();
-            e.execute("track.new", &serde_json::json!({"name": "Keys"})).unwrap();
+            e.recovery.folder = Some(autosaves.clone());
+            e.recovery.keeper = Keeper::Commands;
+            let mut h = soundcraft_automation::Headless::new(e).with_devices(Box::new(McpDevices { devices: Devices::default() }));
+            h.call("engine.execute", serde_json::json!({"command": "track.new", "params": {"name": "Keys"}})).unwrap();
             if save {
-                e.execute("session.save", &serde_json::json!({"path": root.join("song.scraft")})).unwrap();
+                h.call("engine.execute", serde_json::json!({"command": "session.save", "params": {"path": root.join("song.scraft")}})).unwrap();
             }
-            let devices = McpDevices { devices: Devices::default(), folder: Some(autosaves.clone()), took: true };
-            drop(soundcraft_automation::Headless::new(e).with_devices(Box::new(devices)));
+            drop(h);
             soundcraft_engine::autosave::leftovers(&autosaves).len()
         };
         assert_eq!(session(true), 0);
         assert_eq!(session(false), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "devices")]
+    #[test]
+    fn a_confined_session_keeps_its_take_in_its_write_root_only() {
+        use soundcraft_automation::Backend;
+        use soundcraft_engine::autosave::AGENT_FOLDER;
+        use soundcraft_engine::file_access::AutomationRoots;
+        use soundcraft_engine::recovery::Keeper;
+        let root = std::env::temp_dir().join(format!("sc-mcp-confined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app_dir = root.join("AppAutosave");
+        let write_root = root.join("AgentWrite");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&write_root).unwrap();
+        let roots = AutomationRoots::new(&[], &[write_root.as_path()]).unwrap();
+        let mut e = soundcraft_engine::Engine::default();
+        e.recovery.folder = Some(app_dir.clone());
+        e.recovery.keeper = Keeper::Commands;
+        let mut h =
+            soundcraft_automation::Headless::new(e).with_devices(Box::new(McpDevices { devices: Devices::default() })).with_automation_roots(roots);
+        h.call("engine.execute", serde_json::json!({"command": "track.new", "params": {"name": "Keys"}})).unwrap();
+        drop(h);
+        assert!(soundcraft_engine::autosave::leftovers(&app_dir).is_empty(), "must not write to app settings folder");
+        assert_eq!(soundcraft_engine::autosave::leftovers(&write_root.join(AGENT_FOLDER)).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
