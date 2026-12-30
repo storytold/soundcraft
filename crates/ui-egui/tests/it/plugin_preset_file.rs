@@ -302,6 +302,24 @@ fn shift_f10_on_a_focused_user_preset_opens_its_rename_and_delete_menu() {
         assert!(h.query_by_label("Still, preset").is_some() && h.query_by_label("Quiet, preset").is_none(), "{key:?} menu can rename from keyboard");
     }
 }
+
+/// Closing a user preset's context menu with Escape gives keyboard focus back to that preset row.
+#[test]
+fn escape_in_a_user_presets_menu_returns_focus_to_the_preset_row() {
+    for (modifiers, key) in [(Modifiers::SHIFT, Key::F10), (Modifiers::NONE, Key::Menu)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = preset_list(dir.path());
+        h.get_by_label("Quiet, preset").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(modifiers, key);
+        h.run_steps(3);
+        assert!(h.query_by_label("New name").is_some(), "{key:?} opens the preset menu");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_label("New name").is_none(), "Escape closes the preset menu");
+        assert!(h.get_by_label("Quiet, preset").is_focused(), "the preset row regains focus after {key:?} -> Escape");
+    }
+}
 #[test]
 fn long_press_opens_the_menu_of_the_held_preset() {
     let dir = tempfile::tempdir().unwrap();

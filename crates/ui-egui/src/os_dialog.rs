@@ -227,7 +227,9 @@ impl egui::Plugin for Escape {
 /// are egui windows (`panels::escape`): not one a menu, a text field or a drag of the window takes. egui ends those
 /// before the window draws, so the last pass says whether there was one ([`end_pass`]).
 fn escape_closes(ctx: &Context, key: Id) -> bool {
-    let taken = ctx.data(|data| data.get_temp::<bool>(key.with("busy"))).unwrap_or(false) || ctx.dragged_id().is_some();
+    let taken = ctx.data(|data| data.get_temp::<bool>(key.with("busy"))).unwrap_or(false)
+        || crate::framework::any_popup_open(ctx)
+        || ctx.dragged_id().is_some();
     !taken && crate::framework::take_escape(ctx)
 }
 
@@ -239,7 +241,7 @@ fn typing_key() -> Id {
 /// field of this window, the one in front, has the keyboard ([`text_focused`]).
 fn end_pass(ctx: &Context, key: Id) {
     let typing = ctx.text_edit_focused();
-    let busy = typing || egui::Popup::is_any_open(ctx) || ctx.dragged_id().is_some();
+    let busy = typing || crate::framework::any_popup_open(ctx) || ctx.dragged_id().is_some();
     let front = ctx.input(|input| input.focused);
     let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
     ctx.data_mut(|data| {

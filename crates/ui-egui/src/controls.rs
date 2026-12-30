@@ -202,15 +202,17 @@ fn web_link_wrapped(ui: &mut Ui, label: &str, url: &str) -> Option<Response> {
     {
         return None;
     }
+    let env = craft_ui::runtime::env::Env::of(ui);
+    let body = env.tokens.typography.body;
+    let family = match body.font {
+        craft_theme::FontSlot::Mono => egui::FontFamily::Monospace,
+        _ => egui::FontFamily::Proportional,
+    };
+    let font = egui::FontId::new(body.size, family);
     let indent = (available - ui.available_size_before_wrap().x).max(0.0);
-    let mut job = std::sync::Arc::unwrap_or_clone(WidgetText::from(label).into_layout_job(
-        ui.style(),
-        egui::FontSelection::Default,
-        ui.layout().vertical_align(),
-    ));
-    if job.language.is_none() {
-        job.language = ui.language();
-    }
+    let format = egui::TextFormat { font_id: font, valign: ui.layout().vertical_align(), color: Color32::PLACEHOLDER, ..Default::default() };
+    let mut job = egui::text::LayoutJob::single_section(label.to_owned(), format);
+    job.language = ui.language();
     job.wrap.max_width = available;
     job.first_row_min_height = ui.cursor().height();
     job.halign = egui::Align::Min;
@@ -253,7 +255,6 @@ fn web_link_wrapped(ui: &mut Ui, label: &str, url: &str) -> Option<Response> {
         craft_ui::runtime::open::request_open(ui.ctx(), craft_ui::runtime::open::OpenRequest::url(url, true));
     }
     if !craft_ui::runtime::measure::active(ui.ctx()) && ui.is_rect_visible(response.rect) {
-        let env = craft_ui::runtime::env::Env::of(ui);
         let rgba = if ui.is_enabled() { env.tokens.color.accent.text } else { env.tokens.color.text.disabled };
         let [r, g, b, a] = rgba.0;
         let color = Color32::from_rgba_unmultiplied(r, g, b, a);

@@ -51,7 +51,7 @@ fn a_middle_click_or_assistive_click_below_the_viewport_opens_the_link() {
 
 #[test]
 fn multi_word_link_wraps_across_lines_and_opens_in_a_new_tab() {
-    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(220., 160.)).build_ui(|ui| {
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(180., 160.)).build_ui(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.caption("Contributors:");
             ui.web_link("Ada Byron Lovelace", "https://example.org/ada");
@@ -79,6 +79,35 @@ fn multi_word_link_wraps_across_lines_and_opens_in_a_new_tab() {
         opened.extend(craft_ui::runtime::frame::take_output(&h.ctx).opened);
     }
     assert_eq!(opened, [craft_ui::runtime::open::OpenRequest::url("https://example.org/ada", true)]);
+}
+
+#[test]
+fn wrapped_and_unwrapped_links_share_the_same_font_size() {
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(170., 160.)).build_ui(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.web_link("Ada", "https://example.org/ada");
+            ui.caption("and");
+            ui.web_link("Ada Byron Lovelace", "https://example.org/lovelace");
+        });
+    });
+    h.run_steps(3);
+    let shape_of = |label: &str| {
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some((text.galley.rows.len(), text.galley.job.sections[0].format.font_id.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted link {label}"))
+    };
+    let (single_rows, single_font) = shape_of("Ada");
+    let (wrapped_rows, wrapped_font) = shape_of("Ada Byron Lovelace");
+    assert_eq!(single_rows, 1, "short link stays on one line");
+    assert!(wrapped_rows >= 2, "long link wraps across multiple lines");
+    assert_eq!(wrapped_font, single_font, "wrapped link uses the same font as the single-line Craft link");
 }
 // Render enough rows that the initial selection and the assistive
 // focus target cannot both be in the viewport.

@@ -32,7 +32,7 @@ pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     let pressed_anew = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
     let repeat = last.held && !ctx.input(|i| i.raw.events.iter().any(pressed_anew));
     // The notice of a crash closes on Escape too, and is drawn after these windows.
-    let on_top = !app.plugin_crash_notices.is_empty() || crate::framework::overlay_open(app, ctx);
+    let on_top = !app.plugin_crash_notices.is_empty() || crate::framework::overlay_open(app, ctx) || crate::framework::any_popup_open(ctx);
     let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || on_top;
     let target = if !taken && crate::framework::escape_pressed(ctx) { topmost(ctx, &last.layers) } else { None };
     ctx.data_mut(|d| d.insert_temp(state_id(), State { target, ..State::default() }));
@@ -54,7 +54,7 @@ pub(crate) fn window<R>(ctx: &Context, shown: &Option<InnerResponse<R>>, open: &
 
 /// End of the pass: whether a menu, a text field or a drag takes the next Escape, and whether Escape is still down.
 pub(crate) fn end(ctx: &Context) {
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused() || crate::input_quantize::menu_open(ctx);
+    let busy = crate::framework::any_popup_open(ctx) || ctx.text_edit_focused() || crate::input_quantize::menu_open(ctx);
     let dragging = ctx.dragged_id().is_some();
     let held = ctx.input(|i| i.key_down(egui::Key::Escape));
     ctx.data_mut(|d| {

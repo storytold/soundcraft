@@ -375,6 +375,11 @@ pub(crate) fn craft_popup_open(ctx: &egui::Context) -> bool {
         .any(|(id, ..)| overlay::entry(ctx, id).is_some_and(|layer| matches!(layer.keys, OwnerClass::Menu | OwnerClass::PassivePopup)))
 }
 
+/// Whether an egui popup or a Craft menu or choice list is open.
+pub(crate) fn any_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || craft_popup_open(ctx)
+}
+
 /// Whether a modal, egui's or the framework's, is up.
 pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
     ctx.memory(|memory| memory.top_modal_layer()).is_some() || overlay::any_open(ctx, OpenFilter::Modal)

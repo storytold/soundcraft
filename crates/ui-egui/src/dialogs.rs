@@ -1628,7 +1628,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let ctx = &context;
         // While a list or a field's menu is open, Enter and Escape belong to it, not to its dialog.
-        let popup_open = egui::Popup::is_any_open(ctx) || crate::framework::craft_popup_open(ctx);
+        let popup_open = crate::framework::any_popup_open(ctx);
         let enter = !first_frame
             && !popup_open
             && owns_enter

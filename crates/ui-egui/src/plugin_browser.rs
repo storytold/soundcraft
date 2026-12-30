@@ -1545,7 +1545,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                     menu = menu.anchor(row.rect);
                 }
                 let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-                let shown = menu.show(|ui| {
+                menu.show(|ui| {
                     let b = &mut app.plugin_browser;
                     b.name_from(Some(name), ui.ctx(), || name.to_string());
                     let field = crate::widgets::named_text_field(
@@ -1564,9 +1564,9 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                         ui.close();
                     }
                 });
-                let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape))
+                let escaped = crate::framework::escape_pressed(ui.ctx())
                     || crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Escape && mods.is_none());
-                if was_open && shown.is_none() && escaped {
+                if was_open && !egui::Popup::is_id_open(ui.ctx(), popup_id) && escaped {
                     row.request_focus();
                 }
             }
