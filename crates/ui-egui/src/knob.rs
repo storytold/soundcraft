@@ -1,7 +1,8 @@
 //! A plugin parameter's rotary knob: a scalloped body with a pointer, and an arc round it that shows how far it is
 //! turned.
 
-use crate::theme::Tokens;
+use crate::skin::Skin;
+use crate::theme::{Tokens, is_light};
 use crate::widgets::{focus_ring_colors, rounded_vgradient, shade};
 use egui::accesskit::{Action, ActionData};
 use egui::epaint::Vertex;
@@ -19,6 +20,11 @@ const PER_KEY: f32 = 1.0 / 96.0;
 /// How much of a turn is left while Ctrl (Command on a Mac) is held, as on the sliders and faders.
 const FINE: f32 = 0.1;
 
+/// The angle of a knob turned by `share` of its travel, in radians clockwise from the right.
+pub(crate) fn angle(share: f32) -> f32 {
+    START + SWEEP * share
+}
+
 /// A knob for the parameter `p`. A drag up or right turns it up, a tenth as far while Ctrl (Command on a Mac) is held;
 /// the arrow keys turn it a step; an Alt-click or a double click returns it to its default, and Alt held holds it still.
 #[must_use = "show the knob with `show`"]
@@ -32,12 +38,13 @@ pub(crate) struct Knob<'a> {
     cap: bool,
     ticks: bool,
     lit: bool,
+    skin: Option<&'a Skin>,
 }
 
 impl<'a> Knob<'a> {
     /// A knob of `radius` points for `p`, named `name` for screen readers, its arc in `color`.
     pub fn new(p: &'a ParamInfo, name: &'a str, color: Color32, radius: f32) -> Self {
-        Self { p, name, color, radius, centered: p.min < 0.0 && p.max > 0.0, cap: false, ticks: false, lit: true }
+        Self { p, name, color, radius, centered: p.min < 0.0 && p.max > 0.0, cap: false, ticks: false, lit: true, skin: None }
     }
 
     /// A cap in the knob's colour, for the control of a group that matters most.
@@ -55,6 +62,12 @@ impl<'a> Knob<'a> {
     /// Whether what the knob sets is switched on. A knob that isn't lit still turns; its arc has no colour.
     pub fn lit(mut self, lit: bool) -> Self {
         self.lit = lit;
+        self
+    }
+
+    /// Drawn with `skin`'s pictures instead.
+    pub fn skin(mut self, skin: Option<&'a Skin>) -> Self {
+        self.skin = skin;
         self
     }
 
@@ -83,7 +96,15 @@ impl<'a> Knob<'a> {
             }
         });
         if ui.is_rect_visible(rect) {
-            self.paint(ui.painter(), center, shown, &resp);
+            match self.skin {
+                Some(skin) => self.paint_skin(ui.painter(), center, shown, skin),
+                None => self.paint(ui.painter(), center, shown, &resp),
+            }
+            if resp.has_focus() {
+                let [outer, inner] = focus_ring_colors(&Tokens::current());
+                ui.painter().circle_stroke(center, self.radius + 1.5, Stroke::new(1.5, inner));
+                ui.painter().circle_stroke(center, self.radius + 3.0, Stroke::new(1.5, outer));
+            }
         }
         resp.on_hover_text(self.name)
     }
@@ -133,54 +154,60 @@ impl<'a> Knob<'a> {
         let t = Tokens::current();
         let r = self.radius;
         let at = self.p.to_normalized(value);
-        let spot = |share: f32, radius: f32| c + radius * Vec2::angled(START + SWEEP * share);
+        let spot = |share: f32, radius: f32| c + radius * Vec2::angled(angle(share));
         let arc = |from: f32, to: f32, radius: f32| -> Vec<Pos2> { (0..=40).map(|i| spot(egui::lerp(from..=to, i as f32 / 40.0), radius)).collect() };
         let big = r > 18.0;
         let ring = r + if big { 5.0 } else { 4.0 };
         if self.ticks {
             for i in 0..=10u8 {
-                let long = i % 5 == 0;
                 let share = f32::from(i) / 10.0;
-                let ends = [spot(share, ring + 3.5), spot(share, ring + if long { 7.5 } else { 5.5 })];
-                painter.line_segment(ends, Stroke::new(if long { 1.4 } else { 1.0 }, t.text_dim));
+                let ends = [spot(share, ring + 3.5), spot(share, ring + if i % 5 == 0 { 7.5 } else { 5.5 })];
+                painter.line_segment(ends, Stroke::new(1.0, t.text_dim));
             }
         }
+        let light = is_light();
         let width = if big { 3.5 } else { 3.0 };
-        painter.add(Shape::line(arc(0.0, 1.0, ring), Stroke::new(width, t.fader_track)));
+        // A light track needs an edge to stand out from the panel.
+        if light {
+            painter.add(Shape::line(arc(0.0, 1.0, ring), Stroke::new(width + 1.6, t.button_border)));
+        }
+        let track = if light { t.panel_bg } else { t.fader_track };
+        painter.add(Shape::line(arc(0.0, 1.0, ring), Stroke::new(width, track)));
         let from = if self.centered { self.p.to_normalized(0.0) } else { 0.0 };
         if (at - from).abs() > 0.004 {
             let color = if self.lit { self.color } else { t.text_dim };
             painter.add(Shape::line(arc(from, at, ring), Stroke::new(width, color)));
         }
-        // A soft shadow below, then the body.
-        for (grow, alpha) in [(2.0, 26), (1.0, 40), (0.0, 60)] {
-            painter.circle_filled(c + vec2(0.0, r * 0.14), r + grow, Color32::from_black_alpha(alpha));
-        }
+        // The shadow below, then the body.
+        painter.circle_filled(c + vec2(0.0, r * 0.16), r + 1.0, Color32::from_black_alpha(if light { 56 } else { 115 }));
         let lift = if resp.hovered() || resp.dragged() { 0.08 } else { 0.0 };
-        let [top, bottom] = [shade(t.slot_face[0], lift), shade(t.knob_bg, lift)];
-        scalloped(painter, c, r, if big { 20 } else { 14 }, [top, bottom], shade(t.knob_bg, -0.5));
-        let highlight = |radius: f32, alpha: u8| {
-            let over = |i: i32| c + radius * Vec2::angled(-std::f32::consts::FRAC_PI_2 + i as f32 * 0.08);
-            painter.add(Shape::line((-11..=11).map(over).collect(), Stroke::new(1.0, Color32::from_white_alpha(alpha))));
-        };
+        let [top, bottom] = if light { t.slot_face } else { [t.slot_face[0], t.knob_bg] };
+        let rim = if light { shade(t.knob_ring, 0.2) } else { t.border };
+        scalloped(painter, c, r, if big { 20 } else { 14 }, [top, bottom].map(|face| shade(face, lift)), rim);
         let pointer = if self.cap && self.lit {
             let cap = r * 0.7;
             let body = Rect::from_center_size(c, Vec2::splat(2.0 * cap));
-            rounded_vgradient(painter, body, cap, self.color, shade(self.color, -0.3));
-            painter.circle_stroke(c, cap, Stroke::new(1.0, shade(self.color, -0.5)));
-            highlight(cap - 2.0, 90);
+            painter.circle_filled(c, cap, self.color);
+            rounded_vgradient(painter, body, cap, Color32::from_white_alpha(40), Color32::from_black_alpha(80));
+            painter.circle_stroke(c, cap, Stroke::new(1.0, Color32::from_black_alpha(102)));
             t.text_on(self.color)
         } else {
-            highlight(r - 3.0, 50);
             t.knob_pointer
         };
         let near = if self.cap { 0.2 } else { 0.32 };
         painter.line_segment([spot(at, r * near), spot(at, r * 0.86)], Stroke::new(if big { 3.0 } else { 2.2 }, pointer));
-        if resp.has_focus() {
-            let [outer, inner] = focus_ring_colors(&t);
-            painter.circle_stroke(c, r + 1.5, Stroke::new(1.5, inner));
-            painter.circle_stroke(c, r + 3.0, Stroke::new(1.5, outer));
+    }
+
+    fn paint_skin(&self, painter: &Painter, c: Pos2, value: f32, skin: &Skin) {
+        let t = Tokens::current();
+        let from = if self.centered { self.p.to_normalized(0.0) } else { 0.0 };
+        let color = if self.lit { self.color } else { t.text_dim };
+        if skin.flat {
+            skin.disc(painter, (c, self.radius), [from, self.p.to_normalized(value)], self.lit.then_some(self.color));
+            return;
         }
+        let cap = (self.cap && self.lit).then_some(self.color);
+        skin.knob(painter, (c, self.radius), [from, self.p.to_normalized(value)], [color, t.text], cap);
     }
 }
 

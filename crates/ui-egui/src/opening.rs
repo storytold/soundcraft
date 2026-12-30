@@ -502,6 +502,9 @@ mod tests {
         assert!(app.opening.busy());
         assert!(app.engine.session().tracks.is_empty());
         assert_eq!(app.opening.inspect()["phase"], "session");
+        assert!(!crate::menus::item_state(&app, "Setup > Preferences...", Some("setup.preferences")).0);
+        assert!(app.run("setup.preferences", json!({"value": true})).is_err());
+        assert!(!app.ui.show_preferences);
         // An agent's edit would be lost with the session it goes to; its other commands run.
         app.remote_request = true;
         assert!(app.run("track.new", json!({})).unwrap_err().contains("being opened"));
@@ -961,6 +964,58 @@ mod tests {
         assert_eq!(app.dialogs.open_name(), Some("save_changes"));
     }
 
+    /// The plugin on a frozen track is read when its window closes, in case something changed there. One that gives no
+    /// settings is asked about only when it said that something did.
+    #[test]
+    fn a_look_at_a_frozen_plugin_that_gives_no_settings_is_not_asked_about() {
+        struct Window {
+            open: bool,
+            changed: bool,
+        }
+        impl soundcraft_dsp::PluginEditor for Window {
+            fn open(&mut self) -> Result<(), String> {
+                self.open = true;
+                Ok(())
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn idle(&mut self) -> Vec<(String, f32)> {
+                Vec::new()
+            }
+            fn state_changed(&mut self) -> bool {
+                self.open && std::mem::take(&mut self.changed)
+            }
+        }
+        let saved = Saved::new("looked-at");
+        for changed in [false, true] {
+            let mut e = soundcraft_engine::demo::demo_engine();
+            e.execute("track.freeze", &json!({"tracks": ["Kick"], "value": true})).unwrap();
+            e.execute("session.save", &json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+            let kick = e.session().track_by_name("Kick").unwrap().id;
+            let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+            player.set_state_reader(kick, 0, Box::new(|| None));
+            player.set_editor(kick, 0, Box::new(Window { open: false, changed }));
+            let mut app = SoundApp::new(e, Some(player), Services::default());
+            let poll = |app: &mut SoundApp| {
+                app.editor_poll_due = true;
+                app.apply_editor_edits();
+            };
+            app.player().unwrap().open_editor(kick, 0).unwrap();
+            poll(&mut app);
+            app.player().unwrap().close_editor(kick, 0);
+            (0..8).for_each(|_| poll(&mut app));
+            assert!(!app.engine.is_dirty() && app.engine.session().track(kick).unwrap().frozen);
+            let tx = start(&mut app, &saved.song());
+            tx.send(saved.read()).unwrap();
+            step(&mut app);
+            assert_eq!(app.dialogs.open_name(), changed.then_some("save_changes"));
+        }
+    }
+
     /// Leaving a session whose plugin change can't be read is asked about once, not again when the new one is read.
     #[test]
     fn a_change_that_can_not_be_read_is_asked_about_once() {
@@ -1078,6 +1133,30 @@ mod tests {
         assert!(s.track_by_name("Kick").is_some());
         assert!(s.sources.iter().any(|x| x.name.contains("extra")), "the file did not follow the session");
     }
+
+    /// Revert to Saved reads the session away from the window, from the menu and by a key it was given.
+    #[test]
+    fn revert_is_read_away_from_the_window() {
+        let saved = Saved::new("revert");
+        for by_key in [false, true] {
+            let mut app = app();
+            app.run("session.open", json!({"path": saved.song()})).unwrap();
+            app.ui.shortcuts.set("session.revert", Some("Cmd+Alt+F9")).unwrap();
+            // A cancelled read that hasn't ended: the next one waits for it.
+            let (_tx, rx) = std::sync::mpsc::channel();
+            app.opening.stopping.push(rx);
+            let mut h = harness(app);
+            h.run_steps(2);
+            if by_key {
+                h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::F9);
+            } else {
+                crate::menus::invoke_menu(h.state_mut(), "session.revert", "File > Revert to Saved...");
+            }
+            h.run_steps(2);
+            assert!(h.state().opening.busy(), "by a key: {by_key}");
+        }
+    }
+
     /// A session that opens drops the files that wait for a crash notice. One given while it is read belongs to it.
     #[test]
     fn a_file_opened_meanwhile_under_a_crash_notice_waits_for_the_new_session_first() {

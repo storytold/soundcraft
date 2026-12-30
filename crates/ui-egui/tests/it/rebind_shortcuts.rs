@@ -1010,9 +1010,11 @@ fn agent_sends(
     let scope = std::sync::Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
     tx.send(ControlRequest::for_agent(method.into(), params, reply, scope)).unwrap();
     for _ in 0..20 {
-        // (queued input comes in here in the desktop app)
+        // (queued input comes in here in the desktop app) Then `before_input`, as the host does: it ends the agent's
+        // folders at the start of the next frame, so the person's keys after the agent's are the person's again.
         let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
         h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
         *h.input_mut() = raw;
         h.step();
     }

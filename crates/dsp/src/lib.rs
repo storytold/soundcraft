@@ -14,6 +14,7 @@
 //! Audio is planar `f32`: `io[channel][frame]`.
 
 pub mod biquad;
+pub mod load_turn;
 pub mod meter;
 pub mod offline;
 mod osc;
@@ -33,6 +34,32 @@ pub use plugins::eq::{eq1_response, eq7_response};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
+
+/// Sort queued events by offset without allocating, keeping arrival order at equal offsets.
+/// The caller provides scratch space for at least the length of the queue.
+pub fn sort_timed_events<T>(events: &mut [T], scratch: &mut [(u32, usize)], offset: impl Fn(&T) -> u32) {
+    if events.is_sorted_by_key(&offset) {
+        return;
+    }
+    let Some(order) = scratch.get_mut(..events.len()) else { return };
+    for (index, (slot, event)) in order.iter_mut().zip(events.iter()).enumerate() {
+        *slot = (offset(event), index);
+    }
+    order.sort_unstable();
+
+    // The sorted entries name their original positions. Walk each permutation cycle once.
+    for start in 0..order.len() {
+        let mut position = start;
+        while let Some((_, source)) = order.get_mut(position) {
+            let next = std::mem::replace(source, position);
+            if next == start {
+                break;
+            }
+            events.swap(position, next);
+            position = next;
+        }
+    }
+}
 
 /// Plugin category, used to group the insert menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -280,12 +307,20 @@ pub enum ParamAdmission {
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
+    /// Whether the last `prepare` left it able to play. A hosted plugin that didn't start, or not with this many
+    /// channels, passes audio through or, as an instrument, is silent.
+    fn is_ready(&self) -> bool {
+        true
+    }
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
     /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`, Audio
     /// Unit `OfflineRender`): some use better algorithms then, or wait for what they load instead
     /// of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
+    /// Drops what the plugin reported so far, so that the values it starts with come after its next
+    /// block, as if none had run: the silent one that starts it isn't playback.
+    fn forget_start(&mut self) {}
     fn reset(&mut self);
     /// Called instead of `reset` before the first block after some that went past the plugin (a
     /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
@@ -294,8 +329,17 @@ pub trait Plugin: Send {
         self.reset();
     }
     /// Takes in the edits passed on by [`PluginEditor::pass_on`] when no block is asked for (stopped),
-    /// so a state read then has them. Realtime-safe.
-    fn flush_edits(&mut self) {}
+    /// so a state read then has them. Realtime-safe. True when it had to start the plugin to do so
+    /// (as [`Plugin::start_ahead`] does): the caller counts that as the start for its callback.
+    fn flush_edits(&mut self) -> bool {
+        false
+    }
+    /// While the transport is stopped, on the audio thread: does now what the first `process` after
+    /// a `reset` would do before it plays, so that the block does not have to. True when there was
+    /// something to do.
+    fn start_ahead(&mut self) -> bool {
+        false
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
@@ -304,6 +348,13 @@ pub trait Plugin: Send {
     /// Synchronous setters (including Audio Units) have no host queue to drain.
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
+    }
+    /// [`Plugin::admit_param`] for the value the session stored for the parameter, when the plugin
+    /// is first given its stored parameters. A plugin may skip a value that is its own untouched
+    /// default: a stored value is not a choice. Values that are chosen now (an edit, a reset or
+    /// automation) go through `admit_param` (or `set_param`), which always apply them.
+    fn admit_restored_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        self.admit_param(id, value)
     }
     fn param(&self, id: &str) -> Option<f32>;
     /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
@@ -358,6 +409,18 @@ pub trait Plugin: Send {
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}
+    /// Channel-aware instrument events (MIDI channels 0–15). Built-in instruments keep their
+    /// existing single-part behavior; hosted instruments override these to preserve channels.
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        if channel < 16 {
+            self.note_on(offset, note, velocity);
+        }
+    }
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        if channel < 16 {
+            self.note_off(offset, note);
+        }
+    }
     /// Instruments: any other MIDI 1.0 channel message (control change, pitch bend, pressure,
     /// program change) at a sample offset within the next block.
     fn midi(&mut self, _offset: usize, _msg: [u8; 3]) {}
@@ -481,9 +544,25 @@ pub trait PluginEditor: Send {
         None
     }
     /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa
-    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller) return false so the UI does not offer an editor button.
+    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller or one that gave no
+    /// view when asked to open) return false so the UI does not offer an editor button.
     fn has_window(&self) -> bool {
         true
+    }
+    /// Tells the plugin the name of the track it sits on (VST3 `IInfoListener`, CLAP
+    /// `clap.track-info`), which some plugins show, and puts it in the editor window's title
+    /// ([`editor_title`]). Main thread only; call it again when the track is renamed.
+    fn set_track_name(&mut self, _name: &str) {}
+}
+
+/// The title of a plugin's editor window: the track's name, then the plugin's, so several open
+/// editors of one plugin can be told apart. Just the plugin's name without a track name. NULs in
+/// the track's name are left out: a plugin or system that takes the title as a C string can't have them.
+pub fn editor_title(plugin: &str, track: Option<&str>) -> String {
+    let track = track.unwrap_or_default().replace('\0', "");
+    match track.trim() {
+        "" => plugin.to_string(),
+        t => format!("{t} — {plugin}"),
     }
 }
 
@@ -557,6 +636,11 @@ pub fn is_generator(id: &str) -> bool {
     id == "signal_generator"
 }
 
+/// Whether a built-in plugin plays a file that an insert keeps as the plugin's state ([`Plugin::load_state`]).
+pub fn keeps_file(id: &str) -> bool {
+    id == plugins::captured_amp::INFO.id
+}
+
 /// Silence floor used by the dB helpers.
 pub const MIN_DB: f32 = -144.0;
 
@@ -624,6 +708,14 @@ mod trait_default_tests {
             assert_eq!(p.set_sample(Some(s)), info.id == "sampler", "{}", info.id);
             assert_eq!(p.set_sample(None), info.id == "sampler", "{}", info.id);
         }
+    }
+
+    #[test]
+    fn an_editor_title_names_the_track_without_its_nuls() {
+        assert_eq!(editor_title("Gain", None), "Gain");
+        assert_eq!(editor_title("Gain", Some(" Kick ")), "Kick — Gain");
+        assert_eq!(editor_title("Gain", Some("Ki\0ck\0")), "Kick — Gain");
+        assert_eq!(editor_title("Gain", Some("\0 \0")), "Gain", "nothing is left of the name");
     }
 
     #[test]

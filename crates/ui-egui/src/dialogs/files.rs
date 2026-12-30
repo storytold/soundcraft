@@ -1,8 +1,9 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. What was last changed in a plugin's own window counts as a change. During a pass there is nothing
-/// to ask: `id` is refused, and the take goes on.
+/// open instead. What was last changed in a plugin's own window counts as a change: Save reads its state, and closing
+/// without the question would drop it with the autosave. During a pass there is nothing to ask: `id` is refused, and
+/// the take goes on.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
@@ -19,20 +20,19 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     }
     app.settle_take_tail();
     if !app.engine.is_dirty() {
+        // Without a player there is nothing left to read a waiting change from: it counts as it is.
+        let unreadable = app.player.is_none() && !app.editor_states.is_empty();
         // An insert edit an export held back, or one not polled yet, reaches the session first.
-        app.editor_poll_due = true;
-        app.apply_editor_edits();
-    }
-    if !app.engine.is_dirty() && (app.has_unsaved_changes() || !app.unstored_plugins.is_empty()) {
-        // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
-        // (Another plugin that can't be read but reported no change isn't a reason to ask.)
-        app.capture_plugin_states();
-        if app.unstored_plugins.is_empty() && !app.engine.is_dirty() {
+        app.apply_last_editor_edits();
+        if !app.engine.is_dirty() && (app.has_unsaved_changes() || !app.unstored_plugins.is_empty()) {
+            // A plugin changed in its own window: the session takes that change now. One that can't be read is asked about.
+            // (Another plugin that can't be read but reported no change isn't a reason to ask.)
+            app.capture_plugin_states();
+        }
+        if !app.engine.is_dirty() && app.unstored_plugins.is_empty() && !unreadable {
             app.editor_states.clear();
             return false;
         }
-    } else if !app.engine.is_dirty() {
-        return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true
@@ -81,21 +81,23 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 /// window (#597, #2252). While a session is being opened, the file waits for it. A name that is not
 /// valid Unicode goes on the status line.
 /// While a notice about a plugin that crashed is up, the file waits until it is closed, and then for a session being opened.
-pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+/// False when the file could not be opened or imported (the failure is logged); true when it was,
+/// when the question to save first is open instead, when it waits, or when an audio file was queued to import.
+pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
     // First: a session that opens drops the files that wait for the notice.
     if app.opening.hold(path) {
-        return;
+        return true;
     }
     if !app.plugin_crash_notices.is_empty() {
         app.open_after_crash_notice.push((path.to_path_buf(), soundcraft_engine::file_access::current()));
-        return;
+        return true;
     }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
             app.ui.say(crate::localization::error_text(&e.to_string()));
-            return;
+            return false;
         }
     };
     let lower = p.to_ascii_lowercase();
@@ -114,9 +116,15 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         crate::import::start(app, json!({"path": p, "at": at}));
         Ok(Value::Null)
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         log::warn!("{p}: {e}");
     }
+    r.is_ok()
+}
+
+/// Whether `open_path` opens `path` as a session (by its extension), rather than importing it.
+pub fn opens_session(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".scraft"))
 }
 
 /// What `SaveChanges` carries on with to open the session the browser read.
