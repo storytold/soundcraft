@@ -37,6 +37,23 @@ pub(crate) fn hardware_input_start(name: &str) -> Option<usize> {
     parse_input_number(name.trim_start_matches("In "))
 }
 
+/// The input channels (zero-based) a track `width` channels wide records from `input` on an interface with `available`
+/// of them: from the one the route names on. Only a one-channel input goes to every channel of a track that starts at
+/// In 1. With no input, [`NO_INPUT_CHANNEL`], which records silence.
+pub fn recorded_inputs(input: &Route, width: usize, available: usize) -> Vec<usize> {
+    let first = match input {
+        Route::None => return vec![NO_INPUT_CHANNEL; width],
+        Route::Hardware(name) => hardware_input_start(name).unwrap_or(0),
+        _ => 0,
+    };
+    if available == 1 && first == 0 { vec![0; width] } else { (0..width).map(|k| first.saturating_add(k)).collect() }
+}
+
+/// Those of [`recorded_inputs`] the interface doesn't have: a track with any of them can't record.
+pub fn missing_inputs(input: &Route, width: usize, available: usize) -> Vec<usize> {
+    recorded_inputs(input, width, available).into_iter().filter(|&i| i >= available && i != NO_INPUT_CHANNEL).collect()
+}
+
 fn parse_input_number(input: &str) -> Option<usize> {
     input.split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
 }

@@ -1,5 +1,5 @@
 use super::plugin_menu::{MenuSearch, menu_row};
-use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
+use super::routing::{frame_unavailable, free_bus_name, output_missing, output_name, output_path_choices, route_name};
 use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
@@ -89,6 +89,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
             let color = if muted { t.mute } else { t.text };
             used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
+            if output_missing(app, &s.target) {
+                frame_unavailable(ui.painter(), r);
+            }
             let shown = app.ui.send_window == Some((id, slot));
             let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
             level_resp.widget_info(|| {
@@ -761,7 +764,10 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             }
         }
         let search = MenuSearch::show(ui, egui::Id::unique(("send-bus-search", id.0, slot)), crate::localization::text("Search outputs and buses…"));
-        let outputs = output_path_choices(app).into_iter().filter(|(label, _)| search.matches(label)).map(|(l, v)| SendRow::Output(l, v));
+        let outputs = output_path_choices(app, current.as_ref().map(|(route, _)| route))
+            .into_iter()
+            .filter(|(label, _)| search.matches(label))
+            .map(|(l, v)| SendRow::Output(l, v));
         let busses = app.engine.session().busses.iter().filter(|bus| search.matches(&bus.name)).map(|bus| SendRow::Bus(bus.id, bus.name.clone()));
         let mut visible = Vec::new();
         if search.typing() {

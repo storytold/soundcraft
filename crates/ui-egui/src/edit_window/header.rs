@@ -832,15 +832,20 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     };
     if let Some(input) = input {
         let input_name = crate::mix_window::input_name(app, track);
+        let missing = crate::mix_window::input_missing(app, track);
         let name = crate::localized_format!("Input for {}", track.name);
         let input_id = ui.scope_id().with(("in", id.0));
-        let resp = if split_routes {
+        let resp = if split_routes || missing {
             let resp = header_selector_frame(&ui, input, input_id, &input_name, true, &name);
             compact_route_label(ui.painter(), input.with_max_x(input.max.x - 7.0), &input_name, t.text);
             resp.on_hover_text(input_name)
         } else {
             header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(crate::localization::text("Input"))
         };
+        if missing {
+            crate::mix_window::frame_unavailable(ui.painter(), input);
+            show_focus(ui.painter(), input, &resp);
+        }
         crate::mix_window::route_popup(app, &resp, id, true);
         crate::mix_window::path_context_menu(app, &resp, id, true);
     }
@@ -848,6 +853,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let (sel, fader) = (out.with_max_x(out.max.x - 11.0), out.with_min_x(out.max.x - 11.0));
         let resp = ui.interact(sel, ui.scope_id().with(("out", id.0)), Sense::click());
         let output_name = crate::mix_window::output_name(app, &track.mixer.output);
+        let missing = crate::mix_window::output_missing(app, &track.mixer.output);
         resp.widget_info(|| {
             let mut info = egui::WidgetInfo::labeled(egui::accesskit::Role::ComboBox, ui.is_enabled(), format!("Output for {}", track.name));
             info.current_text_value = Some(output_name.clone());
@@ -860,8 +866,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         });
         raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
         groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
-        show_focus(ui.painter(), sel, &resp);
-        if split_routes {
+        if split_routes || missing {
             compact_route_label(ui.painter(), sel, &output_name, t.text);
         } else {
             ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, &output_name, bold(10.0), t.text);
@@ -874,7 +879,12 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
         // Over the outline of an open Output window.
         show_focus(ui.painter(), fader, &fresp);
-        let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
+        if missing {
+            crate::mix_window::frame_unavailable(ui.painter(), sel);
+        }
+        // Over the frame of an output that isn't there.
+        show_focus(ui.painter(), sel, &resp);
+        let resp = if split_routes || missing { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
         crate::mix_window::route_popup(app, &resp, id, false);
         crate::mix_window::path_context_menu(app, &resp, id, false);
         // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).

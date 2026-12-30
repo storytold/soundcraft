@@ -7,15 +7,78 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
     engine.set_live_plugins(Some(player.live_plugins()));
 }
 
-impl SoundApp {
-    /// How many channels the audio input has, for the input menus; 0 when that isn't known.
-    pub(crate) fn available_input_channels(&self) -> usize {
-        if let Some(recorder) = &self.recorder {
-            return recorder.channels;
+/// The question to the audio input how many channels it has. It is asked on a thread of its own once the output
+/// has answered, as a driver that doesn't answer would hold the window up (#2222), and once at a time.
+#[derive(Default)]
+pub(crate) struct InputWidth {
+    /// The devices were opened again since the last question.
+    pub(crate) due: bool,
+    answer: Option<std::sync::mpsc::Receiver<usize>>,
+}
+
+impl InputWidth {
+    pub(crate) fn asking(&self) -> bool {
+        self.answer.is_some()
+    }
+
+    /// Waits a moment for an outstanding answer, so that the question and what opens a device next don't meet: a
+    /// system may load one driver at a time (ASIO). The answer to a device that is slower stays outstanding.
+    fn finish(&mut self) {
+        // The browser has answered at once, and has no clock to wait by.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(answer) = &self.answer
+            && !matches!(answer.recv_timeout(INPUT_ANSWER_WAIT), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        {
+            self.answer = None;
         }
-        // Not while the output device has not answered: the audio system may be stuck, and this
-        // asks it on the UI thread (#2222).
-        self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
+    }
+}
+
+/// How long opening a device waits for the question to the input: a driver may not take both at once.
+#[cfg(not(target_arch = "wasm32"))]
+const INPUT_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl SoundApp {
+    /// Takes the input device's answer up, or asks it when that is due.
+    pub(super) fn learn_input_width(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(answer) = &self.input_width.answer {
+            let channels = match answer.try_recv() {
+                Ok(channels) => channels,
+                Err(TryRecvError::Disconnected) => 0,
+                Err(TryRecvError::Empty) => return,
+            };
+            self.input_width.answer = None;
+            // With the devices opened again since, or the input open, it says nothing new.
+            if !self.input_width.due && self.recorder.is_none() {
+                self.engine.device_inputs = (channels > 0).then_some(channels);
+            }
+        }
+        if self.input_width.due && self.player.as_ref().is_some_and(|player| !player.output_pending()) {
+            self.input_width.due = false;
+            if self.recorder.is_none() {
+                self.input_width.answer = Some(Player::ask_input_channels(&self.ui.audio));
+            }
+        }
+    }
+
+    /// The inputs the interface has now (0 when unknown), asked of the device. The engine keeps the answer
+    /// (`device_inputs`) for new tracks and for the names of the inputs.
+    pub(crate) fn available_input_channels(&mut self) -> usize {
+        if self.recorder.is_none() && self.input_width.asking() {
+            self.learn_input_width();
+            if self.input_width.asking() {
+                return 0;
+            }
+        }
+        let channels = match &self.recorder {
+            Some(recorder) => recorder.channels,
+            // Not while the output device has not answered: the audio system may be stuck, and this
+            // asks it on the UI thread (#2222).
+            None => self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio)),
+        };
+        self.engine.device_inputs = (channels > 0).then_some(channels);
+        channels
     }
 
     /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
@@ -54,6 +117,7 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
+        self.input_width.finish();
         match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
@@ -61,6 +125,7 @@ impl SoundApp {
                 }
                 self.recorder = Some(r);
                 self.signal_measured_anew();
+                self.available_input_channels();
             }
             Err(e) => {
                 self.recorder_failed = true;
@@ -289,6 +354,7 @@ impl SoundApp {
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
         self.retire_player();
+        self.input_width.finish();
         let player = reopen(&mut self.player, &self.ui.audio, || {
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
@@ -916,6 +982,51 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
 #[cfg(test)]
 mod tests {
     use super::{MeterDisplay, feed_meter};
+
+    /// An input that hasn't said how many channels it has holds nothing up: the menus offer the usual inputs until it
+    /// answers. What it says is dropped once the devices are opened again, and it is asked anew.
+    #[test]
+    fn an_input_that_does_not_answer_is_not_waited_for() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+        app.input_width.due = false;
+        let (device, answer) = std::sync::mpsc::channel();
+        app.input_width.answer = Some(answer);
+        assert_eq!(app.available_input_channels(), 0);
+        app.learn_input_width();
+        assert!(app.input_width.asking() && app.engine.device_inputs.is_none());
+        device.send(2).unwrap();
+        app.learn_input_width();
+        assert!(!app.input_width.asking());
+        assert_eq!(app.engine.device_inputs, Some(2));
+
+        let (device, answer) = std::sync::mpsc::channel();
+        app.input_width.answer = Some(answer);
+        app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+        app.learn_input_width();
+        assert!(app.input_width.due && app.engine.device_inputs.is_none(), "one question at a time");
+        device.send(2).unwrap();
+        app.learn_input_width();
+        assert_ne!(app.engine.device_inputs, Some(2), "that was the device before");
+    }
+
+    /// A question still out as the devices are opened again could keep the old driver loaded, and the new one from
+    /// opening.
+    #[test]
+    fn the_devices_are_opened_again_once_the_input_has_answered() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.set_player(Some(soundcraft_playback::Player::new(app.engine.session_arc())));
+        let (device, answer) = std::sync::mpsc::channel();
+        app.input_width.answer = Some(answer);
+        let answering = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            device.send(2)
+        });
+        app.reconnect_audio();
+        assert!(answering.is_finished() || !app.input_width.asking(), "opened while the input was still being asked");
+        answering.join().unwrap().unwrap();
+        assert!(app.input_width.due && app.engine.device_inputs.is_none(), "that was the device before");
+    }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]

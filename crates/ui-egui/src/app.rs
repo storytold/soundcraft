@@ -8,6 +8,7 @@ use super::{
 };
 
 mod audio;
+pub(crate) use audio::InputWidth;
 mod commands;
 mod control;
 mod files;
@@ -59,6 +60,7 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            input_width: InputWidth::default(),
             stop_note: Vec::new(),
             output_wait_said: false,
             audio_problem: None,
@@ -283,6 +285,8 @@ impl SoundApp {
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
         }
+        self.engine.device_inputs = None;
+        self.input_width.due = self.player.is_some();
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
@@ -456,14 +460,25 @@ impl SoundApp {
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
         let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
-        if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        self.learn_input_width();
+        // Nor while the input is still being asked for its channels, for the same reason.
+        let input_free = !output_pending && !self.input_width.asking();
+        if input_free && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
         let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
-        ctx.request_repaint_after_secs(if editors { 0.03 } else { 1.0 });
+        // An input that is to be heard opens on the frame that finds the answer.
+        let asking = self.input_width.asking();
+        ctx.request_repaint_after_secs(if editors {
+            0.03
+        } else if asking {
+            0.1
+        } else {
+            1.0
+        });
         crate::control::drain_screenshots(self, ctx);
         if crate::control::screenshots_need_paint(self) {
             // An admitted capture that has not reached a UI pass needs an explicit hidden paint;

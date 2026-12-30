@@ -332,6 +332,15 @@ impl StuckOpens {
 #[cfg(not(target_arch = "wasm32"))]
 static STUCK_OPENS: std::sync::LazyLock<StuckOpens> = std::sync::LazyLock::new(StuckOpens::default);
 
+/// The channels of the input the recorder would open, 0 when there is none.
+fn input_width(cfg: &AudioConfig) -> usize {
+    devices::candidates(cfg, false)
+        .0
+        .into_iter()
+        .find_map(|device| record::input_config(&device, cfg).ok())
+        .map_or(0, |config| usize::from(config.channels()))
+}
+
 /// Run `open` on a thread of its own: where its answer arrives, and a token that lives as long as
 /// the thread does.
 #[cfg(not(target_arch = "wasm32"))]
@@ -421,11 +430,27 @@ impl Player {
     /// Input width at the selected rate without opening a recording stream: the width the
     /// recorder would open, for the routing menus.
     pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
-        devices::candidates(cfg, false)
-            .0
-            .into_iter()
-            .find_map(|device| record::input_config(&device, cfg).ok())
-            .map_or(0, |config| usize::from(config.channels()))
+        input_width(cfg)
+    }
+
+    /// [`Player::input_channels`] asked on a thread of its own, where a device that doesn't answer holds nothing up.
+    /// The browser answers at once.
+    pub fn ask_input_channels(cfg: &AudioConfig) -> Receiver<usize> {
+        let (answer, answered) = channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cfg = cfg.clone();
+            // Without the thread `answer` is gone, which reads as no answer.
+            let spawned = std::thread::Builder::new().name("soundcraft-input-width".into()).spawn(move || {
+                let _ = answer.send(input_width(&cfg));
+            });
+            if let Err(err) = spawned {
+                log::warn!("audio: couldn't ask the input device for its channels: {err}");
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = answer.send(input_width(cfg));
+        answered
     }
 
     /// How much of each device callback's time the render takes, and how many were late

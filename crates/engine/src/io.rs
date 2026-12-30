@@ -4356,16 +4356,8 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
     for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
-        let first = input_start(t);
-        let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
-            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-        } else if input_channels == 1 && first == 0 {
-            // A one-channel microphone goes to every channel of the track.
-            vec![0; t.channels()]
-        } else {
-            (0..t.channels()).map(|k| first.saturating_add(k)).collect()
-        };
-        let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
+        let inputs = crate::no_input::recorded_inputs(&t.mixer.input, t.channels(), input_channels);
+        let missing = crate::no_input::missing_inputs(&t.mixer.input, t.channels(), input_channels);
         if !missing.is_empty() {
             return Err(EngineError::MissingInput(MissingInput { track: t.name.clone(), missing, available: input_channels }));
         }

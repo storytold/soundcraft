@@ -2573,6 +2573,30 @@ fn input_monitoring_replaces_clips() {
     assert!(out[0][100].abs() < 1e-6, "stopped, unmonitored: silence");
 }
 
+/// A monitored track hears only the input it names: silence when the interface lacks it, not another microphone. A
+/// one-channel microphone is heard on both sides of a stereo track, as it records.
+#[test]
+fn monitoring_an_input_the_interface_lacks_is_silent() {
+    for (format, input, inputs, heard) in [
+        (ChannelFormat::Mono, "In 3", 2, [false, false]),
+        (ChannelFormat::Mono, "In 2", 2, [true, true]),
+        (ChannelFormat::Stereo, "In 1-2", 1, [true, true]),
+        (ChannelFormat::Stereo, "In 2-3", 2, [true, false]),
+    ] {
+        let mut s = Session::default();
+        s.edit.click = false;
+        let t = s.add_track(TrackKind::Audio, format, None);
+        let track = s.track_mut(t).unwrap();
+        (track.mixer.input, track.mixer.input_monitor) = (Route::Hardware(input.into()), true);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.monitor_only = true;
+        eng.input = vec![vec![0.25; 512]; inputs];
+        let mut out = vec![vec![0.0; 512]; 2];
+        eng.render(&s, 0, 512, &mut out);
+        assert_eq!([out[0][100].abs() > 0.1, out[1][100].abs() > 0.1], heard, "{input} on {inputs}");
+    }
+}
+
 /// Issue #42: record-enable alone never monitors the input (no feedback through the output);
 /// only the input-monitor switch does.
 #[test]

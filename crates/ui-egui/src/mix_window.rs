@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_named, shade, show_focus, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -27,7 +27,7 @@ pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
-pub(crate) use routing::{free_bus_name, input_name, output_available, output_name, route_popup};
+pub(crate) use routing::{frame_unavailable, free_bus_name, input_missing, input_name, output_available, output_missing, output_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
 #[cfg(test)]
@@ -1067,7 +1067,7 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         let out_r = if has_input { Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 33.0), vec2(inner_w - 4.0, 16.0)) } else { in_r };
         if has_input {
             let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
-            let input = input_name(app, track);
+            let (input, missing) = (input_name(app, track), input_missing(app, track));
             let resp = selector_box_named(
                 &mut c,
                 in_r.width(),
@@ -1077,14 +1077,18 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
                 SelectorLabels {
                     name: &crate::localized_format!("Input for {}", track.name),
                     value: &input,
-                    tooltip: crate::localization::text("Input"),
+                    tooltip: if missing { &input } else { crate::localization::text("Input") },
                 },
             );
+            if missing {
+                frame_unavailable(ui.painter(), in_r);
+                show_focus(ui.painter(), in_r, &resp);
+            }
             route_popup(app, &resp, id, true);
             path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let output = output_name(app, &track.mixer.output);
+        let (output, missing) = (output_name(app, &track.mixer.output), output_missing(app, &track.mixer.output));
         let resp = selector_box_named(
             &mut c,
             out_r.width(),
@@ -1094,9 +1098,13 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             SelectorLabels {
                 name: &crate::localized_format!("Output for {}", track.name),
                 value: &output,
-                tooltip: crate::localization::text("Output"),
+                tooltip: if missing { &output } else { crate::localization::text("Output") },
             },
         );
+        if missing {
+            frame_unavailable(ui.painter(), out_r);
+            show_focus(ui.painter(), out_r, &resp);
+        }
         route_popup(app, &resp, id, false);
         path_context_menu(app, &resp, id, false);
         // Automation mode.
