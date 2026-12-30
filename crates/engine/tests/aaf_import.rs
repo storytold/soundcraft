@@ -3324,3 +3324,145 @@ fn an_aaf_whose_track_names_repeat_and_whose_song_has_none_imports() {
         }
     }
 }
+
+/// A generated PCMDescriptor with a locator, as opposed to embedded essence.
+fn linked_aiff(channels: u32, extension: &str, sample_rate: u32) -> (DocAaf, PathBuf) {
+    use craft_aaf::model::{CClip, CItem, Document, Source};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let folder = f.dir.join("OMFI MediaFiles");
+    std::fs::create_dir(&folder).unwrap();
+    let name = format!("Room tone.{extension}");
+    let path = folder.join(&name);
+    let frames = 9600;
+    let mut audio = AudioBuffer { sample_rate, channels: vec![vec![0.0; frames]; channels as usize] };
+    for (ch, samples) in audio.channels.iter_mut().enumerate() {
+        samples[73 + 120] = if ch == 0 { 0.25 } else { -0.5 };
+    }
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Aiff).with_bit_depth(BitDepth::Int16);
+    std::fs::write(&path, craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    let hz = i64::from(sample_rate);
+    let source = Source {
+        path: Some(path.display().to_string()),
+        embedded: None,
+        channels,
+        file_channels: channels,
+        sample_rate,
+        length: Tick::from_units(frames as i64, hz),
+        ..f.source(&name, frames, true)
+    };
+    let edit = CClip { source: 0, start: Tick::from_units(73, hz), len: Tick::from_units(4, 25), gain: None, name };
+    let mut composition = sound_composition("Room", FrameRate::FPS_25, vec![CItem::Filler(Tick::from_units(3, 25)), CItem::Clip(edit)]);
+    composition.sample_rate = sample_rate;
+    composition.tracks[0].channels = channels;
+    f.write(&Document { compositions: vec![composition], sources: vec![source], ..Default::default() });
+    (f, path)
+}
+
+#[test]
+fn linked_aiff_keeps_its_edit_and_plays_after_save_and_reopen() {
+    // At 25 fps the three-frame gap and four-frame cut have different sample lengths at each rate.
+    for (rate, channels, ext, start, length, marker) in [
+        (48000, 1, "aif", 5760, 7680, 5880),
+        (48000, 2, "AIFF", 5760, 7680, 5880),
+        (44100, 1, "aif", 5292, 7056, 5412),
+        (44100, 2, "AIFF", 5292, 7056, 5412),
+    ] {
+        let (f, path) = linked_aiff(channels, ext, rate);
+        let mut e = Engine::default();
+        let dir = path.parent().unwrap();
+        let preview = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": dir})).unwrap();
+        assert_eq!(preview["sample_rate"], rate);
+        assert_eq!(preview["tracks"][0]["channels"], channels);
+        assert_eq!(preview["tracks"][0]["clips"], 1);
+        assert!(e.session().tracks.is_empty());
+        let params = json!({"plan": preview["plan"], "media_dir": dir, "selected": [0]});
+        e.execute("file.import_aaf", &params).unwrap();
+        assert_eq!(e.session().sources[0].format, soundcraft_model::FileFormat::Aiff);
+        assert!(e.session().sources[0].unsaved);
+        let check = |e: &Engine| {
+            let s = e.session();
+            assert_eq!(s.sample_rate.hz(), rate);
+            let c = &s.tracks[0].clips()[0];
+            assert_eq!((c.start, c.length, c.source_offset()), (start, length, 73));
+            let audio = s.pool.get(c.source().unwrap()).unwrap();
+            assert_eq!(audio.buffer.sample_rate, rate);
+            assert_eq!(audio.buffer.channels.len(), channels as usize);
+            for (ch, samples) in audio.buffer.channels.iter().enumerate() {
+                assert_eq!(samples.len(), 9600);
+                assert_eq!(samples[193], if ch == 0 { 0.25 } else { -0.5 });
+            }
+            let out = soundcraft_mix::render_range(s, soundcraft_time::Range::new(0, 14000), 64);
+            assert!(out[0][marker] > 0.1);
+            if channels == 2 {
+                assert!(out[1][marker] < -0.2);
+            }
+            out
+        };
+        let before = check(&e);
+        let saved = json!({"path": f.dir.join("Copy/Room.scraft")});
+        e.execute("session.save", &saved).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut reopened = Engine::default();
+        reopened.execute("session.open", &saved).unwrap();
+        assert_eq!(reopened.session().sources[0].format, soundcraft_model::FileFormat::Wav);
+        assert_eq!(before, check(&reopened));
+    }
+}
+
+#[test]
+fn a_missing_linked_aiff_does_not_pick_up_a_wav_with_the_same_stem() {
+    let f = MonoWavAaf::write(1, false, "aif");
+    let write = |name: &str, format, sample| {
+        let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![sample; 96000]] };
+        let bytes = craft_audio::encode(&audio, &EncodeOptions::new(format).with_bit_depth(BitDepth::Int16)).unwrap();
+        std::fs::write(f.dir.join(name), bytes).unwrap();
+    };
+    write("Dialogue.A1.wav", craft_audio::EncodeFormat::Wav, -0.5);
+    write("Dialogue.A2.aif", craft_audio::EncodeFormat::Aiff, 0.25);
+    let p = f.preview().unwrap();
+    assert!(
+        p["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|s| s.contains("Missing media") && s.contains("Dialogue.A1.aif")))
+    );
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan":p["plan"],"media_dir":f.dir,"selected":[0,1]})).unwrap();
+    assert!(e.session().tracks[0].clips().is_empty());
+    let audio = e.session().pool.get(e.session().tracks[1].clips()[0].source().unwrap()).unwrap();
+    assert_eq!(audio.channel(0).unwrap()[0], 0.25);
+    assert_eq!(e.session().sources.len(), 1);
+}
+
+#[test]
+fn linked_aiff_rechecks_channel_count_rate_length_and_container() {
+    let (f, path) = linked_aiff(1, "aif", 48000);
+    let params = json!({"path": f.path(), "media_dir": path.parent().unwrap()});
+    let mut e = existing();
+    let before = e.session().to_json().unwrap();
+    let plan = e.execute("file.preview_aaf", &params).unwrap()["plan"].clone();
+    let import = json!({"plan": plan, "media_dir": params["media_dir"], "selected": [0]});
+    for (sample_rate, channels, frames, bits) in
+        [(44100, 1, 9600, BitDepth::Int16), (48000, 2, 9600, BitDepth::Int16), (48000, 1, 9599, BitDepth::Int16), (48000, 1, 9600, BitDepth::Float32)]
+    {
+        let audio = AudioBuffer { sample_rate, channels: vec![vec![0.25; frames]; channels] };
+        let options = EncodeOptions::new(craft_audio::EncodeFormat::Aiff).with_bit_depth(bits);
+        std::fs::write(&path, craft_audio::encode(&audio, &options).unwrap()).unwrap();
+        assert!(e.execute("file.preview_aaf", &params).is_err());
+        assert!(e.execute("file.import_aaf", &import).is_err());
+        assert!(e.undo_label().is_none());
+        assert_eq!(e.session().to_json().unwrap(), before);
+    }
+}
+
+#[test]
+fn a_linked_aiff_replaced_with_a_matching_wav_is_refused_before_import() {
+    let (f, path) = linked_aiff(1, "aiff", 48000);
+    let dir = path.parent().unwrap();
+    let mut e = existing();
+    let before = e.session().to_json().unwrap();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": dir})).unwrap();
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![-0.5; 9600]] };
+    let bytes = craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16)).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    assert!(e.execute("file.import_aaf", &json!({"plan":p["plan"], "media_dir":dir, "selected":[0]})).is_err());
+    assert_eq!(e.session().to_json().unwrap(), before);
+}

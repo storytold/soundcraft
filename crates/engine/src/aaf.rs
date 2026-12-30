@@ -66,7 +66,7 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
 type Decode = Box<dyn FnOnce(&mut Session) -> Result<()>>;
 
 /// No destination mutation until all options, times and decoded source files have been checked.
-/// External WAV sources are confined to the supplied media folder, and MXF recordings to it and the
+/// External WAV and AIFF sources are confined to the supplied media folder, and MXF recordings to it and the
 /// Media Folders. Embedded sources are
 /// read from the original AAF after checking its preview token and automation roots.
 /// Source audio is read only after the destination's sample rate and the mapped clip positions
@@ -76,7 +76,7 @@ pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> 
     let plan_value = params.get("plan").ok_or_else(|| bad("`plan` from file.preview_aaf is required"))?;
     let media = params.get("media").and_then(Value::as_str).unwrap_or("copy");
     if media != "copy" {
-        return Err(bad("only copy is supported: WAVs are copied into the session, and MXF recordings stay where they are"));
+        return Err(bad("only copy is supported: WAV and AIFF audio is copied into the session, and MXF recordings stay where they are"));
     }
     let mapping = params.get("mapping").and_then(Value::as_str).unwrap_or("absolute");
     if !matches!(mapping, "absolute" | "relative") {
@@ -227,8 +227,13 @@ fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {
     Ok(selected)
 }
 
+/// Plain AIFF uses integer PCM. AIFF-C can require a different decoder.
+pub(crate) fn is_pcm_aiff(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"FORM") && bytes.get(8..12) == Some(b"AIFF")
+}
+
 /// Builds and checks the selected tracks of a plan and returns them with the step that reads the
-/// WAVs and MXF recordings they use, which [`finish`] runs after the destination's checks.
+/// WAV, AIFF and MXF recordings they use, which [`finish`] runs after the destination's checks.
 fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Imported, Decode)> {
     let mut plan: Plan = serde_json::from_value(plan_value.clone()).map_err(|e| bad(e.to_string()))?;
     // The plan comes from the caller, so its media is confined again here, not only at analysis.
@@ -243,7 +248,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     });
     let used: HashSet<String> = plan.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.source.clone())).collect();
     plan.sources.retain(|s| used.contains(&s.key));
-    // Each WAV must be a file in the media folder; preview hands back the folder's real path, which
+    // Each WAV or AIFF must be a file in the media folder; preview hands back the folder's real path, which
     // on a mapped drive names the share.
     if plan.sources.iter().any(|m| m.file_reference.is_none()) {
         let folder = crate::io::MediaFolder::new(media_dir)?;
@@ -299,13 +304,17 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             // Confined again right before the read, in case the folder changed since the check above.
             crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir), true)?;
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
-            let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
+            if src.format == soundcraft_model::FileFormat::Aiff && !is_pcm_aiff(&bytes) {
+                return Err(bad(format!("media changed since analysis: {}", src.path)));
+            }
+            let info = craft_audio::probe(&bytes, None).map_err(|e| bad(e.to_string()))?;
             if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
-                || soundcraft_model::FileFormat::of(&info) != soundcraft_model::FileFormat::Wav
+                || soundcraft_model::FileFormat::of(&info) != src.format
             {
                 return Err(bad(format!("media changed since analysis: {}", src.path)));
             }
-            let (_, buffer) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
+            let options = craft_audio::DecodeOptions::default().with_max_samples(src.frames * u64::from(src.channels));
+            let (_, buffer) = craft_audio::decode_with(&bytes, None, &options).map_err(|e| bad(e.to_string()))?;
             incoming.pool.insert(src.id, Arc::new(SourceAudio::new(buffer)));
         }
         Ok(())

@@ -218,7 +218,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             channels: m.channels,
             frames: m.frames,
             sample_rate: m.sample_rate,
-            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { soundcraft_model::FileFormat::Wav },
+            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { aaf::pcm_format(std::path::Path::new(&m.path)) },
             media_identity: m.file_reference.clone(),
             original_media_identity: None,
             reference: Default::default(),

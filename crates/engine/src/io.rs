@@ -5505,7 +5505,7 @@ fn aaf_audio_folder(dir: &Path, name: &OsStr) -> Option<PathBuf> {
     std::fs::canonicalize(&folder).ok().filter(|folder| is_aaf_audio_folder(folder, dir))
 }
 
-/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (a WAV),
+/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (WAV or AIFF),
 /// inside an AAF's audio folder in it, once both are canonical (symlinks resolved), so a plan handed to an import
 /// cannot name media elsewhere. A link to another computer is refused from its text, before it is followed.
 pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path, audio_folders: bool) -> Result<()> {
@@ -5644,7 +5644,7 @@ impl AafStamp {
 }
 
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search), or, when it
+/// are opened; every referenced PCM file must be named in that folder (exact name, no search), or, when it
 /// is the AAF's own folder, in the AAF's audio folder there ([`BesideAaf`]). MXF recordings are only
 /// named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5719,7 +5719,7 @@ impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
     }
 }
 
-/// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
+/// Resolves AAF locators to local WAV and AIFF files, optionally relinking by exact file name.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LocalMedia {
     /// Canonical relink folder. `None` keeps the locator's own path.
@@ -5729,7 +5729,7 @@ pub struct LocalMedia {
 #[cfg(not(target_arch = "wasm32"))]
 impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
-        use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
+        use soundcraft_interchange::aaf::{MediaError, MediaInfo, pcm_format, wav_info};
         let (path, relinked_from) = match &self.media_dir {
             // The locator itself is read: one naming another computer or a device (text from the
             // AAF file) is refused from its text alone, before anything looks it up. One that only
@@ -5788,8 +5788,23 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         // Its real path (on a mapped drive, the share).
         crate::file_access::check_read_canonical(&path).map_err(MediaError::Invalid)?;
         let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
-        let info = wav_info(std::io::BufReader::new(file)).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
-        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels: info.channels, frames: info.frames, sample_rate: info.sample_rate })
+        let invalid = |why: String| MediaError::Invalid(format!("{}: {why}", path.display()));
+        let (channels, frames, sample_rate) = if pcm_format(&path) == FileFormat::Aiff {
+            // Open only uncompressed AIFF. The native reader probes COMM and SSND on the
+            // authorized handle without loading the samples of every file in the turnover.
+            let mut header = [0; 12];
+            craft_audio::ByteSource::read_at(&file, 0, &mut header).map_err(|e| invalid(e.to_string()))?;
+            if !crate::aaf::is_pcm_aiff(&header) {
+                return Err(invalid("Expected a PCM AIFF file".into()));
+            }
+            let decoder = craft_audio::Decoder::open(file, None, &Default::default()).map_err(|e| invalid(e.to_string()))?;
+            let info = decoder.info();
+            (info.channels, info.frames, info.sample_rate)
+        } else {
+            let info = wav_info(std::io::BufReader::new(file)).map_err(invalid)?;
+            (info.channels, info.frames, info.sample_rate)
+        };
+        Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels, frames, sample_rate })
     }
 }
 
