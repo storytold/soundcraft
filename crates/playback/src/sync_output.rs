@@ -1157,10 +1157,20 @@ fn drive_ports<C: SyncPort>(
             Err(()) => break,
         }
     }
-    // Ended while a late open was being waited for: the inputs are told all the same.
-    if hold.draining {
-        SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
-    }
+    // Ended while a hold waits for an open under way, or after it stopped waiting (the `Output`
+    // was dropped): the opening thread closes what it opens, and only then is the hold answered,
+    // or, when it stopped waiting, the inputs told to open again. The worker does not wait for it.
+    let (answer, draining) = (hold.answer.take(), hold.draining);
+    open.end(Box::new(move || {
+        let late = match answer {
+            // A hold that stopped waiting cannot let go of a worker that has ended.
+            Some(answer) => answer.send(()).is_err(),
+            None => draining,
+        };
+        if late {
+            SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }));
     view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_waiters();
     for (name, p) in &mut ports {
         for index in 0..ROUTE_KINDS {

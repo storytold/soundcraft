@@ -2983,11 +2983,18 @@ mod tests {
 
     /// Closing the MIDI Keyboard window while recording is the user's own act: the key it held
     /// ends at the close, a device's note after it is recorded, and the take is complete. A
-    /// device that loses its input still makes the take incomplete.
+    /// device that loses its input, or a drop from a full queue on the window's port, still
+    /// makes the take incomplete.
     #[test]
     fn closing_the_midi_keyboard_window_while_recording_does_not_make_the_take_incomplete() {
         use soundcraft_playback::midi::{KEYBOARD_PORT, RecordedMidi};
-        let take = |lost_on_device: bool| {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Lost {
+            Nothing,
+            Device,
+            WindowQueue,
+        }
+        let take = |lost: Lost| {
             let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", serde_json::json!({"kind": "instrument"})).unwrap();
             let keys = app.engine.session().tracks[0].id;
@@ -3004,8 +3011,11 @@ mod tests {
                 entry(48_000, device, 0x90, 62, 100),
                 entry(60_000, device, 0x80, 62, 0),
             ];
-            if lost_on_device {
-                app.midi_take.push(entry(72_000, device, RecordedMidi::LOST, 0, 0));
+            match lost {
+                Lost::Nothing => {}
+                Lost::Device => app.midi_take.push(entry(72_000, device, RecordedMidi::LOST, 0, 0)),
+                // The window's queue overflowed while its key was down, before the close.
+                Lost::WindowQueue => app.midi_take.insert(1, entry(12_000, window, RecordedMidi::LOST, 0, 0)),
             }
             let (clips, problem) = app.finish_midi_take(Range::new(0, 96_000), None, false, true, MidiPass::Linear);
             let clip = app.engine.session().track(keys).unwrap().clips().first().expect("the take made a clip").clone();
@@ -3013,11 +3023,16 @@ mod tests {
             let notes: Vec<(u8, i64, i64)> = sequence.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
             (clips, problem, notes)
         };
-        let (clips, problem, notes) = take(false);
+        let (clips, problem, notes) = take(Lost::Nothing);
         assert_eq!((clips, problem), (1, None), "the take is complete");
         assert_eq!(notes, [(60, 0, 960), (62, 1920, 480)], "the window's key ends at the close; the device's note is recorded");
-        let (_, problem, _) = take(true);
+        let (_, problem, _) = take(Lost::Device);
         assert!(problem.is_some_and(|p| p.contains("was dropped")), "a device's lost input is still reported");
+        let (_, problem, _) = take(Lost::WindowQueue);
+        assert!(
+            problem.is_some_and(|p| p.contains("was dropped") && p.contains(KEYBOARD_PORT)),
+            "a drop from a full queue on the window's port is reported: the take is incomplete"
+        );
     }
 
     #[test]

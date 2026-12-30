@@ -1382,6 +1382,7 @@ fn a_locate_behind_the_loop_end_is_presented_at_the_loop_start() {
 /// opens them again, with a reset, when the hold is let go of.
 #[test]
 fn a_held_worker_closes_its_ports_until_the_hold_is_let_go_of() {
+    let _late = settled_late_tests();
     struct Link(Sender<(usize, Vec<u8>)>, usize, Arc<AtomicUsize>);
     impl SyncPort for Link {
         fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
@@ -1467,6 +1468,7 @@ fn list_of(workers: Vec<WorkerSender>) -> &'static Mutex<Workers> {
 /// the hold keeps no sender of its own. And a worker started during the hold is held too.
 #[test]
 fn a_hold_neither_keeps_a_dropped_worker_alive_nor_misses_a_new_one() {
+    let _late = settled_late_tests();
     let start = |label: &'static str| {
         let (tx, rx) = channel();
         let (wire, got) = channel::<&'static str>();
@@ -1520,6 +1522,7 @@ fn a_hold_neither_keeps_a_dropped_worker_alive_nor_misses_a_new_one() {
 /// opens again after the release.
 #[test]
 fn a_hold_waits_for_a_port_being_opened_and_closes_what_it_opened() {
+    let _late = settled_late_tests();
     struct Link(Arc<AtomicUsize>);
     impl SyncPort for Link {
         fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
@@ -1630,6 +1633,7 @@ fn a_hold_that_ran_out_closes_the_late_open_and_says_so() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let workers = list_of(vec![worker.clone()]);
+    let _late = settled_late_tests();
     let _ = outputs_settled_late();
     let (held, all) = hold(workers, Duration::from_millis(100));
     assert!(!all, "the open is under way");
@@ -1664,10 +1668,123 @@ fn a_hold_that_ran_out_closes_the_late_open_and_says_so() {
     handle.thread().unpark();
 }
 
+/// Tests that hold workers (which may set what [`outputs_settled_late`] reads, for the process)
+/// one at a time.
+fn settled_late_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LATE: Mutex<()> = Mutex::new(());
+    LATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A link that counts its closes, and a worker opening VOUT through an opener whose first open
+/// waits for the returned sender. Returns once that open is under way.
+fn worker_with_a_slow_open() -> (WorkerSender, std::thread::JoinHandle<()>, Sender<()>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    struct Link(Arc<AtomicUsize>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, _: &[u8]) -> Result<Instant, String> {
+            Ok(at)
+        }
+    }
+    impl Drop for Link {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let (opens, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let opener = {
+        let (opens, closes) = (opens.clone(), closes.clone());
+        ports::Opener::new(move |_: &str| {
+            if opens.fetch_add(1, Relaxed) == 0 {
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok((Link(closes.clone()), None))
+        })
+    };
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(opens.load(Relaxed), 1, "VOUT is being opened");
+    (worker, handle, release, opens, closes)
+}
+
+/// The `Output` of `worker` is dropped: its worker ends without waiting for an open under way.
+fn drop_output(workers: &Mutex<Workers>, worker: WorkerSender, handle: std::thread::JoinHandle<()>) {
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+    let (ended, end) = channel();
+    std::thread::spawn(move || {
+        let _ = handle.join();
+        let _ = ended.send(());
+    });
+    assert!(end.recv_timeout(Duration::from_secs(2)).is_ok(), "the worker ends without waiting for the open");
+}
+
+/// An `Output` dropped while a hold waits for its port being opened: the hold is answered once
+/// that open has ended and its connection is closed, not when the worker ends.
+#[test]
+fn a_hold_waiting_for_an_open_of_a_dropped_output_is_answered_once_that_open_has_closed() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, _, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let (answered, answer) = channel();
+    let waiter = std::thread::spawn(move || {
+        let (held, all) = hold(workers, Duration::from_secs(4));
+        let _ = answered.send(all);
+        held
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    drop_output(workers, worker, handle);
+    assert!(answer.recv_timeout(Duration::from_millis(200)).is_err(), "not answered while the open is under way");
+    release.send(()).unwrap();
+    assert_eq!(answer.recv_timeout(Duration::from_secs(4)), Ok(true), "answered once the open has closed");
+    assert_eq!(closes.load(Relaxed), 1, "what the open opened is closed");
+    drop(waiter.join().unwrap());
+}
+
+/// An `Output` dropped after a hold stopped waiting for its port being opened: the inputs are
+/// told to open again once that open has ended and its connection is closed, not before.
+#[test]
+fn a_dropped_output_whose_open_ends_after_the_hold_ran_out_says_so_once_it_has_closed() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, opens, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    drop(held);
+    std::thread::sleep(Duration::from_millis(50));
+    drop_output(workers, worker, handle);
+    assert!(!outputs_settled_late(), "not told while the open's connection may be open");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while closes.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(closes.load(Relaxed), 1, "what the open opened is closed");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut told = outputs_settled_late();
+    while !told && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        told = outputs_settled_late();
+    }
+    assert!(told, "the inputs are told to open again");
+    assert_eq!(opens.load(Relaxed), 1);
+}
+
 /// A hold released while its answer still waits for an open, then held again before that open
 /// ends: the worker stays held until the second release.
 #[test]
 fn a_second_hold_before_a_late_open_ends_keeps_the_ports_closed_until_it_is_let_go_of() {
+    let _late = settled_late_tests();
     let view = View::default();
     view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
     let (tx, rx) = channel();
@@ -1719,6 +1836,7 @@ fn a_second_hold_before_a_late_open_ends_keeps_the_ports_closed_until_it_is_let_
 /// one is let go of.
 #[test]
 fn overlapping_holds_keep_the_ports_closed_until_the_last_is_dropped() {
+    let _late = settled_late_tests();
     let (tx, rx) = channel();
     let (wire, got) = channel::<()>();
     let handle = std::thread::spawn(move || {

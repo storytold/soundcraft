@@ -2194,13 +2194,15 @@ impl Reopening {
         true
     }
 
-    /// The input `name` has its new connection, behind its `gate`, `elapsed` after the inputs
-    /// were closed (opening included): release what it holds when that was too long
+    /// The input `name` has its new connection, behind its `gate`; the inputs were closed at
+    /// `began`: release what it holds when it was without a connection too long
     /// ([`Self::before_open`]), then let its connection be heard. Nothing the new connection sends
-    /// gets in before the release, so no loss is marked after a new message. Returns whether it
-    /// released.
-    fn admit(&self, name: &str, elapsed: std::time::Duration, gate: &AtomicBool, missed: &AtomicBool, feed: &MidiFeed) -> bool {
+    /// gets in before the release, so no loss is marked after a new message. The time without a
+    /// connection is read once the admission holds the queue's lock, so a wait for that lock
+    /// counts too. Returns whether it released.
+    fn admit(&self, name: &str, began: std::time::Instant, gate: &AtomicBool, missed: &AtomicBool, feed: &MidiFeed) -> bool {
         feed.admit(gate, || {
+            let elapsed = began.elapsed();
             // A message the new connection delivered before this was turned away: it may have
             // been a release, so the notes it holds are not kept, however quick the reopen.
             let elapsed = if missed.load(Ordering::Acquire) { elapsed.max(REOPEN_KEEPS_NOTES * 2) } else { elapsed };
@@ -2533,7 +2535,7 @@ mod backend {
                             // through the new connection gets in before that is decided.
                             match &reopened {
                                 Some((began, reopening)) => {
-                                    if reopening.admit(&name, began.elapsed(), &gate, &missed, feed) {
+                                    if reopening.admit(&name, *began, &gate, &missed, feed) {
                                         log::info!(
                                             "MIDI input {name}: opened again {:?} after it was closed; the notes held on it are released",
                                             began.elapsed()
@@ -3981,13 +3983,37 @@ mod tests {
         feed.receive(syn, &[0x90, 60, 100]);
         let reopening = Reopening::start(vec![("syn-path\u{1f}SYN".to_string(), "SYN".to_string())], &feed);
         let (gate, missed) = (AtomicBool::new(false), AtomicBool::new(true));
-        assert!(reopening.admit("SYN", std::time::Duration::ZERO, &gate, &missed, &feed));
+        assert!(reopening.admit("SYN", std::time::Instant::now(), &gate, &missed, &feed));
         assert_eq!(feed.take_lost(), midi_port_bit(syn));
         // Nothing missed and quick: kept.
         feed.receive(syn, &[0x90, 61, 100]);
         let (gate, missed) = (AtomicBool::new(false), AtomicBool::new(false));
-        assert!(!reopening.admit("SYN", std::time::Duration::ZERO, &gate, &missed, &feed));
+        assert!(!reopening.admit("SYN", std::time::Instant::now(), &gate, &missed, &feed));
         assert_eq!(feed.take_lost(), 0);
+    }
+
+    #[test]
+    fn an_input_whose_admission_waits_for_the_queue_counts_the_wait() {
+        // Opened again within the grace, but its admission waits for the queue's lock (a device
+        // thread or the audio thread holds it) past the grace: a key released meanwhile was not
+        // heard, so what it holds goes.
+        let feed = Arc::new(MidiFeed::default());
+        let syn = feed.ports().assign("SYN");
+        feed.receive(syn, &[0x90, 60, 100]);
+        let reopening = Arc::new(Reopening::start(vec![("syn-path\u{1f}SYN".to_string(), "SYN".to_string())], &feed));
+        let writers = feed.hold_writers().expect("nothing else holds the queue");
+        let began = std::time::Instant::now();
+        let admission = {
+            let (feed, reopening) = (Arc::clone(&feed), Arc::clone(&reopening));
+            std::thread::spawn(move || {
+                let (gate, missed) = (AtomicBool::new(false), AtomicBool::new(false));
+                reopening.admit("SYN", began, &gate, &missed, &feed)
+            })
+        };
+        std::thread::sleep(REOPEN_KEEPS_NOTES * 3);
+        drop(writers);
+        assert!(admission.join().unwrap(), "the wait for the queue counts as time without a connection");
+        assert_eq!(feed.take_lost(), midi_port_bit(syn));
     }
 
     #[test]
@@ -4003,7 +4029,7 @@ mod tests {
         feed.receive_while_open(&gate, syn, &[0x90, 62, 100]);
         assert!(std::iter::from_fn(|| feed.next()).all(|(_, e)| e.data1 != 62), "nothing from the new connection before the decision");
         // Opening took long: the loss is marked, then the connection is heard.
-        assert!(reopening.admit("SYN", REOPEN_KEEPS_NOTES * 3, &gate, &missed, &feed));
+        assert!(reopening.admit("SYN", std::time::Instant::now() - REOPEN_KEEPS_NOTES * 3, &gate, &missed, &feed));
         assert_eq!(feed.take_lost(), midi_port_bit(syn));
         feed.receive_while_open(&gate, syn, &[0x90, 64, 100]);
         assert!(std::iter::from_fn(|| feed.next()).any(|(_, e)| e.data1 == 64), "heard after it");
