@@ -205,9 +205,10 @@ pub(crate) fn cancel(app: &mut SoundApp) {
     app.ui.say(said);
 }
 
-/// Shows how far the running command got, with Cancel (or Esc).
-pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some((name, progress)) = app.work.progress() else { return };
+/// Shows how far the running command got, with Cancel (or Esc). True when it is showing: Esc is then
+/// its own, not that of a window behind it.
+pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
+    let Some((name, progress)) = app.work.progress() else { return false };
     let mut stop = crate::framework::escape_pressed(ctx);
     egui::Modal::new(egui::Id::unique("work_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -222,6 +223,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if stop {
         cancel(app);
     }
+    true
 }
 
 #[cfg(test)]
@@ -394,7 +396,7 @@ mod tests {
         assert_eq!(run(&mut app, "edit.consolidate", json!({})), Err(why));
     }
 
-    /// The window names the command, and both its button and Esc stop it.
+    /// The window names the command, and both its button and Esc stop it. Strip Silence behind it stays open.
     #[test]
     fn the_progress_window_cancels_by_mouse_and_keyboard() {
         for escape in [false, true] {
@@ -410,6 +412,8 @@ mod tests {
                     },
                     app,
                 );
+            let state = h.state_mut();
+            assert!(!escape || state.dialogs.open_for_command(&state.engine, "edit.strip_silence"));
             h.run_steps(4);
             let before = h.state().engine.session_arc();
             start(h.state_mut());
@@ -423,6 +427,7 @@ mod tests {
             h.run_steps(3);
             assert!(!h.state().work.busy() && Arc::ptr_eq(&before, &h.state().engine.session_arc()), "Esc: {escape}");
             assert!(h.state().ui.announcement.contains("cancelled"), "{}", h.state().ui.announcement);
+            assert_eq!(h.state().dialogs.open_name().is_some(), escape, "Strip Silence stays open");
         }
     }
 }
