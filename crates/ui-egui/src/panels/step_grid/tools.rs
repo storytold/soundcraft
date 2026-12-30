@@ -1,10 +1,12 @@
-//! The Step Sequencer's Fill and Randomize menus. They stay open, so a pattern can be tried again and again.
+//! The Step Sequencer's Fill and Randomize menus and its Swing field. The menus stay open, so a pattern can be tried
+//! again and again.
 use super::row_name;
 use crate::SoundApp;
 use crate::localization;
 use crate::panels::midi_editor::announce;
 use egui::{Id, Popup, PopupCloseBehavior, Response, Ui};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// What the menus are set to, kept while the app runs.
 #[derive(Clone, Copy)]
@@ -16,16 +18,17 @@ struct Settings {
     density: i64,
 }
 
-/// `pitch` is the row the keyboard cursor is in: a menu works on it. `rows` are all rows shown.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: &[u8]) {
+/// `pitch` is the row the keyboard cursor is in: a menu works on it. `rows` are all rows shown, `names` the track's key names.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: &[u8], names: &BTreeMap<u8, String>, swing: i64) {
     let key = Id::unique("step_grid_tools");
     let mut set = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(Settings { pulses: 4, rotation: 0, steps: true, velocity: false, density: 50 });
     let mut run: Option<(String, &str, Value)> = None;
     let give_back = !crate::framework::dialog_open(app, ui.ctx());
 
-    let fill = ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(pitch)));
+    let fill =
+        ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(names, pitch)));
     menu(ui, &fill, give_back, Held { clip, pitch, rows: rows.to_vec() }, |ui, pitch, _| {
-        ui.label(row_name(pitch));
+        ui.label(row_name(names, pitch));
         for (label, every) in [
             (localization::text("Every step"), 1),
             (localization::text("Every 2nd step"), 2),
@@ -53,7 +56,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
         ui.separator();
         ui.add_enabled_ui(set.steps || set.velocity, |ui| {
             for (label, pitches) in [
-                (crate::localized_format!("Randomize {row}", row = row_name(pitch)), vec![pitch]),
+                (crate::localized_format!("Randomize {row}", row = row_name(names, pitch)), vec![pitch]),
                 (localization::text("Randomize every row").to_string(), rows.to_vec()),
             ] {
                 if ui.button(&label).clicked() {
@@ -67,6 +70,34 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
         });
     });
     ui.ctx().data_mut(|d| d.insert_temp(key, set));
+
+    // Applied when a drag ends, so it takes no note along that was placed where the drag passes.
+    let scope = (app.doc_epoch, clip);
+    let dragged = Id::unique(("step_swing", scope));
+    let held = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let drag = ui.data(|d| d.get_temp::<i64>(dragged)).filter(|_| held);
+    let mut percent = drag.unwrap_or(swing);
+    let label = ui.label(localization::text("Swing"));
+    // Its own field for each clip of each session, so a value typed for one is not set in the clip shown next.
+    let field = egui::DragValue::new(&mut percent).range(0..=100).suffix("%").update_while_editing(false);
+    let field = ui.push_id(scope, |ui| ui.add(field)).inner.labelled_by(label.id);
+    let field = field.on_hover_text(localization::text("Delays every second sixteenth"));
+    // While the field has the keyboard, a drag selects text in it.
+    let dragging = field.dragged() && !field.has_focus();
+    let escape = if dragging { crate::framework::take_escape(ui.ctx()) } else { crate::framework::escape_pressed(ui.ctx()) };
+    if dragging && !escape {
+        ui.data_mut(|d| d.insert_temp(dragged, percent));
+    } else {
+        ui.data_mut(|d| d.remove::<i64>(dragged));
+        if dragging {
+            ui.ctx().stop_dragging();
+        }
+        // Escape gives a drag up. When egui ended the drag for it, the button is still down.
+        let given_up = escape || (drag.is_some() && ui.input(|i| i.pointer.primary_down()));
+        if (field.changed() || field.drag_stopped()) && !given_up && percent != swing {
+            run = Some((localization::text("Swing").to_string(), "midi.step_swing", json!({"clip": clip, "amount": percent})));
+        }
+    }
 
     if let Some((label, id, params)) = run {
         match app.run(id, params) {

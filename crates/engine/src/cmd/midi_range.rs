@@ -157,6 +157,8 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
 
     let (mut deleted, mut cut) = (0usize, 0usize);
     let mut notes = Vec::with_capacity(seq.notes.len());
+    // Each note cut short where it starts, with what is left of it there.
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     for n in &seq.notes {
         let note_end = end_of(n);
         if note_end <= start {
@@ -168,6 +170,8 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
             let after = note_end > end;
             if before {
                 notes.push(Note { length: start - n.start, ..*n });
+                was.push(*n);
+                now.push(Note { length: start - n.start, ..*n });
             }
             if after {
                 notes.push(Note { start: resume, length: note_end - end, ..*n });
@@ -207,7 +211,9 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
         }
     });
     super::midi::sort_tracked(&mut seq);
-    store(e, id, seq);
+    if store(e, id, seq) {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
+    }
     Ok(json!({"deleted": deleted, "cut": cut}))
 }
 
@@ -227,11 +233,15 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let sounded = sounding(&seq.notes);
     let mut cut = 0usize;
     let mut notes = Vec::with_capacity(seq.notes.len());
+    // Each note cut in two, with the part that keeps its start.
+    let (mut was, mut now) = (Vec::new(), Vec::new());
     for n in &seq.notes {
         if n.start >= at {
             notes.push(Note { start: later(n.start), ..*n });
         } else if end_of(n) > at {
             notes.push(Note { length: at - n.start, ..*n });
+            was.push(*n);
+            now.push(Note { length: at - n.start, ..*n });
             notes.push(Note { start: later(at), length: end_of(n) - at, ..*n });
             cut += 1;
         } else {
@@ -253,7 +263,9 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
         x.tick = later(x.tick);
     }
     super::midi::sort_tracked(&mut seq);
-    store(e, id, seq);
+    if store(e, id, seq) {
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
+    }
     Ok(json!({"cut": cut, "past_end": past_end}))
 }
 

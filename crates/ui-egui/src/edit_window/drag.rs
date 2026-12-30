@@ -2,7 +2,9 @@ use super::automation::{auto_value, automation_id, dragged_value, lane_range};
 use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
-use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
+use super::{
+    Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, Track, TrackId, json, ops, pos2,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -65,6 +67,39 @@ pub(super) fn fade_drag_range(clip: &Clip, fade_in: bool, to: Samples) -> Option
     } else {
         Range::new(to.clamp(clip.start, end.saturating_sub(1)), end)
     })
+}
+
+/// The range a crossfade pulled to `to` from the boundary between `clips` is asked for over: as far on both sides, and
+/// clear of the clips' other fades and of the clips around them, whose fades it would change.
+pub(super) fn crossfade_drag_range(track: &Track, clips: (ClipId, ClipId), to: Samples) -> Option<Range> {
+    let find = |id| track.clips().iter().find(|c| c.id == id);
+    let (a, b) = (find(clips.0)?, find(clips.1)?);
+    let boundary = a.end();
+    // A clip may be edit-locked while the drag is held.
+    if b.start != boundary || a.edit_locked || b.edit_locked {
+        return None;
+    }
+    let half = to.saturating_sub(boundary).saturating_abs();
+    let (mut lo, mut hi) = (a.start.saturating_add(a.fade_in.len.max(1)), b.end().saturating_sub(b.fade_out.len.max(1)));
+    for c in track.clips().iter().filter(|c| c.id != a.id && c.id != b.id) {
+        // Create Fades crossfades neighbours in start order: with a clip between the two it would make plain fades.
+        if (c.start, c.id.0) > (a.start, a.id.0) && (c.start, c.id.0) < (b.start, b.id.0) {
+            return None;
+        }
+        if c.start < boundary {
+            lo = lo.max(c.end());
+        } else {
+            hi = hi.min(c.start);
+        }
+    }
+    let range = Range::new(boundary.saturating_sub(half).max(lo), boundary.saturating_add(half).min(hi));
+    (range.start < boundary && boundary < range.end).then_some(range)
+}
+
+/// The overlap a crossfade drag would leave if released now, from the calculation the release runs.
+pub(super) fn crossfade_drag_span(s: &Session, track: TrackId, clips: (ClipId, ClipId), to: Samples) -> Option<Range> {
+    let range = crossfade_drag_range(s.track(track)?, clips, to)?;
+    soundcraft_engine::edit::crossfade_span(s, s.find_clip(clips.0)?.1, s.find_clip(clips.1)?.1, range)
 }
 
 pub(super) fn fade_drag_preview(clip: &Clip, fade_in: bool, to: Samples) -> Option<soundcraft_model::Fade> {
@@ -246,6 +281,7 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 invalid_fade = true;
             }
         }
+        Some(Gesture::Crossfade { to, .. }) => *to = at,
         Some(Gesture::FadeCurve { clip, fade_in, curvature, anchor, height }) => {
             if let Some((_, c)) = s.find_clip(*clip).filter(|(_, c)| c.length > 0) {
                 let fade = if *fade_in { c.fade_in } else { c.fade_out };
@@ -373,6 +409,12 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
                     "edit.fades_create",
                     json!({"clip": clip.0, "side": if fade_in { "in" } else { "out" }, "length": fade.len, "shape": fade.shape.label(), "curvature": fade.curvature}),
                 );
+            }
+        }
+        Some(Gesture::Crossfade { track, clips, to }) => {
+            let to = p.map_or(to, |p| sample_at(s, tl, p.x).max(0));
+            if let Some(r) = s.track(track).and_then(|t| crossfade_drag_range(t, clips, to)) {
+                let _ = app.run("edit.fades_create", json!({"tracks": [track.0], "start": r.start, "end": r.end}));
             }
         }
         Some(Gesture::FadeCurve { clip, fade_in, curvature, anchor, height }) => {

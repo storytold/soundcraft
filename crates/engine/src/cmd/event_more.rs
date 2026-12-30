@@ -104,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — returns MIDI clips to their stored original performance",
             has_selection,
-            |e, p| performance(e, p, false)
+            |e, p| performance(e, "event.restore_performance", p, false)
         ),
         cmd!(
             "event.flatten_performance",
@@ -113,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — makes the current notes the performance that Restore returns to",
             has_selection,
-            |e, p| performance(e, p, true)
+            |e, p| performance(e, "event.flatten_performance", p, true)
         ),
         cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}, global?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets (each within ±10 s), for the instrument and the external MIDI output, and the global MIDI playback offset that is added to every track's (within ±10,000 samples)", always, midi_offsets),
         cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool} — 960 ticks per quarter note", always, midi_rtp),
@@ -148,8 +148,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "event.retrospective_record",
             "Retrospective Record",
             ["Event"],
-            None,
-            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns captured MIDI into a clip (input quantize applies); 960 ticks per quarter note",
+            Some("Alt+Shift+Z"),
+            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns MIDI into a clip (input quantize applies); 960 ticks per quarter note. In the app, without `notes`: what was played on the MIDI inputs during the last playback (not recording), on the record-enabled and input-monitored MIDI and instrument tracks (else `track` or the first selected one), where it was heard, in a clip from play start to Stop; nothing played while stopped is kept. Headless without `notes`: {recorded: 0}",
             always,
             retro_record
         ),
@@ -362,12 +362,13 @@ fn change_tempos(s: &mut Session, id: &str, t0: i64, t1: i64, new: impl Fn(f64) 
     Ok(events.len())
 }
 
-fn midi_clip_ids(e: &Engine, p: &Value) -> Vec<(TrackId, ClipId)> {
+fn midi_clip_ids(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<(TrackId, ClipId)>> {
     let s = e.session();
-    clip_ids_param(e, p)
+    let ids = clip_ids_param(e, cmd, p)?;
+    Ok(ids
         .into_iter()
         .filter_map(|id| s.find_clip(id).filter(|(_, c)| matches!(c.content, ClipContent::Midi { .. })).map(|(t, _)| (t, id)))
-        .collect()
+        .collect())
 }
 
 fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -379,7 +380,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         Some("split") => true,
         Some(a) => return Err(bad(id, format!("unknown action `{a}`"))),
     };
-    let clips = midi_clip_ids(e, p);
+    let clips = midi_clip_ids(e, id, p)?;
     if clips.is_empty() {
         return Err(bad(id, "select MIDI clips"));
     }
@@ -404,12 +405,14 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
             None => {
                 let name = s.track(t).map_or_else(|| "MIDI".to_string(), |x| format!("{} Split", x.name));
                 let nt = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(&name));
+                let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt);
+                s.edit.flags.extend(key_names);
                 new_tracks.insert(t.0, nt);
                 nt
             }
         };
         let mut nc = c.clone();
-        nc.id = s.new_clip_id();
+        nc.id = crate::clip_effects::id_for_copy(s, c.id);
         // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
         // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
         // start.)
@@ -456,7 +459,7 @@ pub(crate) fn input_quantize_options(s: &Session) -> Option<QuantizeOptions> {
     s.edit.flag("midi.input_quantize").then(|| quantize_opts(s))
 }
 
-fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {
+pub(super) fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {
     if let Some(t) = track_param(e, id, p, "track")? {
         return if e.session().track(t).is_some_and(|x| x.kind.is_midi()) {
             Ok(t)
@@ -530,8 +533,8 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clip": host, "notes": added, "next": end}))
 }
 
-fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
-    let clips = midi_clip_ids(e, p);
+fn performance(e: &mut Engine, cmd: &str, p: &Value, flatten: bool) -> Result<Value> {
+    let clips = midi_clip_ids(e, cmd, p)?;
     let s = e.session_mut();
     let mut n = 0;
     for (_, cid) in clips {

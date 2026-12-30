@@ -3,6 +3,7 @@
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
+mod basic_folder;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod big_session_memory;
 mod bounce;
@@ -35,6 +36,7 @@ mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
 mod midi_across_tempo;
+mod midi_key_names;
 mod midi_offset;
 mod midi_performance;
 mod midi_quantize_in_clips;
@@ -58,6 +60,7 @@ mod record_safe;
 mod recording;
 mod recovery;
 mod selection_repeat;
+mod session_copy;
 mod session_inspect;
 mod session_transport;
 mod split_into_mono;
