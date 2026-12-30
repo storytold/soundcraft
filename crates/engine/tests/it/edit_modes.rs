@@ -3177,3 +3177,24 @@ fn a_record_queued_before_return_to_zero_keeps_its_choice() {
         e.transport_requests
     );
 }
+
+/// A take held over an edit-locked clip while a gesture goes on (a fader dragged through the end of a pass) keeps its
+/// file when the gesture is canceled: canceling takes the document back to before the gesture, as Undo does, and the
+/// pass made no step of its own.
+#[test]
+fn a_held_take_keeps_its_file_when_a_gesture_around_its_pass_is_canceled() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-gesture-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], None).is_empty(), "the take is held");
+    assert!(e.cancel_merge("fader"));
+    let s = e.session();
+    assert!(s.sources.iter().any(|src| src.name == "Take_01" && s.pool.get(src.id).is_some()), "the file stays in the Clip List");
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

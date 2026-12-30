@@ -2891,6 +2891,9 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        // As Undo: a held take's file stays (a pass that only held takes makes no step of its own). The gesture
+        // changes no playlists and leaves no Redo, so the takes' places stay as they are.
+        self.locked_takes.keep_files(&cur, &mut self.doc);
         // As Undo: an insert the gesture changed is taken back.
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
