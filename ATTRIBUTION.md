@@ -24,6 +24,10 @@ The CLI test `run_imports_a_midi_file_and_bounces_audible_wav` in
 runtime. The SoundCraft contributors encoded a single quarter-note middle C by hand in format 0
 (MIT OR Apache-2.0).
 
+The loopback measurement and its tests use three original binary sequences generated
+by the SoundCraft contributors in `crates/playback/src/loopback/measure.rs` from a
+fixed seed (MIT OR Apache-2.0). No recording is bundled.
+
 ## Fonts
 
 Interface text draws in Inter Regular and SemiBold (The Inter Project Authors, OFL-1.1), subsets that

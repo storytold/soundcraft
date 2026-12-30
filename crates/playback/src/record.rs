@@ -173,6 +173,7 @@ struct Shared {
     failed: Mutex<Option<Trouble>>,
     /// What the input stream's callbacks report (see [`Recorder::input_latency`]).
     input_latency: crate::latency::ReportedLatency,
+    probe: Arc<crate::loopback::Port<crate::loopback::Captured>>,
     /// Whether any sample that is not exactly zero arrived since the stream opened, and the
     /// frames delivered before one did (see [`Recorder::signal`]).
     heard: AtomicBool,
@@ -216,6 +217,7 @@ impl Shared {
             fault,
             failed,
             input_latency: Default::default(),
+            probe: Arc::default(),
             first_capture: crate::latency::InstantCell::new(),
             first_capture_clock: Default::default(),
             first_capture_latency: AtomicU64::new(0),
@@ -578,6 +580,7 @@ where
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
                     }
+                    sh.probe.receive(called, data.len() / frame, s, sh.armed.load(Ordering::Acquire));
                     sh.listen(s, frame);
                     mon.push(s);
                     if sh.armed.load(Ordering::Acquire) {
@@ -604,6 +607,7 @@ where
             // cpal 0.18 reports every operation through one error type; a device that went away
             // or a stream that must be rebuilt (`StreamInvalidated`) stops capture.
             // `DeviceChanged` (a rerouted default device) and an xrun are not faults.
+            errors.probe.interrupt(crate::devices::stream_lost(&e) || crate::latency::rerouted(&e));
             if crate::devices::stream_lost(&e) {
                 let code = if crate::devices::stream_reset(&e) { RESET } else { GONE };
                 let _ = errors.fault.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
@@ -773,13 +777,10 @@ fn open_input(
     Ok((stream, shared, monitor, config))
 }
 
-/// Whether the input that opened, candidate `i` of a list that starts with `expected` candidates
-/// that are not fallbacks ([`crate::devices::candidates`]), is not the one the user expects.
-/// `is_default`: no input of the choice is there, so the default (then its fallbacks) was tried.
-/// `chosen`: the settings name an input, so the default is only tried when the host doesn't have
-/// that input, and it is another input then too. A host with no default has `expected` 0: the
-/// first candidate is a fallback, though it is at place 0.
-fn fell_back(is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
+/// Whether candidate `i` from [`crate::devices::candidates`] substitutes for the
+/// chosen device. A missing named device can fall back to the system default.
+/// A host with no default has `expected` 0, so even its first device is a fallback.
+pub(super) fn fell_back(is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
     is_default && (chosen || i >= expected)
 }
 
@@ -825,6 +826,10 @@ impl Recorder {
             cpal::BufferSize::Default => None,
         };
         crate::devices::keep_opened(&device, false, is_default && i < expected);
+        if !crate::devices::one_device(&device) {
+            // The same ID may denote a different physical input on the next open.
+            shared.probe.interrupt(true);
+        }
         let audio_system = crate::devices::system_of(&device);
         let (device_id, seen) = (crate::devices::device_id(&device), (0, Instant::now()));
         Ok(Recorder {
@@ -944,6 +949,20 @@ impl Recorder {
         })
     }
 
+    pub(crate) fn loopback_port(&self) -> Result<&Arc<crate::loopback::Port<crate::loopback::Captured>>, &'static str> {
+        if self._stream.is_none() || self.fell_back || self.shared.fault.load(Ordering::Acquire) != 0 || self.shared.probe.changed() {
+            return Err("Choose and open an individual input device before measuring.");
+        }
+        if self.shared.armed.load(Ordering::Acquire) || self.writer.is_some() {
+            return Err("Finish recording before measuring.");
+        }
+        Ok(&self.shared.probe)
+    }
+
+    pub(crate) fn loopback_buffers(&self) -> (Option<u32>, Option<u32>) {
+        (self.buffer, self.buffer_running)
+    }
+
     /// Why the input does not run at the chosen buffer (`want`), when it does not.
     pub fn buffer_note(&self, want: Option<u32>) -> Option<crate::devices::BufferNote> {
         crate::devices::buffer_note(want, self.buffer, self.buffer_range, self.buffer_running)
@@ -1004,6 +1023,7 @@ impl Recorder {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
+        self.shared.probe.check_arm()?;
         let rate = self.take_rate();
         let takes = takes.into_iter().map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, rate, files)).collect::<Result<Vec<_>, _>>()?;
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).collect();
@@ -1274,6 +1294,7 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        self.shared.probe.interrupt(true);
         // Nobody places the takes of a recorder dropped while armed: their kept overviews go too.
         let (takes, _) = self.finish();
         let paths: Vec<PathBuf> = takes.into_iter().map(|(_, path)| path).collect();
