@@ -55,10 +55,13 @@ image.workspace = true
 winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = { version = "0.21.2", default-features = false }
+muda = { version = "0.22.3", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSPasteboard", "NSResponder", "NSScreen"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
+# Files opened from Finder arrive as an Apple event that winit doesn't handle (src/apple_events.rs).
+# The sibling apps pin the same version.
+fmv-macos-events = "=0.1.0"
 
 [target.'cfg(windows)'.dependencies]
 # The window's handle, for frames that Windows holds back (overdue.rs).

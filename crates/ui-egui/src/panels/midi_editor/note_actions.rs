@@ -49,15 +49,15 @@ enum Action {
 
 /// The grid line at or before the pointer: where a paste lands.
 fn paste_tick(g: &Roll<'_>, x: f32) -> i64 {
-    let tick = ((x - g.roll.min.x) / g.px_per_tick).max(0.0) as i64;
+    let tick = g.tick_at(x).max(0.0) as i64;
     tick - tick % g.grid_ticks.max(1)
 }
 
 /// Where a split at the pointer cuts: the nearest grid line if that falls inside the note under
 /// the pointer, otherwise the pointer's own tick.
 fn split_tick(g: &Roll<'_>, pos: egui::Pos2) -> i64 {
-    let raw = (pos.x - g.roll.min.x) / g.px_per_tick;
-    let line = g.snap(raw);
+    let raw = g.tick_at(pos.x);
+    let line = g.snap(raw as f32);
     match g.hit(pos).and_then(|(i, _)| g.sequence.notes.get(i)) {
         Some(n) if line <= n.start || line >= n.start.saturating_add(n.length) => raw as i64,
         _ => line,

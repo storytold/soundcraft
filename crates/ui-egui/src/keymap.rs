@@ -23,7 +23,7 @@ use crate::localization::text;
 use crate::shortcuts::{parse, written};
 use craft_keymap::{Binding, Chord, CommandDef, Keymap, Mods, Overrides, Platform, Scope, Scopes};
 use egui::{Key, Modifiers};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -34,6 +34,7 @@ use std::rc::Rc;
 pub struct Rebinds(pub BTreeMap<String, Vec<String>>);
 
 thread_local! {
+    static MAC: Cell<bool> = const { Cell::new(cfg!(target_os = "macos")) };
     static CURRENT: RefCell<Rc<Rebinds>> = RefCell::new(Rc::new(Rebinds::default()));
 }
 
@@ -51,11 +52,48 @@ fn current() -> Rc<Rebinds> {
     CURRENT.with(|c| Rc::clone(&c.borrow()))
 }
 
+/// ⌘, as the registry writes it: the Mac's key for Preferences.
+const MAC_PREFERENCES: &str = "Cmd+,";
+
+/// Use the host or browser platform for the registry's platform-specific defaults.
+pub(crate) fn set_platform(mac: bool) {
+    MAC.set(mac);
+}
+
+/// Evaluate a keymap for another platform without changing the current window's platform.
+pub(crate) fn on_platform<T>(mac: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MAC.set(self.0);
+        }
+    }
+    let _restore = Restore(MAC.replace(mac));
+    f()
+}
+
+/// The two defaults that exchange the same chord on macOS and other platforms.
+pub(crate) fn platform_default(id: &str, default: Option<&'static str>, mac: bool) -> Option<&'static str> {
+    match id {
+        "setup.preferences" => mac.then_some(MAC_PREFERENCES),
+        "clip.identify_sync_point" => (!mac).then_some(MAC_PREFERENCES),
+        _ => default,
+    }
+}
+
+/// The default on the specified platform, including when the app runs in a browser.
+pub(crate) fn default_for(id: &str, mac: bool) -> Option<&'static str> {
+    let raw =
+        soundcraft_engine::find_command(id).map_or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut);
+    platform_default(id, raw, mac)
+}
+
 /// Every command that can have a shortcut: id, label, menu path and default shortcut.
 pub fn commands() -> impl Iterator<Item = (&'static str, &'static str, String, Option<&'static str>)> {
     let engine = soundcraft_engine::command_specs().iter().map(|c| (c.id, c.label, c.menu.join(" > "), c.shortcut));
     let windows = crate::menus::UI_COMMANDS.iter().map(|c| (c.0, c.1, if c.2.is_empty() { window_menu(c.0) } else { c.2.to_string() }, c.3));
-    engine.chain(windows)
+    let mac = MAC.get();
+    engine.chain(windows).map(move |(id, label, menu, default)| (id, label, menu, platform_default(id, default, mac)))
 }
 
 /// The menu a window command is in when its own entry names none: the path of its menu item
@@ -67,7 +105,7 @@ fn window_menu(id: &str) -> String {
 
 /// The shortcut a command has before any change.
 pub fn default_of(id: &str) -> Option<&'static str> {
-    soundcraft_engine::find_command(id).map_or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
+    default_for(id, MAC.get())
 }
 
 /// The defaults that stand for several keys, which [`parse`] cannot read, and those keys. "Period + n + Period" is not
@@ -107,7 +145,9 @@ pub fn takes_keys(id: &str) -> bool {
 fn needs_value(id: &str) -> bool {
     match soundcraft_engine::find_command(id) {
         Some(c) => c.menu.is_empty() && c.shortcut.is_none() && requires_param(c.params) && !crate::menus::wants_dialog(id),
-        None => matches!(id, "ui.dock" | "ui.shortcut" | "window.plugin" | "window.plugin_close" | "window.plugin_keep"),
+        None => {
+            matches!(id, "ui.dock" | "ui.shortcut" | "ui.midi_view" | "ui.midi_zoom" | "window.plugin" | "window.plugin_close" | "window.plugin_keep")
+        }
     }
 }
 
@@ -197,6 +237,11 @@ impl Rebinds {
         (!left.is_empty()).then(|| left.join(", "))
     }
 
+    /// The first shortcut `id` has now on this platform ([`Rebinds::shortcut_of`] with `mac` as the platform).
+    pub fn shortcut_on(&self, id: &str, mac: bool) -> Option<String> {
+        on_platform(mac, || self.shortcut_of(id))
+    }
+
     /// The keys of its default that `id` has left once another command was given one of them. `None` while it has all.
     fn keys_left(&self, id: &str, default: &'static str) -> Option<Vec<&'static str>> {
         let mut keys = keys_in(default);
@@ -270,6 +315,10 @@ impl Rebinds {
     /// two commands, as they would run one of them only. A change of a command this build does not know is kept as it is,
     /// as in a saved state.
     pub fn check(&mut self, mac: bool) -> Result<(), String> {
+        on_platform(mac, || self.check_current(mac))
+    }
+
+    fn check_current(&mut self, mac: bool) -> Result<(), String> {
         for (id, chords) in &mut self.0 {
             let Some(id) = known(id) else { continue };
             if !takes_keys(id) {
@@ -309,8 +358,8 @@ impl Rebinds {
             if !(shared && default(other)) {
                 chords.retain(|c| !same_chord(c, chord));
             }
-            // A command left with nothing by that and with no default has no change to keep.
-            !chords.is_empty() || default_of(other).is_some()
+            // An empty override still matters for a Mac's Preferences shortcut, including on a round trip through another OS.
+            !chords.is_empty() || default_of(other).is_some() || other == "setup.preferences"
         });
     }
 
@@ -354,8 +403,10 @@ impl Rebinds {
 
     /// The commands and their shortcuts as the shared Keyboard Shortcuts dialog edits them.
     pub fn shared(&self, mac: bool) -> Keymap {
-        let platform = if mac { Platform::Mac } else { Platform::Windows };
-        Keymap::new(catalog(mac), Scopes::new(), platform).with_overrides(self.overrides(mac))
+        on_platform(mac, || {
+            let platform = if mac { Platform::Mac } else { Platform::Windows };
+            Keymap::new(catalog(mac), Scopes::new(), platform).with_overrides(self.overrides(mac))
+        })
     }
 
     /// Take over what was changed in `keymap`, which [`Rebinds::shared`] made. A command with no shortcut there has none
@@ -363,6 +414,10 @@ impl Rebinds {
     /// A command that keeps its keys is only there for them to be found, and has no change here.
     pub fn follow(&mut self, keymap: &Keymap) {
         let mac = keymap.platform().is_mac();
+        on_platform(mac, || self.follow_current(keymap, mac));
+    }
+
+    fn follow_current(&mut self, keymap: &Keymap, mac: bool) {
         let (was, now) = (self.overrides(mac), keymap.overrides());
         for id in keymap.catalog().iter().map(|c| c.command.id.as_ref()).filter(|id| takes_keys(id)) {
             let Some(chords) = now.get(id) else {
@@ -375,7 +430,8 @@ impl Rebinds {
             if was.get(id) == Some(chords) && (!chords.is_empty() || self.0.contains_key(id)) {
                 continue;
             }
-            let chords: Vec<String> = chords.iter().filter_map(|c| Binding::parse(c).ok()).map(|b| registry_chord(&b.trigger.chord, mac)).collect();
+            let chords: Vec<String> =
+                chords.iter().filter_map(|c| Binding::parse(c).ok()?.trigger.chord()).map(|chord| registry_chord(&chord, mac)).collect();
             if chords.is_empty() && default_of(id).is_none() {
                 self.0.remove(id);
             } else {
@@ -393,6 +449,11 @@ impl Rebinds {
 /// The shortcut `id` has now, on this thread's [`sync`]ed changes.
 pub fn shortcut_of(id: &str) -> Option<String> {
     current().shortcut_of(id)
+}
+
+/// The shortcut `id` has now on this platform ([`Rebinds::shortcut_on`]), on this thread's [`sync`]ed changes.
+pub fn shortcut_on(id: &str, mac: bool) -> Option<String> {
+    current().shortcut_on(id, mac)
 }
 
 /// The tooltip of a button that runs `id`, in the interface language. `text` ends with the command's default keys in
@@ -432,7 +493,7 @@ pub fn given_away(key: &str) -> bool {
 
 /// The shortcut `id` has now as it is shown, empty when it has none that this system can press.
 pub fn shown(id: &str, mac: bool) -> String {
-    shortcut_of(id).map(|s| crate::shortcuts::display_shortcut(&s, mac)).unwrap_or_default()
+    on_platform(mac, || shortcut_of(id).map(|s| crate::shortcuts::display_shortcut(&s, mac)).unwrap_or_default())
 }
 
 /// The command a changed chord runs for a key press that `matches` tells from a chord's keys.
@@ -551,8 +612,13 @@ pub fn label_of(id: &str) -> String {
 /// every command, its default back. Returns `{command, shortcut, default, changed, replaced}`:
 /// `replaced` is the command that had those keys before, if any.
 pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    on_platform(on_mac(app), || command_current(app, p))
+}
+
+fn command_current(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use crate::panels::keyboard_shortcuts::change;
     use serde_json::{Value, json};
+    let mac = on_mac(app);
     // Without a command `reset` is for them all, so one that cannot be read is refused, not left out.
     let id = match p.get("command") {
         None => None,
@@ -571,11 +637,11 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
         }
         let replaced = change(app, |r| r.reset(id));
         let Some(id) = id else { return Ok(json!({"reset": "all"})) };
-        return Ok(state(&app.ui.shortcuts, id, replaced));
+        return Ok(state(&app.ui.shortcuts, id, replaced, mac));
     }
     let id = id.ok_or("`command` required: a command id, as engine.commands lists them")?;
     let id = known(id).ok_or_else(|| format!("no command `{id}`"))?;
-    let Some(want) = p.get("shortcut") else { return Ok(state(&app.ui.shortcuts, id, None)) };
+    let Some(want) = p.get("shortcut") else { return Ok(state(&app.ui.shortcuts, id, None, mac)) };
     let chord = match want {
         Value::Null => None,
         Value::String(s) => Some(s.as_str()),
@@ -584,17 +650,17 @@ pub fn command(app: &mut crate::SoundApp, p: &serde_json::Value) -> Result<serde
     if !takes_keys(id) {
         return Err(fixed_keys(id));
     }
-    let chord = chord.map(|c| chord_here(id, c, on_mac(app))).transpose()?;
+    let chord = chord.map(|c| chord_here(id, c, mac)).transpose()?;
     let chord = chord.as_deref();
     let replaced = change(app, |r| {
         let holder = chord.and_then(|c| r.holder_of(c, id));
         r.set(id, chord).map(|()| holder)
     })?;
-    Ok(state(&app.ui.shortcuts, id, replaced))
+    Ok(state(&app.ui.shortcuts, id, replaced, mac))
 }
 
-fn state(r: &Rebinds, id: &str, replaced: Option<&str>) -> serde_json::Value {
-    serde_json::json!({"command": id, "shortcut": r.shortcut_of(id), "default": default_of(id), "changed": r.is_changed(id), "replaced": replaced})
+fn state(r: &Rebinds, id: &str, replaced: Option<&str>, mac: bool) -> serde_json::Value {
+    serde_json::json!({"command": id, "shortcut": r.shortcut_on(id, mac), "default": Rebinds::default().shortcut_on(id, mac), "changed": r.is_changed(id), "replaced": replaced})
 }
 
 #[cfg(test)]
@@ -610,6 +676,17 @@ mod tests {
         for s in ["Cmd+Shift+X", "Cmd+Ctrl+I", "Cmd+Alt+B", "Shift+R", "Cmd+=", "Cmd+,", "F7", "Space", "Cmd+]", "Alt+/"] {
             let (m, k) = chord(s);
             assert_eq!(chord_text(m, k), s);
+        }
+    }
+
+    #[test]
+    fn settings_and_sync_point_share_the_platform_chord_with_the_dialog() {
+        for mac in [true, false] {
+            let shared = Rebinds::default().shared(mac);
+            let owner = if mac { "setup.preferences" } else { "clip.identify_sync_point" };
+            let other = if mac { "clip.identify_sync_point" } else { "setup.preferences" };
+            assert!(shared.shown_chord(&owner.into()).is_some(), "{owner} on mac={mac}");
+            assert!(shared.shown_chord(&other.into()).is_none(), "{other} on mac={mac}");
         }
     }
 
@@ -782,13 +859,16 @@ mod tests {
     #[test]
     fn every_default_shortcut_reads_back_from_the_shared_keymap() {
         for mac in [true, false] {
-            let shared = Rebinds::default().shared(mac);
-            for (id, _, _, default) in commands().filter(|c| takes_keys(c.0)) {
-                let Some(default) = default.filter(|d| !crate::shortcuts::shortcut_label(d, mac).is_empty()) else { continue };
-                let bindings = shared.bindings(&id.into());
-                let [binding] = bindings.as_slice() else { panic!("{id}: {default} is {bindings:?}") };
-                assert!(same_chord(&registry_chord(&binding.trigger.chord, mac), default), "{id}: {default} came back as {binding}");
-            }
+            on_platform(mac, || {
+                let shared = Rebinds::default().shared(mac);
+                for (id, _, _, default) in commands().filter(|c| takes_keys(c.0)) {
+                    let Some(default) = default.filter(|d| !crate::shortcuts::shortcut_label(d, mac).is_empty()) else { continue };
+                    let bindings = shared.bindings(&id.into());
+                    let [binding] = bindings.as_slice() else { panic!("{id}: {default} is {bindings:?}") };
+                    let chord = binding.trigger.chord().unwrap();
+                    assert!(same_chord(&registry_chord(&chord, mac), default), "{id}: {default} came back as {binding}");
+                }
+            });
         }
     }
 
@@ -926,5 +1006,59 @@ mod tests {
         assert!(ctrl.check(true).is_ok());
         let mut default = Rebinds(BTreeMap::from([("track.height_up".to_owned(), vec![up.to_owned()])]));
         assert!(default.check(false).is_ok(), "the default a command has with Ctrl can be given back");
+    }
+
+    #[test]
+    fn clearing_preferences_by_command_keeps_the_mac_shortcut_clear() {
+        for host_mac in [false, true] {
+            on_platform(host_mac, || {
+                let ctx = egui::Context::default();
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                app.docking_context = Some(ctx);
+                let id = "setup.preferences";
+                let result = command(&mut app, &serde_json::json!({"command": id, "shortcut": null})).unwrap();
+                assert_eq!(result["changed"], true);
+                assert_eq!(app.ui.shortcuts.shortcut_on(id, true), None);
+                command(&mut app, &serde_json::json!({"command": "session.save", "shortcut": "Cmd+Alt+F9"})).unwrap();
+                assert_eq!(app.ui.shortcuts.shortcut_on(id, true), None);
+                assert_eq!(app.ui.shortcuts.shortcut_on("clip.identify_sync_point", true), None);
+                let reset = command(&mut app, &serde_json::json!({"command": id, "reset": true})).unwrap();
+                assert_eq!(reset["shortcut"], MAC_PREFERENCES);
+                assert_eq!(reset["default"], MAC_PREFERENCES);
+            });
+        }
+    }
+
+    #[test]
+    fn on_macos_command_comma_is_preferences_until_the_keys_go_elsewhere() {
+        let comma = default_for("clip.identify_sync_point", false).unwrap();
+        for host_mac in [false, true] {
+            on_platform(host_mac, || {
+                let unchanged = Rebinds::default();
+                assert!(unchanged.shortcut_on("setup.preferences", true).is_some_and(|keys| same_chord(&keys, comma)));
+                assert_eq!(unchanged.shortcut_on("clip.identify_sync_point", true), None);
+                let mut dialog = unchanged.shared(true);
+                assert!(dialog.bindings(&"clip.identify_sync_point".into()).is_empty());
+                assert_eq!(dialog.bindings(&"setup.preferences".into()).len(), 1);
+                dialog.clear(&"setup.preferences".into());
+                let mut cleared = unchanged.clone();
+                cleared.follow(&dialog);
+                assert_eq!(cleared.shortcut_on("setup.preferences", true), None);
+                assert_eq!(cleared.shortcut_on("clip.identify_sync_point", true), None);
+                for id in ["setup.preferences", "clip.identify_sync_point"] {
+                    assert_eq!(
+                        unchanged.shortcut_on(id, false),
+                        on_platform(false, || unchanged.shortcut_of(id)),
+                        "{id}: elsewhere the keys are the registry's"
+                    );
+                }
+                let moved = Rebinds(BTreeMap::from([("setup.preferences".to_owned(), vec!["Cmd+Shift+P".to_owned()])]));
+                assert_eq!(moved.shortcut_on("setup.preferences", true).as_deref(), Some("Cmd+Shift+P"));
+                assert_eq!(moved.shortcut_on("clip.identify_sync_point", true), None);
+                let taken = Rebinds(BTreeMap::from([("window.shortcuts".to_owned(), vec![comma.to_owned()])]));
+                assert_eq!(taken.shortcut_on("setup.preferences", true), None, "another command was given the keys");
+            });
+        }
     }
 }
