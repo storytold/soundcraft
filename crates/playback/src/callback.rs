@@ -493,6 +493,9 @@ pub(crate) struct AudioState {
     /// When the queue was last read to its end, on the clock of the stamps: what the take holds
     /// (`midi_reach`) arrived before then.
     midi_read_at: i64,
+    /// Where the player was hearing as the queue was last read, while the transport ran and did not
+    /// loop (`Samples::MIN`: unknown, or moved since): what arrived since was heard from there on.
+    midi_heard_last: Samples,
     /// The record pass a command of this callback ended, to be confirmed once the MIDI that
     /// arrived up to that command is written down.
     midi_ended: Option<u64>,
@@ -701,6 +704,7 @@ impl AudioState {
             midi_rounds: 0,
             midi_first_floor: 0,
             midi_read_at: i64::MIN,
+            midi_heard_last: Samples::MIN,
             midi_ended: None,
             midi_stopped: None,
             midi_stopped_loop: None,
@@ -878,6 +882,7 @@ impl AudioState {
                     }
                     self.break_heard();
                     self.pos = from;
+                    self.midi_heard_last = Samples::MIN;
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     if let Some(clock) = &mut self.clock {
                         clock.locate(from);
@@ -918,6 +923,7 @@ impl AudioState {
                     self.midi_stopped_end = self.pass_end();
                     self.midi_waiting = None;
                     self.playing = false;
+                    self.midi_heard_last = Samples::MIN;
                     self.pos = self.shown();
                     self.end = None;
                     self.looped = None;
@@ -941,6 +947,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.break_heard();
                     self.pos = at;
+                    self.midi_heard_last = Samples::MIN;
                     self.heard_from = at;
                     self.wrapped = false;
                     self.started = (at, self.laps);
@@ -1303,8 +1310,19 @@ impl AudioState {
             self.midi_pending.retain(|(_, e)| input_lost & midi_port_bit(e.port) == 0);
             self.midi_lost |= input_lost;
         }
+        // Until the place the player was hearing as the pass began is written down: not before where
+        // it was hearing at the last read of the queue. The press came after that read (one before
+        // it would have written the place down), and a first callback that runs late finds the
+        // press older by its lateness, though playback did not go on meanwhile.
+        let begin = feed.record_from();
+        let before = if pass.playing && pass.looped.is_none() && begin != i64::MIN && !feed.heard_begin_known(begin) {
+            self.midi_heard_last
+        } else {
+            Samples::MIN
+        };
         let mut take = TakeWriter {
             feed,
+            before,
             reach: pass.reach,
             pos: pass.pos,
             lag,
@@ -1434,7 +1452,6 @@ impl AudioState {
         // played later goes before it, also when a later callback has a longer output latency or
         // runs late (its events look older): the take is written on from there in its round,
         // until the transport moves.
-        let begin = feed.record_from();
         if begin != i64::MIN && take.writing() && !feed.heard_begin_known(begin) {
             // A punch on the fly begun at a move the audio thread had not read: from there, where
             // what was played since the press went.
@@ -1447,6 +1464,7 @@ impl AudioState {
         let heard = take.heard();
         self.midi_reach = take.reach;
         self.midi_read_at = feed.clock();
+        self.midi_heard_last = if pass.playing && pass.looped.is_none() { take.pos.saturating_sub(take.lag).max(take.floor) } else { Samples::MIN };
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
         // again (by its mark in the queue, or by a flag raised while the queue was read) is
         // not news.
@@ -2279,6 +2297,9 @@ struct TakeWriter<'a> {
     /// The round of the take (counted like `rounds`) and `reach` in it as this read of the
     /// queue began: what they stand for arrived before `read_at`.
     read_reach: (i64, Samples),
+    /// Where the player was hearing at the last read of the queue, for the read that writes down
+    /// where a pass began (`Samples::MIN` otherwise): nothing of the pass goes before it.
+    before: Samples,
 }
 
 impl TakeWriter<'_> {
@@ -2305,11 +2326,11 @@ impl TakeWriter<'_> {
         self.running || (self.playing && (self.begun || self.feed.begin_pending()))
     }
 
-    /// Where an entry `age` session frames old goes, in a pass that does not loop, at the
-    /// earliest ([`Self::at`] also keeps it after what was written ahead of it): where the
-    /// player was hearing then, and never before the floor nor at the playhead itself.
+    /// Where the player was hearing as a pass began `age` session frames ago, in a pass that does
+    /// not loop: never before the floor, nor before where it was hearing at the last read of the
+    /// queue (`before`), nor at the playhead itself.
     fn begin_heard_at(&self, age: i64) -> Samples {
-        self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).max(self.floor).min(self.pos.saturating_sub(1))
+        self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).max(self.floor).max(self.before).min(self.pos.saturating_sub(1))
     }
 
     /// Write down the event `e`, stamped `stamp`, that arrived `age` session frames ago.
@@ -2429,7 +2450,7 @@ impl TakeWriter<'_> {
         }
         let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
         let Some(l) = self.looped else {
-            let at = at.max(self.floor).max(self.reach);
+            let at = at.max(self.floor).max(self.reach).max(self.before.min(self.pos.saturating_sub(1)));
             // A pass that is being ended stops at the playhead, and its range ends there: what
             // was played just before the Stop is the last thing inside it, not the first thing
             // outside.
