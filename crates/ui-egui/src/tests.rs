@@ -3564,6 +3564,31 @@ fn a_file_dropped_on_an_alternate_playlist_lane_lands_on_its_track() {
     assert_eq!((s.tracks.len(), s.track(audio).unwrap().clips().len()), (1, 1));
 }
 
+/// A file kept online (OneDrive, iCloud) dragged in from outside is read once it is released, not while it hovers.
+/// Only Windows lets a test mark a file as kept online.
+#[cfg(windows)]
+#[test]
+fn a_file_kept_online_is_read_when_it_is_dropped_and_not_while_it_hovers() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    let (ctx, mut app, audio) = drop_app();
+    let here = drop_tone("hover-here.wav");
+    let away = here.with_file_name("hover-away.wav");
+    let _ = std::fs::remove_file(&away);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).attributes(FILE_ATTRIBUTE_OFFLINE).open(&away).unwrap();
+    file.write_all(&std::fs::read(&here).unwrap()).unwrap();
+    drop(file);
+    let p = drop_lane_point(&app, audio);
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&away], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "hovering doesn't read it");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&away]);
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1, "releasing it does");
+}
+
 /// A Kick track whose volume rides -10 dB from 0 to 8 s, then up to 0 dB at 16 s, in `mode`.
 /// Returns the app, the track and samples per second.
 fn kick_ride(mode: &str) -> (SoundApp, TrackId, i64) {
@@ -7024,4 +7049,32 @@ fn the_recovery_offer_warns_when_its_session_file_was_saved_after_the_autosave()
     assert_eq!(recovery_offer(&root), (false, true), "a session file older than the autosave");
     set_time(saved + Duration::from_secs(2));
     assert_eq!(recovery_offer(&root), (true, true), "a session file saved after the autosave");
+}
+
+/// A language switch reorders the CJK font fallbacks, so the fonts must be installed again rather
+/// than keeping the order the first install froze. `fonts_ready` stays set through it, so the
+/// interface is still laid out in the pass that reinstalls them.
+#[test]
+fn a_language_switch_reinstalls_the_fonts() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let ctx = egui::Context::default();
+    let pass = |app: &mut SoundApp| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+        out.textures_delta.clear();
+    };
+    pass(&mut app);
+    pass(&mut app);
+    assert!(app.fonts_ready, "fonts settle after the first two passes");
+    // A face no install gives: it lasts exactly as long as the definitions it was added to.
+    const MARKER: &str = "test-marker";
+    let marked = || ctx.fonts(|fonts| fonts.definitions().font_data.contains_key(MARKER));
+    let face = egui::FontDefinitions::default().font_data.values().next().map(|face| (**face).clone()).expect("egui's default faces");
+    ctx.add_font(egui::FontInsert::new(MARKER, face, Vec::new()));
+    pass(&mut app);
+    assert!(marked(), "an unchanged language keeps the installed fonts");
+    app.ui.language = crate::localization::Language::SimplifiedChinese;
+    pass(&mut app);
+    assert!(app.fonts_ready, "the interface is still drawn while the fonts are installed again");
+    pass(&mut app);
+    assert!(!marked(), "a language switch installs the fonts again");
 }

@@ -448,6 +448,17 @@ impl SoundApp {
             self.ui.say(status.clone());
             status
         })?;
+        self.recover_claimed(left, claim, by_command)
+    }
+
+    /// Recover `left`, which `claim` holds until it is recovered and autosaved again, so no other
+    /// SoundCraft opens it meanwhile. The caller has made sure that nothing is being recorded.
+    pub(crate) fn recover_claimed(
+        &mut self,
+        left: &soundcraft_engine::autosave::Leftover,
+        claim: soundcraft_engine::autosave::Claim,
+        by_command: bool,
+    ) -> Result<serde_json::Value, String> {
         self.settle_take_tail();
         // A plugin's change that couldn't be read may be readable by now. Before the take is kept, which writes the autosave.
         self.retry_unstored_plugins();
