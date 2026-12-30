@@ -784,7 +784,8 @@ fn shuffle_room_keeps_gap_points_out_of_a_locked_clip() {
     let (mut s, t, _, d) = setup();
     assert_eq!(shuffle_clips(&mut s, &[d], -4000, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t)[2..], [(3000, 500, 0), (5000, 1000, 3000)]);
-    assert_eq!(points(&s, t), [(5000, 0.9), (5500, 0.9)], "a move in from past the lock");
+    // The point before the lock keeps the level before the room that was made.
+    assert_eq!(points(&s, t), [(2999, 0.2), (5000, 0.9), (5500, 0.9)], "a move in from past the lock");
     let (mut s, t, b, _) = setup();
     trim_clip(&mut s, b, None, Some(3500), true);
     // The trim keeps the level the gap had up to the lock, so points may be added before the lock, but none lands in it.
