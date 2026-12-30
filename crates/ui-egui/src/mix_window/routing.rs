@@ -234,13 +234,14 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     {
         ports.push((d.clone(), false));
     }
+    let choices = crate::controls::MenuChoices::new(ui);
     ui.strong(crate::localization::text("MIDI output"));
-    if ui.selectable_label(device.is_none(), crate::localization::text("No MIDI output")).clicked() {
+    if choices.choice(ui, device.is_none(), crate::localization::text("No MIDI output")).clicked() {
         pick = Some(None);
     }
     for (name, open) in &ports {
         let text = if *open { name.clone() } else { crate::localized_format!("{name} (unavailable)", name = name) };
-        if ui.selectable_label(device.as_deref() == Some(name.as_str()), text).clicked() {
+        if choices.choice(ui, device.as_deref() == Some(name.as_str()), &text).clicked() {
             pick = Some(Some((name.clone(), channel.unwrap_or(0))));
         }
     }
@@ -264,7 +265,7 @@ pub(crate) fn midi_output_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         egui::Grid::new(("midi-output-channel", id.0)).spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
             for ch in 0..16u8 {
                 let text = if used.contains(&ch) { crate::localized_format!("{n} (in use)", n = ch + 1) } else { format!("{:>2}", ch + 1) };
-                if ui.selectable_label(channel == Some(ch), text).clicked()
+                if choices.choice(ui, channel == Some(ch), &text).clicked()
                     && let Some(d) = &device
                 {
                     pick = Some(Some((d.clone(), ch)));

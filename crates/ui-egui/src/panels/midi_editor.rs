@@ -2046,8 +2046,9 @@ fn scale_pickers(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) -> [f32; 2] {
     let root_value = shown.map_or("–", |k| pitch_class_name(k.root));
     let mut pick: Option<serde_json::Value> = None;
     let root = picker(ui, crate::localization::text("Scale root"), root_value, |ui| {
+        let choices = crate::controls::MenuChoices::new(ui);
         for pc in 0..12u8 {
-            if ui.selectable_label(shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
+            if choices.choice(ui, shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
                 // A root on its own keeps the scale shown, or starts at Major.
                 let scale = shown.map_or(Scale::Major, |k| k.scale);
                 pick = Some(json!({"scale": scale.id(), "root": pc}));
@@ -2059,16 +2060,17 @@ fn scale_pickers(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) -> [f32; 2] {
         }
     });
     let scale = picker(ui, crate::localization::text("Scale"), &scale_value, |ui| {
-        if ui.selectable_label(choice == ScaleChoice::Follow, crate::localization::text("Follow Session Key")).clicked() {
+        let choices = crate::controls::MenuChoices::new(ui);
+        if choices.choice(ui, choice == ScaleChoice::Follow, crate::localization::text("Follow Session Key")).clicked() {
             pick = Some(json!({"scale": "follow"}));
         }
-        if ui.selectable_label(choice == ScaleChoice::Off, crate::localization::text("None")).clicked() {
+        if choices.choice(ui, choice == ScaleChoice::Off, crate::localization::text("None")).clicked() {
             pick = Some(json!({"scale": "none"}));
         }
         ui.separator();
         for scale in Scale::ALL {
             let on = matches!(choice, ScaleChoice::Fixed(k) if k.scale == scale);
-            if ui.selectable_label(on, crate::localization::text(scale.label())).clicked() {
+            if choices.choice(ui, on, crate::localization::text(scale.label())).clicked() {
                 // Choosing a scale while following keeps the followed root.
                 let root = shown.map_or(0, |k| k.root);
                 pick = Some(json!({"scale": scale.id(), "root": root}));

@@ -166,6 +166,15 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     ui.painter().galley(pos, galley, ui.visuals().text_color());
     response
 }
+
+fn font_ref(family: &egui::FontFamily) -> FontRef {
+    match family {
+        egui::FontFamily::Monospace => FontRef::monospace(),
+        egui::FontFamily::Proportional => FontRef::proportional(),
+        egui::FontFamily::Name(name) => FontRef::named(name),
+    }
+}
+
 fn text_runs(galley: &egui::Galley, ink: Color32) -> Vec<DocRun<'_>> {
     galley
         .job
@@ -173,11 +182,7 @@ fn text_runs(galley: &egui::Galley, ink: Color32) -> Vec<DocRun<'_>> {
         .iter()
         .map(|section| {
             let f = &section.format;
-            let face = match &f.font_id.family {
-                egui::FontFamily::Monospace => FontRef::monospace(),
-                egui::FontFamily::Proportional => FontRef::proportional(),
-                egui::FontFamily::Name(name) => FontRef::named(name),
-            };
+            let face = font_ref(&f.font_id.family);
             let ink = if f.color == Color32::PLACEHOLDER { ink } else { f.color };
             let mut span = DocRun::new(&galley.job.text[section.byte_range.start.0..section.byte_range.end.0], face, f.font_id.size, ink.into());
             span.italic = f.italics;
@@ -268,9 +273,44 @@ fn shortcut_row(ui: &mut Ui, item: MenuItem<'_>, rect: egui::Rect) -> craft_ui::
     output
 }
 
+/// Choices in one menu share the same Craft text environment.
+pub struct MenuChoices {
+    env: craft_ui::runtime::env::Env,
+    face: FontRef,
+    size: f32,
+}
+
+impl MenuChoices {
+    pub fn new(ui: &Ui) -> Self {
+        let font = egui::FontSelection::default().resolve_with_fallback(ui.style(), TextStyle::Button.into());
+        Self { env: craft_ui::runtime::env::Env::of(ui), face: font_ref(&font.family), size: font.size }
+    }
+
+    pub fn choice(&self, ui: &mut Ui, selected: bool, label: &str) -> Response {
+        Action::choice(selected, label).show_in(ui, Some(self))
+    }
+
+    fn layout(&self, ui: &Ui, label: &str) -> std::sync::Arc<egui::Galley> {
+        use craft_ui::primitives::{ContentPainterCx, DocText};
+        let ink = ui.visuals().override_text_color.unwrap_or(Color32::PLACEHOLDER);
+        let runs = [DocRun::new(label, self.face.clone(), self.size, ink.into())];
+        let mut text = DocText::new(&runs);
+        if ui.wrap_mode() == TextWrapMode::Wrap {
+            text.wrap = Some((ui.available_width() - 2. * ui.spacing().button_padding.x).max(0.));
+        }
+        ContentPainterCx::new(ui.painter().clone(), &self.env, Default::default()).layout(&text).galley
+    }
+}
+
 impl Widget for Action {
     fn ui(self, ui: &mut Ui) -> Response {
-        let in_menu = egui::containers::menu::is_in_menu(ui);
+        self.show_in(ui, None)
+    }
+}
+
+impl Action {
+    fn show_in(self, ui: &mut Ui, choices: Option<&MenuChoices>) -> Response {
+        let in_menu = choices.is_some() || egui::containers::menu::is_in_menu(ui);
         let menu = self.key.is_some();
         let mut pad = ui.spacing().button_padding;
         if self.small {
@@ -281,8 +321,11 @@ impl Widget for Action {
         let formatted = !matches!(&self.label, WidgetText::Text(_));
         let label = self.label.text().to_owned();
         let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
-        // A compact action drops vertical padding but keeps the regular button label.
-        let text = if in_menu && !menu && ui.wrap_mode() == TextWrapMode::Wrap {
+        // A plain choice reuses its Craft layout for painting. The menu supplies
+        // hover and selection colours after hit testing.
+        let text = if let Some(choices) = choices {
+            choices.layout(ui, &label)
+        } else if in_menu && !menu && ui.wrap_mode() == TextWrapMode::Wrap {
             styled.into_galley(ui, Some(TextWrapMode::Wrap), (ui.available_width() - 2. * pad.x).max(0.), TextStyle::Button)
         } else {
             styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button)
@@ -330,6 +373,10 @@ impl Widget for Action {
                     ui.painter().rect_filled(rect, style.corner_radius, style.weak_bg_fill);
                 }
                 let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
+                if choices.is_some() {
+                    ui.painter().galley(start, text, ink);
+                    return response;
+                }
                 // Keep the row's trailing padding available for glyphs that overhang their advance.
                 let area = egui::Rect::from_min_size(start, egui::vec2((rect.right() - start.x).max(text.size().x), text.size().y));
                 // The row owns the accessible name and selection. Draw its document runs directly
