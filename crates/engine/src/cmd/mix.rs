@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Record Enable",
             [],
             Some("Shift+R"),
-            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks. Tracks in Record Safe are left out and listed as `record_safe`; when all of `tracks` that can record are, the call is refused, unless `value` is false",
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks. Tracks in Record Safe are left out and listed as `record_safe`; when all of `tracks` that can record are, the call is refused, unless `value` is false. While recording, an audio track keeps its record enable and is listed as `unchanged`; a call that would change only audio tracks is refused",
             has_selection,
             record_arm
         ),
@@ -553,10 +553,20 @@ pub(super) fn with_refused_takes(e: &Engine, mut reply: Value) -> Value {
     reply
 }
 
-/// Record-enable tracks and their group siblings, except those in Record Safe.
+/// Record-enable tracks and their group siblings, except those in Record Safe. During a record
+/// pass an audio track keeps its record enable: its take was settled when the pass started. A MIDI
+/// or instrument track follows the change, and so does its take: put in record, it records from
+/// that moment; taken out, its take ends there. A call that would change only audio tracks during
+/// a pass is refused; one that also names MIDI tracks changes those and lists the audio tracks it
+/// left (`unchanged`, each once), and is not refused when the MIDI tracks it names already are as
+/// asked. Without a `value`, such a call toggles by the tracks it can change: the MIDI tracks it
+/// names, or else those their record groups reach; the audio tracks it leaves do not count, and
+/// every audio track it names is listed as left.
 fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.record_arm";
-    let mut tracks = audible_tracks(e, CMD, p)?;
+    let recording = e.transport.recording;
+    let named = audible_tracks(e, CMD, p)?;
+    let mut tracks = named.clone();
     // `"false"` read as the default would change tracks the caller meant to leave out.
     let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, CMD, "follow_groups")?;
     let s = e.session();
@@ -568,8 +578,23 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     if value != Some(false) && !recordable.is_empty() && recordable.iter().all(|tr| safe::is_on(s, tr.id)) {
         return Err(EngineError::Disabled(CMD.into(), safe::REFUSAL.into()));
     }
+    let midi = |t: &TrackId| s.track(*t).is_some_and(|tr| tr.kind.is_midi());
+    let names_midi = named.iter().any(midi);
+    // The tracks that decide which way a toggle goes: during a pass those that can change.
+    let mut deciding: Vec<TrackId> = recordable.iter().map(|tr| tr.id).collect();
+    if recording {
+        let mut changeable: Vec<TrackId> = named.iter().copied().filter(midi).collect();
+        if changeable.is_empty() && follow_groups {
+            changeable = named.iter().flat_map(|t| grouped_ids(s, *t, "record")).filter(midi).collect();
+        }
+        if !changeable.is_empty() {
+            deciding = changeable;
+        }
+    }
     // A track that can't be armed (a safe one, a bus) has no say in which way the others switch.
-    let v = value.unwrap_or_else(|| recordable.is_empty() || recordable.iter().any(|tr| !tr.mixer.record_arm && !safe::is_on(s, tr.id)));
+    let v = value.unwrap_or_else(|| {
+        deciding.is_empty() || deciding.iter().filter_map(|t| s.track(*t)).any(|tr| !tr.mixer.record_arm && !safe::is_on(s, tr.id))
+    });
     if follow_groups {
         for t in tracks.clone() {
             // A safe track that is not armed doesn't arm its group either.
@@ -582,12 +607,28 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     tracks.retain(|t| seen.insert(*t) && s.track(*t).is_some_and(|tr| tr.kind.has_playlist()));
     let (kept_out, change): (Vec<_>, Vec<_>) = tracks.into_iter().partition(|t| v && safe::is_on(s, *t));
     let s = e.runtime_session_mut();
+    let mut unchanged = Vec::new();
+    let mut changed = false;
     for t in change {
-        if let Some(tr) = s.track_mut(t) {
+        let Some(tr) = s.track_mut(t) else { continue };
+        if recording && !tr.kind.is_midi() {
+            // Left as it is: worth telling when it is not as asked, or when it was named to be
+            // toggled (the value then comes from the MIDI tracks, not from this one).
+            if tr.mixer.record_arm != v || (value.is_none() && named.contains(&t)) {
+                unchanged.push(t.0);
+            }
+        } else if tr.mixer.record_arm != v {
             tr.mixer.record_arm = v;
+            changed = true;
         }
     }
-    let reply = json!({"value": v, "record_safe": kept_out});
+    let mut reply = json!({"value": v, "record_safe": kept_out});
+    if !unchanged.is_empty() {
+        if !changed && !names_midi {
+            return Err(EngineError::audio_record_arm_locked());
+        }
+        reply["unchanged"] = json!(unchanged);
+    }
     Ok(if v { with_refused_takes(e, reply) } else { reply })
 }
 
@@ -944,7 +985,7 @@ pub(super) fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: 
 
 /// An optional `slot`: absent (or null) means "first free"; a present but invalid value is
 /// an error, never silently treated as absent.
-fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
+pub(super) fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
     match p.get("slot") {
         None | Some(Value::Null) => Ok(None),
         Some(_) => slot_of(p, "slot", max).map(Some).ok_or_else(|| slot_error(cmd, max)),
@@ -2337,7 +2378,7 @@ const NO_SENDS: &str = "no sends on this kind of track";
 
 /// Assign a send to a bus (`bus`) or to an output path (`output`: the main
 /// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.
-fn send(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);
     let output = str_param(p, "output").map(str::to_string);
     let (t, explicit) = send_slot_target(e, p)?;

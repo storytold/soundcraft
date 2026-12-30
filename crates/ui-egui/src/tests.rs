@@ -2962,8 +2962,8 @@ fn holding_rewind_or_fast_forward_during_a_pass_ends_the_take_on_release() {
         app.handle_transport(1.0 / 60.0);
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
-        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100 });
-        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0 });
+        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         let mut h = transport_harness(app);
         assert!(h.state().engine.transport.recording);
         let at = toolbar_key(&h, label);

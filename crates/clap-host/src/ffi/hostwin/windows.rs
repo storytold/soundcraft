@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetPropW, GetWindow, GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow,
     IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, RemovePropW, SIZE_MINIMIZED,
     SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetPropW,
-    SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL,
+    SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL,
     WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT, WM_SIZE,
     WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -345,6 +345,13 @@ impl HostWindow {
                 ShowWindow(h, SW_SHOW);
                 SetForegroundWindow(h);
             }
+        }
+    }
+
+    pub fn set_title(&self, title: &str) {
+        if let Some(h) = self.live() {
+            // SAFETY: a live window of this thread; a NUL-terminated string that outlives the call.
+            unsafe { SetWindowTextW(h, wide(title).as_ptr()) };
         }
     }
 
