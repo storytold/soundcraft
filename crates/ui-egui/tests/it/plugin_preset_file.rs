@@ -252,6 +252,55 @@ fn enter_saves_a_presets_name_and_delete_stays_with_a_refused_one() {
     assert_eq!(kick_clips(&h), clips, "the selected clips stay");
 }
 
+fn preset_list(dir: &std::path::Path) -> Harness<'static, SoundApp> {
+    let folder = dir.join(soundcraft_ui_egui::preset_folder_name("trim"));
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["Quiet", "Warm"] {
+        std::fs::write(folder.join(format!("{name}.json")), br#"{"params":{}}"#).unwrap();
+    }
+    let mut app = app_with_a_selected_clip(dir);
+    app.run("window.plugin_browser", json!({})).unwrap();
+    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    let mut h = crate::plugin_browser::harness(app);
+    h.event(egui::Event::Text("trim".into()));
+    h.run_steps(3);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(4);
+    h
+}
+#[test]
+fn a_right_click_cannot_rename_the_neighboring_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+    let from = h.get_by_label("Quiet, preset").rect().center_bottom() - vec2(0., 0.5);
+    let to = h.get_by_label("Warm, preset").rect().center_top() + vec2(0., 0.5);
+    for (pos, pressed) in [(from, true), (to, false)] {
+        h.event(egui::Event::PointerMoved(pos));
+        h.step();
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert_ne!(h.query_by_label("New name").and_then(|n| n.value()).as_deref(), Some("Warm"));
+}
+#[test]
+fn long_press_opens_the_menu_of_the_held_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = preset_list(dir.path());
+    let pos = h.get_by_label("Quiet, preset").rect().center();
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    h.input_mut().events.extend([
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(1), phase: egui::TouchPhase::Start, pos, force: None },
+    ]);
+    h.step();
+    let held = h.ctx.input(|i| i.time) + 2.;
+    h.input_mut().time = Some(held);
+    h.run_steps(4);
+    assert_eq!(h.get_by_label("New name").value().as_deref(), Some("Quiet"));
+}
+
 /// The Plugin Browser's two name fields: Enter does what the button beside them does, an emptied name stays empty, and
 /// a menu left without saving or renaming starts over when it opens again.
 #[test]

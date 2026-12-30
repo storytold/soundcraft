@@ -1502,6 +1502,8 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
         ui.spacing_mut().item_spacing.y = 2.0;
         // A picked preset's text on the accent, as on every selected item here.
         ui.visuals_mut().selection.stroke.color = t.on_selection;
+        // Re-read the host interaction only on passes that could open a menu.
+        let context_press = ui.input(|i| i.pointer.secondary_released() || i.any_touches());
         let mut line = |ui: &mut Ui, name: &str, own: bool| {
             let on = selected.as_deref() == Some(name);
             let shown = preset_label(name);
@@ -1516,11 +1518,10 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                 asks.push(Ask::Select(at, Some(name.to_string())));
             }
             if own {
-                let mut menu = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-                // Craft's button reports no secondary click through egui's `secondary_clicked`: the pointer says it.
-                if resp.contains_pointer() && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)) {
-                    menu = menu.open_memory(Some(egui::SetOpenCommand::Bool(true)));
-                }
+                // Craft handles the primary action. Ask the host for the same
+                // row's secondary click or long touch, including the press origin.
+                let row = if context_press { ui.ctx().read_response(resp.id).unwrap_or(resp) } else { resp };
+                let menu = egui::Popup::context_menu(&row).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
                 menu.show(|ui| {
                     let b = &mut app.plugin_browser;
                     b.name_from(Some(name), ui.ctx(), || name.to_string());
