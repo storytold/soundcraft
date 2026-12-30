@@ -107,18 +107,21 @@ fn agent_builds_and_mixes_a_session() {
     let sess = session(&mut s);
     assert_eq!(track(&sess, "Bass")["inserts"].as_array().unwrap().iter().find(|i| i["slot"] == 2).unwrap()["bypass"], true);
 
-    // 4. New stereo aux fed from a send.
+    // 4. New stereo aux fed from a send. This existing agent flow relied on implicit bus
+    // creation before #1859; it now opts in explicitly.
     tool(
         &mut s,
         "batch",
         json!({"calls": [
             {"command": "track.new", "params": {"kind": "aux", "format": "stereo", "name": "Delay"}},
-            {"command": "track.input", "params": {"track": "Delay", "input": "DelayBus"}},
+            {"command": "track.input", "params": {"track": "Delay", "input": "DelayBus", "create_bus": true}},
             {"command": "mix.insert", "params": {"track": "Delay", "plugin": "mod_delay"}},
             {"command": "mix.send", "params": {"track": "Lead", "slot": 1, "bus": "DelayBus", "level_db": -6}},
         ]}),
     );
     let sess = session(&mut s);
+    let bus = sess["busses"].as_array().unwrap().iter().find(|b| b["name"] == "DelayBus").unwrap();
+    assert_eq!(track(&sess, "Delay")["input"], json!({"Bus": bus["id"].as_u64().unwrap()}), "the explicit caller creates and uses DelayBus");
     let lead = track(&sess, "Lead");
     assert_eq!(lead["sends"].as_array().unwrap().iter().find(|x| x["slot"] == 1).unwrap()["level_db"], json!(-6.0));
 
@@ -171,6 +174,30 @@ fn agent_builds_and_mixes_a_session() {
     assert_eq!(track(&sess, "Kick")["volume_db"], json!(-8.5));
     assert!(sess["sources"].as_array().unwrap().len() >= 5);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn key_changes_are_visible_in_session_inspection() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let inspect = list["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "inspect_session").unwrap();
+    assert!(inspect["description"].as_str().unwrap().contains("key_signatures"));
+    assert_eq!(tool(&mut s, "inspect_session", json!({}))["key_signatures"], json!([]));
+    tool(
+        &mut s,
+        "batch",
+        json!({"calls": [
+            {"command": "event.add_key_change", "params": {"key": "D major", "at": 48000}},
+            {"command": "event.add_key_change", "params": {"key": "A minor"}},
+            {"command": "event.add_key_change", "params": {"key": "E minor", "at": 48000}},
+        ]}),
+    );
+
+    let expected = json!([{"at": 0, "key": "A minor"}, {"at": 48000, "key": "E minor"}]);
+    for detail in ["summary", "full"] {
+        let inspected = tool(&mut s, "inspect_session", json!({"detail": detail}));
+        assert_eq!(inspected["key_signatures"], expected);
+    }
 }
 
 #[test]

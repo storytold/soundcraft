@@ -396,6 +396,257 @@ fn maximizer_respects_ceiling_and_reports_latency() {
     assert!(p.gain_reduction_db() > 5.0);
 }
 
+/// The highest value of `x` at 32 points per sample, away from its ends. Exact enough to judge the
+/// limiter by: far more points and samples around each than the limiter itself looks at.
+fn peak_between_samples(x: &[f32]) -> f32 {
+    const HALF: usize = 64;
+    let kernels: Vec<Vec<f64>> = (0..32)
+        .map(|p| {
+            (0..2 * HALF)
+                .map(|i| {
+                    let d = std::f64::consts::PI * (i as f64 - (HALF - 1) as f64 - f64::from(p) / 32.0);
+                    let w = d / HALF as f64;
+                    if d == 0.0 { 1.0 } else { d.sin() / d * (0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos()) }
+                })
+                .collect()
+        })
+        .collect();
+    let mut peak = 0.0f64;
+    for w in x.windows(2 * HALF) {
+        for k in &kernels {
+            peak = peak.max(w.iter().zip(k).map(|(x, k)| f64::from(*x) * k).sum::<f64>().abs());
+        }
+    }
+    peak as f32
+}
+
+/// The two-tone signal of issue 1443, whose samples sit far below its real peaks.
+fn between_samples(len: usize) -> Vec<f32> {
+    use std::f64::consts::{FRAC_PI_4, TAU};
+    (0..len)
+        .map(|i| {
+            let t = i as f64 / f64::from(SR);
+            (0.998 * (TAU * 12_000.0 * t + FRAC_PI_4).sin() + 0.798 * (TAU * 11_000.0 * t).sin()) as f32
+        })
+        .collect()
+}
+
+#[test]
+fn maximizer_true_peak_holds_the_ceiling_between_samples() {
+    let two_tones = between_samples(9_600);
+    // Short loud bursts out of quiet: each peak arrives with no gain reduction yet.
+    let bursts: Vec<f32> = two_tones.iter().enumerate().map(|(i, x)| if i % 1_200 < 40 { *x } else { 0.05 * x }).collect();
+    let high = sine(15_000.0, 0.9, 9_600);
+    for (name, x) in [("two tones", &two_tones), ("bursts", &bursts), ("15 kHz", &high)] {
+        let level = |on: f32| {
+            let mut p = prepared("maximizer");
+            for (id, v) in [("threshold", -6.0), ("ceiling", -1.0), ("release", 150.0), ("true_peak", on)] {
+                assert!(p.set_param(id, v));
+            }
+            p.reset();
+            let out = run(p.as_mut(), &[x.clone(), x.clone()]);
+            assert!(peak(&out[0]) <= db_to_gain(-1.0) + 1e-5);
+            (gain_to_db(peak_between_samples(&out[0])), p.latency())
+        };
+        let ((off, latency), (on, latency_on)) = (level(0.0), level(1.0));
+        assert!(on <= -0.95, "{name}: {on} dBTP with true_peak on, {off} without");
+        assert!(on > -2.0, "{name}: {on} dBTP is turned down more than it needs");
+        assert!(name != "two tones" || off > 0.0, "{name}: {off} dBTP without true_peak, so this shows nothing");
+        assert_eq!(latency, latency_on, "switching it must not move the track");
+    }
+}
+
+/// `x` with silence around it, so that [`peak_between_samples`] covers all of it.
+fn padded(x: &[f32]) -> Vec<f32> {
+    let quiet = [0.0; 128];
+    [&quiet, x, &quiet].concat()
+}
+
+/// Two samples at the ceiling have a peak above it between them. A ceiling that comes down while
+/// they are on their way to the output holds for that peak too.
+#[test]
+fn maximizer_true_peak_follows_a_ceiling_that_comes_down() {
+    for (first, last) in [(0.0, -12.0), (-3.0, -4.0)] {
+        for wait in [2, 20, 60, 70] {
+            let mut p = prepared("maximizer");
+            p.set_param("true_peak", 1.0);
+            p.set_param("ceiling", first);
+            p.reset();
+            let level = db_to_gain(first);
+            let mut x = vec![0.0; wait];
+            x[..2].fill(level);
+            let mut out = run(p.as_mut(), &[x]).remove(0);
+            p.set_param("ceiling", last);
+            out.extend(run(p.as_mut(), &[vec![0.0; 200]]).remove(0));
+            let peak = gain_to_db(peak_between_samples(&padded(&out)));
+            // Before the peak has been found there is only the clamp of the samples.
+            assert!(wait < 20 || peak <= last + 0.1, "{first} to {last} dB after {wait} samples: {peak} dBTP");
+        }
+    }
+    // A signal far below the new ceiling isn't touched by the change.
+    let mut p = prepared("maximizer");
+    p.set_param("true_peak", 1.0);
+    let x = sine(220.0, 0.05, 4_800);
+    let mut out = run(p.as_mut(), &[x[..2_400].to_vec()]).remove(0);
+    p.set_param("ceiling", -12.0);
+    out.extend(run(p.as_mut(), &[x[2_400..].to_vec()]).remove(0));
+    let late = p.latency();
+    assert!(out[late..].iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-6));
+}
+
+/// A ceiling moved while the gain ramps down to a peak makes no jump to the new gain: a higher one lets the ramp go on, and a lower
+/// one takes the samples before the peak down only as far along as the ramp is.
+#[test]
+fn maximizer_true_peak_moves_its_ceiling_without_a_jump_while_the_gain_comes_down() {
+    // A quiet constant shows the gain. The peak comes in at 200.
+    let mut x = vec![0.1f32; 1_000];
+    x[200..240].fill(1.0);
+    for last in [-12.0, 0.0] {
+        for wait in [10, 20, 30] {
+            let mut p = prepared("maximizer");
+            p.set_param("true_peak", 1.0);
+            p.set_param("ceiling", -6.0);
+            p.reset();
+            let (before, after) = x.split_at(200 + wait);
+            let mut out = run(p.as_mut(), &[before.to_vec()]).remove(0);
+            p.set_param("ceiling", last);
+            out.extend(run(p.as_mut(), &[after.to_vec()]).remove(0));
+            let late = p.latency();
+            let gain = |i: usize| out[i] / x[i - late];
+            let (then, now) = (gain(200 + wait - 1), gain(200 + wait));
+            let full = db_to_gain(last.min(-6.0));
+            assert!(then - now < 0.6 * (then - full), "to {last} dB after {wait}: {then} to {now}, of {full}");
+            // A higher ceiling lets go only through the release.
+            assert!(now < then + 0.001, "to {last} dB after {wait}: {then} up to {now}");
+        }
+    }
+}
+
+/// At a low sample rate the lookahead is only a few samples long.
+#[test]
+fn maximizer_true_peak_works_at_every_sample_rate() {
+    for rate in [8_000.0, 11_025.0, 16_000.0, 22_050.0, 44_100.0, 96_000.0, 192_000.0] {
+        let mut p = create("maximizer").unwrap();
+        p.prepare(rate, BLOCK, 1);
+        p.set_param("true_peak", 1.0);
+        p.set_param("ceiling", -1.0);
+        p.reset();
+        let mut x = vec![0.0; 1_000];
+        x[300..302].fill(db_to_gain(-1.0));
+        let out = run(p.as_mut(), &[x]).remove(0);
+        let peak = gain_to_db(peak_between_samples(&padded(&out)));
+        // With only six samples around a peak, at 8 kHz, it is found less exactly.
+        let over = if rate < 9_000.0 { 0.5 } else { 0.1 };
+        assert!((-2.0..=-1.0 + over).contains(&peak), "{rate} Hz: {peak} dBTP");
+    }
+}
+
+/// The gain for a peak on its way to the output isn't forgotten when it is switched.
+#[test]
+fn maximizer_true_peak_keeps_the_gain_of_a_waiting_peak_when_switched() {
+    let play = |switch: Option<(f32, f32)>| {
+        let mut p = prepared("maximizer");
+        p.set_param("threshold", -20.0);
+        p.set_param("ceiling", 0.0);
+        p.set_param("true_peak", switch.map_or(0.0, |s| s.0));
+        p.reset();
+        let mut x = vec![0.0; 36];
+        x[..2].copy_from_slice(&[1.0, 0.8]);
+        let mut out = run(p.as_mut(), &[x]).remove(0);
+        if let Some((_, to)) = switch {
+            p.set_param("true_peak", to);
+        }
+        out.extend(run(p.as_mut(), &[vec![0.0; 200]]).remove(0));
+        out[p.latency()..][..2].to_vec()
+    };
+    let steady = play(None);
+    for switch in [(0.0, 1.0), (1.0, 0.0)] {
+        let out = play(Some(switch));
+        assert!(out.iter().zip(&steady).all(|(a, b)| *a <= b + 1e-3), "{switch:?}: {out:?} against {steady:?}");
+    }
+}
+
+/// Sound that came in with True Peak on keeps its ceiling between the samples when that is switched off
+/// while it waits: also a peak not found yet, and one the gain is still coming down for.
+#[test]
+fn maximizer_true_peak_holds_for_waiting_sound_when_switched_off() {
+    for wait in 0..80 {
+        let mut p = prepared("maximizer");
+        p.set_param("ceiling", -1.0);
+        p.set_param("true_peak", 1.0);
+        p.reset();
+        let mut x = vec![0.0; 100 + wait];
+        x[98..100].fill(db_to_gain(-1.0));
+        let mut out = run(p.as_mut(), &[x]).remove(0);
+        p.set_param("true_peak", 0.0);
+        out.extend(run(p.as_mut(), &[vec![0.0; 200]]).remove(0));
+        let peak = gain_to_db(peak_between_samples(&padded(&out)));
+        assert!(peak <= -0.9, "switched off {wait} samples after the peak: {peak} dBTP");
+    }
+}
+
+/// Switched during playback, the limiter goes on from the gain it had.
+#[test]
+fn maximizer_true_peak_switches_without_a_jump() {
+    let x = sine(220.0, 0.9, 48_000);
+    let step = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    let mut p = prepared("maximizer");
+    p.set_param("threshold", -6.0);
+    let mut out = Vec::new();
+    for (i, part) in x.chunks(4_800).enumerate() {
+        p.set_param("true_peak", (i % 2) as f32);
+        out.extend(run(p.as_mut(), &[part.to_vec(), part.to_vec()]).remove(0));
+    }
+    let mut p = prepared("maximizer");
+    p.set_param("threshold", -6.0);
+    let steady = run(p.as_mut(), &[x.clone(), x]).remove(0);
+    assert!(step(&out[9_600..]) < 1.1 * step(&steady[9_600..]), "{} against {}", step(&out[9_600..]), step(&steady[9_600..]));
+}
+
+/// Nor when the gain is on its way down for a peak: the output goes on as smoothly as without the switch.
+#[test]
+fn maximizer_true_peak_switches_without_a_jump_while_the_gain_comes_down() {
+    // A quiet level, then a loud one from sample 200 on.
+    let x: Vec<f32> = (0..400).map(|i| if i < 200 { 0.1 } else { 1.0 }).collect();
+    let step = |first: f32, at: Option<usize>| {
+        let mut p = prepared("maximizer");
+        p.set_param("ceiling", -20.0);
+        p.set_param("true_peak", first);
+        p.reset();
+        let (a, b) = x.split_at(at.unwrap_or(200));
+        let mut out = run(p.as_mut(), &[a.to_vec()]).remove(0);
+        if at.is_some() {
+            p.set_param("true_peak", 1.0 - first);
+        }
+        out.extend(run(p.as_mut(), &[b.to_vec()]).remove(0));
+        // The quiet part, whose level is the gain.
+        max_step(&out[100..200 + p.latency()])
+    };
+    let steady = step(0.0, None).max(step(1.0, None));
+    for first in [0.0, 1.0] {
+        for at in (200..272).step_by(6) {
+            let switched = step(first, Some(at));
+            assert!(switched < 2.0 * steady, "from {first} at {at}: {switched} against {steady}");
+        }
+    }
+}
+
+/// Silence, and what was heard before it was switched on, isn't taken for a peak at the ceiling when that comes down.
+#[test]
+fn maximizer_true_peak_leaves_a_quiet_signal_alone_after_silence() {
+    for (first, before) in [(1.0, 0.0), (0.0, 0.0), (0.0, 0.05)] {
+        let mut p = prepared("maximizer");
+        p.set_param("ceiling", 0.0);
+        p.set_param("true_peak", first);
+        p.reset();
+        run(p.as_mut(), &[vec![before; 128]]);
+        p.set_param("true_peak", 1.0);
+        p.set_param("ceiling", -12.0);
+        let out = run(p.as_mut(), &[vec![0.05; 400]]).remove(0);
+        assert!(out[p.latency()..].iter().all(|y| (y - 0.05).abs() < 1e-6), "from {first} after {before}: {:?}", &out[p.latency()..][..4]);
+    }
+}
+
 #[test]
 fn de_esser_reduces_sibilance_only() {
     let mut p = prepared("de_esser");
@@ -456,6 +707,18 @@ fn a_pitch_shifter_back_at_no_shift_plays_the_sound_as_it_was() {
         assert!(out[72_000..96_000].iter().all(|s| s.is_finite()), "after {shifted} blocks: not a number in the output");
         let off = (72_000..96_000).fold(0.0f32, |m, i| m.max((out[i] - noise[i - late]).abs()));
         assert!(off < 1e-4, "after {shifted} blocks: {off} off");
+    }
+}
+
+#[test]
+fn a_pitch_shifter_at_no_shift_is_clean_at_every_rate() {
+    for sr in [44_100.0, 48_000.0, 88_200.0, 96_000.0] {
+        let mut p = create("pitch_shifter").unwrap();
+        p.prepare(sr, BLOCK, 1);
+        // A tone near the top of what is heard.
+        let x: Vec<f32> = (0..24_000).map(|i| 0.5 * (TAU * 15_000.0 * i as f32 / sr).sin()).collect();
+        let out = run(p.as_mut(), std::slice::from_ref(&x)).remove(0);
+        assert!(peak(&out[12_000..]) > 0.49, "at {sr}: a tone of 0.5 comes out at {}", peak(&out[12_000..]));
     }
 }
 
@@ -1019,6 +1282,54 @@ fn ring_mod_modulation_sources_move_the_frequency() {
 }
 
 #[test]
+fn body_resonance_gives_notes_near_body_modes_a_two_stage_decay() {
+    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    // Early (5-40 ms) over late (300-400 ms) level of a held sine note.
+    let shape = |note: u8, body: f32| {
+        let mut p = prepared("subtractive_synth");
+        for (id, v) in
+            [("osc1_wave", 2.0), ("osc_mix", 0.0), ("cutoff", 20_000.0), ("filter_env_amount", 0.0), ("amp_sustain", 100.0), ("body", body)]
+        {
+            p.set_param(id, v);
+        }
+        p.note_on(0, note, 110);
+        let out = run(p.as_mut(), &[vec![0.0; 19_200]]);
+        rms(&out[0][240..1920]) / rms(&out[0][14_400..19_200])
+    };
+    // A2 (110 Hz) sits near the 100 Hz air mode; E4 (330 Hz) is between modes.
+    let (near, far) = (shape(45, 100.0), shape(64, 100.0));
+    assert!(near > 1.5, "a fast first stage near a mode: {near}");
+    assert!((far - 1.0).abs() < 0.05, "one stage between modes: {far}");
+    // Off by default: no change from the plain synth.
+    assert!((shape(45, 0.0) - 1.0).abs() < 0.05);
+}
+
+#[test]
+fn a_restrike_near_a_body_mode_ramps_in_without_a_click() {
+    let step = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
+    for offset in (0..440).step_by(11) {
+        let mut p = prepared("subtractive_synth");
+        for (id, v) in
+            [("osc1_wave", 2.0), ("osc_mix", 0.0), ("cutoff", 20_000.0), ("filter_env_amount", 0.0), ("amp_sustain", 100.0), ("body", 100.0)]
+        {
+            p.set_param(id, v);
+        }
+        // A2: near the 100 Hz air mode, so each strike adds the body stage.
+        p.note_on(0, 45, 110);
+        let before = run(p.as_mut(), &[vec![0.0; 24_000 + offset]]);
+        p.note_off(0, 45);
+        p.note_on(0, 45, 110);
+        let after = run(p.as_mut(), &[vec![0.0; 4800]]);
+        // Checked per offset: the re-strike's step must stay within that same
+        // offset's own within-note maximum, not a pooled bound where one
+        // offset's margin could hide another's excess.
+        let steady = step(&after[0][..]);
+        let worst = step(&[&before[0][23_900..], &after[0][..8]].concat());
+        assert!(worst <= steady * 1.05, "offset {offset}: {worst} vs {steady}");
+    }
+}
+
+#[test]
 fn synth_retriggering_a_sounding_note_at_a_new_velocity_does_not_click() {
     // A pure sine at full sustain, fully velocity sensitive. The re-strike is
     // tried at every point of one 440 Hz cycle (about 109 samples), so it also
@@ -1273,6 +1584,129 @@ fn freq_shifter_parameter_changes_do_not_click() {
             let across: Vec<f32> = before[c][12_000..].iter().chain(&after[c][..12_000]).copied().collect();
             let step = max_step(&across);
             assert!(step <= limit, "{id} {from} -> {to}, channel {c}: step {step}, limit {limit}");
+        }
+    }
+}
+
+#[test]
+fn channel_strip_sections_switch_without_a_click() {
+    // A cycle of the tone is 240 samples. A segment of half a cycle more than a whole number of
+    // them, on a tone that starts a quarter cycle in, puts every switch, off as well as on, on a peak.
+    const AT: usize = 24_120;
+    let x = sine(200.0, 0.5, 4 * AT + 60)[60..].to_vec();
+    // Settings under which each section changes the level a lot, or the EQ the phase too.
+    let set = [
+        ("gate_threshold", 0.0),
+        ("gate_range", 30.0),
+        ("comp_threshold", -40.0),
+        ("comp_ratio", 10.0),
+        ("comp_attack", 1.0),
+        ("comp_makeup", 12.0),
+        ("low_gain", 12.0),
+        ("low_freq", 300.0),
+        ("eq_on", 0.0),
+    ];
+    for section in ["gate_on", "comp_on", "eq_on"] {
+        let mut p = prepared("channel_strip");
+        for (id, v) in set {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out: Vec<f32> = Vec::new();
+        // On, off, and on again, so that a section also comes back with old sound in it.
+        for (on, x) in [0.0, 1.0, 0.0, 1.0].into_iter().zip(x.chunks(AT)) {
+            p.set_param(section, on);
+            out.extend(&run(p.as_mut(), &[x.to_vec(), x.to_vec()])[0]);
+        }
+        let settled = max_step(&out[12_000..AT]).max(max_step(&out[AT + 12_000..2 * AT]));
+        for switch in 1..4 {
+            let seam = switch * AT;
+            let step = max_step(&out[seam - 1..seam + 2_000]);
+            assert!(step <= 1.6 * settled, "{section}, switch {switch}: step {step}, settled {settled}");
+        }
+    }
+}
+
+#[test]
+fn channel_strip_compressor_comes_back_no_louder_than_without_it() {
+    let mut p = prepared("channel_strip");
+    for (id, v) in [("comp_threshold", -30.0), ("comp_ratio", 4.0), ("comp_makeup", 12.0)] {
+        p.set_param(id, v);
+    }
+    p.reset();
+    let x = sine(1000.0, 0.5, 24_000);
+    let mut play = |on: f32| {
+        p.set_param("comp_on", on);
+        peak(&run(p.as_mut(), &[x.clone(), x.clone()])[0])
+    };
+    play(1.0);
+    let (without, back) = (play(0.0), play(1.0));
+    assert!(back < 1.01 * without, "back on it reaches {back}, without the compressor the tone is at {without}");
+}
+
+#[test]
+fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
+    // The tone ends with the fade out of the compressor, in the middle of a long block.
+    let mut x = sine(1000.0, 0.5, 12_288 + 480);
+    x.resize(16_384, 0.0);
+    x.extend(sine(1000.0, 0.5, 4096));
+    let play = |block: usize| {
+        let mut p = create("channel_strip").unwrap();
+        p.prepare(SR, 2048, 1);
+        for (id, v) in [("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_release", 5.0), ("comp_makeup", 12.0)] {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out = Vec::new();
+        for (n, x) in x.chunks(block).enumerate() {
+            p.set_param("comp_on", if (12_288..16_384).contains(&(n * block)) { 0.0 } else { 1.0 });
+            let mut io = vec![x.to_vec()];
+            p.process(&mut io, x.len());
+            out.append(&mut io[0]);
+        }
+        out
+    };
+    let long = play(2048);
+    // With blocks of one sample, rounding brings the fade to silence before its last sample.
+    for block in [1, 32] {
+        let off = play(block).iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(off < 1e-4, "blocks of {block} and 2048 samples differ by {off}");
+    }
+}
+
+#[test]
+fn a_new_channel_strip_in_the_middle_of_a_sound_does_not_click() {
+    // The mixer prepares a plugin and then gives it its stored settings, so an insert that comes back
+    // while the session plays starts this way.
+    let mut p = prepared("channel_strip");
+    p.set_param("high_gain", 12.0);
+    let x = sine(200.0, 0.5, 4860)[60..].to_vec();
+    let out = &run(p.as_mut(), &[x.clone(), x])[0];
+    assert!((out[0] - 0.5).abs() < 0.05, "it starts at {}, the tone is at 0.5", out[0]);
+    assert!(max_step(out) < 0.05, "{}", max_step(out));
+}
+
+#[test]
+fn a_channel_strip_section_switched_during_a_bypass_is_as_set_when_the_strip_comes_back() {
+    let set = [("gate_threshold", 0.0), ("comp_threshold", -40.0), ("comp_ratio", 10.0), ("high_gain", 12.0), ("eq_on", 0.0)];
+    let x = sine(200.0, 0.5, 24_060)[60..].to_vec();
+    // The bypass comes long after the last switch, or in the middle of the fade out it started.
+    for into_fade in [0, 100] {
+        for section in ["gate_on", "comp_on", "eq_on"] {
+            let mut p = prepared("channel_strip");
+            for (id, v) in set {
+                p.set_param(id, v);
+            }
+            p.set_param(section, 1.0);
+            run(p.as_mut(), &[x.clone(), x.clone()]);
+            p.set_param(section, 0.0);
+            if into_fade > 0 {
+                run(p.as_mut(), &[x[..into_fade].to_vec(), x[..into_fade].to_vec()]);
+            }
+            // The mixer calls `resume` before the first block after a bypass.
+            p.resume();
+            let back = run(p.as_mut(), &[x.clone(), x.clone()]);
+            assert!(back[0] == x, "{section}, {into_fade} samples into its fade: the strip is all off, and the sound is not as it went in");
         }
     }
 }
