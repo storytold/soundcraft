@@ -587,7 +587,12 @@ fn midi_op_in_clip(
 
 fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
     let st = i64_or(p, "semitones", 0).clamp(-127, 127);
-    midi_op_in_clip(e, "event.transpose", p, false, |seq, _| {
+    const CMD: &str = "event.transpose";
+    let clips: std::collections::HashSet<_> = clip_ids_param(e, CMD, p)?.into_iter().collect();
+    for clip in clips {
+        crate::clip_effects::transpose_step_rows(e.session_mut(), clip, st);
+    }
+    midi_op_in_clip(e, CMD, p, false, |seq, _| {
         let before = seq.notes.clone();
         soundcraft_midi::ops::transpose(&mut seq.notes, st as i32);
         // Polyphonic aftertouch goes with the key it belongs to.

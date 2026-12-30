@@ -100,7 +100,7 @@ fn a_clip_group_brings_the_step_rows_along() {
     let mut n = Engine::default();
     let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
     let id = placed(&n, &r)[0].id.0;
-    assert_eq!(rows(&n, id).len(), 2, "its length and its step width");
+    assert_eq!(rows(&n, id).len(), 3, "its length, its step width and how far it is written");
     assert_eq!(rows(&n, id), rows(&e, keys.0));
 }
 

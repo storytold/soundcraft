@@ -1486,3 +1486,89 @@ fn a_lane_bar_of_a_row_with_its_own_length_changes_every_repeat() {
     undo(&mut h);
     assert!(velocities(&h).iter().all(|n| n.1 == 100), "one undo step");
 }
+
+#[test]
+fn a_row_goes_on_to_the_end_of_a_clip_made_longer() {
+    let mut h = three_step_kick();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("edit.trim_clip", json!({"clip": clip.0, "end": 192_000})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "1/16 step size").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Repeat to the clip's end").click();
+    h.run_steps(3);
+    assert_eq!(kick_starts(&h), (0..11).map(|i| 3 * i * 240).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_velocity_leaves_a_deleted_repeat_out() {
+    let mut h = three_step_kick();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("midi.note_delete", json!({"clip": clip.0, "indices": [1]})).unwrap();
+    h.run_steps(3);
+    let p = lane_point(&h, 1, 0.5);
+    pointer(&mut h, p, Some(true));
+    pointer(&mut h, p, Some(false));
+    let v = velocities(&h);
+    assert!(v.len() == 5 && v.iter().all(|n| n.1 != 100), "{v:?}");
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 1")).focus();
+    h.run_steps(3);
+    press(&mut h, Key::Plus);
+    let louder = velocities(&h);
+    assert!(louder.len() == 5 && louder[0].1 > v[0].1, "{louder:?}");
+}
+
+#[test]
+fn a_held_drag_ends_when_the_step_width_of_its_row_changes() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let row = |h: &mut Harness<'_, SoundApp>, params: serde_json::Value| {
+        h.state_mut().engine.execute("midi.step_row", &params).unwrap();
+        h.run_steps(3);
+    };
+    row(&mut h, json!({"clip": clip.0, "pitch": 36, "length": 3, "step_size": "1/8"}));
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    row(&mut h, json!({"clip": clip.0, "pitch": 36, "step_size": "1/16"}));
+    let before = velocities(&h);
+    pointer_at(&mut h, 1, 0.9, None);
+    pointer_at(&mut h, 1, 0.9, Some(false));
+    assert_eq!(velocities(&h), before, "the drag left the notes of the new width alone");
+}
+
+fn row_length(h: &mut Harness<'_, SoundApp>, pitch: u8) -> Option<i64> {
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let grid = h.state_mut().engine.execute("midi.step_grid", &json!({"clip": clip.0})).unwrap();
+    grid["rows"].as_array().unwrap().iter().find(|r| r["pitch"] == pitch).and_then(|r| r["length"].as_i64())
+}
+
+#[test]
+fn a_length_typed_for_a_row_is_set_by_a_click_on_next_steps() {
+    let mut h = harness_with(192_000, true);
+    kick_cell(&mut h, 1);
+    set_length(&mut h, "8");
+    kick_cell(&mut h, 1);
+    type_length(&mut h, "2");
+    let next = h.get_by_role_and_label(Role::Button, "Next steps").rect().center();
+    // The kick row ends before the next page, so the click also takes the cursor to another row.
+    one_frame(&mut h, egui::PointerButton::Primary, &[(next, Some(true)), (next, Some(false))]);
+    h.run_steps(3);
+    assert!(has_snare_cell(&h, 17), "the next page shows");
+    assert_eq!(row_length(&mut h, 36), Some(2));
+}
+
+#[test]
+fn a_bar_keeps_its_velocity_when_the_row_cannot_be_written() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let e = &mut h.state_mut().engine;
+    e.execute("midi.step_row", &json!({"clip": clip.0, "pitch": 36, "length": 16, "step_size": "1/64T"})).unwrap();
+    // A clip pulled out so far that the row's repeats are too many to write: the engine refuses every change to it.
+    e.session_mut().find_clip_mut(clip).unwrap().length = 6_000_000_000;
+    h.run_steps(3);
+    let before = velocities(&h);
+    assert_eq!(bar_value(&h, 1), Some(100.0));
+    pointer_at(&mut h, 1, 0.3, Some(true));
+    assert_eq!(velocities(&h), before, "nothing was written");
+    assert_eq!(bar_value(&h, 1), Some(100.0));
+    pointer_at(&mut h, 1, 0.3, Some(false));
+}

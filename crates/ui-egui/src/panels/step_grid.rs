@@ -200,6 +200,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let mut toggle: Option<(Cursor, bool)> = None;
     let mut velocity_delta = 0;
 
+    // The page buttons move the cursor, and a click in a row does too. The row's controls stay where they are until the
+    // next frame: a length typed for the row is entered only while its field is drawn.
+    let controls_row = cursor.pitch;
     let before = page;
     ui.horizontal_wrapped(|ui| {
         // Before the page buttons, so Tab goes from those straight into the grid.
@@ -244,8 +247,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
         None => rows::Setup { length: g.steps, size: "1/16".into() },
     };
     let mut row_change: Option<(u8, Value)> = None;
-    // A click below moves the cursor. The controls and the lane stay on this row until the next frame: a length typed for
-    // it is entered now, and the page shown is still its own.
+    // A click below moves the cursor. The lane stays on this row until the next frame: the page shown is still its own.
     let shown_row = cursor.pitch;
     // The editor can be narrower than the grid: the header and the rows scroll sideways together.
     egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
@@ -279,7 +281,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                 let name = row_name(pitch);
                 ui.painter().text(pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0), Align2::RIGHT_CENTER, &name, regular(12.0), t.text);
                 let setup = Rect::from_min_size(pos2(area.min.x + MARGIN + NAME_WIDTH, y), vec2(SETUP_WIDTH - 8.0, CELL));
-                if pitch == shown_row {
+                if pitch == controls_row {
                     setup_at = Some((pitch, setup));
                 } else {
                     // The other rows say how they are set up; a click brings the controls there.
@@ -393,6 +395,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             x: &x_of,
             origin: g.origin,
             steps: cells,
+            step_ticks: rows::step_ticks(&setup_of(shown_row).size),
             cut: if own { 0.0 } else { cut },
             odd_beat: &odd_beat,
         };
@@ -457,10 +460,10 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     if velocity_delta != 0
         && let Some(v) = on.get(&(cursor.pitch, cursor.step))
     {
-        set_step(app, clip.0, cursor, true, Some((i64::from(*v) + velocity_delta).clamp(1, 127)));
+        set_step(app, clip.0, cursor, "velocity", (i64::from(*v) + velocity_delta).clamp(1, 127));
     }
     if let Some((c, was_on)) = toggle {
-        set_step(app, clip.0, c, !was_on, None);
+        set_step(app, clip.0, c, "on", !was_on);
     }
     if let Some((pitch, params)) = row_change {
         rows::apply(app, clip.0, pitch, params);
@@ -488,6 +491,8 @@ struct Lane<'a> {
     origin: i64,
     /// How many steps the row has.
     steps: i64,
+    /// How long each of them is, in ticks.
+    step_ticks: i64,
     /// The part of step 0 that is before the clip.
     cut: f32,
     odd_beat: &'a dyn Fn(i64) -> bool,
@@ -497,9 +502,9 @@ struct Lane<'a> {
 pub(crate) const VELOCITY_GESTURE: &str = "step_velocity";
 
 /// Which lane a drag started on: clip, row, page, and the grid's mapping of notes to steps (where step 0 starts, how many
-/// steps there are, whether they are the row's own). A change of any of them ends the drag's memory, so a meter or tempo edit, or a move of the clip, that
-/// puts other notes in the columns does not leave the drag writing the notes of the old ones.
-type Gesture = (u64, u8, i64, i64, i64, bool);
+/// steps there are, whether they are the row's own, how long one is). A change of any of them ends the drag's memory, so a meter, tempo or step
+/// width edit, or a move of the clip, that puts other notes in the columns does not leave the drag writing the notes of the old ones.
+type Gesture = (u64, u8, i64, i64, i64, bool, i64);
 
 /// What a lane drag keeps between frames.
 #[derive(Clone, Default)]
@@ -528,27 +533,29 @@ fn velocity_at(y: f32, bars: Rect) -> u8 {
 /// Sets the velocity of one note of `step` to `v`: the one this drag wrote there before, or else the step's own,
 /// which the lane shows. By index, so a second note in the step keeps its own. A step the drag has written leaves
 /// that note alone once another edit has moved or removed it: the step's own note is not the drag's to change then.
-fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, (usize, Note)>) {
+/// True when a row of its own now has `v` on that step; the bars of other rows are read back from `written`.
+fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &mut HashMap<i64, (usize, Note)>) -> bool {
     if l.own {
         // The step's note in every repeat. A call that changes nothing adds no undo step.
-        let p = json!({"clip": l.clip, "pitch": l.pitch, "step": step, "on": true, "velocity": v});
+        let p = json!({"clip": l.clip, "pitch": l.pitch, "step": step, "velocity": v});
         let in_use = super::midi_editor::notes_in_use(app);
-        match app.engine.execute_merged("midi.step_set", &p, VELOCITY_GESTURE) {
+        return match app.engine.execute_merged("midi.step_set", &p, VELOCITY_GESTURE) {
             Ok(reply) => {
                 if let Some((clip, notes)) = in_use {
                     super::midi_editor::follow_notes(app, clip, notes.as_deref(), &reply);
                 }
+                true
             }
             Err(e) => {
                 app.show_command_error("midi.step_set", &e);
                 log::warn!("midi.step_set: {e}");
+                false
             }
-        }
-        return;
+        };
     }
     let before = app.engine.session_arc();
-    let Some((_, clip)) = before.find_clip(ClipId(l.clip)) else { return };
-    let ClipContent::Midi { sequence } = &clip.content else { return };
+    let Some((_, clip)) = before.find_clip(ClipId(l.clip)) else { return false };
+    let ClipContent::Midi { sequence } = &clip.content else { return false };
     let tick = |at| before.tempo.samples_to_ticks(at, before.sample_rate);
     // A note past the clip's end does not sound, so it is no step's.
     let clip_end = tick(clip.end()) - tick(clip.start);
@@ -571,10 +578,10 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
                 .map(|(i, n)| (i, *n))
         }
     };
-    let Some((index, note)) = target else { return };
+    let Some((index, note)) = target else { return false };
     // Only a real change goes to the engine: a call that changes nothing would still add an undo step.
     if note.velocity == v {
-        return;
+        return false;
     }
     let p = json!({"clip": l.clip, "indices": [index], "values": [v]});
     let in_use = super::midi_editor::notes_in_use(app);
@@ -596,6 +603,7 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
             log::warn!("midi.notes_velocity: {e}");
         }
     }
+    false
 }
 
 /// A lane under the grid with one bar per on-step of the cursor row. Pressing or dragging with the primary button
@@ -614,7 +622,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     let last_key = Id::unique("step_grid_lane_last");
     let at = |i: i64| l.first_step + i;
     let mut shown: HashMap<i64, u8> = (0..l.count).filter_map(|i| Some((at(i), *on.get(&(l.pitch, at(i)))?))).collect();
-    let gesture = (l.clip, l.pitch, l.first_step, l.origin, l.steps, l.own);
+    let gesture = (l.clip, l.pitch, l.first_step, l.origin, l.steps, l.own, l.step_ticks);
     // egui presses a widget with any button. The release frame still carries the drag's last position.
     let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     // A press here is a drag at once: before egui has told a drag from a click, a release that also moved the
@@ -652,8 +660,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
                 let y = if span == 0 { pos.y } else { drag.y + (pos.y - drag.y) * k as f32 / span as f32 };
                 if let Some(bar) = shown.get_mut(&step) {
                     let v = velocity_at(y, bars);
-                    set_lane_velocity(app, l, step, v, &mut drag.written);
-                    if l.own {
+                    if set_lane_velocity(app, l, step, v, &mut drag.written) {
                         *bar = v;
                     }
                 }
@@ -705,11 +712,10 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     }
 }
 
-fn set_step(app: &mut SoundApp, clip: u64, c: Cursor, on: bool, velocity: Option<i64>) {
-    let mut p = json!({"clip": clip, "pitch": c.pitch, "step": c.step, "on": on});
-    if let Some(v) = velocity {
-        p["velocity"] = Value::from(v);
-    }
+/// Turns a step on or off (`what` is `on`) or changes the velocity of the notes it has.
+fn set_step(app: &mut SoundApp, clip: u64, c: Cursor, what: &str, value: impl Into<Value>) {
+    let mut p = json!({"clip": clip, "pitch": c.pitch, "step": c.step});
+    p[what] = value.into();
     // `run` keeps the piano roll's selection on its notes.
     let _ = app.run("midi.step_set", p);
 }

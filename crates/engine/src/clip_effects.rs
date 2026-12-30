@@ -281,6 +281,36 @@ pub(crate) fn drop_step_rows(s: &mut Session, clip: ClipId) {
     }
 }
 
+/// Moves the step rows of `clip` with its notes before all of them are transposed. A row whose pitch would leave the key
+/// range has its notes pressed onto the last key: they are an ordinary row there, and so is a row that shares that key
+/// with other notes pressed onto it, which would otherwise count as its own.
+pub(crate) fn transpose_step_rows(s: &mut Session, clip: ClipId, semitones: i64) {
+    let rows = ClipEffects::of(s, clip).step_rows;
+    if rows.is_empty() {
+        return;
+    }
+    let pitches: std::collections::BTreeSet<i64> = match s.find_clip(clip).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| i64::from(n.pitch)).collect(),
+        _ => return,
+    };
+    // Whether notes from further out than `from` are pressed onto the key that its row moves to.
+    let shared = |from: i64| match from + semitones {
+        0 if semitones < 0 => pitches.range(..from).next().is_some(),
+        127 if semitones > 0 => pitches.range(from + 1..).next().is_some(),
+        _ => false,
+    };
+    drop_step_rows(s, clip);
+    let prefix = step_row_prefix(clip);
+    for (setting, value) in rows {
+        let Some((pitch, name)) = setting.split_once('.') else { continue };
+        let Ok(pitch) = pitch.parse::<i64>() else { continue };
+        let moved = pitch + semitones;
+        if (0..=127).contains(&moved) && !shared(pitch) {
+            s.edit.values.insert(format!("{prefix}{moved}.{name}"), value);
+        }
+    }
+}
+
 pub(crate) fn step_swing_state_prefix(clip: ClipId) -> String {
     format!("{STEP_SWING_STATE}{}.", clip.0)
 }

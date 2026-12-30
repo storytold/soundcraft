@@ -2100,3 +2100,440 @@ fn a_row_changed_again_leaves_a_hidden_note_that_was_there_before_it() {
     // The new fourth step takes what is there: the second repeat of the three.
     assert_eq!(starts(&mut e, clip, 36), [0, 3 * S, 4 * S, 7 * S, 13 * S]);
 }
+
+fn row_of(e: &mut Engine, clip: u64, pitch: u8) -> Value {
+    let grid = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    grid["rows"].as_array().unwrap().iter().find(|r| r["pitch"] == pitch).cloned().unwrap_or_default()
+}
+
+#[test]
+fn a_transposed_clip_takes_its_rows_along() {
+    let (mut e, clip) = fixture();
+    for step in [0, 4, 8, 12] {
+        set(&mut e, clip, 36, step, true);
+    }
+    set(&mut e, clip, 38, 0, true);
+    e.execute("midi.step_row", &json!({"clip": clip, "pitch": 38, "length": 3})).unwrap();
+    e.execute("event.transpose", &json!({"clips": [clip], "semitones": 2})).unwrap();
+    assert_eq!((&row_of(&mut e, clip, 40)["length"], &row_of(&mut e, clip, 38)["length"]), (&json!(3), &Value::Null));
+    set(&mut e, clip, 38, 1, false);
+    assert_eq!(starts(&mut e, clip, 38), [0, 960, 1920, 2880], "the kick is no row of three steps");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(row_of(&mut e, clip, 38)["length"], 3, "one undo step");
+    e.execute("event.transpose", &json!({"clips": [clip], "semitones": 100})).unwrap();
+    assert!((0..=127).all(|pitch| row_of(&mut e, clip, pitch)["length"].is_null()), "none past the last key");
+}
+
+#[test]
+fn a_velocity_alone_leaves_a_deleted_repeat_out() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    e.execute("midi.step_row", &json!({"clip": clip, "pitch": 36, "length": 4})).unwrap();
+    e.execute("midi.note_delete", &json!({"clip": clip, "indices": [1]})).unwrap();
+    let r = e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 0, "velocity": 80})).unwrap();
+    assert_eq!((&r["added"], &r["updated"]), (&json!(0), &json!(3)));
+    assert_eq!(starts(&mut e, clip, 36), [0, 1920, 2880]);
+    assert!(e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 0})).is_err(), "one of the two is needed");
+}
+
+#[test]
+fn a_row_whose_last_repeat_the_clip_end_cuts_short_keeps_it() {
+    let (mut e, clip) = fixture();
+    let row = |e: &mut Engine| e.execute("midi.step_row", &json!({"clip": clip, "pitch": 36, "length": 2, "step_size": "1/4"})).unwrap();
+    row(&mut e);
+    set(&mut e, clip, 36, 1, true);
+    assert_eq!(starts(&mut e, clip, 36), [960, 2880]);
+    // The end lies a third of a step after the hit at 2880.
+    trim(&mut e, clip, "end", (2880 + 320) * 25);
+    row(&mut e);
+    assert_eq!(starts(&mut e, clip, 36), [960, 2880], "the row is as it was");
+    assert_eq!(row_of(&mut e, clip, 36)["steps"], json!([{"step": 1, "velocity": 100}]));
+    set(&mut e, clip, 36, 1, false);
+    assert!(starts(&mut e, clip, 36).is_empty());
+}
+
+/// A key at the end of the range takes several keys' notes: a row moved there would take them for its own.
+#[test]
+fn a_row_pressed_onto_a_key_with_other_notes_becomes_an_ordinary_one() {
+    for (row_at, other, semitones, end) in [(126, 127, 1, 127), (125, 127, 2, 127), (1, 0, -1, 0)] {
+        let (mut e, clip) = fixture();
+        set(&mut e, clip, row_at, 0, true);
+        e.execute("midi.step_row", &json!({"clip": clip, "pitch": row_at, "length": 3})).unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": other, "start_ticks": S, "length_ticks": S})).unwrap();
+        e.execute("event.transpose", &json!({"clips": [clip], "semitones": semitones})).unwrap();
+        assert!(row_of(&mut e, clip, end)["length"].is_null(), "{row_at} by {semitones}");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(row_of(&mut e, clip, row_at)["length"], 3);
+    }
+    // Alone on its way to the last key it stays a row.
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 126, 0, true);
+    e.execute("midi.step_row", &json!({"clip": clip, "pitch": 126, "length": 3})).unwrap();
+    e.execute("event.transpose", &json!({"clips": [clip], "semitones": 1})).unwrap();
+    assert_eq!(row_of(&mut e, clip, 127)["length"], 3);
+}
+
+#[test]
+fn transposing_several_clips_moves_all_their_rows_in_one_undo_step() {
+    let (mut e, first) = three_step_row();
+    let track = e.session().tracks.iter().find(|t| !t.clips().is_empty()).unwrap().id.0;
+    let second = e.execute("midi.new_clip", &json!({"track": track, "start": CLIP_LEN, "length": CLIP_LEN})).unwrap()["clip"].as_u64().unwrap();
+    set(&mut e, second, 36, 0, true);
+    row(&mut e, second, json!({"length": 5}));
+    e.execute("event.transpose", &json!({"clips": [first, second, first], "semitones": 2})).unwrap();
+    let lengths = |e: &mut Engine, pitch| [first, second].map(|clip| read_row(e, clip, pitch)["length"].clone());
+    assert_eq!(lengths(&mut e, 38), [json!(3), json!(5)]);
+    assert_eq!(lengths(&mut e, 36), [Value::Null, Value::Null]);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(lengths(&mut e, 36), [json!(3), json!(5)]);
+}
+
+#[test]
+fn a_transposed_swung_row_goes_back_without_swing() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 1, true);
+    row(&mut e, clip, json!({"length": 4}));
+    let straight = places(&mut e, clip);
+    swing(&mut e, clip, 100);
+    let swung = places(&mut e, clip);
+    e.execute("event.transpose", &json!({"clips": [clip], "semitones": 2})).unwrap();
+    e.execute("midi.step_row", &json!({"clip": clip, "pitch": 38, "length": 4})).unwrap();
+    assert_eq!(places(&mut e, clip), swung);
+    swing(&mut e, clip, 0);
+    assert_eq!(places(&mut e, clip), straight);
+}
+
+/// A clip nudged off the grid shows a few ticks of the next bar's first step: a row puts no hit there.
+#[test]
+fn a_row_adds_no_hit_in_the_last_ticks_of_a_nudged_clip() {
+    for off in [1, 10, 119] {
+        let (mut e, clip) = fixture_at(off * 25, CLIP_LEN);
+        set(&mut e, clip, 36, 0, true);
+        row(&mut e, clip, json!({"length": 4}));
+        let all = starts(&mut e, clip, 36);
+        assert!(all.iter().all(|start| *start < 3840 - 120), "nudged by {off}: {all:?}");
+    }
+}
+
+#[test]
+fn a_longer_row_takes_nothing_from_a_note_the_clip_end_hides() {
+    let play = |hidden: bool| {
+        // Three quarters, from the start or after a whole bar was trimmed.
+        let (mut e, clip) = fixture_at(0, if hidden { CLIP_LEN } else { 72_000 });
+        row(&mut e, clip, json!({"length": 1, "step_size": "1/4"}));
+        set(&mut e, clip, 36, 0, true);
+        trim(&mut e, clip, "end", 72_000);
+        row(&mut e, clip, json!({"length": 5, "step_size": "1/16T"}));
+        starts(&mut e, clip, 36).into_iter().filter(|start| *start < 2880).collect::<Vec<_>>()
+    };
+    assert_eq!(play(true), play(false));
+}
+
+#[test]
+fn randomize_finds_the_rows_of_a_clip_too_short_for_a_sixteenth() {
+    let (mut e, clip) = fixture_at(0, 2_500);
+    row(&mut e, clip, json!({"length": 1, "step_size": "1/32"}));
+    set(&mut e, clip, 36, 0, true);
+    let r = e.execute("midi.step_randomize", &json!({"clip": clip, "steps": false, "seed": 1})).unwrap();
+    assert_eq!(r["updated"], 1);
+    // With no row the refusal stays.
+    row(&mut e, clip, json!({"reset": true}));
+    assert!(e.execute("midi.step_randomize", &json!({"clip": clip, "seed": 1})).unwrap_err().to_string().contains("too short"));
+}
+
+#[test]
+fn a_swing_record_takes_only_one_of_two_like_notes_into_a_row() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 1, true);
+    swing(&mut e, clip, 100);
+    let (start, length) = places(&mut e, clip)[0];
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": start, "length_ticks": length, "velocity": 50})).unwrap();
+    row(&mut e, clip, json!({"length": 4}));
+    let all = starts(&mut e, clip, 36);
+    assert_eq!(all.iter().filter(|s| **s == start).count(), 2, "both stay: {all:?}");
+    assert_eq!(all.len(), 5, "only one of them is repeated: {all:?}");
+    // The one left out keeps nothing of the record: the swing goes off the repeated one.
+    swing(&mut e, clip, 0);
+    assert!(starts(&mut e, clip, 36).contains(&S), "{:?}", places(&mut e, clip));
+}
+
+#[test]
+fn a_step_shows_and_clears_the_same_note_in_a_row_with_hidden_ones() {
+    let (mut e, clip) = fixture();
+    row(&mut e, clip, json!({"length": 4}));
+    add_note(&mut e, clip, 8 * S - 30, 60);
+    add_note(&mut e, clip, 12 * S - 30, 60);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    let shown = cells(&read_row(&mut e, clip, 36));
+    assert_eq!(shown.len(), 1);
+    set(&mut e, clip, 36, shown[0], false);
+    assert!(!starts(&mut e, clip, 36).contains(&(8 * S - 30)), "{:?}", places(&mut e, clip));
+}
+
+#[test]
+fn the_same_row_again_in_a_trimmed_clip_leaves_an_early_note_alone() {
+    let (mut e, clip) = fixture();
+    add_note(&mut e, clip, 8 * S - 30, S);
+    row(&mut e, clip, json!({"length": 8}));
+    set(&mut e, clip, 36, 3, true);
+    row(&mut e, clip, json!({"length": 8}));
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    let before = places(&mut e, clip);
+    row(&mut e, clip, json!({"length": 8}));
+    assert_eq!(places(&mut e, clip), before);
+}
+
+#[test]
+fn the_same_row_again_leaves_a_swung_first_step_that_is_a_cut_copy() {
+    // One sixteenth into its bar, so step 0 of the clip swings.
+    let (mut e, clip) = fixture_at(6_000, CLIP_LEN);
+    add_note(&mut e, clip, 8 * S - 30, S);
+    row(&mut e, clip, json!({"length": 8}));
+    row(&mut e, clip, json!({"length": 8}));
+    swing(&mut e, clip, 100);
+    let before = places(&mut e, clip);
+    row(&mut e, clip, json!({"length": 8}));
+    assert_eq!(places(&mut e, clip), before);
+}
+
+#[test]
+fn the_same_row_again_leaves_an_early_note_after_the_last_step() {
+    let (mut e, clip) = fixture();
+    add_note(&mut e, clip, 16 * S - 30, 60);
+    row(&mut e, clip, json!({"length": 16}));
+    row(&mut e, clip, json!({"length": 16}));
+    assert_eq!(places(&mut e, clip), [(16 * S - 30, 60)]);
+}
+
+#[test]
+fn the_same_row_again_in_a_trimmed_clip_does_not_move_an_early_note() {
+    let (mut e, clip) = fixture();
+    add_note(&mut e, clip, 8 * S - 30, S);
+    row(&mut e, clip, json!({"length": 8}));
+    row(&mut e, clip, json!({"length": 8}));
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    let before = places(&mut e, clip);
+    row(&mut e, clip, json!({"length": 8}));
+    assert_eq!(places(&mut e, clip), before);
+}
+
+#[test]
+fn the_same_row_again_keeps_the_swing_of_a_clip_whose_start_was_moved() {
+    let (mut e, clip) = fixture();
+    row(&mut e, clip, json!({"length": 1}));
+    set(&mut e, clip, 36, 0, true);
+    swing(&mut e, clip, 50);
+    // 130 ticks later.
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = 3_250;
+    let before = places(&mut e, clip);
+    row(&mut e, clip, json!({"length": 1}));
+    assert_eq!(places(&mut e, clip), before);
+}
+
+fn velocity(e: &mut Engine, clip: u64, index: u64, velocity: u8) {
+    e.execute("midi.note_edit", &json!({"clip": clip, "index": index, "velocity": velocity})).unwrap();
+}
+
+#[test]
+fn early_notes_keep_their_place_after_one_of_them_got_another_velocity() {
+    let (mut e, clip) = fixture();
+    add_note(&mut e, clip, 8 * S - 30, S);
+    row(&mut e, clip, json!({"length": 4}));
+    row(&mut e, clip, json!({"length": 4}));
+    velocity(&mut e, clip, 1, 50);
+    row(&mut e, clip, json!({"length": 4}));
+    let all = places(&mut e, clip);
+    for step in [4, 8, 12] {
+        assert!(all.contains(&(step * S - 30, S)), "step {step}: {all:?}");
+    }
+}
+
+/// A row of four with a short note on step 1 and aftertouch 20 ticks into it.
+fn row_with_pressure(size: &str, start: i64) -> (Engine, u64) {
+    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    let (mut e, clip) = fixture();
+    row(&mut e, clip, json!({"length": 4, "step_size": size}));
+    add_note(&mut e, clip, start, 60);
+    let id = soundcraft_model::ClipId(clip);
+    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+        sequence.ctrls = vec![CtrlEvent { tick: start + 20, channel: 0, kind: CtrlKind::PolyPressure(36), value: 60 }];
+    }
+    (e, clip)
+}
+
+#[test]
+fn aftertouch_goes_with_its_swung_note_to_a_new_step_width() {
+    // Off the off-beat: the swung note and its aftertouch move to the wider step and stay there.
+    let (mut e, clip) = row_with_pressure("1/16", S);
+    swing(&mut e, clip, 100);
+    row(&mut e, clip, json!({"step_size": "1/8"}));
+    let start = starts(&mut e, clip, 36)[0];
+    assert_eq!(pressure(&e, clip), [(start + 20, 60)]);
+    swing(&mut e, clip, 0);
+    assert_eq!(pressure(&e, clip), [(start + 20, 60)]);
+
+    // Onto the off-beat: both get the swing, and give it back with it.
+    let (mut e, clip) = row_with_pressure("1/8", 2 * S);
+    swing(&mut e, clip, 100);
+    row(&mut e, clip, json!({"step_size": "1/16"}));
+    let start = starts(&mut e, clip, 36)[0];
+    assert!(start > S, "swung: {start}");
+    assert_eq!(pressure(&e, clip), [(start + 20, 60)]);
+    swing(&mut e, clip, 0);
+    assert_eq!(pressure(&e, clip), [(S + 20, 60)]);
+}
+
+fn loud(e: &mut Engine, clip: u64) -> Vec<(i64, i64, i64)> {
+    notes(e, clip).iter().map(|n| (n["start"].as_i64().unwrap(), n["length"].as_i64().unwrap(), n["velocity"].as_i64().unwrap())).collect()
+}
+
+#[test]
+fn a_hidden_repeat_edited_by_hand_does_not_survive_a_new_row_length() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    velocity(&mut e, clip, 4, 50);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    row(&mut e, clip, json!({"length": 5}));
+    trim(&mut e, clip, "end", CLIP_LEN);
+    assert!(!starts(&mut e, clip, 36).contains(&(12 * S)), "step 12 is no step of a row of five: {:?}", loud(&mut e, clip));
+}
+
+#[test]
+fn hidden_repeats_do_not_survive_a_new_length_after_the_first_step_was_edited() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    velocity(&mut e, clip, 0, 50);
+    row(&mut e, clip, json!({"length": 5}));
+    trim(&mut e, clip, "end", CLIP_LEN);
+    let old: Vec<_> = [9, 12].into_iter().filter(|s| starts(&mut e, clip, 36).contains(&(s * S))).collect();
+    assert!(old.is_empty(), "steps {old:?} are left of the row of three: {:?}", loud(&mut e, clip));
+}
+
+#[test]
+fn a_hidden_note_from_before_the_row_stays_though_it_looks_like_a_repeat() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    set(&mut e, clip, 36, 12, true);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    row(&mut e, clip, json!({"length": 3}));
+    row(&mut e, clip, json!({"length": 5}));
+    trim(&mut e, clip, "end", CLIP_LEN);
+    assert_eq!(starts(&mut e, clip, 36), [0, 3 * S, 5 * S, 12 * S]);
+}
+
+#[test]
+fn a_hidden_note_stays_when_its_step_number_is_not_in_the_shorter_clip() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    set(&mut e, clip, 36, 13, true);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    row(&mut e, clip, json!({"length": 8}));
+    trim(&mut e, clip, "end", 30_000);
+    row(&mut e, clip, json!({"length": 4}));
+    trim(&mut e, clip, "end", CLIP_LEN);
+    assert_eq!(starts(&mut e, clip, 36), [0, 4 * S, 13 * S]);
+}
+
+#[test]
+fn a_hidden_repeat_goes_though_its_step_also_holds_another_note() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    add_note(&mut e, clip, 12 * S + 20, 30);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    row(&mut e, clip, json!({"length": 5}));
+    trim(&mut e, clip, "end", CLIP_LEN);
+    assert!(!starts(&mut e, clip, 36).contains(&(12 * S)), "{:?}", places(&mut e, clip));
+}
+
+#[test]
+fn hidden_repeats_go_after_all_visible_ones_were_deleted() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    for _ in 0..3 {
+        e.execute("midi.note_delete", &json!({"clip": clip, "indices": [0]})).unwrap();
+    }
+    row(&mut e, clip, json!({"length": 5}));
+    trim(&mut e, clip, "end", CLIP_LEN);
+    assert!(starts(&mut e, clip, 36).is_empty(), "{:?}", places(&mut e, clip));
+}
+
+#[test]
+fn repeats_a_step_command_writes_after_the_clip_grew_go_with_the_row() {
+    for fill in [false, true] {
+        let (mut e, clip) = fixture();
+        trim(&mut e, clip, "end", CLIP_LEN / 2);
+        row(&mut e, clip, json!({"length": 3}));
+        trim(&mut e, clip, "end", CLIP_LEN);
+        if fill {
+            e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 3})).unwrap();
+        } else {
+            set(&mut e, clip, 36, 0, true);
+        }
+        trim(&mut e, clip, "end", CLIP_LEN / 2);
+        row(&mut e, clip, json!({"length": 5}));
+        trim(&mut e, clip, "end", CLIP_LEN);
+        assert!(!starts(&mut e, clip, 36).contains(&(12 * S)), "fill {fill}: {:?}", places(&mut e, clip));
+    }
+}
+
+#[test]
+fn the_same_row_again_leaves_a_hidden_note_in_a_step_the_clip_shows_in_part() {
+    let (mut e, clip) = fixture();
+    add_note(&mut e, clip, 0, 60);
+    add_note(&mut e, clip, 840, 60);
+    trim(&mut e, clip, "end", 840 * 25);
+    row(&mut e, clip, json!({"length": 2, "step_size": "1/16"}));
+    let first = places(&mut e, clip);
+    row(&mut e, clip, json!({"length": 2, "step_size": "1/16"}));
+    assert_eq!(places(&mut e, clip), first, "the same row again changes nothing");
+    row(&mut e, clip, json!({"length": 2, "step_size": "1/32"}));
+    assert!(places(&mut e, clip).contains(&(840, 60)), "the hidden note stays: {:?}", places(&mut e, clip));
+}
+
+#[test]
+fn aftertouch_goes_with_its_note_to_a_new_width_in_a_clip_off_the_bar() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    // Where the clip starts, in ticks from the bar, and the note before and after the change.
+    for (from_bar, was, now, size) in [(480, 0, 480, "1/8"), (480, 240, 960, "1/8"), (240, 0, 240, "1/8"), (1920, 240, 120, "1/32")] {
+        let (mut e, clip) = fixture_at(from_bar * 25, CLIP_LEN);
+        row(&mut e, clip, json!({"length": 4}));
+        add_note(&mut e, clip, was, 60);
+        if let Some(soundcraft_model::ClipContent::Midi { sequence }) =
+            e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).map(|c| &mut c.content)
+        {
+            sequence.ctrls = vec![CtrlEvent { tick: was + 10, channel: 0, kind: CtrlKind::PolyPressure(36), value: 60 }];
+        }
+        row(&mut e, clip, json!({"step_size": size}));
+        assert!(starts(&mut e, clip, 36).contains(&now), "from bar {from_bar}: {:?}", places(&mut e, clip));
+        assert_eq!(pressure(&e, clip), [(now + 10, 60)], "from bar {from_bar}, note at {was}");
+    }
+}
+
+#[test]
+fn a_hidden_note_puts_no_hit_into_an_empty_step_the_clip_end_cuts_short() {
+    for change in ["step_set", "step_fill", "step_row"] {
+        let play = |hidden: bool| {
+            let (mut e, clip) = fixture_at(0, 30_000);
+            row(&mut e, clip, json!({"length": 2}));
+            set(&mut e, clip, 36, 1, true);
+            if !hidden {
+                e.execute("midi.note_delete", &json!({"clip": clip, "indices": [1]})).unwrap();
+            }
+            // 20 ticks into the third step.
+            trim(&mut e, clip, "end", 500 * 25);
+            match change {
+                "step_set" => drop(set(&mut e, clip, 36, 0, true)),
+                "step_fill" => drop(e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 1})).unwrap()),
+                _ => drop(row(&mut e, clip, json!({"length": 3, "step_size": "1/32"}))),
+            }
+            starts(&mut e, clip, 36).into_iter().filter(|start| *start < 500).collect::<Vec<_>>()
+        };
+        assert_eq!(play(true), play(false), "{change}");
+    }
+}

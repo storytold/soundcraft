@@ -132,9 +132,9 @@ impl Beside {
         }
         // Only names of row settings; their values are checked where the rows are read.
         let of_a_row = |setting: &str| {
-            setting
-                .split_once('.')
-                .is_some_and(|(pitch, name)| pitch.parse().is_ok_and(|p: u8| p < 128 && p.to_string() == pitch) && matches!(name, "length" | "size"))
+            setting.split_once('.').is_some_and(|(pitch, name)| {
+                pitch.parse().is_ok_and(|p: u8| p < 128 && p.to_string() == pitch) && matches!(name, "length" | "size" | "filled")
+            })
         };
         let rows = self.step_rows.into_iter().filter(|(setting, _)| of_a_row(setting));
         s.edit.values.extend(rows.map(|(setting, value)| (format!("{}{setting}", step_row_prefix(clip)), value)));

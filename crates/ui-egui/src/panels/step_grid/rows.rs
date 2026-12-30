@@ -20,12 +20,16 @@ pub(super) fn summary(row: &Setup) -> String {
     crate::localized_format!("{length} × {size}", length = row.length, size = row.size)
 }
 
-/// The most steps of `size` in a clip of `steps` sixteenths. The command has the last word at the clip's end.
-fn longest(steps: i64, size: &str) -> i64 {
+/// The ticks of one step of `size`.
+pub(super) fn step_ticks(size: &str) -> i64 {
     let (size, triplet) = size.strip_suffix('T').map_or((size, false), |s| (s, true));
     let denom = size.strip_prefix("1/").and_then(|d| d.parse::<i64>().ok()).filter(|d| *d > 0).unwrap_or(16);
-    let ticks = soundcraft_time::TICKS_PER_QUARTER * 4 / denom * if triplet { 2 } else { 3 } / 3;
-    (steps.saturating_mul(STEP_TICKS) / ticks.max(1)).max(1)
+    (soundcraft_time::TICKS_PER_QUARTER * 4 / denom * if triplet { 2 } else { 3 } / 3).max(1)
+}
+
+/// The most steps of `size` in a clip of `steps` sixteenths. The command has the last word at the clip's end.
+fn longest(steps: i64, size: &str) -> i64 {
+    (steps.saturating_mul(STEP_TICKS) / step_ticks(size)).max(1)
 }
 
 /// The controls of the row the keyboard cursor is in; `steps` is the clip's length in sixteenths and `set_up` whether
@@ -64,6 +68,10 @@ pub(super) fn controls(
             }
         }
         ui.separator();
+        // The same length again: the command fills what a longer clip end has added.
+        if ui.add_enabled(set_up, egui::Button::new(text("Repeat to the clip's end"))).clicked() {
+            change = Some(json!({"length": row.length}));
+        }
         if ui.add_enabled(set_up, egui::Button::new(text("Plain row"))).on_hover_text(text("Stop repeating; the notes stay")).clicked() {
             change = Some(json!({"reset": true}));
         }
