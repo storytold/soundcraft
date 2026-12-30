@@ -135,8 +135,9 @@ if [[ -n "${SIGNING_FPR:-}" ]]; then
   GPG_KEYS=(--gpg-keys="${SIGNING_PUBKEY:?}")
   # A signed bundle's origin verifies updates, which needs the signature service to be live: until
   # the `release` environment variable LINUX_OCI_SIGNATURES_READY is 1, the bundle has no update
-  # source, so `flatpak update` has nothing to fail on.
-  if [[ "${LINUX_OCI_SIGNATURES_READY:-}" != 1 ]]; then OCI_REPO=""; fi
+  # source, so `flatpak update` has nothing to fail on. The shared release workflow may pass the
+  # value on as OCI_SIGNATURES_READY, so a 1 under either name keeps the source.
+  if [[ "${OCI_SIGNATURES_READY:-}" != 1 && "${LINUX_OCI_SIGNATURES_READY:-}" != 1 ]]; then OCI_REPO=""; fi
 else
   warn "SIGNING_FPR is not set: $BASENAME.flatpak is unsigned"
 fi

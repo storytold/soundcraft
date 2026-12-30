@@ -164,10 +164,27 @@ Debian's zsh reads instead.
 - **Flatpak**: the `flatpak` job runs `packaging/linux/flatpak-bundle.sh` on the Linux job's
   tarball (no Rust build) with `flatpak/ai.storyteller.soundcraft.bundle.yml`, then installs the
   bundle and runs `soundcraft-cli --version` in the sandbox. A release build signs the bundle's
-  commit with the ArtCraft Linux release key and embeds the public key. A new installation (no
-  earlier SoundCraft Flatpak) is installed with
-  `flatpak install --user soundcraft-<v>-linux-<arch>.flatpak`; if `ai.storyteller.soundcraft` is
-  already installed from an earlier, unsigned bundle, do the verification steps below **first**.
+  commit with the ArtCraft Linux release key and embeds the public key. Whoever makes a bundle
+  chooses the key inside it, so check every bundle you install by hand against the release key,
+  downloaded separately:
+
+  1. Download the ArtCraft Linux release key from <https://getartcraft.com/keys/artcraft.asc>.
+  2. Run `gpg --show-keys artcraft.asc` and check that the primary fingerprint is
+     `2B76741B414AAD6CD33E631213A005C0B9D7C3ED`. If it isn't, stop.
+  3. Only if `ai.storyteller.soundcraft` is already installed from an earlier, unsigned bundle:
+     turn on verification with that key for the installation's origin, **before** installing the
+     first signed bundle over it:
+     `flatpak remote-modify --user --gpg-verify --gpg-import=artcraft.asc "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
+     Such an origin keeps signature verification off, even when a signed bundle is installed over
+     it. Enabling it after that upgrade is not enough, because the upgrade itself was not verified.
+  4. Install the bundle, checked against the same key:
+     `flatpak install --user --gpg-file=artcraft.asc soundcraft-<v>-linux-<arch>.flatpak`.
+
+  Pass `--gpg-file=artcraft.asc` for every bundle you install by hand, later ones too. Without it
+  Flatpak trusts the key inside the bundle, even with verification on, and keeps trusting it
+  afterwards. The option also refuses an unsigned bundle, so a release made before bundles were
+  signed can't be checked or installed this way. For a system-wide installation, use `--system`
+  instead of `--user` in each command.
 
   A stable bundle's origin updates from the ArtCraft OCI repository, but a signed one only when
   the `release` environment variable `LINUX_OCI_SIGNATURES_READY` is `1` (set it once the
@@ -179,21 +196,6 @@ Debian's zsh reads instead.
   needs Flatpak 1.18 or newer (older releases such as Ubuntu 24.04's 1.14 don't accept the option;
   upgrade Flatpak first):
   `flatpak remote-modify --user --signature-lookaside=https://getartcraft.com/oci-signatures "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
-
-  An installation of `ai.storyteller.soundcraft` whose origin came from an unsigned bundle keeps
-  signature verification off, even when a signed bundle is installed over it. Turn verification on
-  once, **before** installing the first signed bundle over it. Enabling it after that upgrade is
-  not enough, because the upgrade itself was not verified:
-
-  1. Download the ArtCraft Linux release key from <https://getartcraft.com/keys/artcraft.asc>.
-  2. Run `gpg --show-keys artcraft.asc` and check that the primary fingerprint is
-     `2B76741B414AAD6CD33E631213A005C0B9D7C3ED`. If it isn't, stop.
-  3. Turn on verification with that key for the installation's origin:
-     `flatpak remote-modify --user --gpg-verify --gpg-import=artcraft.asc "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
-  4. Install the signed bundle, checked against the same key:
-     `flatpak install --user --gpg-file=artcraft.asc soundcraft-<v>-linux-<arch>.flatpak`.
-
-  For a system-wide installation, use `--system` instead of `--user` in each command.
 
   Both manifests use the freedesktop
   25.08 runtime with Wayland/X11, `dri`, PulseAudio and `xdg-music`; other files go through the
