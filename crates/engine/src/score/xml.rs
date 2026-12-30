@@ -35,7 +35,7 @@ pub fn musicxml(score: &Score, setup: &ScoreSetup) -> String {
     for (n, p) in score.parts.iter().enumerate() {
         let _ = writeln!(x, "<part id=\"P{}\">", n + 1);
         for (m, (bar, voices)) in score.bars.iter().zip(&p.measures).enumerate() {
-            let _ = write!(x, "<measure number=\"{}\" id=\"m{}-{m}\">", m + 1, p.track.0);
+            let _ = write!(x, "<measure number=\"{}\" id=\"m{}-{m}\">", score.first_bar.saturating_add(m as i64), p.track.0);
             if setup.bars_per_system > 0 && m > 0 && m.is_multiple_of(setup.bars_per_system as usize) {
                 x.push_str("<print new-system=\"yes\"/>");
             }

@@ -273,6 +273,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "setup.video_sync_offset",
     "setup.external_timecode_offset",
     "event.add_key_change",
+    "event.renumber_bars",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
@@ -670,7 +671,7 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
 /// disabled) and `ui.menu.invoke` refuses them, so nothing claims an effect it doesn't have
 /// (AGENTS.md rule 15); engine callers still reach them and are told so in the result. Remove one
 /// when its feature lands.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("event.renumber_bars", "bars always start at 1")];
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[];
 
 /// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
@@ -2110,7 +2111,7 @@ mod tests {
             }
         }
         let waiting: Vec<&str> = NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
-        assert!(waiting == ["event.renumber_bars"] && NOT_AVAILABLE_YET.is_empty());
+        assert!(waiting.is_empty() && NOT_AVAILABLE_YET.is_empty());
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let mut paths = Vec::new();
         leaves(&tree(), &mut paths);

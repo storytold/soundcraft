@@ -224,6 +224,8 @@ pub struct Part {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Score {
+    /// The number the session shows for its first bar.
+    pub first_bar: i64,
     pub bars: Vec<Bar>,
     pub parts: Vec<Part>,
 }
@@ -261,7 +263,7 @@ pub fn layout(s: &Session, tracks: &[TrackId], setup: &ScoreSetup) -> Score {
             Part { track, name, clefs, measures }
         })
         .collect();
-    Score { bars, parts }
+    Score { first_bar: s.tempo.first_bar(), bars, parts }
 }
 
 fn write_staff(measures: &mut [Vec<Voice>], staff: usize, notes: &[Played], bars: &[Bar], beats: &[Beat]) {

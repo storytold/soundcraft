@@ -10,7 +10,15 @@ use serde_json::{Value, json};
 
 /// Whether `d` is drawn here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::Number { .. } | Dialog::TempoChange { .. } | Dialog::KeyChange { .. } | Dialog::Fades { .. } | Dialog::Elastic { .. })
+    matches!(
+        d,
+        Dialog::Number { .. }
+            | Dialog::TempoChange { .. }
+            | Dialog::KeyChange { .. }
+            | Dialog::RenumberBars { .. }
+            | Dialog::Fades { .. }
+            | Dialog::Elastic { .. }
+    )
 }
 
 /// What one pass of a form came to.
@@ -29,6 +37,7 @@ fn command(d: &Dialog) -> &str {
         Dialog::Number { cmd, .. } => cmd,
         Dialog::TempoChange { .. } => "event.tempo",
         Dialog::KeyChange { .. } => "event.add_key_change",
+        Dialog::RenumberBars { .. } => "event.renumber_bars",
         Dialog::Elastic { .. } => "clip.elastic_properties",
         _ => "edit.fades_create",
     }
@@ -72,6 +81,20 @@ fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
             let options = options.map(|(tonic, minor)| (format!("{tonic} {}", if minor { "minor" } else { "major" }), key_name(tonic, minor).into()));
             vec![Param::new("key", text("Key"), ParamKind::choice(options.collect(), Some(key.clone())))]
         }
+        Dialog::RenumberBars { bar, to } => {
+            let (low, high) = soundcraft_engine::cmd::BAR_NUMBERS.into_inner();
+            // The bar's number now can be any the session gave it.
+            let row = |id: &'static str, name: &str, value: i64, (low, high): (i64, i64)| {
+                Param::new(id, text(name), ParamKind::number(Some(low as f64), Some(high as f64), value as f64, 1.0, 0))
+                    .codec(absolute(0))
+                    .whole_only()
+            };
+            vec![
+                row("bar", "Bar number now", *bar, (low.min(*bar), (high * 100).max(*bar))),
+                row("to", "New number", *to, (low, high)),
+                Param::content_line("follow", text("The other bars follow. Nothing moves in the session: only the numbers change.")),
+            ]
+        }
         Dialog::Fades { shape } => {
             let options = soundcraft_model::FadeShape::ALL.iter().map(|s| (s.label().to_lowercase(), text(s.label()).into())).collect();
             vec![Param::new("shape", text("Shape"), ParamKind::radio(options, Some(shape.clone())))]
@@ -98,6 +121,9 @@ fn fields(d: &Dialog) -> DialogFields {
         Dialog::Number { value, .. } => DialogFields::from_pairs([("value", FieldValue::Number(*value))]),
         Dialog::TempoChange { bpm, .. } => DialogFields::from_pairs([("bpm", FieldValue::Number(*bpm))]),
         Dialog::KeyChange { key, .. } => DialogFields::from_pairs([("key", FieldValue::Text(key.clone()))]),
+        Dialog::RenumberBars { bar, to } => {
+            DialogFields::from_pairs([("bar", FieldValue::Number(*bar as f64)), ("to", FieldValue::Number(*to as f64))])
+        }
         Dialog::Fades { shape } => DialogFields::from_pairs([("shape", FieldValue::Text(shape.clone()))]),
         Dialog::Elastic { ratio: Some(ratio), .. } => DialogFields::from_pairs([("ratio", FieldValue::Number(*ratio))]),
         // Clips that differ: the field is blank until a ratio is typed.
@@ -119,6 +145,10 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
             if let Some(k) = fields.text("key") {
                 *key = k.to_owned();
             }
+        }
+        Dialog::RenumberBars { bar, to } => {
+            *bar = fields.number("bar").map_or(*bar, |n| n.round() as i64);
+            *to = fields.number("to").map_or(*to, |n| n.round() as i64);
         }
         Dialog::Fades { shape } => {
             if let Some(s) = fields.text("shape") {
@@ -145,6 +175,7 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
         Dialog::Number { cmd, key, value, .. } => Some((cmd.clone(), super::number_params(cmd, key, *value))),
         Dialog::TempoChange { at, bpm } => Some(super::tempo_change_action(*at, *bpm)),
         Dialog::KeyChange { at, key } => Some(("event.add_key_change".into(), json!({"at": at, "key": key}))),
+        Dialog::RenumberBars { bar, to } => Some(("event.renumber_bars".into(), json!({"bar": bar, "to": to}))),
         Dialog::Fades { shape } => Some(("edit.fades_create".into(), json!({"shape": shape}))),
         // The ratio it opened with, also typed again as the field shows it (six decimals), runs nothing: a warped clip
         // isn't rendered again, and clips that differ stay so.

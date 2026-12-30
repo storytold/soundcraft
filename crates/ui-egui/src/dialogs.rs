@@ -140,6 +140,11 @@ pub enum Dialog {
         at: Samples,
         key: String,
     },
+    /// Event › Renumber Bars: the number a bar has and the one it gets.
+    RenumberBars {
+        bar: i64,
+        to: i64,
+    },
     Fades {
         shape: String,
     },
@@ -404,6 +409,7 @@ impl Dialogs {
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::KeyChange { .. } => "key_change",
+            Dialog::RenumberBars { .. } => "renumber_bars",
             Dialog::Spot(_) => "spot",
             Dialog::Fades { .. } => "fades",
             Dialog::Elastic { .. } => "elastic_properties",
@@ -765,6 +771,10 @@ impl Dialogs {
                 let s = e.session();
                 let at = s.edit.selection.start.max(0);
                 Dialog::KeyChange { at, key: key_at(s, at) }
+            }
+            "event.renumber_bars" => {
+                let s = e.session();
+                Dialog::RenumberBars { bar: s.tempo.bar_beat_at(s.edit.selection.start.max(0), s.sample_rate).bar, to: 1 }
             }
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
@@ -1406,6 +1416,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
         Dialog::KeyChange { .. } => "Key Change",
+        Dialog::RenumberBars { .. } => "Renumber Bars",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
@@ -1685,6 +1696,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
                 | Dialog::KeyChange { .. }
+                | Dialog::RenumberBars { .. }
                 | Dialog::Fades { .. }
                 | Dialog::Elastic { .. }
                 | Dialog::Session { .. }

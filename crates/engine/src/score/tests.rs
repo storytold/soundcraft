@@ -181,13 +181,15 @@ fn names_cannot_break_the_file() {
 }
 
 #[test]
-fn renumbering_the_bars_does_not_change_the_score() {
+fn renumbering_the_bars_changes_only_their_numbers_in_the_score() {
     let mut s = session("Keys", &[(60, 0, 960), (62, 9000, 960)]);
     s.tempo.set_meter(s.tempo.bar_start_tick(2), 3, 4).unwrap();
     let from_one = layout(&s, &[], &SETUP);
     for first in [i64::MIN, -3, 0, 5, i64::MAX - 1, i64::MAX] {
         s.tempo.set_first_bar(first);
-        assert!(layout(&s, &[], &SETUP) == from_one, "the score changed with first bar {first}");
+        let score = layout(&s, &[], &SETUP);
+        assert!(musicxml(&score, &SETUP).contains(&format!("<measure number=\"{first}\"")));
+        assert!(Score { first_bar: 1, ..score } == from_one, "the score changed with first bar {first}");
     }
 }
 

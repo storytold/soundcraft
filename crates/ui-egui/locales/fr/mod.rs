@@ -1951,6 +1951,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{}: click to turn off or on · double-click or the icon at the right to open · Shift-click to keep an extra window · right-click to change" => {
             "{} : clic pour désactiver ou activer · double-clic ou icône à droite pour ouvrir · Maj-clic pour garder une fenêtre de plus · clic droit pour changer"
         }
+        "Renumber Bars" => "Renuméroter les mesures",
+        "New number" => "Nouveau numéro",
+        "The other bars follow. Nothing moves in the session: only the numbers change." => {
+            "Les autres mesures suivent. Rien ne bouge dans la session : seuls les numéros changent."
+        }
+        "Bar number now" => "Numéro actuel de la mesure",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

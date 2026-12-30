@@ -45,10 +45,10 @@ fn assert_reports_session_state(v: &Value) {
     }
 }
 
-/// The README text with line breaks and indentation folded to single spaces.
-fn readme() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md");
-    std::fs::read_to_string(path).expect("README.md").split_whitespace().collect::<Vec<_>>().join(" ")
+/// The technical guide with line breaks and indentation folded to single spaces.
+fn guide() -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/technical-guide.md");
+    std::fs::read_to_string(path).expect("docs/technical-guide.md").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Adds one track with default parameters and returns its id.
@@ -61,13 +61,13 @@ fn track<'a>(v: &'a Value, id: &Value) -> &'a Value {
     v["tracks"].as_array().and_then(|ts| ts.iter().find(|t| &t["id"] == id)).unwrap_or_else(|| panic!("track {id} in {v}"))
 }
 
-/// The README describes `session.inspect` as current state plus history labels, not a change report.
+/// The technical guide describes `session.inspect` as current state plus history labels, not a change report.
 #[test]
-fn readme_describes_inspect_as_current_state() {
-    let text = readme();
+fn the_technical_guide_describes_inspect_as_current_state() {
+    let text = guide();
     let sentence =
         ["`session.inspect` returns the session's current state (tracks, clips, mixer, markers)", "and the last undo and redo step labels"];
-    assert!(text.contains(&sentence.join(" ")), "README sentence about session.inspect");
+    assert!(text.contains(&sentence.join(" ")), "the guide's sentence about session.inspect");
     assert!(!text.contains("reports exactly what changed"), "the old change-report wording is back");
 }
 

@@ -101,7 +101,15 @@ pub fn specs() -> Vec<CommandSpec> {
             s.key_signatures.sort_by_key(|k| k.0);
             Ok(json!({}))
         }),
-        cmd!("event.renumber_bars", "Renumber Bars...", ["Event"], None, "{}", always, |_, _| Ok(json!({"note": "bars start at 1"}))),
+        cmd!(
+            "event.renumber_bars",
+            "Renumber Bars...",
+            ["Event"],
+            None,
+            "{to?: the bar's new number, -9999..9999 (default 1), bar?: its number now (default the one at the cursor)} — the others follow; nothing moves",
+            always,
+            renumber_bars
+        ),
         cmd!("event.all_notes_off", "All MIDI Notes Off", ["Event"], Some("Cmd+Shift+."), "{}", always, |e, _| {
             e.transport_requests.push(crate::TransportRequest::AllNotesOff);
             Ok(json!({}))
@@ -889,6 +897,29 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     Ok(json!({"at": t}))
 }
 
+/// Bar numbers a session can have at its start: far more than any lead-in or continued piece needs.
+pub const BAR_NUMBERS: std::ops::RangeInclusive<i64> = -9999..=9999;
+
+/// Gives a bar another number, which the others follow. The tempo map counts from the session's first bar.
+fn renumber_bars(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.renumber_bars";
+    let s = e.session();
+    let here = s.tempo.bar_beat_at(s.edit.selection.start.max(0), s.sample_rate).bar;
+    let whole = |key: &str, d: i64| match p.get(key) {
+        None | Some(Value::Null) => Ok(d),
+        Some(v) => v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64).ok_or_else(|| bad(id, format!("`{key}` must be a whole number"))),
+    };
+    let (bar, to) = (whole("bar", here)?, whole("to", 1)?);
+    if !BAR_NUMBERS.contains(&to) {
+        return Err(bad(id, format!("a bar number is from {} to {}", BAR_NUMBERS.start(), BAR_NUMBERS.end())));
+    }
+    let first = s.tempo.first_bar().saturating_add(to.saturating_sub(bar)).clamp(*BAR_NUMBERS.start(), *BAR_NUMBERS.end());
+    if first != s.tempo.first_bar() {
+        e.session_mut().tempo.set_first_bar(first);
+    }
+    Ok(json!({"first_bar": first}))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::demo::demo_engine;
@@ -1522,6 +1553,28 @@ mod tests {
             assert!(e.execute("markers.edit", &json!({"id": r["id"], "ruler": bad})).is_err(), "{bad}");
         }
         assert_eq!(marker(&e, &r).ruler, 3);
+    }
+
+    /// The bar at the cursor gets the number, the others follow, and nothing moves.
+    #[test]
+    fn renumber_bars_changes_what_positions_are_called_and_not_where_they_are() {
+        let mut e = crate::Engine::default();
+        let bar = |e: &crate::Engine, at| e.session().tempo.bar_beat_at(at, e.session().sample_rate).bar;
+        let two = e.session().tempo.tick_to_samples(e.session().tempo.bar_start_tick(3), e.session().sample_rate);
+        e.execute("edit.select", &json!({"start": two, "end": two})).unwrap();
+        let r = e.execute("event.renumber_bars", &json!({})).unwrap();
+        assert_eq!((r["first_bar"].as_i64(), bar(&e, 0), bar(&e, two)), (Some(-1), -1, 1));
+        // A typed position follows the numbers.
+        e.execute("transport.locate", &json!({"at": "bars_beats:-1|1|000"})).unwrap();
+        e.execute("edit.select", &json!({"start": "bars_beats:1|1|000", "end": "bars_beats:2|1|000"})).unwrap();
+        assert_eq!(e.session().edit.selection.start, two);
+        e.execute("event.renumber_bars", &json!({"bar": 1, "to": 33})).unwrap();
+        assert_eq!((bar(&e, 0), bar(&e, two)), (31, 33));
+        for wrong in [json!({"to": 10_000}), json!({"to": 1.5}), json!({"to": "x"})] {
+            assert!(e.execute("event.renumber_bars", &wrong).is_err(), "{wrong}");
+        }
+        e.undo();
+        assert_eq!(bar(&e, 0), -1);
     }
 
     /// `markers.edit` renumbers with `renumber`, keeping its own number allowed and another's refused.

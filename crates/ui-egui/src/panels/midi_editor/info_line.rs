@@ -25,7 +25,8 @@ fn numbers(typed: &str) -> Vec<i64> {
 
 fn place_of(tempo: &TempoMap, typed: &str) -> Option<i64> {
     let n = numbers(typed);
-    let bar = *n.first()?;
+    // A session can number a bar of its lead-in below 0.
+    let bar = if typed.trim_start().starts_with('-') { -*n.first()? } else { *n.first()? };
     Some(tempo.tick_at_bar_beat(BarBeat { bar, beat: n.get(1).copied().unwrap_or(1), tick: n.get(2).copied().unwrap_or(0) }))
 }
 
@@ -134,6 +135,11 @@ mod tests {
         for tick in [0, 960, 960 * 7 + 13] {
             assert_eq!(place_of(&tempo, &place_text(&tempo, tick)), Some(tick));
             assert_eq!(length_of(&length_text(tick)), Some(tick));
+        }
+        let mut renumbered = tempo.clone();
+        renumbered.set_first_bar(-2);
+        for tick in [0, 960 * 5, 960 * 40] {
+            assert_eq!(place_of(&renumbered, &place_text(&renumbered, tick)), Some(tick));
         }
         assert_eq!(place_of(&tempo, "3"), Some(960 * 8), "a bar alone is its start");
         assert_eq!(length_of("2"), Some(1920));

@@ -263,3 +263,15 @@ fn a_key_change_is_chosen_in_its_window() {
     h.run_steps(3);
     assert_eq!(h.state().engine.session().key_signatures.last().map(|k| k.1.as_str()), Some("C major"));
 }
+
+#[test]
+fn the_bar_at_the_cursor_is_renumbered_in_its_window() {
+    let mut h = harness(demo());
+    let first = |h: &Harness<'_, SoundApp>| h.state().engine.session().tempo.first_bar();
+    h.state_mut().run("edit.select", json!({"start": "bars_beats:3|1|000", "end": "bars_beats:3|1|000"})).unwrap();
+    choose(&mut h, "Event > Renumber Bars...");
+    assert_eq!(first(&h), 1, "nothing is written before OK");
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert_eq!(first(&h), -1, "bar 3 is bar 1");
+}

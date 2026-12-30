@@ -23,7 +23,7 @@ mod downmix;
 mod edit;
 mod edit_more;
 mod event;
-pub use event::marker_target;
+pub use event::{BAR_NUMBERS, marker_target};
 pub use track_more::trim_param;
 pub mod daft_mug;
 pub(crate) mod event_more;
