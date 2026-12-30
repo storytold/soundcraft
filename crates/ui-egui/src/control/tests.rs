@@ -2,7 +2,7 @@ use super::*;
 use crate::Services;
 use egui::{Color32, ColorImage, RawInput, Rect, ViewportCommand, ViewportId, ViewportInfo, pos2, vec2};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -15,6 +15,8 @@ fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
         ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("ui.menu.invoke", json!({"id": "ui.set"})),
+        ("engine.execute", json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": null}})),
+        ("ui.menu.invoke", json!({"id": "ui.shortcut"})),
     ];
     for (method, params) in requests {
         let error = agent_refuses(method, &params, &scope).expect_err(method);
@@ -36,12 +38,66 @@ fn direct_agent_ui_set_is_refused_before_mutation() {
     assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
 }
 
+/// A changed key is easy to miss, and the next press would run another command as the person's own.
+#[test]
+fn an_agent_cannot_change_the_persons_shortcuts() {
+    let mut app = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let params = json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": "Cmd+Alt+K"}});
+    let mut ask = |scope: Option<&Arc<AgentScope>>| {
+        let (reply, _receiver) = channel();
+        let req = match scope {
+            Some(scope) => ControlRequest::for_agent("engine.execute".into(), params.clone(), reply, Arc::clone(scope)),
+            None => ControlRequest::new("engine.execute", params.clone()).0,
+        };
+        let result = handle(&mut app, &egui::Context::default(), &req).expect("the method replies immediately");
+        (result["ok"].clone(), app.ui.shortcuts.is_changed("session.save"))
+    };
+    assert_eq!(ask(Some(&scope)), (json!(false), false));
+    assert_eq!(ask(None), (json!(true), true), "the person's own channel can");
+}
+
 #[test]
 fn local_ui_state_command_remains_available() {
     let mut app = app();
     let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
     assert!(result.is_some_and(|result| result.is_ok()));
     assert!(app.ui.show_about);
+}
+
+#[test]
+fn implicit_plugin_automation_commands_wait_for_plugin_tries() {
+    for (id, params) in [
+        ("automation.write_to_current", json!({})),
+        ("automation.write_to_current", json!({"track": 1})),
+        ("automation.write_to_all", json!({})),
+        ("automation.write_to_all", json!({"track": 1})),
+        ("mix.instrument_param", json!({"track": 1, "param": "cutoff", "value": 0.5})),
+        ("automation.set_point", json!({"track": 1, "param": "plugin:a:7", "at": 0, "value": 0.5})),
+        ("mix.insert_params", json!({"track": 1, "slot": 0, "params": {}})),
+    ] {
+        assert!(control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+    for (id, params) in
+        [("automation.set_point", json!({"track": 1, "param": "volume", "at": 0, "value": 0.0})), ("mix.volume", json!({"track": 1, "db": -3.0}))]
+    {
+        assert!(!control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+}
+
+#[test]
+fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
+    let mut app = app();
+    app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let agent = ControlRequest::for_agent("ui.inspect".into(), json!({}), reply, scope);
+    let seen = handle(&mut app, &ctx, &agent).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_none(), "{seen}");
+    let (own, _receiver) = ControlRequest::new("ui.inspect", json!({}));
+    let seen = handle(&mut app, &ctx, &own).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_some(), "the person's own channel sees it: {seen}");
 }
 
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
@@ -146,6 +202,38 @@ fn a_screenshot_completes_once_and_writes_one_file() {
     assert!(reply.try_recv().is_err(), "a late callback must not produce a second reply");
     assert_eq!(pending_shot_count(&a), 0);
     let _ = std::fs::remove_file(&path);
+}
+
+/// A capture taken before a bounce publishes is written when its file is not the one published, also for a
+/// client that may write only its own folder and read nothing: it can't be asked for again.
+#[test]
+fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let shot = dir.path().join("shot.png");
+    // Keep the screenshot deadline independent of the wait for bounce publication.
+    a.advance_test_clock(Duration::ZERO);
+    let reply = request(&mut a, Some(&shot));
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let callback = take_callback(&out).expect("the request is issued from the UI pass");
+    let roots = AutomationRoots::new(&[], &[dir.path()]).unwrap().unwrap();
+    for pending in &mut a.pending_shots {
+        pending.roots = Some(roots.clone());
+    }
+    let mix = tempfile::tempdir().unwrap().keep().join("Mix.wav");
+    crate::bounce::start(&mut a, &json!({"path": mix, "start": 0, "end": 1024}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !a.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+        assert!(a.bounce.is_some() && std::time::Instant::now() < deadline, "{}", a.ui.status);
+        crate::bounce::step(&mut a, &ctx);
+    }
+    callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::RED)));
+    drain_screenshots(&mut a, &ctx);
+    let v = reply.try_recv().expect("one reply");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(shot.exists());
 }
 
 /// A callback after the deadline sends a timeout and must not create the requested file.
@@ -484,6 +572,106 @@ fn an_undelivered_gesture_is_canceled_without_wedging_the_next_request() {
     assert!(reply.try_recv().is_err(), "handle returns the reply for drain to send");
 }
 
+/// A request whose sender gave up on it before it started does not run, also when it waited behind a scripted
+/// gesture, and the request after it does.
+#[test]
+fn a_request_its_sender_gave_up_on_is_skipped() {
+    for behind_a_gesture in [false, true] {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        crate::framework::install_headless(&ctx);
+        warm(&mut a, &ctx);
+        let session = soundcraft_engine::inspect::session(&a.engine, true);
+        let undo = a.engine.undo_history();
+        let (tx, rx) = channel();
+        a.control_rx = Some(rx);
+        if behind_a_gesture {
+            tx.send(ControlRequest::new("ui.move", json!({"x": 10.0, "y": 10.0})).0).unwrap();
+            drain(&mut a, &ctx);
+            assert!(gesture_pending(&a), "the move waits for a UI pass");
+        }
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "track.new", "params": {"count": 1}}));
+        let dispatch = req.dispatch.clone();
+        tx.send(req).unwrap();
+        let (req, next) = ControlRequest::new("session.inspect", json!({"detail": "full"}));
+        tx.send(req).unwrap();
+        if behind_a_gesture {
+            drain(&mut a, &ctx);
+        }
+        let told = dispatch.give_up();
+        assert!(told.contains("not run"), "behind a gesture: {behind_a_gesture}: {told}");
+        drop(reply);
+
+        deliver_gestures(&mut a, &ctx);
+        drain(&mut a, &ctx);
+        let v = next.try_recv().expect("the next request runs");
+        assert!(v["result"] == session, "behind a gesture: {behind_a_gesture}: the abandoned request changed the session");
+        assert_eq!(a.engine.undo_history(), undo, "behind a gesture: {behind_a_gesture}: Undo gained the abandoned request");
+    }
+}
+
+/// Whatever ends a take (Stop, Record again, a locate) and a command that waits for the take, sent together: the
+/// command runs once the take has ended, instead of being refused.
+#[test]
+fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    for (ends, params) in
+        [("transport.stop", json!({})), ("transport.toggle", json!({})), ("transport.record", json!({})), ("transport.locate", json!({"at": 0}))]
+    {
+        let mut a = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        a.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = a.engine.session().tracks[0].id;
+        a.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        a.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        a.run("transport.record", json!({})).unwrap();
+        a.handle_transport(0.0);
+        assert!(a.engine.transport.recording);
+        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
+        a.handle_transport(0.5);
+
+        let (tx, rx) = channel();
+        a.control_rx = Some(rx);
+        let send = |cmd: &str, params: Value| {
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command": cmd, "params": params}));
+            tx.send(req).unwrap();
+            reply
+        };
+        let refused = send("track.new", json!({"name": "Too early", "kind": "audio", "format": "mono"}));
+        let ended = send(ends, params);
+        let made = send("track.new", json!({"name": "After", "kind": "audio", "format": "mono"}));
+        for _ in 0..3 {
+            let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+        }
+        let refused = refused.try_recv().unwrap();
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{ends}: before it, still refused: {refused}");
+        assert_eq!(ended.try_recv().unwrap()["ok"], true, "{ends}");
+        let made = made.try_recv().unwrap();
+        assert_eq!(made["ok"], true, "{ends}: {made}");
+        assert!(!a.engine.transport.recording, "{ends}");
+        assert_eq!(a.engine.session().track(keys).map(|t| t.clips().len()), Some(1), "{ends}: the take is placed");
+        assert!(a.engine.session().track_by_name("After").is_some(), "{ends}");
+    }
+}
+
+/// A gesture that started and is answered after a later UI pass can still apply, so a sender that stops waiting for
+/// it is not told that it did not run.
+#[test]
+fn a_started_gesture_given_up_on_may_still_apply() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    let (tx, rx) = channel();
+    a.control_rx = Some(rx);
+    let (req, reply) = ControlRequest::new("ui.move", json!({"x": 10.0, "y": 10.0}));
+    let dispatch = req.dispatch.clone();
+    tx.send(req).unwrap();
+    drain(&mut a, &ctx);
+    assert!(reply.try_recv().is_err(), "the move is answered after a UI pass");
+    let told = dispatch.give_up();
+    assert!(told.contains("may still apply"), "{told}");
+}
+
 /// An expired scripted click sends no synthetic release, so it cannot click or drop, and a fresh click still
 /// works.
 #[test]
@@ -534,6 +722,87 @@ fn a_timed_out_consumed_press_cancels_without_clicking_and_the_next_click_works(
         assert_eq!(reply.try_recv().unwrap()["ok"], true);
         assert!(a.engine.session().track(kick).unwrap().mixer.mute, "a completed click still works normally");
         assert!(!a.synthetic_pointer_active && !a.cancel_synthetic_pointer);
+    }
+}
+
+#[test]
+fn a_scripted_click_holds_its_modifiers_until_its_release_and_no_longer() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let row = a.edit_layout.rows[0].1;
+    let pos = pos2(row[0] + 109.0, row[1] + 28.0);
+    let click = json!({"x": pos.x, "y": pos.y, "alt": true});
+    let muted = |a: &SoundApp| a.engine.session().tracks.iter().filter(|t| t.mixer.mute).count();
+
+    let mut held = raw_input(800.0, 600.0, 8192);
+    held.events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+    let _ = frame(&mut a, &ctx, held);
+    let (req, reply) = ControlRequest::new("ui.click", click.clone());
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    deliver_gestures(&mut a, &ctx);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(muted(&a) > 1, "Alt-click on Mute mutes every track, a plain click one");
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let (now, told) = ctx.input(|i| (i.modifiers, i.events.contains(&egui::Event::ModifiersChanged(egui::Modifiers::SHIFT))));
+    assert_eq!((now, told), (egui::Modifiers::SHIFT, true), "after the click, as an event for those who follow events");
+
+    let (req, reply) = ControlRequest::new("ui.click", click);
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(ctx.input(|i| i.pointer.primary_down() && i.modifiers.alt), "the press holds Alt");
+    a.advance_test_clock(Duration::from_secs(16));
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert_eq!(reply.try_recv().unwrap()["ok"], false, "the click expired before its release");
+    let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert_eq!(ctx.input(|i| i.modifiers), egui::Modifiers::SHIFT, "after the expired click");
+}
+
+#[test]
+fn a_scripted_drag_holds_its_modifiers_while_it_moves() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let (req, _reply) = ControlRequest::new("ui.drag", json!({"x": 300.0, "y": 300.0, "to_x": 400.0, "to_y": 320.0, "steps": 4, "shift": true}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    let mut down = 0;
+    while gesture_pending(&a) {
+        let mut raw = raw_input(800.0, 600.0, 8192);
+        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        let _ = frame(&mut a, &ctx, raw);
+        if ctx.input(|i| i.pointer.primary_down()) {
+            down += 1;
+            assert!(ctx.input(|i| i.modifiers.shift), "pass {down} of the drag");
+        }
+    }
+    assert!(down > 1, "the drag spans passes");
+}
+
+#[test]
+fn a_scripted_ctrl_press_is_delivered_as_the_button_a_mouse_gives() {
+    use egui::os::OperatingSystem::{Mac, Windows};
+    for (os, alt, secondary) in [(Mac, false, true), (Mac, true, false), (Windows, false, false)] {
+        for method in ["ui.click", "ui.drag"] {
+            let (mut a, ctx) = (app(), egui::Context::default());
+            ctx.set_os(os);
+            crate::framework::install_headless(&ctx);
+            warm(&mut a, &ctx);
+            let at = json!({"x": 300.0, "y": 300.0, "to_x": 340.0, "to_y": 300.0, "ctrl": true, "alt": alt});
+            let (req, reply) = ControlRequest::new(method, at);
+            assert!(handle(&mut a, &ctx, &req).is_none());
+            let mut held = Vec::new();
+            for _ in 0..64 {
+                if !gesture_pending(&a) {
+                    break;
+                }
+                let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+                held.extend(ctx.input(|i| i.pointer.any_down().then(|| i.pointer.secondary_down())));
+            }
+            assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "{method} on {os:?}, alt {alt}");
+            assert!(!held.is_empty() && held.iter().all(|s| *s == secondary), "{method} on {os:?}, alt {alt}: {held:?}");
+        }
     }
 }
 
@@ -955,6 +1224,74 @@ fn a_timed_out_track_drag_cancels_without_dropping_and_the_next_drag_works() {
     assert!(!ctx.input(|i| i.pointer.any_down()));
 }
 
+/// Windows and macOS report which mouse buttons are really down, and none is during a scripted drag.
+#[test]
+fn a_scripted_drag_lasts_until_its_release_where_the_system_reports_no_button_down() {
+    use craft_window::system::{FakeSystem, HeldButtons};
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let system = Arc::new(FakeSystem::new());
+    system.set_buttons_held(Some(HeldButtons::NONE));
+    crate::framework::install_with(&ctx, craft_host::target::ShellInfo::default(), system).unwrap();
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    // A frame as the desktop app runs it: the runtime reads the system's buttons in `before_input`.
+    let app_frame = |a: &mut SoundApp, ctx: &egui::Context, mut raw: RawInput| {
+        a.raw_input_hook(ctx, &mut raw);
+        a.before_input(ctx, &raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            a.logic(ui.ctx());
+            a.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    let order = |a: &SoundApp| a.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+    let before = order(&a);
+    let (first, third) = (a.edit_layout.rows[0].1, a.edit_layout.rows[2].1);
+    let params = json!({"x": first[0] + 40.0, "y": first[1] + 12.0, "to_x": first[0] + 40.0, "to_y": third[1], "steps": 6});
+
+    let (req, reply) = ControlRequest::new("ui.drag", params.clone());
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    for _ in 0..4 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert!(ctx.input(|i| i.pointer.primary_down()), "the press holds while the pointer moves");
+    a.advance_test_clock(Duration::from_secs(16));
+    for _ in 0..3 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+    assert!(!ctx.input(|i| i.pointer.any_down()), "a timed-out drag leaves no button held");
+    assert_eq!(order(&a), before, "and drops nothing");
+
+    let (req, reply) = ControlRequest::new("ui.drag", params);
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    // Bounded like `deliver_gestures`: the frozen clock never expires a gesture that stays pending.
+    for _ in 0..MAX_SYNTHETIC_EVENTS + 16 {
+        if !gesture_pending(&a) {
+            break;
+        }
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    let mut moved = before;
+    moved.swap(0, 1);
+    assert_eq!(order(&a), moved, "the track lands where the drag let go");
+
+    // Once the script is done, a press whose release the window missed ends as before.
+    let press =
+        egui::Event::PointerButton { pos: pos2(300.0, 300.0), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    raw.events.push(press);
+    // The scripted gesture's grace, in which real pointer events are ignored, runs out first.
+    for _ in 0..8 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    app_frame(&mut a, &ctx, raw);
+    assert!(ctx.input(|i| i.pointer.primary_down()));
+    app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(!ctx.input(|i| i.pointer.primary_down()));
+}
+
 /// Wheel scrolls use line units and report `wheel`; point scrolls use trackpad phases and report `trackpad`, both
 /// only after delivery.
 #[test]
@@ -977,6 +1314,21 @@ fn scroll_reports_the_wheel_and_trackpad_sources_after_delivery() {
     deliver_gestures(&mut a, &ctx);
     let v = reply.try_recv().expect("trackpad scroll replies after its events were applied");
     assert_eq!(v["result"]["source"], "trackpad");
+}
+
+/// Something that moves a step per notch, like an insert list, goes as far as the script asked for in lines.
+#[test]
+fn a_scripted_wheel_turns_one_notch_per_line() {
+    let events = |params: Value| {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        let (req, _reply) = ControlRequest::new("ui.scroll", params);
+        assert!(handle(&mut a, &ctx, &req).is_none(), "the reply waits for delivery");
+        let wheel = |e: &egui::Event| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None };
+        a.synthetic.iter().filter_map(wheel).collect::<Vec<_>>()
+    };
+    let one = events(json!({"x": 10.0, "y": 10.0, "dy": -1.0, "unit": "line"}));
+    assert_eq!(one, events(json!({"x": 10.0, "y": 10.0, "dy": -1.0, "unit": "line", "steps": 1})));
+    assert_eq!(events(json!({"x": 10.0, "y": 10.0, "dy": -3.0, "unit": "line"})), one.repeat(3));
 }
 
 #[test]
@@ -1013,6 +1365,66 @@ fn menu_invoke_refuses_the_object_command() {
     assert_eq!(flags(&app), before, "no track's object flag changed");
 }
 
+/// The Object view leaf has no command of its own, so a request that names only its menu path, or
+/// gives an empty `id` beside it, still gets the reason it is not available.
+#[test]
+fn menu_invoke_gives_the_reason_for_the_object_leaf_without_a_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let path = "View > Mix Window Views > Object";
+    for params in [json!({"path": path}), json!({"path": path, "id": ""})] {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("object routing isn't implemented")), "{params}: {v}");
+    }
+}
+
+/// Disk Allocation has no window, so `ui.menu.invoke` refuses it whether the caller names its
+/// command or its menu path, instead of answering that it was invoked.
+#[test]
+fn menu_invoke_refuses_disk_allocation_by_id_or_path() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let params = [
+        json!({"id": "setup.disk_allocation"}),
+        json!({"path": "Setup > Disk Allocation..."}),
+        json!({"path": "Setup > Disk Allocation...", "id": ""}),
+    ];
+    for params in params {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("no window")), "{params}: {v}");
+    }
+}
+
+/// `ui.menu.invoke` of a command that waits for the take being recorded fails with the engine's reason instead of
+/// answering as if it was dispatched; after Stop the same call opens the dialog.
+#[test]
+fn menu_invoke_reports_a_command_that_waits_for_the_take() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, id: &str| {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": id}));
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    let tracks = app.engine.session().tracks.len();
+    app.engine.transport.recording = true;
+    for id in ["ui.new_tracks_dialog", "track.new", "session.new"] {
+        let v = invoke(&mut app, id);
+        assert_eq!(v["ok"], false, "{id}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{id}: {v}");
+        assert!(app.dialogs.open.is_none(), "{id}: no dialog opened");
+        assert!(app.engine.transport.recording, "{id}: the take goes on");
+    }
+    assert_eq!(app.engine.session().tracks.len(), tracks);
+    app.engine.transport.recording = false;
+    let v = invoke(&mut app, "ui.new_tracks_dialog");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"]["dialog"], "new_tracks", "{v}");
+}
+
 /// The disabled Object view leaf is refused even when the caller names the command it sits under,
 /// while that command's other leaves still run.
 #[test]
@@ -1029,6 +1441,28 @@ fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
     assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
     let v = invoke(&mut app, "Comments");
     assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
+}
+
+/// `ui.menu.invoke` refuses the Solo Mode leaves for AFL, PFL and Momentary, which the engine
+/// refuses too, instead of answering that it invoked them; SIP, Latch and X-OR still run.
+#[test]
+fn menu_invoke_refuses_the_unavailable_solo_modes() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp, leaf: &str| {
+        let params = json!({"id": "options.solo_mode", "path": format!("Options > Solo Mode > {leaf}")});
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params);
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)", "Momentary"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], false, "{leaf}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{leaf}: {v}");
+    }
+    for leaf in ["X-OR (Cancels Previous Solo)", "Latch", "SIP (Solo In Place)"] {
+        let v = invoke(&mut app, leaf);
+        assert_eq!(v["ok"], true, "{leaf}: {v}");
+    }
 }
 
 /// A request on the person's own channel may write anywhere on this computer, but a path on
@@ -1155,4 +1589,191 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     a.dialogs.open = None;
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
+}
+
+#[test]
+fn menu_invoke_reports_preferences_refused_while_bounce_is_open() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp| {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "setup.preferences"}));
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    let direct = app.run("setup.preferences", json!({"value": true})).unwrap_err();
+    let result = invoke(&mut app);
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["error"], direct);
+    assert!(!app.ui.show_preferences);
+    app.dialogs.open = None;
+    assert_eq!(invoke(&mut app)["ok"], true);
+    assert!(app.ui.show_preferences);
+}
+
+/// `ui.system_usage` replies with the memory and disk figures Window › System Usage shows.
+#[test]
+fn system_usage_replies_with_the_memory_and_disk_figures() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let (req, _reply) = ControlRequest::new("ui.system_usage", json!({}));
+    let v = handle(&mut a, &ctx, &req).expect("system usage replies immediately");
+    assert_eq!(v["ok"], true, "{v}");
+    for key in ["process_bytes", "audio_bytes", "disk_cache_bytes", "streamed_files", "late_samples", "failed_reads"] {
+        assert!(v["result"].get(key).is_some(), "{key} in {v}");
+    }
+    assert!(v["result"]["audio_bytes"].as_u64().is_some_and(|b| b > 0), "the demo's decoded audio counts: {v}");
+}
+
+/// Two tracks with a short clip each, and the request to bounce their stems into `dir`.
+fn stems_request(dir: &Path) -> (SoundApp, ControlRequest, Receiver<Value>) {
+    let mut a = app();
+    a.engine = soundcraft_engine::Engine::default();
+    let s = a.engine.session_mut();
+    for (name, level) in [("Kick", 0.5_f32), ("Lead", 0.25)] {
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some(name));
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+        let source = soundcraft_engine::io::add_source(s, name, audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 4_800);
+        soundcraft_engine::edit::place_clip(s, track, clip);
+    }
+    let params = json!({"command": soundcraft_engine::io::BOUNCE_STEMS_ID, "params": {"dir": dir, "start": 0, "end": 4_800}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    (a, req, reply)
+}
+
+/// Steps the stems bounce until `done`, checking that nothing was answered before.
+fn step_stems(a: &mut SoundApp, ctx: &egui::Context, reply: &Receiver<Value>, done: impl Fn(&SoundApp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done(a) {
+        assert!(Instant::now() < deadline, "{}", a.ui.status);
+        assert!(reply.try_recv().is_err(), "answered before the last stem");
+        crate::bounce::step(a, ctx);
+    }
+}
+
+/// #3701: the stems are rendered over several frames, and the request is answered, as it is for a caller that waits
+/// inside one frame, when the last file is there. A request sent after it waits for it.
+#[test]
+fn a_stems_bounce_runs_over_frames_and_answers_after_the_last_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    let (later, later_reply) = ControlRequest::new("engine.commands", json!({}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(req).unwrap();
+    tx.send(later).unwrap();
+    a.control_rx = Some(rx);
+    drain(&mut a, &ctx);
+    let first = a.bounce.as_ref().unwrap().path().to_path_buf();
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.as_ref().is_none_or(|job| job.path() != first));
+    assert!(first.exists() && a.bounce.is_some(), "the second stem follows the first");
+    assert!(crate::bounce::progress(&a) >= 0.5);
+    drain(&mut a, &ctx);
+    assert!(later_reply.try_recv().is_err(), "a later request ran before the stems were written");
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+    let answer = reply.try_recv().expect("one reply");
+    let files = answer["result"]["files"].as_array().unwrap();
+    assert!(files.len() == 2 && files.iter().all(|f| Path::new(f.as_str().unwrap()).exists()), "{answer}");
+    let params = json!({"dir": dir.path(), "start": 0, "end": 4_800});
+    assert_eq!(a.run(soundcraft_engine::io::BOUNCE_STEMS_ID, params).unwrap(), answer["result"]);
+    drain(&mut a, &ctx);
+    assert_eq!(later_reply.try_recv().unwrap()["ok"], true);
+}
+
+/// The answer and the status line name both the audio and the plugins that the stems were rendered without.
+#[test]
+fn a_stems_bounce_over_frames_names_everything_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    let s = a.engine.session_mut();
+    let (kick, lead) = (s.tracks[0].clips()[0].source().unwrap(), s.tracks[1].id);
+    s.pool.remove(kick);
+    let source = s.track(lead).unwrap().clips()[0].source().unwrap();
+    let huge = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![f32::MAX; 4_800]] };
+    s.pool.insert(source, Arc::new(soundcraft_model::SourceAudio::new(huge)));
+    a.engine.execute("mix.insert", &json!({"track": lead.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    run_request(&mut a, &ctx, &req);
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+    let answer = reply.try_recv().expect("one reply");
+    let result = &answer["result"];
+    assert_eq!(result["missing_audio"], json!([{"audio": "Kick", "track": "Kick"}]), "{answer}");
+    assert_eq!(result["failed_plugins"][0]["track"], "Lead", "{answer}");
+    let status = &a.ui.status;
+    assert!(status.contains("The audio file of Kick on Kick is missing") && status.contains("Gain on Lead"), "{status}");
+}
+
+/// Without a track there is nothing to write: the request is refused, not answered with no files, and leaves no folder.
+#[test]
+fn a_stems_bounce_of_an_empty_session_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let stems = dir.path().join("Stems");
+    let mut a = app();
+    a.engine = soundcraft_engine::Engine::default();
+    let params = json!({"command": soundcraft_engine::io::BOUNCE_STEMS_ID, "params": {"dir": stems}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    run_request(&mut a, &egui::Context::default(), &req);
+    assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
+    assert!(a.bounce.is_none() && a.stems.is_none() && !stems.exists());
+}
+
+/// Stopping a stems bounce answers its request, keeps the stems already written, and forgets a close it held back.
+#[test]
+fn a_stopped_stems_bounce_answers_and_keeps_its_finished_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    run_request(&mut a, &ctx, &req);
+    let first = a.bounce.as_ref().unwrap().path().to_path_buf();
+    step_stems(&mut a, &ctx, &reply, crate::bounce::publishing);
+    assert!(crate::bounce::defer_close(&mut a));
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.as_ref().is_none_or(|job| job.path() != first));
+    let second = a.bounce.as_ref().unwrap().path().to_path_buf();
+    a.quit_requested = true;
+    crate::bounce::step(&mut a, &ctx);
+    assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
+    assert!(a.bounce.is_none() && a.stems.is_none() && !a.bounce_close_pending);
+    assert!(first.exists() && !second.exists());
+}
+
+/// Closing the window during a stems bounce waits for all of its files: whoever asked for them over the control channel
+/// would otherwise get some, and no answer.
+#[test]
+fn a_close_during_a_stems_bounce_waits_for_its_last_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    run_request(&mut a, &ctx, &req);
+    assert!(!crate::bounce::publishing(&a), "the first stem still renders");
+    assert!(crate::bounce::defer_close(&mut a));
+    let mut closed = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.stems.is_some() {
+        assert!(Instant::now() < deadline && !closed, "{}", a.ui.status);
+        let out = ctx.run_logic(&RawInput::default(), |ctx| crate::bounce::step(&mut a, ctx));
+        closed |= out.viewport_commands.get(&ViewportId::ROOT).is_some_and(|v| v.contains(&ViewportCommand::Close));
+    }
+    assert!(closed, "the close is asked for again after the last file");
+    let answer = reply.try_recv().expect("one reply");
+    assert_eq!(answer["result"]["files"].as_array().map(Vec::len), Some(2), "{answer}");
+}
+
+/// Every stem of an agent's request stays inside its folders, not only the one started while the request ran.
+#[cfg(unix)]
+#[test]
+fn the_later_stems_of_an_agent_stay_in_its_folders() {
+    let (inside, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let theirs = outside.path().join("theirs.wav");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let (mut a, mut req, reply) = stems_request(inside.path());
+    let ctx = egui::Context::default();
+    let roots = AutomationRoots::new(&[], &[inside.path()]).unwrap().unwrap();
+    req.agent = Some(Arc::new(AgentScope { roots, folders: json!({}) }));
+    run_request(&mut a, &ctx, &req);
+    let first = a.bounce.as_ref().unwrap().path().to_path_buf();
+    let second = first.with_file_name(first.file_name().unwrap().to_string_lossy().replace("Kick", "Lead"));
+    assert_ne!(first, second);
+    std::os::unix::fs::symlink(&theirs, &second).unwrap();
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+    assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
 }

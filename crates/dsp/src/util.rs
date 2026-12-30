@@ -38,6 +38,24 @@ pub(crate) fn flush(x: f32) -> f32 {
     if (a > 1.0e-25) & (a < f32::INFINITY) { x } else { 0.0 }
 }
 
+/// 180 dB below full scale, far under what 24 bits can hold: a tail that has faded this far has ended.
+pub(crate) const GONE: f32 = 1.0e-9;
+
+/// Whether the last `n` samples written to a ring, the next one going to `pos`, are all below [`GONE`].
+pub(crate) fn wrote_nothing(ring: &[f32], pos: usize, n: usize) -> bool {
+    let gone = |part: &[f32]| part.iter().fold(true, |all, x| all & (x.abs() < GONE));
+    let (before, after) = ring.split_at(pos.min(ring.len()));
+    let round = n.saturating_sub(before.len()).min(after.len());
+    gone(&before[before.len().saturating_sub(n)..]) && gone(&after[after.len() - round..])
+}
+
+/// Whether the first `channels` buffers hold nothing but zeros in their first `frames` samples. Stops at the
+/// first sound, so it costs next to nothing while a track plays. A call without a channel or a sample tells nothing, so it
+/// is not silence: a plugin that counts how long it has been quiet would count time that never passed.
+pub(crate) fn is_silent(io: &[Vec<f32>], frames: usize, channels: usize) -> bool {
+    channels.min(io.len()) > 0 && frames_in(io, frames, channels) > 0 && io.iter().take(channels).all(|c| c.iter().take(frames).all(|x| *x == 0.0))
+}
+
 /// Number of frames a plugin may safely touch.
 pub(crate) fn frames_in(io: &[Vec<f32>], frames: usize, channels: usize) -> usize {
     io.iter().take(channels).map(Vec::len).fold(frames, usize::min)
@@ -90,6 +108,19 @@ impl Smoother {
         self.cur
     }
 
+    /// Whether [`Self::next`] no longer moves the value: it has arrived, or it is so close that the next step
+    /// rounds to nothing. The second can last for good, so `settling` alone would never let a plugin rest.
+    pub(crate) fn is_still(mut self) -> bool {
+        let before = self.cur;
+        self.next() == before
+    }
+
+    /// As [`Self::is_still`], for steps of `n` samples with [`Self::advance`].
+    pub(crate) fn is_still_for(mut self, n: usize) -> bool {
+        let before = self.cur;
+        self.advance(n) == before
+    }
+
     /// Advances `n` samples at once (used for block-rate coefficient updates).
     pub(crate) fn advance(&mut self, n: usize) -> f32 {
         if self.cur != self.target {
@@ -100,6 +131,93 @@ impl Smoother {
             }
         }
         self.cur
+    }
+}
+
+/// How long [`Switch`] takes from one way of playing to another.
+const SWITCH_MS: f32 = 10.0;
+
+/// A setting that picks one of several ways to play, faded when it changes while the sound plays.
+/// A change during a fade waits for its end.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Switch {
+    /// The way being left, and the one that plays. The same outside a fade.
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    /// How far the fade has come, 0 to 1.
+    pub(crate) level: f32,
+    step: f32,
+    fresh: bool,
+}
+
+impl Switch {
+    pub(crate) fn new() -> Self {
+        Self { from: 0, to: 0, level: 1.0, step: 1.0, fresh: true }
+    }
+
+    pub(crate) fn prepare(&mut self, sr: f32) {
+        self.step = 1.0 / ms_to_samples(SWITCH_MS, sr).max(1.0);
+    }
+
+    /// Nothing plays yet: the next setting counts at once.
+    pub(crate) fn reset(&mut self) {
+        self.fresh = true;
+    }
+
+    /// Follows the setting for the next sample. True when a fade begins.
+    #[inline]
+    pub(crate) fn follow(&mut self, wanted: usize) -> bool {
+        if std::mem::take(&mut self.fresh) {
+            (self.from, self.to, self.level) = (wanted, wanted, 1.0);
+        }
+        let begins = self.from == self.to && wanted != self.to;
+        if begins {
+            self.to = wanted;
+            self.level = 0.0;
+        }
+        if self.from != self.to {
+            self.level += self.step;
+            if self.level >= 1.0 {
+                self.level = 1.0;
+                self.from = self.to;
+            }
+        }
+        begins
+    }
+
+    /// How many samples until every way being left has faded out, with `wanted` as the setting:
+    /// what is left of a running fade, and a whole fade more when `wanted` differs from the way
+    /// it fades to, since that change waits for the running fade to end.
+    pub(crate) fn fade_left(&self, wanted: usize) -> usize {
+        if self.fresh {
+            return 0;
+        }
+        let running = if self.from != self.to { self.steps_from(self.level) } else { 0 };
+        let waiting = if wanted != self.to { self.steps_from(0.0) } else { 0 };
+        running.saturating_add(waiting)
+    }
+
+    /// How many `follow` calls take a fade from `level` to its end. It adds the same f32 steps
+    /// `follow` adds, since their rounding can need more calls than `(1 - level) / step`.
+    fn steps_from(&self, mut level: f32) -> usize {
+        let mut n = 0;
+        // The second test keeps a step that cannot move the level from looping for ever.
+        while level < 1.0 && level + self.step > level {
+            level += self.step;
+            n += 1;
+        }
+        n
+    }
+
+    #[inline]
+    pub(crate) fn fading(&self) -> bool {
+        self.from != self.to
+    }
+
+    /// The sound of a fade between `from` and `to`.
+    #[inline]
+    pub(crate) fn mix(&self, from: f32, to: f32) -> f32 {
+        from + (to - from) * self.level
     }
 }
 
@@ -122,6 +240,24 @@ impl DelayLine {
 
     pub(crate) fn clear(&mut self) {
         self.buf.iter_mut().for_each(|x| *x = 0.0);
+    }
+
+    /// Takes over what `other` holds, without allocating. Lines of another size are left as they are.
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        if self.buf.len() == other.buf.len() {
+            self.buf.copy_from_slice(&other.buf);
+            self.pos = other.pos;
+        }
+    }
+
+    /// How many samples the line holds: after this many zeros it holds only zeros.
+    pub(crate) fn room(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Whether the last `n` samples pushed are too quiet to matter.
+    pub(crate) fn pushed_nothing(&self, n: usize) -> bool {
+        wrote_nothing(&self.buf, self.pos, n)
     }
 
     /// Largest delay (in samples) that `read` supports.
@@ -279,6 +415,11 @@ impl DcBlocker {
     pub(crate) fn reset(&mut self) {
         self.x1 = 0.0;
         self.y1 = 0.0;
+    }
+
+    /// Whether what is left in it is smaller than `level`.
+    pub(crate) fn is_below(&self, level: f32) -> bool {
+        self.x1.abs() < level && self.y1.abs() < level
     }
 
     #[inline]

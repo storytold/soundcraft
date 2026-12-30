@@ -1,6 +1,6 @@
 # Architecture
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-11 · **Change:** trivial (recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-26 · **Change:** trivial (mix blocks follow the device callback, up to 512 samples; previously minor: winmm-midi joins L1: MIDI input on Windows; previously trivial: recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
 Nothing below the UI knows about egui, so the interface can be replaced.
@@ -15,8 +15,9 @@ requires Rust 1.95 or later, as does the workspace: the craft-libs crates the mo
 
 ```
 L0  time        midi        video               (standalone: no workspace deps)
-L1  dsp         clap-host   vst3-host   au-host     (plugins; the three hosts are the only crates
-                                                     allowed `unsafe`, confined to their FFI modules)
+L1  dsp         clap-host   vst3-host   au-host     (plugins; the three hosts and winmm-midi, the
+    winmm-midi                                       Windows MIDI input, are the only crates allowed
+                                                     `unsafe`, confined to their FFI modules)
 L2  model                                       (the session document)
 L3  mix                                         (the mix engine)
 L4  engine      playback                        (commands, undo, I/O · audio devices)
@@ -52,16 +53,31 @@ report.
 `soundcraft_mix::MixEngine::render(session, pos, frames, out)` renders one block: clips (gain,
 fades, clip effects) → trim → inserts → pre-fader sends → fader/mute (automation, VCA, trim
 automation) → post-fader sends → pan → busses → aux inputs → master faders. Independent strips
-process in parallel; plugin delay compensation aligns every path, the master faders' inserts included. The same engine renders
+process in parallel (in a bounce, a strip whose hosted plugin gets knob changes stays on the calling thread, as some plugins take them only there); plugin delay compensation aligns every path, the master faders' inserts included, except a monitored input,
+which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it), though heard once on a
+path that shares the main mix's channels; the return of an aux it feeds comes later by the slowest aux return's latency. The same engine renders
 bounces offline (`RangeRender`, streamed to the file block by block) and realtime playback
 (`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).
 
-Device I/O today is the system's *default* output and *default* input device, opened as two
-separate cpal streams; the mix renders 512-sample blocks and resamples to the device rate when
-they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
-(see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
-while recordings are written to disk as they record, a long take going on in a new file.
+Device I/O is the input and output device chosen in the Playback Engine (the system's defaults until
+then), opened as two separate cpal streams. A mix block is as long as the device callback needs, 512
+samples at most (a longer callback takes several), and the mix resamples to the device rate when they
+differ. ASIO is an opt-in build feature (see [`hardware-parity.md`](hardware-parity.md)).
+Long PCM WAV and AIFF sources at the session's
+rate play from disk, a few blocks at a time in memory; other sources are decoded whole into the
+`SourcePool`. Recordings are written to disk as they record, a long take going on in a new file.
+
+Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app:
+about an eighth of the computer's memory (2 GB with 16 GB) unless `setup.disk_cache` or
+*Setup › Playback Engine* says otherwise. That starting size is one the menu offers, from 256 MB
+to 32 GB, goes by what a Linux cgroup (a container, a systemd scope or slice) lets the app use,
+and is 1 GB when the system doesn't say how much memory there is. When the limit is full, blocks
+nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
+next one are always read, even over the limit, for up to eight clips of one file playing at once
+(a ninth at another place in the file is not followed, so its block may not be there). A bounce
+reads the block it renders from in the same way, so the memory in use can pass the limit by the
+blocks being played or bounced at that moment. The waveform overviews are not counted.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
@@ -83,6 +99,7 @@ app as an MCP server. See `control-protocol.md` and `mcp.md`.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-03 | minor | `winmm-midi` joins L1: MIDI input on Windows, with WinMM calls of its own (#1890) |
 | 2026-11-11 | minor | `audio-io` left the layer diagram: audio file formats come from `craft-audio` in craft-libs |
 | 2026-10-30 | trivial | Device I/O: recordings are written to disk as they record (#84), long takes in several files (#888) |
 | 2026-10-13 | trivial | delay compensation includes the master faders' inserts (#351) |

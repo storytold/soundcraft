@@ -20,12 +20,6 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("Edit > Selection > Change Edit to Match Timeline", "edit.timeline_to_selection"),
     ("Edit > Copy Selection to... > New Playlist", "edit.copy_to_new_playlist"),
     ("Edit > Paste Special > Repeat to Fill Selection", "edit.paste_repeat_to_fill"),
-    ("Edit > Trim > Start to Fill Selection", "edit.trim_to_fill_selection"),
-    ("Edit > Trim > End to Fill Selection", "edit.trim_to_fill_selection"),
-    ("Edit > Trim > To File Start", "edit.trim_to_file_boundaries"),
-    ("Edit > Trim > To File End", "edit.trim_to_file_boundaries"),
-    ("Edit > Automation > Glide to Current", "automation.write_range"),
-    ("Edit > Automation > Trim to Current", "automation.write_to_current"),
     ("Track > Bypass Inserts > All", "track.bypass_inserts"),
     ("Track > Mute Sends > All", "track.mute_sends"),
     ("Clip > Rating > none", "clip.rating"),
@@ -69,6 +63,7 @@ pub const ALIASES: &[(&str, &str)] = &[
 // keeps its original command and enablement rather than becoming a direct edit.
 const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
     // Historical catalog paths remain valid when their display names change.
+    ("Setup > Preferences...", "setup.preferences"),
     ("Clip > Elastic Properties", "clip.elastic_properties"),
     ("Options > QuickPunch", "options.quickpunch"),
     ("Options > TrackPunch", "options.trackpunch"),
@@ -189,6 +184,8 @@ pub fn catalog() -> Vec<&'static str> {
 
 /// Command id implementing a catalog entry, if any.
 pub fn implemented_by(entry: &str, extra: &[(&str, &str)]) -> Option<String> {
+    // The catalog retains the historical path; the visible menu uses Settings.
+    let entry = if entry == "Setup > Settings..." { "Setup > Preferences..." } else { entry };
     if let Some((_, id)) = ALIASES
         .iter()
         .chain(crate::catalog_more::ALIASES_MORE.iter())
