@@ -401,6 +401,7 @@ impl Shared {
         self.awaited.fetch_add(1, Ordering::Relaxed);
         let running = self.inside.load(Ordering::SeqCst);
         let start = Instant::now();
+        #[cfg(not(test))]
         let wait = Duration::from_millis(20);
         #[cfg(test)]
         let wait = Duration::from_millis(self.callback_wait.load(Ordering::Relaxed));
