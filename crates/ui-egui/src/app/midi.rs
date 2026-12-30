@@ -569,6 +569,12 @@ impl SoundApp {
         let data = MidiTakeData { events: &events, sysex: &sysex.messages };
         let take = soundcraft_engine::io::add_midi_take(&mut self.engine, range, pass, data, &devices, &inputs, with_audio);
         let (mut clips, mut gaps) = (take.clips.len(), take.gaps);
+        // The inputs dropped in what each part of the take keeps: a mark no part keeps names
+        // nothing.
+        let mut dropped = Dropped::default();
+        if !inputs.is_empty() {
+            dropped.merge(dropped_inputs(&events, range, &devices), take.gaps);
+        }
         let mut made = take.clips;
         let mut spans = std::mem::take(&mut self.midi_take_changes).spans;
         // All is written down now: where each change lies among the entries.
@@ -605,6 +611,7 @@ impl SoundApp {
                     let input = [span.input];
                     let data = MidiTakeData { events, sysex: &sysex.messages };
                     let take = soundcraft_engine::io::add_midi_take(&mut self.engine, part, pass, data, &devices, &input, same_pass);
+                    dropped.merge(dropped_inputs(events, part, &devices), take.gaps);
                     clips += take.clips.len();
                     made.extend(take.clips);
                     gaps = gaps.max(take.gaps);
@@ -630,6 +637,11 @@ impl SoundApp {
                     .collect();
                 let same_pass = with_audio || clips > 0;
                 let take = soundcraft_engine::io::add_midi_recording_parts(&mut self.engine, range, &parts, &devices, same_pass);
+                let mut spans_dropped = Dropped::default();
+                for events in &kept {
+                    spans_dropped.merge(dropped_inputs(events, range, &devices), 0);
+                }
+                dropped.merge(spans_dropped, take.gaps);
                 clips += take.clips.len();
                 gaps = gaps.max(take.gaps);
                 made.extend(take.clips);
@@ -639,7 +651,6 @@ impl SoundApp {
         if self.retro.pass.is_some() {
             self.retro.made.extend_from_slice(&made);
         }
-        let dropped = dropped_inputs(&events, range, &devices);
         (clips, midi_take_problem(gaps, &dropped, uncollected, confirmed, sysex_dropped))
     }
 
@@ -1379,7 +1390,8 @@ fn keys_down(events: &[MidiTakeEvent]) -> Vec<MidiTakeEvent> {
     let key = |e: &MidiTakeEvent| (e.device, e.status & 0x0F, e.data1 & 0x7F);
     let mut down: Vec<MidiTakeEvent> = Vec::new();
     for e in events {
-        if e.status == MidiTakeEvent::LOST {
+        // A loss ends the keys its input held, and so does the MIDI Keyboard window closing.
+        if matches!(e.status, MidiTakeEvent::LOST | MidiTakeEvent::CLOSED) {
             down.retain(|d| e.device != u8::MAX && e.device != d.device);
         } else if matches!(e.status & 0xF0, 0x80 | 0x90) {
             down.retain(|d| key(d) != key(e));
@@ -1496,6 +1508,22 @@ struct Dropped {
     named: usize,
     /// A mark for every input (the record queue was full): what every input held ends there.
     every: bool,
+    /// A part of the take counted more gaps than marks named here.
+    unnamed: bool,
+}
+
+impl Dropped {
+    /// Add what one part of the take kept (`other`), for which the take counted `gaps` gaps.
+    fn merge(&mut self, other: Dropped, gaps: usize) {
+        self.unnamed |= other.unnamed || gaps > other.named;
+        self.named += other.named;
+        self.every |= other.every;
+        for name in other.names {
+            if !self.names.contains(&name) {
+                self.names.push(name);
+            }
+        }
+    }
 }
 
 /// The [`Dropped`] inputs of a take. A mark of an input without a name, or of no single input,
@@ -1542,7 +1570,7 @@ fn midi_take_problem(gaps: usize, dropped: &Dropped, uncollected: u64, confirmed
                 device = device
             ));
         }
-        if gaps > dropped.named || uncollected > 0 {
+        if dropped.unnamed || gaps > dropped.named || uncollected > 0 {
             problems.push(crate::localization::text("Some MIDI input was lost during the take: it is incomplete").to_string());
         }
     }
@@ -3009,7 +3037,7 @@ mod tests {
     }
 
     fn named(names: &[&str], named: usize, every: bool) -> Dropped {
-        Dropped { names: names.iter().map(|n| n.to_string()).collect(), named, every }
+        Dropped { names: names.iter().map(|n| n.to_string()).collect(), named, every, unnamed: false }
     }
 
     #[test]
@@ -3137,6 +3165,41 @@ mod tests {
         assert!(app.ui.status.contains('2'), "{}", app.ui.status);
         app.run("edit.undo", serde_json::json!({})).unwrap();
         assert!(clips(&app, 0).is_empty() && clips(&app, 1).is_empty(), "one undo removes the pass");
+    }
+
+    /// An input lost after the only recording track was taken out of record is in no part of the
+    /// take: the take is complete, and the status names nothing.
+    #[test]
+    fn an_input_lost_after_its_track_left_record_is_not_named() {
+        let mut app = recording(&["A"]);
+        arm(&mut app, 0, true);
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.0);
+        note(&mut app, 24_000, 0);
+        play_to(&mut app, 48_000);
+        arm(&mut app, 0, false);
+        let arrived = clock(&app);
+        app.midi_take.push(soundcraft_playback::midi::RecordedMidi {
+            at: 72_000,
+            port: 0,
+            status: soundcraft_playback::midi::RecordedMidi::LOST,
+            data1: 0,
+            data2: 0,
+            arrived,
+        });
+        play_to(&mut app, 120_000);
+        stop_pass(&mut app);
+        assert!(!app.ui.status.contains("was dropped") && !app.ui.status.contains("was lost"), "{}", app.ui.status);
+    }
+
+    /// A key held when the MIDI Keyboard window closes is not down for a span that starts after:
+    /// the close ends it, as a loss would.
+    #[test]
+    fn a_key_released_by_the_keyboard_window_closing_is_not_down_after_it() {
+        let ev = |at, status, data1, data2| MidiTakeEvent { at, device: 0, status, data1, data2 };
+        let events = [ev(10, 0x90, 60, 100), ev(20, MidiTakeEvent::CLOSED, 0, 0)];
+        assert!(super::keys_down(&events).is_empty());
+        assert_eq!(super::keys_down(&events[..1]).len(), 1);
     }
 
     /// Changing a recording MIDI track's input during a pass ends its take there: what was played
