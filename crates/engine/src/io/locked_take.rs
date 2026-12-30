@@ -49,8 +49,8 @@ impl OverEditLocked {
 
 /// An audio take that was not placed because it would change an edit-locked clip. Its file is in the
 /// session (the Clip List) all the same; the clip is kept here until it is placed, the next record
-/// pass ends or the session is replaced. From then on its file stays in the Clip List through Undo and
-/// Redo ([`LockedTakes::keep_files`]), after it is no longer held too, until the session is replaced.
+/// pass ends or the session is replaced. From then on its file stays in the Clip List through Undo,
+/// Redo and a canceled gesture ([`LockedTakes::keep_files`]), after it is no longer held too, until the session is replaced.
 /// Undo or Redo that takes its track away while it is held lets it and its file go: a track made
 /// afterwards can take the same id.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +137,11 @@ impl LockedTakes {
         self.cut = 0;
     }
 
+    /// The sources of the takes held now or before, whose files [`Self::keep_files`] looks after.
+    pub(crate) fn sources(&self) -> Vec<SourceId> {
+        self.held.iter().chain(&self.earlier).filter_map(|h| h.clip.source()).collect()
+    }
+
     /// Clip List › Clear took `sources` out of the session: the files of takes no longer held are
     /// ordinary entries again, so Redo of the Clear takes them out.
     pub(crate) fn files_cleared(&mut self, sources: &BTreeSet<SourceId>) {
@@ -194,7 +199,7 @@ impl LockedTakes {
         }
     }
 
-    /// Undo or Redo replaced `before` with `after`: the file of a take held now or before
+    /// Undo, Redo or a canceled gesture replaced `before` with `after`: the file of a take held now or before
     /// ([`HeldTake`]) that `after` no longer has (the file came in with the pass, which made no
     /// undo step) is put back, with its audio, and `after`'s next id is moved past it, so a held
     /// take stays placeable with its own audio and no later file takes its id. When `after` has

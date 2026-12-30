@@ -2869,7 +2869,8 @@ impl Engine {
     }
 
     /// Cancel the gesture `key`: the document goes back to how it was before the gesture, as Undo
-    /// does (the view, the Edit mode and live input states stay as they are now), and the history
+    /// does (the view, the Edit mode, live input states and the files of held takes stay as they
+    /// are now, see [`io::LockedTakes::keep_files`]), and the history
     /// as it was, the gesture's step gone and what it displaced (the Redo list, entries past the
     /// history limit) back. False, changing nothing, when `key` is not the gesture going on, it
     /// pushed no step, or it is joined into a held step (see `hold_merge`); the caller then puts the
@@ -2886,14 +2887,25 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.state_gens = h.gens;
-        self.takes = h.takes;
+        let noted = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
-        // As Undo: a held take's file stays (a pass that only held takes makes no step of its own). The gesture
-        // changes no playlists and leaves no Redo, so the takes' places stay as they are.
+        // As Undo: a held take's file stays (a pass that only held takes makes no step of its own, so the gesture's
+        // step can come before it), and so does the note that it is a recording, so closing without saving still
+        // warns. No gesture command adds or deletes the playlists a take is held on, so the takes' places stay as
+        // they are; `follow_history` would note an Undo that a later Redo would wrongly take back.
         self.locked_takes.keep_files(&cur, &mut self.doc);
+        let held = self.locked_takes.sources();
+        let gone: Vec<RecordedTake> = noted
+            .iter()
+            .filter(|t| t.source.is_some_and(|id| held.contains(&id)) && !self.takes.iter().any(|k| k.number == t.number))
+            .copied()
+            .collect();
+        if !gone.is_empty() {
+            Arc::make_mut(&mut self.takes).extend(gone);
+        }
         // As Undo: an insert the gesture changed is taken back.
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);

@@ -3194,6 +3194,7 @@ fn a_held_take_keeps_its_file_when_a_gesture_around_its_pass_is_canceled() {
     assert!(e.cancel_merge("fader"));
     let s = e.session();
     assert!(s.sources.iter().any(|src| src.name == "Take_01" && s.pool.get(src.id).is_some()), "the file stays in the Clip List");
+    assert!(e.has_unsaved_recording(), "closing without saving still warns about the take");
     let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
     assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
     let _ = std::fs::remove_dir_all(&dir);
