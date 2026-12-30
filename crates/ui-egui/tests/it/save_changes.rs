@@ -374,3 +374,92 @@ fn close_and_quit_keep_a_song_whose_save_failed() {
         assert!(s.sources.iter().all(|src| s.pool.get(src.id).is_some()), "{leave}: all audio is in the saved song");
     }
 }
+
+/// A session saved to `Song.scraft` in a new folder, changed here, and changed in its file by another copy of the app.
+fn changed_by_another_copy() -> (Harness<'static, SoundApp>, tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.scraft");
+    let mut h = harness();
+    h.state_mut().run("session.save_as", json!({"path": song})).unwrap();
+    let mut other = soundcraft_engine::Engine::default();
+    other.execute("session.open", &json!({"path": song})).unwrap();
+    other.execute("track.rename", &json!({"track": "Kick", "name": "Theirs"})).unwrap();
+    other.execute("session.save", &json!({})).unwrap();
+    mute_kick(&mut h);
+    (h, dir, song)
+}
+
+fn holds(file: &std::path::Path, track: &str) -> bool {
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("session.open", &json!({"path": file})).unwrap();
+    e.session().track_by_name(track).is_some()
+}
+
+fn save(h: &mut Harness<'_, SoundApp>) {
+    menus::invoke_menu(h.state_mut(), "session.save", "File > Save Session");
+    steps(h);
+}
+
+#[test]
+fn save_asks_when_another_copy_changed_the_file() {
+    let (mut h, _dir, song) = changed_by_another_copy();
+    save(&mut h);
+    assert_eq!(h.state().dialogs.open_name(), Some("file_changed"));
+    click(&mut h, "Cancel");
+    assert!(h.state().dialogs.open.is_none() && h.state().engine.is_dirty());
+    assert!(holds(&song, "Theirs"));
+
+    save(&mut h);
+    click(&mut h, "Save As…");
+    let beside = match &h.state().dialogs.open {
+        Some(Dialog::PathPrompt { cmd, path, .. }) if cmd == "session.save_as" => std::path::PathBuf::from(path),
+        other => panic!("expected Save As, got {other:?}"),
+    };
+    assert!(beside.parent() == song.parent() && !beside.exists(), "{}", beside.display());
+    click(&mut h, "OK");
+    assert!(holds(&song, "Theirs") && holds(&beside, "Kick"), "both versions are kept");
+    assert!(!h.state().engine.is_dirty());
+
+    let (mut h, _dir, song) = changed_by_another_copy();
+    save(&mut h);
+    click(&mut h, "Replace");
+    assert!(holds(&song, "Kick") && !holds(&song, "Theirs"));
+    mute_kick(&mut h);
+    save(&mut h);
+    assert!(h.state().dialogs.open.is_none(), "the file is this session's again");
+}
+
+#[test]
+fn save_as_over_the_own_file_asks_when_another_copy_changed_it() {
+    let (mut h, _dir, song) = changed_by_another_copy();
+    menus::invoke_menu(h.state_mut(), "session.save_as", "File > Save Session As...");
+    match &mut h.state_mut().dialogs.open {
+        Some(Dialog::PathPrompt { path, .. }) => *path = song.to_string_lossy().into_owned(),
+        other => panic!("expected Save As, got {other:?}"),
+    }
+    steps(&mut h);
+    click(&mut h, "OK");
+    assert_eq!(h.state().dialogs.open_name(), Some("file_changed"));
+    assert!(holds(&song, "Theirs"));
+    click(&mut h, "Replace");
+    assert!(holds(&song, "Kick"));
+}
+
+#[test]
+fn quitting_waits_until_a_session_another_copy_changed_is_saved() {
+    for answer in ["Cancel", "Replace", "Save As…"] {
+        let (mut h, _dir, song) = changed_by_another_copy();
+        menus::invoke_menu(h.state_mut(), "app.quit", "");
+        steps(&mut h);
+        click(&mut h, "Save");
+        assert_eq!(h.state().dialogs.open_name(), Some("file_changed"), "{answer}");
+        assert!(!h.state().quit_requested, "{answer}");
+        click(&mut h, answer);
+        if answer == "Save As…" {
+            assert!(!h.state().quit_requested, "nothing is saved yet");
+            click(&mut h, "OK");
+        }
+        assert_eq!(h.state().quit_requested, answer != "Cancel", "{answer}");
+        assert_eq!(holds(&song, "Theirs"), answer != "Replace", "{answer}");
+    }
+}

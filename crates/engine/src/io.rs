@@ -75,11 +75,11 @@ pub(crate) use render::{
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
-pub(crate) use session::save_session_copy_to;
 pub(crate) use session::{
     SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
 };
-pub use session::{follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
+pub use session::{changed_on_disk, follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
+pub(crate) use session::{held_by, save_session_copy_to};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
@@ -2587,7 +2587,7 @@ struct NewFile {
 }
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
-/// files written and the final path. `given` gets each audio file as it is made, also one that could
+/// files written, the final path and the fingerprint of the file. `given` gets each audio file as it is made, also one that could
 /// be neither finished nor removed, so a save that fails tells which names it used. It also gets the files
 /// that went away and couldn't be written again.
 fn write_session(
@@ -2597,7 +2597,7 @@ fn write_session(
     given: &mut NewFiles,
     left_out: Option<&mut LeftOut>,
     confirm: Option<ConfirmDirectory>,
-) -> Result<(Session, usize, PathBuf)> {
+) -> Result<(Session, usize, PathBuf, blake3::Hash)> {
     write_session_at(session, session_file(path), overwrite, given, left_out, confirm, false)
 }
 
@@ -2674,7 +2674,7 @@ fn write_session_at(
     mut left_out: Option<&mut LeftOut>,
     confirm: Option<ConfirmDirectory>,
     explicit_copy: bool,
-) -> Result<(Session, usize, PathBuf)> {
+) -> Result<(Session, usize, PathBuf, blake3::Hash)> {
     use std::collections::{HashMap, HashSet};
     // Before any audio is written: a session saved outside the write root changes nothing.
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
@@ -2944,10 +2944,10 @@ fn write_session_at(
     #[cfg(not(target_arch = "wasm32"))]
     if explicit_copy {
         publish_session_copy(&p, text.as_bytes())?;
-        return Ok((s, written, p));
+        return Ok((s, written, p, blake3::hash(text.as_bytes())));
     }
     replace_file_checked(&tmp, &p, text.as_bytes(), confirm)?;
-    Ok((s, written, p))
+    Ok((s, written, p, blake3::hash(text.as_bytes())))
 }
 
 /// Whether `src` is a link that the session file `file` would not open: its path is on another network

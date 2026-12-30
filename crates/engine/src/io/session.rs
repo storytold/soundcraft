@@ -67,7 +67,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
         write_again_where_taken(e, &file, &given);
         write_again_if_gone(e);
     };
-    let (mut fresh, written, p) = saved.inspect_err(|_| retry(e))?;
+    let (mut fresh, written, p, fingerprint) = saved.inspect_err(|_| retry(e))?;
     if may_retire {
         pending.iter().map(PathBuf::as_path).try_for_each(sync).inspect_err(|_| retry(e))?;
         e.unconfirmed_dirs.retain(|dir| !pending.iter().any(|parent| dir.parent() == Some(parent.as_path())));
@@ -111,6 +111,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     clipboard.rehold(e.session(), &held);
     e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
+    e.file_seen = Some(fingerprint);
     if left_out.links.is_empty() {
         e.mark_clean();
         if !scoped {
@@ -443,7 +444,7 @@ fn rebind_streams(
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true, &mut NewFiles::new(), None, None).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, &mut NewFiles::new(), None, None).map(|(_, n, ..)| n)
 }
 
 /// Report what can be packaged from the open document, without reading or writing a destination.
@@ -576,7 +577,7 @@ pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(Pat
     if let Some(kept) = &mut e.saved_copy {
         *kept = super::SavedCopy { file, given };
     }
-    saved.map(|(saved, n, path)| (path, n, saved.sources.iter().filter(|src| linked(src)).count(), left_out.why))
+    saved.map(|(saved, n, path, _)| (path, n, saved.sources.iter().filter(|src| linked(src)).count(), left_out.why))
 }
 
 /// Tells `open` which files `exporter`, an engine made from its session, wrote for the copy it saved:
@@ -620,6 +621,7 @@ pub(super) fn load_session(
     progress: &OpenProgress,
 ) -> Result<LoadedSession> {
     let text = read_session_text(path)?;
+    let seen = blake3::hash(text.as_bytes());
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let mut missing = Vec::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
@@ -642,20 +644,41 @@ pub(super) fn load_session(
     progress.check()?;
     missing.extend(relink_videos_saved_to(&mut s, links, origin));
     s.folder = Some(path.parent().map(Path::to_path_buf).unwrap_or_default());
-    Ok(LoadedSession { session: s, path: path.to_path_buf(), missing })
+    Ok(LoadedSession { session: s, path: path.to_path_buf(), missing, seen })
 }
 
 /// Make a session [`load_session`] read the open one. Returns the media that couldn't be loaded.
 pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<String> {
-    let LoadedSession { session, path, missing } = loaded;
+    let LoadedSession { session, path, missing, seen } = loaded;
     e.replace_session(session);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
     e.path = path.to_str().map(str::to_owned);
+    e.file_seen = Some(seen);
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
     missing
+}
+
+/// A fingerprint of what `file` holds, if it can be read.
+pub(crate) fn held_by(file: &Path) -> Option<blake3::Hash> {
+    super::read_file(file).ok().map(|bytes| blake3::hash(&bytes))
+}
+
+/// Whether `command` would save the open session over its own `file` after another copy of the app, or
+/// another program, changed that file. What is in the file is compared with what it held when the session was
+/// opened or last saved, never its date. A file that is there but can't be read counts as changed; one
+/// that is gone doesn't. Where the automation roots don't allow reading the file, nothing is compared.
+pub fn changed_on_disk(e: &Engine, command: &str, file: &Path) -> bool {
+    let (Some(own), Some(seen)) = (e.path.as_deref().map(Path::new), e.file_seen) else { return false };
+    if !matches!(command, "session.save" | "session.save_as" | "session.save_copy")
+        || !super::same_path(own, file)
+        || crate::file_access::check_read(own).is_err()
+    {
+        return false;
+    }
+    held_by(own).map_or_else(|| super::writable_entry_found(own), |now| now != seen)
 }
 
 /// The session file to follow the stored path `stored` from: `links`, or `origin` for a full path that
