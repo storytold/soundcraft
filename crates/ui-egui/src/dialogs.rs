@@ -2468,7 +2468,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
     // What the last save did, in the dialog as a live region, so a screen reader announces a
     // refusal the status bar alone would only paint.
     if let Some(said) = ui.ctx().memory(|m| m.data.get_temp::<String>(outcome_key)) {
-        let resp = ui.caption(said);
+        let resp = ui.add(crate::controls::report_text(said));
         let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
     }
 }
@@ -3558,8 +3558,12 @@ mod tests {
         let (ctx, mut app, kick) = strip_silence_dialog();
         let clips = |app: &SoundApp| app.engine.session().track(kick).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
         let before = clips(&app);
-        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let history = app.engine.undo_history().len();
+        let press = key(egui::Key::Enter, egui::Modifiers::NONE);
+        let repeat = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        dialog_frame(&ctx, &mut app, vec![press, repeat]);
         assert_ne!(clips(&app), before, "Enter presses Strip");
+        assert_eq!(app.engine.undo_history().len(), history + 1, "a press and repeat in one frame run Strip once");
         assert!(strip_silence_open(&app), "the window stays open after Strip");
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
         assert!(app.dialogs.open.is_none(), "Escape still closes it");

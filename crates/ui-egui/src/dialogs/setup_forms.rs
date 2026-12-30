@@ -402,7 +402,7 @@ fn new_session_status_row() -> Param {
         let error = fields.text(ERROR).filter(|e| !e.is_empty() && fields.text(ERROR_FOR).map(|t| t.trim()) == Some(template));
         let what = new_session_status(error, !template.is_empty(), fields.bool("demo").unwrap_or(false));
         let colour = if error.is_some() { Tokens::current().text } else { Tokens::current().text_dim };
-        let said = ui.caption(egui::RichText::new(&what).color(colour));
+        let said = ui.add(crate::controls::report_text(egui::RichText::new(&what).color(colour)));
         ui.ctx().accesskit_node_builder(said.id, |node| {
             node.set_role(egui::accesskit::Role::Status);
             node.set_label(what.as_str());

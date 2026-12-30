@@ -297,8 +297,9 @@ fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.progress(job.progress());
             }
             (Some(b), None) => {
-                ui.caption(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
-                ui.progress(crate::bounce::progress(app));
+                let progress = crate::bounce::progress(app);
+                ui.add(crate::controls::report_text(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), progress * 100.0)));
+                ui.progress(progress);
             }
             (None, None) => {
                 ui.caption(crate::localization::text("No background tasks are running."));
@@ -317,7 +318,7 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_metadata;
     let editing = win(ctx, &mut open, "Metadata Inspector", vec2(380.0, 260.0), |ui| {
         let s = app.engine.session();
-        ui.caption(egui::RichText::new(&s.name).strong());
+        ui.add(crate::controls::report_text(egui::RichText::new(&s.name).strong()));
         egui::Grid::new("meta").num_columns(2).striped(true).show(ui, |ui| {
             for (k, v) in [
                 ("Sample rate", format!("{} Hz", s.sample_rate.hz())),
@@ -330,7 +331,7 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
                 ("Length", s.format_position(s.content_end(), soundcraft_time::TimeFormat::MinSecs)),
             ] {
                 ui.caption(crate::localization::text(k));
-                ui.caption(v);
+                ui.add(crate::controls::report_text(v));
                 ui.end_row();
             }
         });
@@ -1225,7 +1226,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui.caption(&p.name);
         let yes_no = |b: bool| crate::localization::text(if b { "yes" } else { "no" });
         ui.caption(egui::RichText::new(crate::localized_format!("Enabled: {}, open: {}", yes_no(p.enabled), yes_no(p.open))).weak());
-        ui.caption(
+        ui.add(crate::controls::report_text(
             egui::RichText::new(match seen {
                 Some((e, n)) => {
                     crate::localized_format!("Last received: {}", crate::localized_format!("{} (message {} of all devices)", midi_event_text(e), n))
@@ -1233,7 +1234,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
                 None => crate::localization::text("Last received: nothing yet").to_string(),
             })
             .weak(),
-        );
+        ));
         // Keep the readout live while it is shown.
         ui.ctx().request_repaint_after_secs(0.1);
     }

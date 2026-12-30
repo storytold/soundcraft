@@ -1177,7 +1177,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     } else {
         b.note.clone()
     };
-    let note = ui.caption(egui::RichText::new(drawn).color(t.text_dim).font(regular(11.0)));
+    let note = ui.add(crate::controls::report_text(egui::RichText::new(drawn).color(t.text_dim).font(regular(11.0))));
     ui.ctx().accesskit_node_builder(note.id, |node| {
         node.set_value(b.note.as_str());
         node.set_live(egui::accesskit::Live::Polite);
@@ -1186,7 +1186,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
             let count = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
-            ui.add(crate::controls::Caption::new(egui::RichText::new(count).color(t.text).font(regular(11.0))).truncate());
+            ui.add(crate::controls::report_text(egui::RichText::new(count).color(t.text).font(regular(11.0))).truncate());
         });
     }
     if !b.saved {

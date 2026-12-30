@@ -594,7 +594,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     // A running scan's count is drawn over it, in a label of its own, so it isn't read out at every file.
     let m = &app.plugin_manager;
     let line = |text: String| egui::RichText::new(text).color(t.text_dim).font(regular(11.0));
-    let note = ui.caption(line(if scan.running { String::new() } else { m.note.clone() }));
+    let note = ui.add(crate::controls::report_text(line(if scan.running { String::new() } else { m.note.clone() })));
     ui.ctx().accesskit_node_builder(note.id, |node| {
         node.set_value(m.note.as_str());
         node.set_live(egui::accesskit::Live::Polite);
@@ -603,7 +603,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         let progress = crate::mix_window::scanning_text(scan.done, scan.total);
         let drawn = if m.note.is_empty() || m.note == m.scan_progress_said { progress } else { format!("{progress} · {}", m.note) };
         let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| ui.caption(line(drawn)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| ui.add(crate::controls::report_text(line(drawn))));
     }
     if !app.plugin_manager.saved {
         ui.caption(
@@ -801,9 +801,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ if new => (crate::localization::text("New").to_string(), t.text),
                         _ => (crate::localization::text("Scanned").to_string(), t.text),
                     };
-                    let shown =
-                        crate::controls::Caption::new(egui::RichText::new(&label).font(regular(12.0)).color(colour)).show_tooltip_when_elided(false);
-                    ui.add(shown).on_hover_text(&label);
+                    let shown = egui::RichText::new(&label).font(regular(12.0)).color(colour);
+                    ui.add(crate::controls::report_text(shown).show_tooltip_when_elided(false)).on_hover_text(&label);
                 });
                 row.col(|ui| {
                     if r.is_failed() {
@@ -1141,12 +1140,12 @@ mod tests {
                 super::table(ui, &crate::theme::Tokens::current(), &view, 200.0, &mut Vec::new());
             });
         h.run_steps(3);
-        let cell_rect = h
+        let (cell_rect, ink) = h
             .output()
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.job.text == full && t.galley.elided => Some(s.clip_rect),
+                egui::Shape::Text(t) if t.galley.job.text == full && t.galley.elided => Some((s.clip_rect, t.visual_bounding_rect().intersect(s.clip_rect))),
                 _ => None,
             })
             .expect("long failed status is elided in its table cell");
@@ -1155,5 +1154,19 @@ mod tests {
         let tooltip_count =
             h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == full && !t.galley.elided)).count();
         assert_eq!(tooltip_count, 1, "elided failed status should paint its full text in exactly one tooltip");
+
+        let start = egui::pos2(ink.left() + 1.0, ink.center().y);
+        let end = egui::pos2((start.x + 32.0).min(ink.right()), start.y);
+        h.hover_at(start);
+        h.step();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        for event in [button(start, true), egui::Event::PointerMoved(end), button(end, false), egui::Event::Copy] {
+            h.event(event);
+            h.step();
+        }
+        let copied = h.output().platform_output.commands.iter().any(|c| {
+            matches!(c, egui::OutputCommand::CopyText(text) if !text.is_empty() && text.len() < full.len() && full.contains(text.as_str()))
+        });
+        assert!(copied, "the failed status copies the selected text");
     }
 }

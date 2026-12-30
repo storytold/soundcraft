@@ -125,7 +125,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.add_space(4.0);
     // Here rather than under the colours, where it could be scrolled out of sight.
     if let Some(e) = &app.extra.look.error {
-        ui.add(crate::controls::Caption::new(crate::localized_format!("Not applied: {}", e)).wrap());
+        ui.add(crate::controls::report_text(crate::localized_format!("Not applied: {}", e)).wrap());
     }
     // A reset clears the mode on show and leaves the other mode's colours, as the note above the colours says.
     let mode = crate::look::showing();

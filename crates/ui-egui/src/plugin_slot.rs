@@ -420,7 +420,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     });
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.caption(egui::RichText::new(app.plugin_slot.note.as_str()).color(t.text_dim).font(regular(11.0)));
+    let note = ui.add(crate::controls::report_text(egui::RichText::new(app.plugin_slot.note.as_str()).color(t.text_dim).font(regular(11.0))));
     ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y - 4.0, egui::Stroke::new(1.0, t.border));
 

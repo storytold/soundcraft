@@ -59,7 +59,7 @@ impl EditorUi for Ui {
     }
 
     fn caption(&mut self, text: impl Into<WidgetText>) -> Response {
-        caption(self, text.into(), self.wrap_mode(), true)
+        caption(self, text.into(), self.wrap_mode())
     }
 
     fn action(&mut self, text: impl Into<WidgetText>) -> Response {
@@ -148,11 +148,10 @@ pub fn report_text(text: impl Into<WidgetText>) -> egui::Label {
 pub struct Caption {
     text: WidgetText,
     wrap: Option<TextWrapMode>,
-    show_tooltip_when_elided: bool,
 }
 impl Caption {
     pub fn new(text: impl Into<WidgetText>) -> Self {
-        Self { text: text.into(), wrap: None, show_tooltip_when_elided: true }
+        Self { text: text.into(), wrap: None }
     }
     pub fn truncate(mut self) -> Self {
         self.wrap = Some(TextWrapMode::Truncate);
@@ -162,18 +161,14 @@ impl Caption {
         self.wrap = Some(TextWrapMode::Wrap);
         self
     }
-    pub fn show_tooltip_when_elided(mut self, show: bool) -> Self {
-        self.show_tooltip_when_elided = show;
-        self
-    }
 }
 impl Widget for Caption {
     fn ui(self, ui: &mut Ui) -> Response {
-        caption(ui, self.text, self.wrap.unwrap_or_else(|| ui.wrap_mode()), self.show_tooltip_when_elided)
+        caption(ui, self.text, self.wrap.unwrap_or_else(|| ui.wrap_mode()))
     }
 }
 
-fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, show_tooltip_when_elided: bool) -> Response {
+fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
     let (id, rect) = ui.allocate_space(galley.size());
     let rect = ui.layout().align_size_within_rect(galley.size(), rect);
@@ -182,7 +177,7 @@ fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode, show_tooltip_when_
     if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_rect_visible(rect) {
         return response;
     }
-    if show_tooltip_when_elided && galley.elided {
+    if galley.elided {
         let job = egui::text::LayoutJob {
             sections: galley.job.sections.clone(),
             text: galley.job.text.clone(),
@@ -459,6 +454,9 @@ impl Action {
             let ink = style.fg_stroke.color;
             if response.hovered() || response.has_focus() || selected == Some(true) {
                 ui.painter().rect_filled(rect, style.corner_radius, style.weak_bg_fill);
+            }
+            if picker_rows.is_some() {
+                crate::widgets::show_focus(ui.painter(), rect, &response);
             }
             let start = egui::pos2(rect.left() + pad.x, rect.center().y - text.size().y / 2.);
             // The row owns the accessible name and the focus stop. Reuse

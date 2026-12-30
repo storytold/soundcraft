@@ -111,9 +111,7 @@ pub(crate) fn hold_scripted_button(ctx: &egui::Context, button: Option<egui::Poi
 /// runs a shortcut or closes a window behind the dialog the key has just answered.
 #[derive(Default)]
 struct ConfirmKeyRepeats {
-    enter: bool,
-    space: bool,
-    escape: bool,
+    held: [bool; 3],
 }
 
 impl egui::Plugin for ConfirmKeyRepeats {
@@ -125,21 +123,26 @@ impl egui::Plugin for ConfirmKeyRepeats {
         if !input.focused && input.viewports.values().all(|v| v.focused == Some(false)) {
             *self = Self::default();
         }
+        let mut seen = [false; 3];
         for event in &mut input.events {
             match event {
                 egui::Event::WindowFocused(false) => *self = Self::default(),
                 egui::Event::Key { key, pressed, repeat, .. } => {
-                    let held = match key {
-                        egui::Key::Enter => &mut self.enter,
-                        egui::Key::Space => &mut self.space,
-                        egui::Key::Escape => &mut self.escape,
+                    let index = match key {
+                        egui::Key::Enter => 0,
+                        egui::Key::Space => 1,
+                        egui::Key::Escape => 2,
                         _ => continue,
                     };
-                    if *pressed && *held {
+                    if *pressed && self.held[index] {
                         *repeat = true;
-                        ctx.input_mut_for(input.viewport_id, |i| i.keys_down.insert(*key));
+                        // egui has yet to read this batch. Only restore a press from an earlier frame.
+                        if !seen[index] {
+                            ctx.input_mut_for(input.viewport_id, |i| i.keys_down.insert(*key));
+                        }
                     }
-                    *held = *pressed;
+                    seen[index] = true;
+                    self.held[index] = *pressed;
                 }
                 _ => {}
             }

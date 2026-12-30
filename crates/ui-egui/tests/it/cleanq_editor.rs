@@ -1098,4 +1098,25 @@ fn space_with_slope_focused_plays_without_opening_the_slope_list() {
     h.get_by_label("Slope").click();
     h.run_steps(2);
     assert!(h.ctx.any_popup_open());
+    let trigger = h.get_by_label("Slope").rect();
+    let choices = soundcraft_dsp::plugin_info("cleanq").unwrap().param("b01_slope").unwrap().choices;
+    let left: Vec<_> = choices
+        .iter()
+        .map(|&label| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label && !trigger.contains(t.visual_bounding_rect().center()) => {
+                        Some(t.pos.x + t.galley.rect.left())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing slope row {label}"))
+        })
+        .collect();
+    assert!(left.iter().all(|x| (x - left[0]).abs() < 0.5), "slope rows share their left edge: {left:?}");
+    h.get_by_label("24 dB/oct").click();
+    h.run_steps(2);
+    assert_eq!(params(&h, track)["b01_slope"], 3.0);
 }

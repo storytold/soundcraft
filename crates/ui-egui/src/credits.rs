@@ -508,8 +508,12 @@ fn table(ui: &mut egui::Ui, sort_key: SortCacheKey, list: &[&'static Contributor
     let names = v.names;
     fitted_table(ui, "credits_table", &cached.widths, &CONTRIBUTOR_GROW)
         .header(h + 4.0, |mut header| {
-            for k in SortKey::ALL {
+            for (k, &width) in SortKey::ALL.into_iter().zip(cached.widths.iter()) {
                 header.col(|ui| {
+                    // The body draws its cells outside the table's width measurement.
+                    if ui.is_sizing_pass() {
+                        ui.set_min_width(width);
+                    }
                     let r = aligned(ui, k != SortKey::Name, |ui| ui.choice(v.key == k, header_text(k)))
                         .on_hover_text(crate::localization::text(k.label().0));
                     crate::widgets::follow_focus(&r);
@@ -929,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_name_column_truncates_long_contributor_name_with_ellipsis() {
+    fn a_narrow_name_is_elided_until_its_column_edge_is_double_clicked() {
         use egui::accesskit::Role;
         use egui_kittest::{Harness, kittest::Queryable};
 
@@ -939,14 +943,18 @@ mod tests {
         let sort_key = SortCacheKey { names: NameMode::DisplayName, key: SortKey::Name, ascending: true };
         let view = View { names: NameMode::DisplayName, ..View::default() };
         // Narrow enough that Name (the only growing column) shrinks below the full display name.
-        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(520.0, 140.0)).build_ui_state(
-            move |ui, view: &mut View| {
-                egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
-                    table(ui, sort_key, &list, view);
-                });
-            },
-            view,
-        );
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(520.0, 140.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                move |ui, view: &mut View| {
+                    egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+                        table(ui, sort_key, &list, view);
+                    });
+                },
+                view,
+            );
         h.run_steps(4);
 
         let link = h.get_by_role_and_label(Role::Link, full);
@@ -967,5 +975,20 @@ mod tests {
             painted.0
         );
         assert!(painted.1.right() <= link.rect().right() + 1.0, "elided link {:?} should fit inside {:?}", painted.1, link.rect());
+
+        let edge = egui::pos2(link.rect().right() + 4.0, h.get_by_label("Name").rect().center().y);
+        h.hover_at(edge);
+        h.step();
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(4);
+        let link = h.get_by_role_and_label(Role::Link, full).rect();
+        let fits = h.output().shapes.iter().any(|s| {
+            let egui::Shape::Text(t) = &s.shape else { return false };
+            t.galley.text() == full && !t.galley.elided && link.intersect(s.clip_rect).expand(1.0).contains_rect(t.visual_bounding_rect())
+        });
+        assert!(fits, "the fitted column shows the full name");
     }
 }

@@ -14,10 +14,33 @@ fn clickable_controls(offscreen: bool) -> Harness<'static, ()> {
             ui.web_link("Sources", "https://example.org/");
             Picker::from_label("Options").selected_text("One").show_ui(ui, |ui| {
                 ui.choice(true, "Current option");
+                ui.choice(false, "Other option");
             });
         });
     })
 }
+#[test]
+fn selected_picker_row_has_an_outline_only_while_focused() {
+    let mut h = clickable_controls(false);
+    h.run_steps(3);
+    h.get_by_role(Role::ComboBox).focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    for focused in [true, false] {
+        let row = h.get_by_role_and_label(Role::ListBoxOption, "Current option");
+        assert_eq!(row.is_focused(), focused);
+        assert_eq!(row.accesskit_node().is_selected(), Some(true));
+        let rect = row.rect();
+        let outlined = h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(face) if face.rect == rect && face.stroke.width > 0.0));
+        assert_eq!(outlined, focused);
+        if focused {
+            h.key_press(Key::ArrowDown);
+            h.run_steps(3);
+        }
+    }
+}
+
 #[test]
 fn assistive_click_opens_a_list_below_the_viewport() {
     let mut h = clickable_controls(true);
