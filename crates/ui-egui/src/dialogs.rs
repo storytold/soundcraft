@@ -2120,7 +2120,8 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
     });
     crate::widgets::checkbox(ui, confirmed, crate::localization::text("I have checked that this is the original audio"));
     if !error.is_empty() {
-        ui.colored_label(Tokens::current().rec, error.as_str());
+        use craft_ui::contract::Show as _;
+        craft_ui::notices::Notice::new(craft_theme::variant::Tone::Bad, error.clone()).announce(Politeness::Polite).show(ui);
     }
     let ready = *confirmed && !path.trim().is_empty();
 

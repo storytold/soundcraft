@@ -151,3 +151,27 @@ fn recovery_clears_the_previous_choice_and_consent_even_when_source_ids_match() 
     enter(&mut h);
     assert!(!h.state().engine.session().pool.contains(id));
 }
+
+#[test]
+fn non_unicode_path_in_relink_is_announced_in_an_inline_notice() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"Take\xff.wav").to_os_string();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x54, 0xD800, 0x2E, 0x77]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let f = Fixture::new();
+    let path = f.audio("original.wav", 0.25);
+    let (mut app, _) = app(&path);
+    let bad = f.0.join(name);
+    app.services.pick_open = Some(Box::new(move |_, _| Some(bad.clone())));
+    app.ui.show_audio_health = true;
+    let mut h = harness(app);
+    steps(&mut h);
+    h.get_by_label("Relink Audio…").click();
+    steps(&mut h);
+    h.get_by_label("Browse…").click();
+    steps(&mut h);
+    let notice = h.get_by_role_and_label(egui::accesskit::Role::Alert, "The selected path is not valid Unicode.");
+    assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&notice).live(), egui::accesskit::Live::Polite);
+}

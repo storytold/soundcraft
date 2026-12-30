@@ -321,7 +321,10 @@ impl NewTracks {
         let total = self.rows.iter().fold(0_u32, |total, row| total.saturating_add(row.count));
         let can_create = !self.rows.is_empty() && total <= MAX_TRACKS as u32;
         if !can_create {
-            ui.caption(egui::RichText::new(crate::localization::text("Create up to 128 tracks at a time.")).color(ui.visuals().error_fg_color));
+            use craft_ui::contract::{Politeness, Show as _};
+            craft_ui::notices::Notice::new(craft_theme::variant::Tone::Bad, crate::localization::text("Create up to 128 tracks at a time."))
+                .announce(Politeness::Polite)
+                .show(ui);
         }
         // Enter on a focused row button changes that row only; it must not also submit the dialog.
         if crate::dialogs::buttons_enabled(ui, "Create", enter && !row_action, can_create) && !row_action {
@@ -798,6 +801,8 @@ mod tests {
         let mut h = harness();
         tracks_mut(&mut h).rows[0].count = 128;
         chord(&mut h, Modifiers { command: true, mac_cmd: true, shift: true, ctrl: true, ..Default::default() }, Key::ArrowDown);
+        let notice = h.get_by_role_and_label(Role::Alert, "Create up to 128 tracks at a time.");
+        assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&notice).live(), egui::accesskit::Live::Polite);
         chord(&mut h, Modifiers::NONE, Key::Enter);
         assert!(h.state().dialogs.open.is_some());
         assert!(h.state().engine.session().tracks.is_empty());
