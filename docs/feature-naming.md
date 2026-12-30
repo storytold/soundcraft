@@ -24,8 +24,10 @@ The algorithm labels describe the existing behavior. This change does not add a 
 | Date | Name | Decision |
 | --- | --- | --- |
 | 2026-12-15 | Monitor Input on Record-Enabled Tracks (`options.monitor_record_enabled_input`) | Says what the option does in ordinary words; the incumbent's own name for this option is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
+| 2026-12-24 | Key Names, with Name Key and Add General MIDI Drum Names (`midi.key_names`) | Ordinary words for names on the MIDI Editor's piano keys; the incumbent's own name for this feature is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
 | 2026-12-24 | Headphone Mix (`mix.headphone_mix`) | Says what it is for in ordinary words: a mix of its own on an output path, for a performer's headphones. No trademark register search was run |
 | 2026-12-27 | Captured Amp (`captured_amp`), with Match Level and Load Amp File… | Says what it is in ordinary words: an amp that was captured in a file. Web search only: no product of that name turned up, and several unrelated makers use "capture" as the common word for such a recording (TONE3000, GuitarML, Neural DSP). The names of others' products are not used in the label. No trademark register search was run |
+| 2026-12-28 | Skin menu in a plug-in's window (`ui.plugin_skin`), with Flat, Stock, Metal and Hardware | "Skin" is the common word for a program's exchangeable look (VLC, Winamp and Kodi each use it for theirs), and the four names say in ordinary words what each look is like. No trademark register search was run |
 
 ## Deferred to RFC-0029
 

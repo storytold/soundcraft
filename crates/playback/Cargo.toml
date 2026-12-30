@@ -45,11 +45,13 @@ cpal = { workspace = true, features = ["realtime"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 soundcraft-winmm-midi.workspace = true
+# The names of the installed ASIO drivers, read without loading them (`asio` feature).
+asio-sys = { workspace = true, optional = true }
 
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK
 # (its own licence) and needs LLVM (libclang) for the bindings. `cargo build -p soundcraft --features asio`.
-asio = ["cpal/asio"]
+asio = ["cpal/asio", "dep:asio-sys"]
 
 [dev-dependencies]
 # Tracks set up as a user does, for the test of takes from many inputs.

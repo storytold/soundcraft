@@ -14,6 +14,7 @@
 //! Audio is planar `f32`: `io[channel][frame]`.
 
 pub mod biquad;
+pub mod load_turn;
 pub mod meter;
 pub mod offline;
 mod osc;
@@ -543,9 +544,25 @@ pub trait PluginEditor: Send {
         None
     }
     /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa
-    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller) return false so the UI does not offer an editor button.
+    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller or one that gave no
+    /// view when asked to open) return false so the UI does not offer an editor button.
     fn has_window(&self) -> bool {
         true
+    }
+    /// Tells the plugin the name of the track it sits on (VST3 `IInfoListener`, CLAP
+    /// `clap.track-info`), which some plugins show, and puts it in the editor window's title
+    /// ([`editor_title`]). Main thread only; call it again when the track is renamed.
+    fn set_track_name(&mut self, _name: &str) {}
+}
+
+/// The title of a plugin's editor window: the track's name, then the plugin's, so several open
+/// editors of one plugin can be told apart. Just the plugin's name without a track name. NULs in
+/// the track's name are left out: a plugin or system that takes the title as a C string can't have them.
+pub fn editor_title(plugin: &str, track: Option<&str>) -> String {
+    let track = track.unwrap_or_default().replace('\0', "");
+    match track.trim() {
+        "" => plugin.to_string(),
+        t => format!("{t} — {plugin}"),
     }
 }
 
@@ -691,6 +708,14 @@ mod trait_default_tests {
             assert_eq!(p.set_sample(Some(s)), info.id == "sampler", "{}", info.id);
             assert_eq!(p.set_sample(None), info.id == "sampler", "{}", info.id);
         }
+    }
+
+    #[test]
+    fn an_editor_title_names_the_track_without_its_nuls() {
+        assert_eq!(editor_title("Gain", None), "Gain");
+        assert_eq!(editor_title("Gain", Some(" Kick ")), "Kick — Gain");
+        assert_eq!(editor_title("Gain", Some("Ki\0ck\0")), "Kick — Gain");
+        assert_eq!(editor_title("Gain", Some("\0 \0")), "Gain", "nothing is left of the name");
     }
 
     #[test]

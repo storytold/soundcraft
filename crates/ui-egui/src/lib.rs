@@ -55,6 +55,7 @@ pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
+pub mod skin;
 pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
@@ -313,6 +314,8 @@ pub struct UiState {
     pub look_id: Option<String>,
     /// The user's own colours that `ui.theme.look` last replaced, which it offers again as `custom`.
     pub kept_look: Option<look::CustomLook>,
+    /// How the windows of the built-in plugins look (`ui.plugin_skin`).
+    pub plugin_skins: skin::PluginSkins,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -467,6 +470,7 @@ impl Default for UiState {
             custom_look: look::CustomLook::default(),
             look_id: None,
             kept_look: None,
+            plugin_skins: skin::PluginSkins::default(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -721,6 +725,38 @@ pub(crate) struct QueuedInstrumentParam {
     pub(crate) generation: u64,
 }
 
+/// The tracks of a pick for several. One that is given another plugin while the pick waits is taken out.
+pub(crate) type PickTracks = std::rc::Rc<std::cell::RefCell<Vec<TrackId>>>;
+
+/// A plugin picked for a slot while a helper process still tries it (`SoundApp::pick_tried`).
+pub(crate) struct WaitingPick {
+    pub plugin: String,
+    /// The slot it was picked for, and the plugin that held it then.
+    pub slot: Option<(TrackId, usize)>,
+    /// The tracks it goes on in that slot, when it was picked for more than the slot's own.
+    pub tracks: Option<PickTracks>,
+    pub held: Option<String>,
+    /// The state generation of the slot then: another one means that its plugin was replaced, by the same one too.
+    pub generation: u64,
+    /// The folders its script may use. `None` for what the user picked in the window.
+    pub roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// The session it was picked in.
+    pub epoch: u64,
+    /// The newest Undo step then ([`Engine::newest_step`]).
+    pub step: Option<u64>,
+    /// Not a pick, but a render started after one, which waits for its plugin.
+    pub render: bool,
+    /// The file of the bounce that waits, when it is one: it shows its progress window meanwhile.
+    pub bounce: Option<std::path::PathBuf>,
+    /// Why it didn't go in, once that is known.
+    pub lost: std::rc::Rc<std::cell::OnceCell<String>>,
+    /// `lost` of the picks that waited when this was asked for.
+    pub after: Vec<std::rc::Rc<std::cell::OnceCell<String>>>,
+    /// The reusable plugin window then.
+    pub window: Option<(TrackId, usize)>,
+    pub run: Box<dyn FnOnce(&mut SoundApp)>,
+}
+
 /// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
 /// instance a command just gave `key`. The request holds for that instance only: once the document
 /// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
@@ -730,6 +766,8 @@ pub(crate) struct DeferredOpen {
     /// editor, which was open without a window.
     pub(crate) window: bool,
     pub(crate) kept: bool,
+    /// Its plugin was tried first, so it opens a while after the pick.
+    pub(crate) late: bool,
     epoch: u64,
     generation: u64,
 }
@@ -767,6 +805,9 @@ struct TakeEnd {
     reached: bool,
     /// Where the transport was.
     stopped_at: Samples,
+    /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
+    /// closes): every loop pass it reached is kept.
+    unasked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -827,6 +868,12 @@ pub struct SoundApp {
     /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
     /// placed where it was heard.
     record_heard_lag: Samples,
+    /// Whether a Stop the user asked for kept `take_plan` (a take Stop couldn't read), so recovery
+    /// places it by the Stop's rule; false for a plan a stop nobody asked for kept.
+    take_plan_stopped: bool,
+    /// Whether the pass that ended last left anything: a clip, a take waiting to be placed, or a
+    /// file that couldn't be read. Read by the status of a stop nobody asked for.
+    last_take_kept: bool,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
@@ -920,6 +967,9 @@ pub struct SoundApp {
     midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
+    /// The MIDI takes of the current pass that start or end during it: a track put in or taken
+    /// out of record, or given another input.
+    midi_take_changes: app::MidiTakeChanges,
     /// What was played outside record passes, for Retrospective Record (see `app::midi`).
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
@@ -1141,6 +1191,18 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Plugins picked that a helper process tries first (`follow_tries`).
+    pub(crate) waiting_picks: Vec<WaitingPick>,
+    /// Whether a text field had the keyboard in the last pass.
+    typing: bool,
+    /// Tries ended whose picks haven't been carried out yet.
+    picks_due: bool,
+    /// How many tries had ended when `follow_tries` last looked.
+    pub(crate) tries_ended: u64,
+    /// The player gets the session again though it didn't change: a plugin it was missing can be made now.
+    pub(crate) player_due: bool,
+    /// How many of the player's plugins are loaded and how many there are to load, while some aren't yet.
+    pub(crate) loading_plugins: Option<(usize, usize)>,
     /// Plugin editors a loaded preset closes, to open again.
     pub(crate) reopening: Vec<DeferredOpen>,
     /// Slots whose window was shown before the audio engine had their plugin's instance: the

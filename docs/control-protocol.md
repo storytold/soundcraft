@@ -238,6 +238,11 @@ When `ui.theme` or `ui.theme.color` requests arrive over the control channel, th
 after a frame's drain paints SoundCraft's own painting and egui's widgets in that frame, and
 craft-ui's widgets from the next frame.
 
+`ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. Without `plugin` it sets the skin of
+the plugins without one of their own, and without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`,
+or `{"skin"}` without `plugin`. The choice is saved with the settings, not in the session.
+
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown, unless the session is replaced or Undo or Redo takes the track away first; a window that has no row for the track (a video track in the Mix, a hidden track, one in a closed folder) keeps the request it already had. With `"reveal":true`, a hidden track, or one in a closed folder, is
@@ -293,7 +298,15 @@ the open SoundCraft window. A slot whose plugin isn't installed has no window: `
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
 editor closes when the slot leaves the window (Hide All Floating
-Windows included) and comes forward with it.
+Windows included) and comes forward with it. `window.plugin` says what became of that editor in
+`editor`, with the reason in `editor_reason` (null when there is nothing to explain): `"open"`,
+`"none"` (the plugin has no editor of its own), `"failed"` (it has one that couldn't open),
+`"closed"` (the slot's window was already open and its editor isn't: the user closed it, or the
+plugin was loaded again since, as after a change of audio device or track width; close the window
+and open it again to get it back), `"pending"` (the session just changed, so the editor opens in a
+moment: send the command again to see), `"held"` (the plugin refused its saved settings, and its
+editor waits for the user to ask) or `"unavailable"` (no audio engine, or the plugin isn't loaded).
+The slot's SoundCraft window opens in every case.
 
 File preview: `file.preview_audio {"path":"/samples/kick.wav"}` plays an audio file that is not in
 the session, as the Workspace window's Preview button does. `at`, in seconds, starts it further in, as
