@@ -1,4 +1,4 @@
-use super::{SoundApp, Tokens, Ui, json, mono, regular};
+use super::{SoundApp, Tokens, Ui, bold, json, mono, regular};
 use soundcraft_model::TrackId;
 use std::io::Write as _;
 
@@ -206,6 +206,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     top_row_style(ui, look);
                 }
                 ui.horizontal(|ui| {
+                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
+                        // Buttons have the body's font. The EQ 7-Band's still have its own size.
+                        let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
+                    }
                     let mut kept = role == Role::Kept;
                     let toggle =
                         if drawn.is_some() { pin(ui, &mut kept) } else { ui.checkbox(&mut kept, crate::localization::text("Keep this window")) };
