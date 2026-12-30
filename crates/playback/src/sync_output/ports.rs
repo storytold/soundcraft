@@ -438,7 +438,9 @@ impl<C: Send + 'static> Opener<C> {
         let spawned = std::thread::Builder::new().name("MIDI output open".into()).spawn({
             let shared = shared.clone();
             move || {
-                let opened = open(&owned);
+                // A panic is an open that failed: its answer still comes.
+                let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&owned)))
+                    .unwrap_or_else(|_| Err(format!("MIDI output {owned}: opening it failed")));
                 let mut h = handoff(&shared);
                 if !h.gone {
                     // Handed over under the lock: the worker, ending, either takes it from its
@@ -453,11 +455,11 @@ impl<C: Send + 'static> Opener<C> {
                 drop(opened);
                 let mut h = handoff(&shared);
                 h.running -= 1;
-                if h.running == 0 {
-                    if let Some(settled) = h.settled.take() {
-                        drop(h);
-                        settled();
-                    }
+                if h.running == 0
+                    && let Some(settled) = h.settled.take()
+                {
+                    drop(h);
+                    settled();
                 }
             }
         });

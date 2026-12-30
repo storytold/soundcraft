@@ -1741,7 +1741,10 @@ fn a_hold_waiting_for_an_open_of_a_dropped_output_is_answered_once_that_open_has
         let _ = answered.send(all);
         held
     });
-    std::thread::sleep(Duration::from_millis(100));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lock(workers).holds == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     drop_output(workers, worker, handle);
     assert!(answer.recv_timeout(Duration::from_millis(200)).is_err(), "not answered while the open is under way");
     release.send(()).unwrap();
@@ -1778,6 +1781,68 @@ fn a_dropped_output_whose_open_ends_after_the_hold_ran_out_says_so_once_it_has_c
     }
     assert!(told, "the inputs are told to open again");
     assert_eq!(opens.load(Relaxed), 1);
+}
+
+/// An `Output` dropped after a hold stopped waiting for its port being opened, while that hold
+/// is not let go of yet: the inputs are told to open again once that open has closed.
+#[test]
+fn a_dropped_output_whose_open_ends_after_a_hold_still_under_way_ran_out_says_so_once_it_has_closed() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, _, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    drop_output(workers, worker, handle);
+    assert!(!outputs_settled_late(), "not told while the open's connection may be open");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut told = false;
+    while !told && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        told = outputs_settled_late();
+    }
+    assert!(told, "the inputs are told to open again");
+    assert_eq!(closes.load(Relaxed), 1, "what the open opened is closed");
+    drop(held);
+}
+
+/// A hold that ran out while a port was being opened, and that open ends before the hold is let
+/// go of: the worker says it settled late, and stays held after the release until the inputs'
+/// next hold has come and gone.
+#[test]
+fn an_open_that_ends_after_its_hold_ran_out_but_before_its_release_says_so() {
+    let _late = settled_late_tests();
+    let (worker, handle, release, opens, closes) = worker_with_a_slow_open();
+    let workers = list_of(vec![worker.clone()]);
+    let _ = outputs_settled_late();
+    let (held, all) = hold(workers, Duration::from_millis(100));
+    assert!(!all, "the open is under way");
+    // The inputs open again while still holding; the open ends meanwhile.
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut told = false;
+    while !told && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        told = outputs_settled_late();
+    }
+    assert!(told, "the inputs are told to open again");
+    assert_eq!(closes.load(Relaxed), 1, "what the late open opened is closed, not taken");
+    // Released: still parked, VOUT is not opened before the inputs' own hold has come and gone.
+    drop(held);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(opens.load(Relaxed), 1);
+    let (next, all) = hold(workers, Duration::from_secs(2));
+    assert!(all, "answered at once: nothing is being opened");
+    drop(next);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while opens.load(Relaxed) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opens.load(Relaxed), 2, "VOUT opened afresh after the inputs' hold");
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
 }
 
 /// A hold released while its answer still waits for an open, then held again before that open

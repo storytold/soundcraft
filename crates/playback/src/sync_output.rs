@@ -888,6 +888,9 @@ struct Held {
     /// out): the worker stays held until that open has ended and what it opened is closed, so
     /// that it is never taken, then says so ([`outputs_settled_late`]).
     draining: bool,
+    /// Answered after the hold had stopped waiting, before its release: it said so
+    /// ([`outputs_settled_late`]), and its release parks the worker as one that settled late.
+    late: bool,
     /// After that: still held, until the hold of the inputs that open again because of it comes
     /// and goes (so a slow open does not race them again), or until this time at the latest.
     parked_until: Option<Instant>,
@@ -921,6 +924,7 @@ impl Held {
         // A hold of its own covers what an earlier one left: its answer waits for an open under
         // way, and its release lets go.
         self.draining = false;
+        self.late = false;
         self.parked_until = None;
         close_for_hold(ports, stats, open, now);
         if open.opening() {
@@ -937,12 +941,17 @@ impl Held {
             self.draining = true;
             return;
         }
+        if std::mem::take(&mut self.late) {
+            self.parked_until = Some(now + PARKED);
+            return;
+        }
         self.let_go(ports, now);
     }
 
     fn let_go<C>(&mut self, ports: &mut BTreeMap<String, Port<C>>, now: Instant) {
         self.on = false;
         self.draining = false;
+        self.late = false;
         self.parked_until = None;
         for p in ports.values_mut().filter(|p| p.link.is_none()) {
             p.retry = now;
@@ -967,7 +976,13 @@ impl Held {
         if open.opening() {
             soon(now + OPENING_POLL);
         } else if let Some(answer) = self.answer.take() {
-            let _ = answer.send(());
+            if answer.send(()).is_err() {
+                // The hold stopped waiting before this, and is not let go of yet: the inputs may
+                // have opened again beside what the open had open.
+                log::info!("MIDI output: a port being opened settled after the MIDI inputs opened again; they are opened again");
+                SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
+                self.late = true;
+            }
         } else if self.draining {
             self.draining = false;
             log::info!("MIDI output: a port being opened settled after the MIDI inputs opened again; they are opened again");
@@ -1157,9 +1172,18 @@ fn drive_ports<C: SyncPort>(
             Err(()) => break,
         }
     }
+    view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_waiters();
+    for (name, p) in &mut ports {
+        for index in 0..ROUTE_KINDS {
+            clear_route(name, p, index, &stats);
+        }
+    }
+    drop(ports);
     // Ended while a hold waits for an open under way, or after it stopped waiting (the `Output`
     // was dropped): the opening thread closes what it opens, and only then is the hold answered,
     // or, when it stopped waiting, the inputs told to open again. The worker does not wait for it.
+    // An open under way while no hold is is closed the same way, and nobody is told: a hold that
+    // comes before it has ended does not know of it.
     let (answer, draining) = (hold.answer.take(), hold.draining);
     open.end(Box::new(move || {
         let late = match answer {
@@ -1171,12 +1195,6 @@ fn drive_ports<C: SyncPort>(
             SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
         }
     }));
-    view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear_waiters();
-    for (name, p) in &mut ports {
-        for index in 0..ROUTE_KINDS {
-            clear_route(name, p, index, &stats);
-        }
-    }
 }
 
 #[cfg(test)]
