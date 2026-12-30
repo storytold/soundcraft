@@ -2,7 +2,8 @@
 //! window strips and the Output window strips. A plain click toggles the track. Alt (Option on macOS) sets every track to the
 //! state the clicked one is switching to, so Alt-clicking a lit Solo clears every solo. Shift-click
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
-//! (Command on macOS) on Solo toggles the track's Solo Safe. Record Enable and TrackInput take Alt
+//! (Command on macOS) on Solo toggles the track's Solo Safe; in the AFL and PFL solo modes it opens
+//! their level instead, and Ctrl-Shift-click (Command-Control on macOS) sets that level to 0 dB. Record Enable and TrackInput take Alt
 //! the same way, over the tracks that record (a Video track is switched off by it, never on), and
 //! Alt-Shift on a selected track sets the selected ones. Ctrl-click (Command on macOS) on Record Enable
 //! toggles the track's Record Safe, with Alt and Alt-Shift over the same tracks.
@@ -38,6 +39,13 @@ pub(crate) fn paint_record_safe(p: &Painter, center: egui::Pos2, radius: f32) {
     p.line_segment([center - d, center + d], stroke);
 }
 
+/// Whether `t`'s Solo button shows its Solo Safe mark: Solo Safe keeps a track from the mute of
+/// other tracks' solos, which AFL and PFL don't have, so there it isn't shown (the flag stays, and
+/// shows again in SIP).
+pub(crate) fn shows_solo_safe(s: &soundcraft_model::Session, t: &soundcraft_model::Track) -> bool {
+    t.mixer.solo_safe && soundcraft_mix::listen_mode(s).is_none()
+}
+
 /// Says "Record Safe" as the accessible description of the Record button `resp`.
 pub(crate) fn describe_record_safe(resp: &Response) {
     let safe = crate::localization::text("Record Safe");
@@ -51,12 +59,33 @@ fn all_tracks(app: &SoundApp) -> Vec<u64> {
     app.engine.session().tracks.iter().filter(|t| t.kind != TrackKind::Master).map(|t| t.id.0).collect()
 }
 
+/// The pointer pressed `track`'s Solo button `resp` this frame: in AFL or PFL a press with Command
+/// (Control on Windows and Linux) opens the level window there ([`crate::panels::io_listen_paths::level_press`]).
+pub(crate) fn solo_press(app: &mut SoundApp, resp: &Response) {
+    let (pressed, mods, at) = resp.ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers, i.pointer.interact_pos()));
+    // Alt goes first, as on a click: it sets every track's solo.
+    if pressed && mods.command && !mods.alt && resp.hovered() && soundcraft_mix::listen_mode(app.engine.session()).is_some() {
+        // A press in another native window (the Mix window on its own) is followed there; the
+        // level window opens in the main window, where it is not placed by that press.
+        let main = resp.ctx.viewport_id() == egui::ViewportId::ROOT;
+        crate::panels::io_listen_paths::level_press(app, mods, at.unwrap_or(resp.rect.center()), resp.ctx.viewport_id(), main);
+    }
+}
+
 /// A click on `track`'s Solo button, with the modifiers held.
 pub(crate) fn solo_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
+    // The press set the AFL/PFL level: its click changes no solo, whatever keys are still held by now.
+    if app.level_press.is_some_and(|p| p.owns_click()) {
+        return;
+    }
     let soloed = app.engine.session().track(track).is_some_and(|t| t.mixer.solo);
     let _ = if mods.alt {
         let tracks = all_tracks(app);
         app.run("mix.solo", json!({"tracks": tracks, "value": !soloed, "exclusive": false}))
+    } else if mods.command && soundcraft_mix::listen_mode(app.engine.session()).is_some() {
+        // AFL and PFL have no Solo Safe: the gesture sets their level.
+        crate::panels::io_listen_paths::solo_level_click(app, mods);
+        Ok(json!({}))
     } else if mods.command {
         app.run("mix.solo_safe", json!({"track": track.0}))
     } else if mods.shift {
