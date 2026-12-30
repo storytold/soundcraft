@@ -322,6 +322,19 @@ impl Bundle {
         }
     }
 
+    /// Lets the plugin handle what it posted to itself, between two blocks of an offline render (see
+    /// [`super::window::deliver_between_blocks`]): UI thread only, no-op elsewhere.
+    #[cfg(windows)]
+    pub fn deliver_messages_between_blocks(&self) {
+        if !super::window::on_main_thread() {
+            return;
+        }
+        // SAFETY: every VST3 binary exports `GetPluginFactory` with this signature; only its address is used.
+        if let Ok(f) = unsafe { self._lib.get::<GetFactory>(b"GetPluginFactory\0") } {
+            super::window::deliver_between_blocks(*f as *const c_void);
+        }
+    }
+
     /// Whether `path` is loaded (and so kept loaded for the rest of the process).
     pub fn is_loaded(path: &Path) -> bool {
         loaded().lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(p, _)| p == path)
@@ -482,6 +495,7 @@ impl Bundle {
             controller_initialized: false,
             active: false,
             processing: false,
+            processed: false,
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
             in_params: ComWrapper::new(ParamChanges::new(0, 0)),
