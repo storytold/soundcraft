@@ -11,6 +11,53 @@ use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
 use soundcraft_model::SourceId;
 use std::collections::HashSet;
 
+/// A plugin a render is without because it could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingPlugin {
+    /// Its name, or its id when that isn't known.
+    pub plugin: String,
+    pub track: String,
+    pub reason: String,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, usize),
+}
+
+/// Adds the plugins in `slots` of `s` to `missing`, each once.
+pub(crate) fn note_missing_plugins(missing: &mut Vec<MissingPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
+    for (track, slot) in slots {
+        let Some(t) = s.track(*track) else { continue };
+        let insert = if *slot == soundcraft_mix::INSTRUMENT_SLOT { &t.instrument } else { t.mixer.inserts.get(*slot).unwrap_or(&None) };
+        let Some(insert) = insert else { continue };
+        let one = MissingPlugin {
+            plugin: crate::cmd::hosted_plugin_name(&insert.plugin),
+            track: t.name.clone(),
+            reason: crate::cmd::no_plugin(&insert.plugin),
+            place: (*track, *slot),
+        };
+        if !missing.contains(&one) {
+            missing.push(one);
+        }
+    }
+}
+
+/// Puts `missing` in a command's `reply` as `missing_plugins`, and says it in its `warning`.
+pub(crate) fn report_missing_plugins(reply: &mut serde_json::Value, missing: &[MissingPlugin]) {
+    let text = match missing {
+        [] => return,
+        [one] => format!("{} on {} could not be loaded, so the result is without it", one.plugin, one.track),
+        many => {
+            let names: Vec<String> = many.iter().map(|m| format!("{} on {}", m.plugin, m.track)).collect();
+            format!("{} plugins could not be loaded, so the result is without them: {}", many.len(), names.join(", "))
+        }
+    };
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+    reply["missing_plugins"] = serde_json::json!(missing);
+}
+
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
     s: &Session,
@@ -110,10 +157,13 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
         let offset = soundcraft_mix::midi_offset(s, t);
         let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
         let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
-        // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
-        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        // A track that monitors the bus that is its input plays that instead of its clips (`tracks_heard_in`).
+        let on_bus = soundcraft_mix::can_play_bus(t) && t.mixer.input_monitor;
+        // A plugin's sample is heard only while its track plays something; a track without a playlist, or one on a bus, is
+        // fed by others.
+        let sounding = on_bus || !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
         let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
-        let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
+        let clips = t.clips().iter().filter(|c| !on_bus && plays(c)).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
             let place = (t.id, source);
             if seen.insert(place) {
@@ -279,10 +329,12 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
 
 /// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
 /// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+/// A bypassed clip gain isn't heard, so it stays on the clip, bypassed.
 pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
-    if !c.is_audio() {
+    let bypassed = soundcraft_mix::clip_gain_bypassed(s, id);
+    if !c.is_audio() || (bypassed && !effects) {
         return Ok(false);
     }
     refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
@@ -308,12 +360,15 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     let src = add_rendered(s, &name, audio);
     if let Some(cl) = s.find_clip_mut(id) {
         cl.content = ClipContent::Audio { source: src, offset: 0 };
-        cl.gain_db = 0.0;
-        cl.gain_env.clear();
+        if !bypassed {
+            cl.gain_db = 0.0;
+            cl.gain_env.clear();
+        }
         // The new source is the clip as it already sounds, stretch included.
         // Keeping the old ratio would play that audio through the stretch again.
         cl.stretch = 1.0;
     }
+    crate::cmd::more_util::audio_rendered(s, &c, c.length);
     Ok(true)
 }
 
@@ -380,8 +435,8 @@ fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
 }
 
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
-/// render are added to `failed`.
-pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
+/// render are added to `failed`, and those that could not be loaded to `missing`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, missing: &mut Vec<MissingPlugin>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -396,12 +451,6 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Ok(None);
     }
     let fmt = tr.format;
-    if fmt.channels() > soundcraft_mix::MAX_CHANNELS {
-        return Err(EngineError::BadParams(
-            "track.commit".into(),
-            format!("track commit supports at most {} channels; cannot render {}", soundcraft_mix::MAX_CHANNELS, fmt.label()),
-        ));
-    }
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
     let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
     let frames = usize::try_from(end).map_err(|_| too_long())?;
@@ -421,20 +470,22 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     }
     let name = format!("{}.cm", tr.name);
     let late = std::cell::RefCell::new(Vec::new());
-    let slots = std::cell::RefCell::new(Vec::new());
+    let slots = std::cell::RefCell::new((Vec::new(), Vec::new()));
     let run = |out: &mut RenderOut| {
         let mut render = soundcraft_mix::PreFaderRender::new(s, t, range);
         checked_blocks(s, t, range, &tr.name, || {
             while let Some((block, n)) = render.next_block() {
                 out(block, n)?;
             }
-            slots.replace(render.failed_plugins());
+            slots.replace((render.failed_plugins(), render.missing_plugins()));
             late.replace(render.into_late());
             Ok(())
         })
     };
     let audio = render_audio(s, RenderFolder::for_session(e).as_ref(), &Render { name: &name, channels: fmt.channels(), frames, run: &run })?;
-    note_failed_plugins(failed, s, &slots.into_inner());
+    let (failed_slots, missing_slots) = slots.into_inner();
+    note_failed_plugins(failed, s, &failed_slots);
+    note_missing_plugins(missing, s, &missing_slots);
     let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
@@ -482,24 +533,70 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
 pub fn sanitize_name(n: &str) -> String {
     let s = name_part(n);
     // No longer than any other name, so it stays as it is when it is cleaned again.
-    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("_{s}").chars().take(MAX_NAME_PART).collect() } else { s }
+    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { shortened(&format!("_{s}")) } else { s }
 }
 
-/// The name, without its extension, of the file for `track`'s stem of `song`. `AUX - Vocal` is an ordinary one,
-/// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has.
-pub(crate) fn stem_name(song: &str, track: &str) -> String {
+/// The name of the file for `track`'s stem of `song`, with `ending` after it. `AUX - Vocal` is an ordinary one,
+/// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has. Where the two
+/// names are too long for one file name, each gets half of the room and what the other leaves of its half. A song's
+/// name that is cut ends in a number made from all of it: a bounce replaces the stems it finds, which must not be
+/// those of another song whose name starts the same.
+pub(crate) fn stem_name(song: &str, track: &str, ending: &str) -> String {
+    let whole = song;
     let (song, track) = (name_part(song), name_part(track));
-    let s = format!("{song} - {track}");
-    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("({song}) - {track}") } else { s }
+    let device = craft_docpath::classify(&format!("{song} - {track}")) == craft_docpath::PathKind::Device;
+    let (before, between) = if device { ("(", ") - ") } else { ("", " - ") };
+    let room = LONGEST_NAME.saturating_sub(before.len() + between.len() + ending.len());
+    let left = room.saturating_sub(track.len()).max(room / 2);
+    // `name_part` already leaves out what comes after its limit.
+    let shorter = song.chars().count() < whole.trim().trim_start_matches('.').chars().count();
+    let song = if shorter || song.len() > left {
+        let mark = super::name_mark(whole.as_bytes());
+        format!("{}{mark}", cut(&song, left.saturating_sub(mark.len())))
+    } else {
+        song
+    };
+    let track = cut(&track, room.saturating_sub(song.len()));
+    format!("{before}{song}{between}{track}{ending}")
+}
+
+/// The longest file name most file systems take: bytes on Linux, and on macOS and Windows UTF-16
+/// units, which a name never has more of than bytes.
+pub(super) const LONGEST_NAME: usize = 255;
+
+/// As much of `name` as a file name has room for in front of `ending` (a number, an extension). Two names can be
+/// the same once they are cut, as two that differ only in a replaced character are.
+pub fn fit_name<'a>(name: &'a str, ending: &str) -> &'a str {
+    cut(name, LONGEST_NAME.saturating_sub(ending.len()))
+}
+
+/// The file name of `name` and `ending`, with `name` cut to what there is room for ([`fit_name`]).
+pub(crate) fn with_ending(name: &str, ending: &str) -> String {
+    format!("{}{ending}", fit_name(name, ending))
+}
+
+/// What the `k`th file of one name ends in: `.wav`, `-2.wav`, `-3.wav` and so on.
+pub(super) fn numbered(k: u32, ext: &str) -> String {
+    if k < 2 { format!(".{ext}") } else { format!("-{k}.{ext}") }
+}
+
+/// The first `room` bytes of `name`, or less where they would end inside a character.
+fn cut(name: &str, room: usize) -> &str {
+    &name[..name.floor_char_boundary(room)]
 }
 
 /// The most characters [`name_part`] keeps of a name.
 const MAX_NAME_PART: usize = 100;
 
+/// `s` with no more characters than [`MAX_NAME_PART`], and no longer than a file name can be.
+fn shortened(s: &str) -> String {
+    fit_name(&s.chars().take(MAX_NAME_PART).collect::<String>(), "").into()
+}
+
 /// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
 pub fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
-    let s: String = s.trim().trim_start_matches('.').chars().take(MAX_NAME_PART).collect();
+    let s = shortened(s.trim().trim_start_matches('.'));
     if s.is_empty() { "untitled".into() } else { s }
 }
 
@@ -519,10 +616,10 @@ mod name_tests {
     #[test]
     fn stems_of_a_song_named_like_a_device_have_names_of_their_own() {
         for song in ["AUX", "Aux.L"] {
-            assert_ne!(stem_name(song, "Vocal"), stem_name(&format!("_{song}"), "Vocal"));
+            assert_ne!(stem_name(song, "Vocal", ".wav"), stem_name(&format!("_{song}"), "Vocal", ".wav"));
         }
         for song in ["AUX", "Aux.L", "Song"] {
-            let file = format!("{}.wav", stem_name(song, "NUL"));
+            let file = stem_name(song, "NUL", ".wav");
             assert_ne!(craft_docpath::classify(&file), craft_docpath::PathKind::Device, "{file}");
         }
     }
@@ -545,6 +642,34 @@ mod name_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(missing, Vec::<String>::new());
         assert_eq!(sanitize_name("Auxiliary"), "Auxiliary", "only the reserved names change");
+    }
+
+    /// A file name holds 255 bytes on Linux, which is 85 kana. Each source still gets a file and plays its own audio
+    /// when the session is opened again, there too, and a name the file has room for stays as it is.
+    #[test]
+    fn audio_with_a_name_too_long_for_a_file_opens_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-long-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut s = Session::default();
+        // There is room for 83 kana and `.wav`, but not for a number too. The last two differ in what is cut off.
+        let kana = |n: usize| "か".repeat(n);
+        for (i, name) in [kana(83), kana(83), kana(100), kana(90) + "1", kana(90) + "2"].iter().enumerate() {
+            let audio = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.1 * (i + 1) as f32; 480]] };
+            add_source(&mut s, name, audio, None, FileFormat::Wav);
+        }
+        let mut e = Engine::new(s);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let mut again = Engine::default();
+        let missing = crate::io::open_session(&mut again, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+        let s = again.session();
+        let levels: Vec<f32> = s.sources.iter().map(|src| s.pool.get(src.id).unwrap().buffer.channels[0][0]).collect();
+        assert!(levels.is_sorted_by(|a, b| a < b), "each source plays its own audio: {levels:?}");
+        let files: Vec<&str> = s.sources.iter().map(|src| src.path.strip_prefix("Audio Files/").unwrap()).collect();
+        assert!(files.iter().all(|f| f.len() <= 255 && f.starts_with(&kana(80))), "{files:?}");
+        assert_eq!(files[0], kana(83) + ".wav");
     }
 
     #[test]

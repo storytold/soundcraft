@@ -94,6 +94,8 @@ pub enum ClapError {
     NotFound(String),
     #[error("cannot create CLAP plugin `{0}`: {1}")]
     Instantiate(String, String),
+    #[error("CLAP plugin `{0}` is still being tried in a separate process, before its first use")]
+    Trying(String),
     #[error("CLAP processing: {0}")]
     Process(String),
     #[error("CLAP plugins are not supported on this platform")]
@@ -143,8 +145,11 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
-    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
-        registry::scan_new_in_background()
+    pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<ScanRead>> {
+        registry::scan_reporting_in_background(all)
+    }
+    pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+        registry::rescan_file_in_background(path)
     }
     pub fn scan_running() -> bool {
         registry::scan_running()
@@ -178,6 +183,18 @@ mod api {
     }
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
+    }
+    pub fn failure_reason(id: &str) -> Option<String> {
+        registry::failure_reason(id)
+    }
+    pub fn trying(id: &str) -> bool {
+        crate::isolated::trying(id)
+    }
+    pub fn tries() -> (usize, u64) {
+        crate::isolated::tries()
+    }
+    pub fn set_waiting(on: bool) -> bool {
+        crate::isolated::set_waiting(on)
     }
     pub fn release_dropped() {
         crate::ffi::release_dropped();
@@ -225,7 +242,10 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
-    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+    pub fn scan_reporting_in_background(_all: bool) -> Option<Receiver<ScanRead>> {
+        None
+    }
+    pub fn rescan_file_in_background(_path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
         None
     }
     pub fn scan_running() -> bool {
@@ -258,6 +278,18 @@ mod api {
     }
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
+    }
+    pub fn failure_reason(_id: &str) -> Option<String> {
+        None
+    }
+    pub fn trying(_id: &str) -> bool {
+        false
+    }
+    pub fn tries() -> (usize, u64) {
+        (0, 0)
+    }
+    pub fn set_waiting(_on: bool) -> bool {
+        true
     }
     pub fn release_dropped() {}
     pub fn shutdown() {}
@@ -350,12 +382,18 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
-/// Starts [`scan_new`] on the background thread [`scan_in_background`] uses, so a list that exists already takes in the
-/// new and changed files without the caller waiting. The receiver gets what the scan read once its list is published,
-/// or hangs up if the scan ended without one; [`scan_progress`] says how far it got. `None`, with nothing started,
-/// where [`scans_in_process`].
-pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
-    api::scan_new_in_background()
+/// Starts [`scan_reporting`] on the background thread [`scan_in_background`] uses, so a list that exists already takes
+/// in the new and changed files (or, with `all`, every file again) without the caller waiting; the old list stays in use
+/// until then. The receiver gets what the scan read once its list is published, or hangs up if the scan ended without
+/// one; [`scan_progress`] says how far it got. `None`, with nothing started, where [`scans_in_process`].
+pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<ScanRead>> {
+    api::scan_reporting_in_background(all)
+}
+
+/// Starts [`rescan_file`] on that same thread: the receiver gets its answer. `None`, with nothing started, where
+/// [`scans_in_process`].
+pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+    api::rescan_file_in_background(path)
 }
 
 /// A scan is running, or started on the background thread and not finished. False again once
@@ -429,6 +467,7 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     parse_id(id)?;
     match api::instantiate(id) {
         Ok(p) => Some(p),
+        Err(ClapError::Trying(_)) => None,
         Err(e) => {
             log::warn!("{e}");
             None
@@ -446,6 +485,28 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Why [`plugin_info`] has nothing for `id`, a listed plugin that was tried and failed to start (or that crashed the
+/// helper process it was tried in). `None` when it wasn't tried or isn't known.
+pub fn failure_reason(id: &str) -> Option<String> {
+    api::failure_reason(id)
+}
+
+/// Whether plugin `id` is being tried in a separate process now, before its first use here.
+pub fn trying(id: &str) -> bool {
+    api::trying(id)
+}
+
+/// How many plugins are being tried now, and how many tries ended since the program started.
+pub fn tries() -> (usize, u64) {
+    api::tries()
+}
+
+/// Whether this thread waits for a plugin that is being tried (`true` until told otherwise); returns what it was. With
+/// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
+pub fn set_waiting(on: bool) -> bool {
+    api::set_waiting(on)
 }
 
 /// For the app's exit: stops the scan helper processes that are running and starts no more, so a
