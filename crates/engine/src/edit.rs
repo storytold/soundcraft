@@ -1858,9 +1858,11 @@ pub fn make_room(s: &mut Session, track: TrackId, at: Samples, len: Samples) -> 
 }
 
 /// Write the incoming automation after making Shuffle room. Its points can pull the curve away from the
-/// levels that the ripple kept, so keep the edges of the neighbouring clips through this write as well.
+/// levels that the ripple kept, so keep the edges of the neighbouring clips through this write as well. On a
+/// lane that had no points those levels are the track's static value, and there the incoming material also
+/// keeps what the write alone gave the edges of `room`.
 pub(crate) fn keep_shuffle_insert_levels(s: &mut Session, track: TrackId, room: Range, write: impl FnOnce(&mut Session)) {
-    let mut heard = Vec::new();
+    let (mut neighbours, mut heard) = (Vec::new(), Vec::new());
     if s.edit.automation_follows_edit
         && !room.is_empty()
         && let Some(t) = s.track(track)
@@ -1868,18 +1870,33 @@ pub(crate) fn keep_shuffle_insert_levels(s: &mut Session, track: TrackId, room: 
         let clips = t.clips();
         let before = clips.iter().map(Clip::end).filter(|&end| end > 0 && end <= room.start).max().map(|end| end - 1);
         let after = clips.iter().map(|c| c.start).filter(|&start| start >= room.end).min();
-        if before.is_some() || after.is_some() {
+        neighbours.extend([before, after].into_iter().flatten());
+        if !neighbours.is_empty() {
             for lane in t.automation.iter().filter(|l| !l.points.is_empty()) {
-                let edges: Vec<_> = [before, after].into_iter().flatten().map(|at| (at, lane.value_at(at, 0.0))).collect();
+                let edges: Vec<_> = neighbours.iter().map(|&at| (at, lane.value_at(at, 0.0))).collect();
                 heard.push((lane.param.clone(), edges));
             }
         }
     }
     write(s);
-    if let Some(t) = s.track_mut(track) {
-        for (param, edges) in heard {
-            keep_levels(t.lane_mut(&param), &edges);
-        }
+    let Some(t) = s.track_mut(track) else { return };
+    if !neighbours.is_empty() {
+        let started: Vec<_> = t
+            .automation
+            .iter()
+            .filter(|l| !l.points.is_empty() && !heard.iter().any(|(param, _)| *param == l.param))
+            .map(|l| {
+                let (lo, hi, _) = l.param.range();
+                let still = crate::cmd::current_value(t, &l.param).clamp(lo, hi);
+                let mut edges: Vec<_> = neighbours.iter().map(|&at| (at, still)).collect();
+                edges.extend([room.start, room.end.saturating_sub(1)].map(|at| (at, l.value_at(at, still))));
+                (l.param.clone(), edges)
+            })
+            .collect();
+        heard.extend(started);
+    }
+    for (param, edges) in heard {
+        keep_levels(t.lane_mut(&param), &edges);
     }
 }
 

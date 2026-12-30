@@ -461,6 +461,33 @@ fn shuffle_insert_keeps_the_neighbours_levels_after_copied_points_land() {
 }
 
 #[test]
+fn shuffle_insert_on_an_unautomated_lane_leaves_the_neighbours_at_the_static_level() {
+    for how in ["paste", "copy", "move"] {
+        let (mut e, to, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+        e.session_mut().track_mut(to).unwrap().mixer.volume_db = -3.0;
+        let from = new_track(&mut e);
+        let s = e.session_mut();
+        let clip = s.new_clip_id();
+        s.track_mut(from).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "in", SourceId(8), 0, 0, 1000));
+        run(&mut e, "automation.set_point", json!({"track": from.0, "param": "volume", "at": 500, "value": -12.0}));
+        if how == "paste" {
+            run(&mut e, "edit.copy", json!({"tracks": [from.0], "start": 0, "end": 1000}));
+            run(&mut e, "edit.paste", json!({"tracks": [to.0], "at": 1000}));
+        } else {
+            run(&mut e, "edit.move_clips", json!({"clips": [clip.0], "track": to.0, "by": 1000, "copy": how == "copy"}));
+        }
+        assert_eq!(clips(&e, to), [(0, 1000), (1000, 1000), (2000, 1000)], "{how}");
+        let lane = e.session().track(to).unwrap().lane(&AutoParam::Volume).unwrap();
+        for at in 0..3000 {
+            let level = if (1000..2000).contains(&at) { -12.0 } else { -3.0 };
+            assert_eq!(lane.value_at(at, 0.0), level, "{how}, sample {at}");
+        }
+        assert!(e.undo());
+        assert!(points(&e, to).is_empty(), "{how}");
+    }
+}
+
+#[test]
 fn shuffle_start_trim_moves_the_automation_and_undo_puts_it_back() {
     let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 1000), (2000, 1000, 0)]);
     set_points(&mut e, t, &[500, 1700, 2500]);
