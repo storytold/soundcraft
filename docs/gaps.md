@@ -19,7 +19,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain; tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB). No thru to gear, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 8–15 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
-| G-05 | Embedded CLAP editors missing on macOS | Ecosystem | [plugin-parity.md](plugin-parity.md) | 5–10 |
+| G-05 | Embedded CLAP editors missing on macOS | Ecosystem | [plugin-parity.md](plugin-parity.md) | 4–9 |
 | G-06 | Compressed, converted and short sources decoded whole into RAM (recording to disk is done: #84, #888; long WAV and AIFF files play from disk) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-07 | Pro Tools comparison and wider fidelity cases (phase-1 harness in) | Features | this file | 15–25 |
 | G-08 | Built-in plugin catalogue thin and unverified | Features | [plugin-parity.md](plugin-parity.md) | 80–120 |
@@ -449,7 +449,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-28 | trivial | G-05: third-party VST3, AU and CLAP plugins checked in the signed macOS 0.21.0 build (#153); embedded CLAP editors remain, estimate unchanged |
+| 2026-12-28 | trivial | G-05: third-party VST3, AU and CLAP plugins checked in the signed macOS 0.21.0 build (#153); embedded CLAP editors remain; the table's estimate now matches the entry's ≈ 4–9 h |
 | 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
 | 2026-12-24 | minor | G-02 shrunk: MIDI and instrument tracks play to external MIDI ports (macOS and Windows checked, Linux to an ALSA sequencer client); thru, note chasing, default programs, clock and loop/merge recording remain; estimate 8–15 h |
 | 2026-12-23 | minor | G-01: with delay compensation on, takes line up with what was heard whatever latent plug-ins the session has; estimates unchanged |

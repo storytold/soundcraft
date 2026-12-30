@@ -9,7 +9,8 @@
 //! This is SoundCraft's single isolated `unsafe` crate: `unsafe` is
 //! denied crate-wide and allowed only in the private `ffi` module. The public API is safe, returns
 //! `Result`/`Option` and never panics. Limits of in-process hosting: an inserted plugin that itself
-//! crashes (segfault) takes the process down with it; we cannot sandbox native code.
+//! crashes (segfault) takes the process down with it, and without helper processes so does a plugin
+//! that crashes while it is scanned; we cannot sandbox native code.
 //!
 //! `PluginInfo` must be `&'static`: the registry leaks exactly one `PluginInfo` (with its param
 //! table) per plugin *type* the first time that type is instantiated, and caches it. The leak is
