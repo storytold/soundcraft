@@ -251,7 +251,7 @@ soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 # MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
 # server; the client starts it as below (use the absolute path if it isn't on PATH).
 cargo install --path apps/soundcraft-cli --locked
-# In the open window: let agents in ("Let AI agents use this window" on Preferences > AI Agents;
+# In the open window: let agents in ("Let AI agents use this window" on Settings > AI Agents;
 # with the suite's AI-MCP flag, the ArtCraft Launcher's AI agents switch), then register
 #   /absolute/path/to/soundcraft-cli mcp
 # Headless, the agent's files kept to two folders (reads and writes are separate roots):
@@ -388,7 +388,7 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 | Format | x86_64 | aarch64 (ARM64) | Notes |
 |---|---|---|---|
 | AppImage | `soundcraft-<ver>-linux-x86_64.AppImage` | `soundcraft-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
-| Flatpak | `soundcraft-<ver>-linux-x86_64.flatpak` | `soundcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>` |
+| Flatpak | `soundcraft-<ver>-linux-x86_64.flatpak` | `soundcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>`. For a signed bundle, [check it against the release key](docs/releasing.md#linux) |
 | Debian/Ubuntu | `soundcraft-<ver>-linux-x86_64.deb` | `soundcraft-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `soundcraft-<ver>-linux-x86_64.rpm` | `soundcraft-<ver>-linux-aarch64.rpm` | |
 | Arch Linux | `soundcraft-<ver>-linux-x86_64.pkg.tar.zst` | `soundcraft-<ver>-linux-aarch64.pkg.tar.zst` | |

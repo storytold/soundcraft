@@ -619,17 +619,20 @@ pub fn decode_import_into(path: &str, rate: u32, quality: SrcQuality, large: Opt
     WHOLE_READS.with(|n| n.set(n.get() + 1));
     let bytes = read_file(path)?;
     match (decode_in_memory(name, &bytes, rate, quality), large) {
-        (Ok((info, audio)), _) => Ok(DecodedImport {
-            key,
-            rate,
-            metadata: metadata(&info, rate),
-            audio,
-            link: None,
-            #[cfg(any(unix, windows))]
-            copy: None,
-            converted: None,
-            in_place: None,
-        }),
+        (Ok((info, audio)), _) => {
+            super::in_memory::note(&audio, &info, rate);
+            Ok(DecodedImport {
+                key,
+                rate,
+                metadata: metadata(&info, rate),
+                audio,
+                link: None,
+                #[cfg(any(unix, windows))]
+                copy: None,
+                converted: None,
+                in_place: None,
+            })
+        }
         // It turned out longer than its header said: convert it after all.
         (Err(Decoded::TooLarge(_)), Some(large)) => {
             drop(bytes);
@@ -879,7 +882,9 @@ fn read_movie(path: &str, rate: u32, quality: SrcQuality, _: Option<&LargeImport
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32, quality: SrcQuality) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
-    decode_in_memory(name, bytes, rate, quality).map_err(EngineError::from)
+    let (info, audio) = decode_in_memory(name, bytes, rate, quality)?;
+    super::in_memory::note(&audio, &info, rate);
+    Ok((info, audio))
 }
 
 fn decode_in_memory(
@@ -1178,7 +1183,9 @@ fn decode_blocks(
         if buf.frames() == 0 {
             return Err(io("no audio".into()));
         }
-        return Ok((info, Arc::new(SourceAudio::new(buf)), None));
+        let audio = Arc::new(SourceAudio::new(buf));
+        super::in_memory::note(&audio, &info, rate);
+        return Ok((info, audio, None));
     };
     let out = s.path.clone();
     // A cancel is checked up to the end: while the last of the file is written, and through the

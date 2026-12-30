@@ -102,7 +102,7 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         let reason = match id.as_str() {
             "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
             "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
-            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
+            _ => "changes what agents may do; only the person can change it, in Settings › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -642,6 +642,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            // A script names a plugin by its slot, its automation lane (explicit or implied by the track's lanes) or as its track's instrument too, and can't tell that it is still being tried:
+            // its command waits for that.
+            let names_one = control_command_waits_for_try(id, &params);
+            let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
             if id == soundcraft_engine::io::BOUNCE_STEMS_ID {
                 return crate::bounce::start_stems(app, &params, req.reply.clone()).err().map(err);
             }
@@ -738,7 +742,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             Err(e) => err(e),
                         });
                     }
-                    if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
+                    if id == "setup.preferences" {
+                        if let Err(message) = app.run(&id, json!({"value": true})) {
+                            return Some(err(message));
+                        }
+                    } else if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
                         }
@@ -857,7 +865,7 @@ fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
     app.quit_keeps_work = !discard;
     // A take, and work a command recovered, stay whatever the request says (`close_autosave`).
     let take = app.take_at_quit || app.engine.transport.recording || app.take_plan.is_some();
-    let keep = take || ((!discard || app.recovered_by_command) && app.has_unsaved_changes());
+    let keep = take || ((!discard || app.recovery_retention == crate::RecoveryRetention::UnsavedCommand) && app.has_unsaved_changes());
     // Written now, so `true` is only said of work that is on disk.
     reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
     reply
@@ -1136,6 +1144,11 @@ fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
 
 /// Standard padded Base64 without line wrapping, shared across Craft apps.
 pub use craft_mime::transfer::base64;
+
+fn control_command_waits_for_try(id: &str, params: &Value) -> bool {
+    let lane = params.get("param").and_then(Value::as_str).is_some_and(|param| param.starts_with("plugin:"));
+    lane || params.get("slot").is_some() || matches!(id, "mix.instrument_param" | "automation.write_to_current" | "automation.write_to_all")
+}
 
 #[cfg(test)]
 mod tests;

@@ -82,6 +82,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     drive_drag(app, ui.ctx());
     egui::Panel::top("edit_toolbar").exact_size(toolbar::HEIGHT).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| toolbar::show(app, ui));
+    crate::panels::lost_output::show(app, ui, crate::MainWindow::Edit);
     status_bar(app, ui);
     egui::Panel::bottom("lower_dock_tabs").exact_size(22.0).frame(egui::Frame::NONE.fill(t.panel_bg2)).show(ui, |ui| dock_tabs(app, ui));
     if app.ui.show_universe {
@@ -140,7 +141,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
-    let status = capped_status(&app.ui.status);
+    let status = capped_status(&app.status_shown());
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
@@ -227,7 +228,7 @@ pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, galley: std::s
     let elided = galley.elided;
     ui.painter().galley(shown.min, galley, Tokens::current().text_dim);
     let mut said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
-    let status = capped_status(&app.ui.status);
+    let status = capped_status(&app.status_shown());
     if elided {
         said = said.on_hover_text(status.as_str());
     }

@@ -105,6 +105,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Columns beside the track headers: inserts, sends, I/O…" => "Colunas ao lado dos cabeçalhos das faixas: inserts, envios, E/S…",
         "Composer" => "Compositor",
         "Create" => "Criar",
+        "Create 1 new" => "Criar 1 nova",
+        "Create next to current track" => "Criar ao lado da faixa atual",
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
@@ -184,6 +186,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "new" => "novo",
         "New Bus" => "Novo bus",
         "new bus..." => "novo bus...",
+        "new track..." => "nova faixa...",
         "new mono bus" => "novo bus mono",
         "new stereo bus" => "novo bus estéreo",
         "New Configuration…" => "Nova configuração…",
@@ -270,6 +273,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select a MIDI clip." => "Selecione um clipe MIDI.",
         "Select an audio clip." => "Selecione um clipe de áudio.",
         "Select an instrument track" => "Selecione uma faixa de instrumento",
+        "Make the track active to use its instrument" => "Ative a faixa para usar o instrumento",
         "Select Tracks in Group" => "Selecionar faixas do grupo",
         "Semitones" => "Semitons",
         "Sensitivity" => "Sensibilidade",
@@ -362,6 +366,33 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Sem mecanismo de áudio",
         "default buffer" => "buffer padrão",
+        "MIDI inputs" => "Entradas MIDI",
+        "No audio engine, so MIDI devices are not opened." => "Sem mecanismo de áudio, os dispositivos MIDI não são abertos.",
+        "No MIDI input device found. Plug one in: it shows up here by itself." => {
+            "Nenhum dispositivo de entrada MIDI encontrado. Conecte um: ele aparece aqui sozinho."
+        }
+        "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released." => {
+            "{} evento(s) MIDI chegaram mais rápido do que podiam ser tocados e foram descartados; as notas sustentadas desse dispositivo foram liberadas."
+        }
+        "{} (message {} of all devices)" => "{} (mensagem {} de todos os dispositivos)",
+        "Play and record from this device" => "Tocar e gravar a partir deste dispositivo",
+        "connected" => "conectado",
+        "could not be opened" => "não pôde ser aberto",
+        "Test" => "Testar",
+        "Show what arrives from this device" => "Mostrar o que chega deste dispositivo",
+        "yes" => "sim",
+        "no" => "não",
+        "Enabled: {}, open: {}" => "Ativado: {}, aberto: {}",
+        "Last received: {}" => "Último recebido: {}",
+        "Last received: nothing yet" => "Último recebido: nada ainda",
+        "note {} on, velocity {}, channel {}" => "nota {} ligada, velocidade {}, canal {}",
+        "note {} off, channel {}" => "nota {} desligada, canal {}",
+        "aftertouch {} on note {}, channel {}" => "aftertouch {} na nota {}, canal {}",
+        "controller {} = {}, channel {}" => "controlador {} = {}, canal {}",
+        "program {}, channel {}" => "programa {}, canal {}",
+        "aftertouch {}, channel {}" => "aftertouch {}, canal {}",
+        "pitch bend {}, channel {}" => "pitch bend {}, canal {}",
+        "message {}" => "mensagem {}",
         "Device default ({} samples)" => "Padrão do dispositivo ({} amostras)",
         "The audio settings were changed outside this window; your unapplied changes were replaced." => {
             "As configurações de áudio foram alteradas fora desta janela; suas alterações não aplicadas foram substituídas."
@@ -649,6 +680,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI Live Mode" => "Modo MIDI ao vivo",
         "MIDI Operations Window" => "Janela de operações MIDI",
         "MIDI Studio..." => "Estúdio MIDI...",
+        "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them." => {
+            "O Estúdio MIDI ainda não está disponível neste sistema: o SoundCraft lista os dispositivos MIDI pelos nomes que o sistema lhes dá."
+        }
+        "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports." => {
+            "{} aberto: dê nomes aos seus dispositivos MIDI na janela MIDI Studio (Window > Show MIDI Studio). O SoundCraft lista as portas MIDI pelos nomes que o sistema informa."
+        }
+        "Could not open the system's MIDI studio setup: {}" => "Não foi possível abrir a configuração de estúdio MIDI do sistema: {}",
         "MIDI Thru" => "MIDI Thru",
         "MIDI Track Offsets" => "Deslocamentos de faixa MIDI",
         "MIDI..." => "MIDI...",
@@ -1224,6 +1262,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "New Memory Location" => "Nova localização de memória",
         "New Session" => "Nova sessão",
         "New Tracks" => "Novas faixas",
+        "New Track" => "Nova faixa",
         "New Tracks…" => "Novas faixas…",
         "Nudge Clip Gain Down" => "Reduzir ganho do clipe por deslocamento",
         "Nudge Clip Gain Up" => "Aumentar ganho do clipe por deslocamento",
@@ -1357,8 +1396,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "59.94 Drop" => "59,94 Drop",
         "A bounce is already running" => "Já há um bounce em execução",
         "Audio files" => "Arquivos de áudio",
-        "Audio input: {what} {then}" => "Entrada de áudio: {what} {then}",
-        "Audio output: {cause} {then}" => "Saída de áudio: {cause} {then}",
+        "Audio input: {what}. {then}" => "Entrada de áudio: {what}. {then}",
+        "Audio output: {cause}. {then}" => "Saída de áudio: {cause}. {then}",
         "Automation mode" => "Modo de automação",
         "Bit depth" => "Profundidade de bits",
         "Bounce cancelled" => "Bounce cancelado",
@@ -1410,7 +1449,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Number of Places" => "Número de casas",
         "On" => "Ativado",
         "PREAMP" => "PRÉ-AMP",
-        "Playback stopped: {cause} {then}" => "Reprodução interrompida: {cause} {then}",
+        "Playback stopped: {cause}. {then}" => "Reprodução interrompida: {cause}. {then}",
         "Preset name" => "Nome do preset",
         "Processes the selected clips and replaces them with rendered audio." => {
             "Processa os clipes selecionados e os substitui por áudio renderizado."
@@ -1420,8 +1459,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
             "Reconecte-o e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
         "Recording from “{name}”: the default audio input did not open." => "Gravando de “{name}”: a entrada de áudio padrão não abriu.",
-        "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
-        "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
+        "Recording stopped: {cause}. The take is kept up to there. {then}" => {
+            "Gravação interrompida: {cause}. A gravação foi mantida até aqui. {then}"
+        }
+        "Recording stopped: {what}. The take is kept up to there. {then}" => "Gravação interrompida: {what}. A gravação foi mantida até aqui. {then}",
         "Remove configuration" => "Remover configuração",
         "Render Clip Gain" => "Renderizar ganho do clipe",
         "SENDS A-E" => "ENVIOS A-E",
@@ -1452,6 +1493,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Without a name, the clips keep their names." => "Sem nome, os clipes mantêm seus nomes.",
         "audio on" => "áudio ativado",
         "is unavailable" => "está indisponível",
+        "stopped providing audio at its configured rate" => "parou de fornecer áudio na taxa configurada",
+        "asked to be reopened" => "pediu para ser reaberto",
+        "SoundCraft reopened it." => "O SoundCraft o reabriu.",
+        "SoundCraft reopened the device. The input opens again when you record or monitor." => {
+            "O SoundCraft reabriu o dispositivo. A entrada abre novamente ao gravar ou monitorar."
+        }
+        "SoundCraft reopens it in a moment." => "O SoundCraft o reabrirá em instantes.",
+        "is available again" => "está disponível novamente",
+        "SoundCraft reopens it when it is back." => "O SoundCraft o reabrirá quando ele voltar.",
         "marker" => "marcador",
         "modified" => "modificado",
         "movie offline" => "filme indisponível",
@@ -2273,6 +2323,9 @@ error_templates! {
     "MIDI file: more than {n} tracks" => "arquivo MIDI: mais de {n} pistas",
     "MIDI track {n}: longer than 24 hours" => "pista MIDI {n}: mais longa que 24 horas",
     "none of the requested tracks hold MIDI" => "nenhuma das pistas pedidas contém MIDI",
+    "MIDI is not available: {why}" => "MIDI não está disponível: {why}",
+    "the system's MIDI service failed" => "o serviço MIDI do sistema falhou",
+    "MIDI devices are not supported on this system yet" => "dispositivos MIDI ainda não são suportados neste sistema",
     "Clips/Markers is available only for Grid" => "Clipes/Marcadores só está disponível para Grade",
     "Grid mode always snaps" => "o modo Grade sempre alinha",
     "Shuffle is locked" => "o Shuffle está bloqueado",

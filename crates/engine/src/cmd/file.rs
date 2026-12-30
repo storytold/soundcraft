@@ -177,8 +177,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them", always, bounce),
-        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning, failed_plugins and missing_audio as file.bounce_mix gives them, each plugin with the files it is missing from", has_tracks, |e, p| {
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them; a warning and missing_plugins: [{plugin, track, reason}] when plugins could not be loaded", always, bounce),
+        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning, failed_plugins (each with the files it is missing from), missing_audio and missing_plugins as file.bounce_mix gives them", has_tracks, |e, p| {
             let mut stems = stems_job(e, p)?;
             while let Some(job) = stems.next_stem()? {
                 let path = job.path().to_path_buf();
@@ -235,6 +235,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
+            super::key_names::drop_key_names_without_a_track(&mut s);
             keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
             let (_, why) = crate::io::save_session_warned(&mut tmp, &path)?;
@@ -637,7 +638,7 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session();
     let row = |src: &soundcraft_model::Source| {
         let location = src.reference.location.as_ref();
-        json!({
+        let mut v = json!({
             "source": src.id,
             "name": src.name,
             "identity": src.media_identity,
@@ -646,15 +647,26 @@ fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
             "active_path": location.and_then(|r| r.as_ref().ok()),
             "offline_reason": location.and_then(|r| r.as_ref().err()),
             "loaded": s.pool.contains(src.id),
-        })
+        });
+        crate::inspect::add_playback(&mut v, s, src);
+        v
     };
     Ok(Value::Array(s.sources.iter().map(row).collect()))
 }
 
 /// Saves the session at `path`. `warning` says what could not be saved with it.
 fn save(e: &mut Engine, path: &str) -> Result<Value> {
+    let folder = match &e.recovered {
+        Some(crate::autosave::Recovery::MissingAudio(left)) if crate::file_access::current().is_none() => Some(left.dir.clone()),
+        _ => None,
+    };
     let (written, why) = crate::io::save_session_warned(e, path)?;
-    Ok(with_warning(json!({"path": path, "audio_files_written": written}), &why))
+    let mut result = json!({"path": path, "audio_files_written": written});
+    if let Some(folder) = folder {
+        result["recovery_folder"] = json!(folder.to_string_lossy());
+        result["recovery_acknowledged"] = json!(e.recovered.is_none());
+    }
+    Ok(with_warning(result, &why))
 }
 
 /// `result` of a save, with what it could not do as its `warning`.
@@ -905,6 +917,7 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     crate::io::report_missing_audio(&mut out, &done.missing_audio);
     crate::io::report_failed_plugins(&mut out, &done.failed_plugins);
+    crate::io::report_missing_plugins(&mut out, &done.missing_plugins);
     Ok(out)
 }
 

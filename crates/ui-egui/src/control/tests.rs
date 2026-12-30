@@ -66,6 +66,26 @@ fn local_ui_state_command_remains_available() {
 }
 
 #[test]
+fn implicit_plugin_automation_commands_wait_for_plugin_tries() {
+    for (id, params) in [
+        ("automation.write_to_current", json!({})),
+        ("automation.write_to_current", json!({"track": 1})),
+        ("automation.write_to_all", json!({})),
+        ("automation.write_to_all", json!({"track": 1})),
+        ("mix.instrument_param", json!({"track": 1, "param": "cutoff", "value": 0.5})),
+        ("automation.set_point", json!({"track": 1, "param": "plugin:a:7", "at": 0, "value": 0.5})),
+        ("mix.insert_params", json!({"track": 1, "slot": 0, "params": {}})),
+    ] {
+        assert!(control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+    for (id, params) in
+        [("automation.set_point", json!({"track": 1, "param": "volume", "at": 0, "value": 0.0})), ("mix.volume", json!({"track": 1, "db": -3.0}))]
+    {
+        assert!(!control_command_waits_for_try(id, &params), "{id} {params}");
+    }
+}
+
+#[test]
 fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
     let mut app = app();
     app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
@@ -193,6 +213,8 @@ fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
     warm(&mut a, &ctx);
     let dir = tempfile::tempdir().unwrap();
     let shot = dir.path().join("shot.png");
+    // Keep the screenshot deadline independent of the wait for bounce publication.
+    a.advance_test_clock(Duration::ZERO);
     let reply = request(&mut a, Some(&shot));
     let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
     let callback = take_callback(&out).expect("the request is issued from the UI pass");
@@ -605,8 +627,8 @@ fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
         a.run("transport.record", json!({})).unwrap();
         a.handle_transport(0.0);
         assert!(a.engine.transport.recording);
-        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
-        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         a.handle_transport(0.5);
 
         let (tx, rx) = channel();
@@ -1567,6 +1589,25 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     a.dialogs.open = None;
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
+}
+
+#[test]
+fn menu_invoke_reports_preferences_refused_while_bounce_is_open() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut SoundApp| {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", json!({"id": "setup.preferences"}));
+        handle(app, &ctx, &req).expect("answered at once")
+    };
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    let direct = app.run("setup.preferences", json!({"value": true})).unwrap_err();
+    let result = invoke(&mut app);
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["error"], direct);
+    assert!(!app.ui.show_preferences);
+    app.dialogs.open = None;
+    assert_eq!(invoke(&mut app)["ok"], true);
+    assert!(app.ui.show_preferences);
 }
 
 /// `ui.system_usage` replies with the memory and disk figures Window › System Usage shows.

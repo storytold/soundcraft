@@ -33,6 +33,13 @@ The switches are app preferences: they are kept on this computer, for every sess
 device that was switched off stays off the next time it is plugged in. They are not part of the
 session file.
 
+Devices are listed by the names the system gives them. On macOS, **Setup › MIDI › MIDI Studio…**
+opens Audio MIDI Setup: in its MIDI Studio window (**Window › Show MIDI Studio** if it is not
+showing) you can add the instruments connected to a MIDI interface and name them. SoundCraft
+lists each port by the name macOS reports for it (its display name, which reflects that setup).
+Windows and Linux have no such app, and SoundCraft has
+no MIDI Studio window of its own yet: there the menu item says so.
+
 ## 2. Choose what a track listens to
 
 A MIDI or instrument track listens to **all devices on all channels** until told otherwise; its
@@ -77,6 +84,21 @@ the track's instrument, with the transport stopped or running.
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
 
+Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key (left
+button), or slide across the keys. From the computer keyboard, Tab to the keys, move between them
+with the Left and Right arrows (Home and End for the ends), and hold Space or Enter to play the
+focused key; each key is named after its note (middle C, note 60, is C3). Without the GUI,
+`midi.keyboard_send` plays the open window: `{"note": 60}` sends a note on (velocity 100, or
+`"velocity"` 1 to 127) and `{"note": 60, "on": false}` its note off. While it is open it counts as a MIDI input, listed as *MIDI Keyboard* (its id is
+`soundcraft:midi-keyboard`, which no device takes), so the instrument is heard and a record pass
+takes what it plays even when no device is connected.
+While the transport is stopped, a click (or Space or Enter) also step-enters the note into the
+selected MIDI clip at the insertion point and moves on by an eighth note; during playback or a
+record pass a key only plays.
+Closing the window ends the notes it holds; during a record pass they end there in the take,
+which stays complete (closing the window is not lost input). A device whose own port is called *MIDI Keyboard*
+stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
+
 ## 4. Record
 
 Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then
@@ -84,13 +106,31 @@ Record-enable one or more MIDI or instrument tracks and record as usual (**Recor
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
-program changes. What a pass records is settled when it starts: a track put in record while it
-runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+program changes. During the pass, a MIDI or instrument track put in record starts recording at
+that moment, and one taken out of record ends its take there (a key still held then ends
+there). A key pressed before the change counts as played before it, also when the audio engine
+takes it in only afterwards. A key or controller played just after a track was put in record
+counts as played at the start of its take even when the audio engine placed it a little before
+(up to one audio buffer), so a short note there is not lost. When the take started in the pre-roll of
+a punch pass, that is before the punch range: what is played there stays in the pre-roll, so a note
+played and released before the range leaves nothing, and a track put in record there that played nothing in the range gets no clip.
+While the audio engine has not yet answered an earlier pass (it may be stalled), a track put in record waits
+for it, the status line says so, and its take starts when the answer comes. A key already held when a track is put in record is recorded from that moment only
+when the track was playing it then (input monitoring on, and its MIDI input took the key from when it was pressed);
+otherwise the track was not sounding it (taking a track out of record ends the notes it plays, and an input that
+does not take a key ends it or never plays it), and it is not recorded. Taking a track out of record and putting it
+back within one screen refresh does not end its notes: the audio engine never heard the track out of record. Each such part is a clip of its own, and the pass stays one undo step. In a loop pass
+every part covers the loop, so the parts of one track are one clip with what each part recorded. Changing a recording track's MIDI input during the pass
+ends its take at that moment (the transport plays on); it records again once taken out of record
+and put back. No audio track's record enable changes until the pass stops (the R button says so),
+and a record-enabled audio track keeps its input (the input selector refuses the change, and Undo
+and Redo leave it as it is). A track that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range.
+from the start of the range. Recording from an insertion point with pre-roll on starts at the
+insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
+pre-roll, the pass records nothing and leaves no take file.
 One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
 on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
 A finished part of a long take that the session uses (linked into it while the take went on)
@@ -241,6 +281,12 @@ far; each delivery of a SysEx message counts, so the number keeps moving during 
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+
+`setup.midi_studio` replies with the `devices` names kept in the session (a list it stores,
+nothing more). In the desktop app the reply also has `ports`, the MIDI input ports as the system
+names them, and `opened`; a headless query returns `devices` only. With `{"open": true}`, as the
+menu item does, it opens Audio MIDI Setup on macOS (`opened` names it); elsewhere, or without the
+desktop app, it fails with the reason. See [control-protocol.md](control-protocol.md).
 
 ## MIDI input verification
 

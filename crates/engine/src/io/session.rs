@@ -24,15 +24,54 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path).map(|written| (written, Vec::new()));
     }
+    save_with_confirmation(e, path, super::confirm_directory)
+}
+
+fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirectory) -> Result<(usize, Vec<String>)> {
     let file = super::session_file(path);
+    let scoped = crate::file_access::current().is_some();
+    let mut warning = None;
+    let mut pending = Vec::new();
+    if let Some(recovered) = &e.recovered {
+        crate::file_access::check_write(&file).map_err(EngineError::Io)?;
+        let (base, missing) = super::project_base(&file)?;
+        let dest = base.join(&missing);
+        match recovered.pending_parents(&base, &missing) {
+            Ok(parents) => pending = parents,
+            // A full or missing autosave disk mustn't prevent saving elsewhere.
+            // Only an unrestricted save can confirm the new folders itself.
+            Err(err) if !scoped => {
+                log::warn!("saving recovered work without a note in its autosave: {err}");
+                warning = Some(format!("Could not update the recovery folder. Save again when it is available. {err}"));
+                e.unconfirmed_dirs.extend(dest.ancestors().take_while(|dir| *dir != base).map(Path::to_owned));
+            }
+            Err(err) => return Err(err),
+        }
+        if !scoped && !e.unconfirmed_dirs.is_empty() {
+            // Retry only ancestors of this destination, deepest first. A failed
+            // attempt elsewhere mustn't require access to that other location.
+            pending.extend(dest.ancestors().filter(|dir| e.unconfirmed_dirs.contains(*dir)).filter_map(Path::parent).map(Path::to_owned));
+            pending.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+            pending.dedup();
+        }
+    }
+    // Every save must protect recovered streams, even when the caller
+    // lacks permission to confirm publication and retire the checkpoint.
+    let protect_streams = e.protect_recovered_streams || e.recovered.is_some();
+    let may_retire = e.recovered.is_some() && !scoped;
     separate_clashing_files(e, &file);
     let gone = gone_files(e, &file);
     let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-    let saved = write_session(e.session(), path, false, &mut given, Some(&mut left_out));
-    let (mut fresh, written, p) = saved.inspect_err(|_| {
+    let saved = write_session(e.session(), path, false, &mut given, Some(&mut left_out), may_retire.then_some(sync));
+    let retry = |e: &mut Engine| {
         write_again_where_taken(e, &file, &given);
         write_again_if_gone(e);
-    })?;
+    };
+    let (mut fresh, written, p) = saved.inspect_err(|_| retry(e))?;
+    if may_retire {
+        pending.iter().map(PathBuf::as_path).try_for_each(sync).inspect_err(|_| retry(e))?;
+        e.unconfirmed_dirs.retain(|dir| !pending.iter().any(|parent| dir.parent() == Some(parent.as_path())));
+    }
     write_again_after_undo(e, &fresh, &p, &gone);
     // A source saved as a link to its unreadable original stays an import here, so the next save
     // tries to copy it again.
@@ -41,13 +80,18 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
             now.clone_from(was);
         }
     }
+    let overviews = Overviews::of_session(&p, e);
+    let (moved, stuck) = rebind_streams(&mut fresh, &p, e.src_quality(), &left_out.links, overviews.as_ref(), protect_streams);
+    // The old streams can still depend on the only good copies in the
+    // recovery folder. Keep the document and its paths intact for a retry.
+    if protect_streams && !stuck.is_empty() {
+        retry(e);
+        return Err(EngineError::Io(stuck.join("\n")));
+    }
     let held = e.clipboard.held_sources(e.session());
     let links: std::collections::HashSet<_> = e.session().sources.iter().filter(|src| linked(src)).map(|src| src.id).collect();
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
-    let overviews = Overviews::of_session(&p, e);
-    let quality = e.src_quality();
-    let (moved, stuck) = rebind_streams(e.session_mut(), &p, quality, &left_out.links, overviews.as_ref());
     // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
     let copy_of = |s: &Session, src: &Source| {
         let audio = s.pool.get(src.id)?;
@@ -69,6 +113,18 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
     e.path = Some(p.to_string_lossy().into_owned());
     if left_out.links.is_empty() {
         e.mark_clean();
+        if !scoped {
+            e.protect_recovered_streams = false;
+        }
+        // Saving a recovered document as a copy also completes recovery. A
+        // partial save, a background copy or a scoped agent must not retire it.
+        if may_retire
+            && warning.is_none()
+            && let Some(recovered) = e.recovered.as_ref()
+            && recovered.saved(&p, e.session())
+        {
+            e.recovered = None;
+        }
     } else {
         // With audio left out the session still has unsaved work, and keeps its autosave. What was
         // saved names the links, and plays the copies made: no other original stays open for it.
@@ -83,7 +139,7 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
         // The file holds this document's tracks now, as after any save.
         e.id_floor = u64::MAX;
     }
-    let why: Vec<String> = left_out.why.into_iter().chain(stuck).collect();
+    let why: Vec<String> = left_out.why.into_iter().chain(stuck).chain(warning).collect();
     why.iter().for_each(|w| e.message(w.clone()));
     Ok((written, why))
 }
@@ -339,6 +395,7 @@ fn rebind_streams(
     quality: SrcQuality,
     left_out: &[(usize, Source)],
     overviews: Option<&Overviews>,
+    protect_streams: bool,
 ) -> (Moved, Vec<String>) {
     let (mut moved, mut stuck) = (Moved::new(), Vec::new());
     let rate = s.sample_rate.hz();
@@ -359,6 +416,15 @@ fn rebind_streams(
         let before = super::stamp(&abs);
         match decode_file(&mut files, &abs, rate, quality, false, overviews) {
             Ok(audio) => {
+                // Even a truncated WAV may open. Do not trade a full recovery
+                // stream for a shorter file and retire the checkpoint.
+                if protect_streams
+                    && let Some(why) = cut_short(&src, &audio)
+                    && cut_short(&src, &old).is_none()
+                {
+                    stuck.push(why);
+                    continue;
+                }
                 s.pool.insert(src.id, Arc::clone(&audio));
                 #[cfg(not(target_arch = "wasm32"))]
                 super::note_saved(&audio, abs, rate, before);
@@ -377,7 +443,7 @@ fn rebind_streams(
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true, &mut NewFiles::new(), None).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, &mut NewFiles::new(), None, None).map(|(_, n, _)| n)
 }
 
 /// Report what can be packaged from the open document, without reading or writing a destination.
@@ -504,7 +570,7 @@ pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(Pat
     }
     let mut given = NewFiles::new();
     let mut left_out = LeftOut::default();
-    let saved = write_session_at(e.session(), file.clone(), false, &mut given, Some(&mut left_out), true);
+    let saved = write_session_at(e.session(), file.clone(), false, &mut given, Some(&mut left_out), None, true);
     // Beside the open session, whose own files can be gone from there, the copy can take their names.
     write_again_where_taken(e, &file, &given);
     if let Some(kept) = &mut e.saved_copy {
@@ -528,18 +594,19 @@ pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String
     if let Some(opened) = e.open_offered(path) {
         return opened;
     }
-    open_session_linked(e, path, path, None)
+    let mut reader = SourceReader::new(e, 0);
+    reader.overviews = Overviews::of_session(path, e);
+    let loaded = load_session(reader, path, path, None, &OpenProgress::default())?;
+    Ok(install_session(e, loaded))
 }
 
 /// [`open_session`], following the media paths in it as if they were stored in the session file
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
 /// `origin` is the session file it is saved to, for the full paths [`followed_from`] takes from it.
 pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, origin: Option<&Path>) -> Result<Vec<String>> {
-    let mut reader = SourceReader::new(e, 0);
-    // A recovered session is saved elsewhere, and its autosave folder goes away.
-    if path == links {
-        reader.overviews = Overviews::of_session(path, e);
-    }
+    // A never-saved session uses the checkpoint itself as its link base.
+    // Even then, writing a waveform cache in it would change its contents.
+    let reader = SourceReader::new(e, 0);
     let loaded = load_session(reader, path, links, origin, &OpenProgress::default())?;
     Ok(install_session(e, loaded))
 }
@@ -600,9 +667,11 @@ pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'
 
 /// Decode one source's audio file at the session rate, converting at `quality`.
 pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32, quality: SrcQuality) -> std::result::Result<Arc<SourceAudio>, String> {
-    let (_, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
+    let (info, buf) = craft_audio::decode(bytes, ext).map_err(|err| err.to_string())?;
     let buf = at_rate(buf, rate, quality, MAX_IMPORT_SAMPLES).map_err(|e| e.message("too large to load"))?;
-    Ok(Arc::new(SourceAudio::new(buf)))
+    let audio = Arc::new(SourceAudio::new(buf));
+    super::in_memory::note(&audio, &info, rate);
+    Ok(audio)
 }
 
 /// What to report of `src` when its file held less audio than the session saved for it, as a file does that
@@ -1074,6 +1143,537 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_partial_save_keeps_the_recovery_until_the_import_can_be_copied() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-partial-import");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        assert!(recover(&mut e, &left).unwrap().is_empty());
+        let wav = scratch.0.join("import.wav");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 60_000]] };
+        let bytes = craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+        std::fs::write(&wav, &bytes).unwrap();
+        let _threshold = StreamThreshold::set(10_000);
+        e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+        std::fs::write(&wav, b"gone").unwrap();
+        let path = scratch.0.join("Project/Song.scraft");
+        let saved = e.execute("session.save_as", &json!({"path": path})).unwrap();
+        assert!(saved["warning"].as_str().is_some_and(|s| s.contains("import.wav")), "{saved}");
+        assert!(e.is_dirty() && e.recovered.is_some());
+        assert_eq!(leftovers(&root), std::slice::from_ref(&left));
+        let mut back = Engine::default();
+        assert!(recover(&mut back, &left).unwrap().is_empty());
+        assert_eq!(back.session().pool.get(back.session().sources[0].id).unwrap().buffer.channels[0][0], 0.5);
+        drop(back);
+
+        std::fs::remove_file(&wav).unwrap();
+        std::fs::write(&wav, bytes).unwrap();
+        let retried = e.execute("session.save", &json!({})).unwrap();
+        assert!(retried["warning"].is_null(), "{retried}");
+        assert!(!e.is_dirty() && e.recovered.is_none() && leftovers(&root).is_empty());
+        std::fs::remove_file(wav).unwrap();
+        assert_eq!(reopen(path.to_str().unwrap()).session().sources.len(), 2);
+    }
+
+    #[test]
+    fn a_recovered_take_survives_an_explicit_copy_and_a_short_save_before_confirmation() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recovered-take-copy");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        assert!(recover(&mut e, &left).unwrap().is_empty());
+        let id = e.session().sources[0].id;
+        assert!(soundcraft_mix::streamed(e.session().pool.get(id).unwrap()).is_none());
+        let copy = scratch.0.join("Copy/Song.scraft");
+        let copied = e.execute("session.save_copy", &serde_json::json!({"path": copy})).unwrap();
+        assert_eq!(copied["audio_complete"], true);
+        assert!(e.is_dirty() && e.recovered.is_some() && e.path.is_none());
+        assert_eq!(leftovers(&root), std::slice::from_ref(&left));
+
+        let song = scratch.0.join("Saved/Song.scraft");
+        let name = song.to_str().unwrap();
+        {
+            let dir = scratch.0.join("Saved/Audio Files");
+            let _truncate = crate::io::AfterAudio::set(move || {
+                let path = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+                let len = std::fs::metadata(&path).unwrap().len();
+                std::fs::File::options().write(true).open(path).unwrap().set_len(len / 2).unwrap();
+            });
+            assert!(save_session(&mut e, name).is_err());
+            assert!(!song.exists() && e.is_dirty() && e.recovered.is_some() && e.path.is_none());
+            assert_eq!(leftovers(&root), std::slice::from_ref(&left));
+        }
+        save_session(&mut e, name).unwrap();
+        assert!(leftovers(&root).is_empty());
+        for saved in [name, copy.to_str().unwrap()] {
+            let opened = reopen(saved);
+            let s = opened.session();
+            let audio = s.pool.get(s.sources[0].id).unwrap();
+            assert_eq!(audio.buffer.channels[0], vec![0.5; 4_800]);
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_the_original_stream_if_the_saved_copy_is_unreadable_or_short() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        use crate::file_access::{AutomationRoots, confine};
+        let scratch = Scratch::new("recover-broken-copy");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        {
+            let _threshold = StreamThreshold::set(1_000);
+            assert!(recover(&mut e, &left).unwrap().is_empty());
+        }
+        let id = e.session().sources[0].id;
+        let original = Arc::clone(e.session().pool.get(id).unwrap());
+        assert!(soundcraft_mix::streamed(&original).is_some());
+        for scope in [Some(AutomationRoots::local()), None] {
+            for folder in ["Short", "Unreadable"] {
+                let dir = scratch.0.join(if scope.is_some() { "Scoped" } else { "Local" }).join(folder);
+                let dest = dir.join("Song.scraft");
+                let audio_dir = dir.join("Audio Files");
+                let _break_copy = crate::io::AfterAudio::set(move || {
+                    let copy = std::fs::read_dir(&audio_dir).unwrap().next().unwrap().unwrap().path();
+                    if folder == "Short" {
+                        let len = std::fs::metadata(&copy).unwrap().len();
+                        std::fs::File::options().write(true).open(copy).unwrap().set_len(len / 2).unwrap();
+                    } else {
+                        std::fs::write(copy, b"unreadable").unwrap();
+                    }
+                });
+                assert!(confine(scope.as_ref(), || save_session(&mut e, dest.to_str().unwrap())).is_err());
+                assert!(e.is_dirty() && e.recovered.is_some() && e.path.is_none());
+                assert!(Arc::ptr_eq(&original, e.session().pool.get(id).unwrap()));
+                assert_eq!(leftovers(&root), std::slice::from_ref(&left));
+            }
+        }
+        drop(original);
+        let retry = scratch.0.join("Retry/Song.scraft");
+        save_session(&mut e, retry.to_str().unwrap()).unwrap();
+        assert!(leftovers(&root).is_empty());
+        assert_eq!(levels_at(retry.to_str().unwrap()), [0.5]);
+    }
+
+    #[test]
+    fn saving_an_earlier_version_rejects_a_short_copy_and_keeps_the_whole_history() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-earlier-short");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        for level in [0.5, 0.25] {
+            writer.write(with_take(level).session_arc(), None, None);
+            writer.flush().unwrap();
+        }
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        {
+            let _threshold = StreamThreshold::set(1_000);
+            assert!(recover(&mut e, &left.earlier()[0]).unwrap().is_empty());
+        }
+        let id = e.session().sources[0].id;
+        let original = Arc::clone(e.session().pool.get(id).unwrap());
+        assert!(soundcraft_mix::streamed(&original).is_some());
+        let dest = scratch.0.join("Broken/Song.scraft");
+        let audio_dir = scratch.0.join("Broken/Audio Files");
+        {
+            let _truncate = crate::io::AfterAudio::set(move || {
+                let file = std::fs::read_dir(&audio_dir).unwrap().next().unwrap().unwrap().path();
+                let len = std::fs::metadata(&file).unwrap().len();
+                std::fs::File::options().write(true).open(file).unwrap().set_len(len / 2).unwrap();
+            });
+            assert!(e.execute("session.save_as", &json!({"path": dest})).is_err());
+        }
+        assert!(e.is_dirty() && e.path.is_none());
+        assert!(Arc::ptr_eq(&original, e.session().pool.get(id).unwrap()));
+        drop(original);
+        let retry = scratch.0.join("Retry/Song.scraft");
+        e.execute("session.save_as", &json!({"path": retry})).unwrap();
+        assert_eq!(levels_at(retry.to_str().unwrap()), [0.5]);
+        assert_eq!(leftovers(&root), [left]);
+    }
+
+    #[test]
+    fn recovery_can_save_when_all_local_audio_is_offline_and_its_directory_is_gone() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-absent-audio-directory");
+        let root = scratch.0.join("Autosave");
+        let path = scratch.0.join("Song.scraft");
+        let name = path.to_str().unwrap();
+        let mut e = with_take(0.5);
+        save_session(&mut e, name).unwrap();
+        e.session_mut().comments = "recovered edit".into();
+        let writer = Autosaver::new(root.clone());
+        writer.write(e.session_arc(), e.path.clone(), None);
+        writer.flush().unwrap();
+        drop(writer);
+        let audio = scratch.0.join("Audio Files");
+        let away = scratch.0.join("Offline");
+        std::fs::rename(&audio, &away).unwrap();
+        let left = leftovers(&root).remove(0);
+        let mut back = Engine::default();
+        assert_eq!(recover(&mut back, &left).unwrap().len(), 1);
+        assert!(!back.session().pool.contains(back.session().sources[0].id));
+        let (written, _) =
+            save_with_confirmation(&mut back, name, |dir| std::fs::metadata(dir).map(|_| ()).map_err(|err| EngineError::Io(err.to_string())))
+                .unwrap();
+        assert_eq!(written, 0);
+        assert!(!audio.exists() && left.dir.is_dir());
+        std::fs::rename(away, audio).unwrap();
+        assert_eq!(reopen(name).session().comments, "recovered edit");
+        assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn recovery_survives_directory_sync_failures_and_retries_reused_audio() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-sync");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let mut e = Engine::default();
+        let left = leftovers(&root).remove(0);
+        recover(&mut e, &left).unwrap();
+        let path = scratch.0.join("Song.scraft");
+        let name = path.to_str().unwrap();
+        let fail_audio = |dir: &Path| {
+            if dir.ends_with("Audio Files") { Err(EngineError::Io("could not sync audio".into())) } else { Ok(()) }
+        };
+        let fail_project = |dir: &Path| {
+            if dir.ends_with("Audio Files") { Ok(()) } else { Err(EngineError::Io("could not sync project".into())) }
+        };
+        for sync in [fail_audio as super::super::ConfirmDirectory, fail_audio, fail_project] {
+            assert!(save_with_confirmation(&mut e, name, sync).is_err());
+            assert!(e.is_dirty() && e.recovered.is_some());
+            assert_eq!(leftovers(&root), std::slice::from_ref(&left));
+        }
+        assert!(path.is_file(), "the rename succeeded before its directory sync failed");
+        save_session(&mut e, name).unwrap();
+        assert!(e.recovered.is_none() && leftovers(&root).is_empty());
+        assert!(open_session(&mut e, &path).unwrap().is_empty());
+        assert!(!e.session().sources.is_empty());
+    }
+
+    #[test]
+    fn saving_after_a_scoped_save_confirms_audio_even_when_no_files_need_copying() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        use crate::file_access::{AutomationRoots, confine};
+        let scratch = Scratch::new("recover-existing-audio");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root)[0]).unwrap();
+        let path = scratch.0.join("Song.scraft");
+        let name = path.to_str().unwrap();
+        confine(Some(&AutomationRoots::local()), || save_session(&mut e, name)).unwrap();
+        assert!(!e.is_dirty() && e.recovered.is_some());
+        assert!(
+            save_with_confirmation(&mut e, name, |dir| {
+                if dir.ends_with("Audio Files") { Err(EngineError::Io("audio sync failed".into())) } else { Ok(()) }
+            })
+            .is_err()
+        );
+        assert!(!leftovers(&root).is_empty() && e.recovered.is_some());
+        // A later confirmation cannot trust a file just because the scoped
+        // save created it. The complete take is still in memory.
+        let wav = scratch.0.join(&e.session().sources[0].path);
+        std::fs::write(&wav, b"changed after the scoped save").unwrap();
+        save_session(&mut e, name).unwrap();
+        assert!(leftovers(&root).is_empty());
+        assert_eq!(levels_at(name), [0.5]);
+        assert_eq!(std::fs::read(wav).unwrap(), b"changed after the scoped save");
+    }
+
+    #[test]
+    fn confirming_a_scoped_save_rechecks_the_stream_before_retiring_recovery() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        use crate::file_access::{AutomationRoots, confine};
+        for change in ["unchanged", "replaced", "truncated"] {
+            let scratch = Scratch::new("recover-existing-stream");
+            let root = scratch.0.join("Autosave");
+            let writer = Autosaver::new(root.clone());
+            writer.write(with_take(0.5).session_arc(), None, None);
+            writer.flush().unwrap();
+            drop(writer);
+            let left = leftovers(&root).remove(0);
+            let mut e = Engine::default();
+            let path = scratch.0.join("Song.scraft");
+            let name = path.to_str().unwrap();
+            {
+                let _threshold = StreamThreshold::set(1_000);
+                recover(&mut e, &left).unwrap();
+                confine(Some(&AutomationRoots::local()), || save_session(&mut e, name)).unwrap();
+            }
+            let source = &e.session().sources[0];
+            let wav = scratch.0.join(&source.path);
+            let stream = soundcraft_mix::streamed(e.session().pool.get(source.id).unwrap()).unwrap();
+            assert!(crate::io::same_path(&wav, stream.path()));
+            assert!(e.recovered.is_some());
+            if change == "truncated" {
+                // The handle itself has lost its tail. Only the checkpoint is complete.
+                let len = std::fs::metadata(&wav).unwrap().len();
+                std::fs::File::options().write(true).open(&wav).unwrap().set_len(len / 2).unwrap();
+                assert!(save_session(&mut e, name).is_err());
+                assert!(e.recovered.is_some());
+                assert_eq!(leftovers(&root), [left]);
+                continue;
+            }
+            let replacement = if change == "replaced" {
+                // The open handle still has the original take. The new WAV at the
+                // same name even matches the length and timestamp of that take.
+                let modified = std::fs::metadata(&wav).unwrap().modified().unwrap();
+                let mut bytes = std::fs::read(&wav).unwrap();
+                bytes.last_chunk_mut::<4>().unwrap().copy_from_slice(&0.25_f32.to_le_bytes());
+                std::fs::rename(&wav, scratch.0.join("Moved.wav")).unwrap();
+                std::fs::write(&wav, &bytes).unwrap();
+                std::fs::File::options().write(true).open(&wav).unwrap().set_modified(modified).unwrap();
+                assert_eq!(std::fs::metadata(&wav).unwrap().modified().unwrap(), modified);
+                Some(bytes)
+            } else {
+                None
+            };
+            let written = save_session(&mut e, name).unwrap();
+            assert_eq!(written, usize::from(replacement.is_some()));
+            assert!(leftovers(&root).is_empty());
+            if let Some(bytes) = replacement {
+                assert_eq!(std::fs::read(wav).unwrap(), bytes);
+            }
+            let opened = reopen(name);
+            let session = opened.session();
+            let audio = session.pool.get(session.sources[0].id).unwrap();
+            assert_eq!(audio.buffer.channels[0], vec![0.5; 4_800]);
+        }
+    }
+
+    #[test]
+    fn pending_parent_confirmation_survives_recovery_and_restart() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-restart");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let project = scratch.0.join("Existing/New/Nested/Song.scraft");
+        std::fs::create_dir(scratch.0.join("Existing")).unwrap();
+        let name = project.to_str().unwrap();
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("parent sync failed".into())) } else { Ok(()) }
+        };
+        let mut e = Engine::default();
+        for attempt in 0..3 {
+            if attempt == 2 {
+                e = Engine::default();
+            }
+            let left = leftovers(&root).remove(0);
+            assert!(recover(&mut e, &left).unwrap().is_empty());
+            assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("parent sync failed"));
+            assert!(project.is_file() && e.is_dirty() && e.recovered.is_some());
+            let fresh = Autosaver::new(scratch.0.join("Other"));
+            fresh.write(e.session_arc(), None, None);
+            fresh.flush().unwrap();
+            assert!(!claim(&left).unwrap().retire_replaced(&mut e, Some(fresh.replacement())));
+        }
+        save_session(&mut e, name).unwrap();
+        assert!(leftovers(&root).is_empty() && e.recovered.is_none());
+        assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn pending_parent_confirmation_follows_a_fresh_replacement_autosave() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-replacement");
+        let root = scratch.0.join("Autosave");
+        let first = Autosaver::new(root.clone());
+        first.write(with_take(0.5).session_arc(), None, None);
+        first.flush().unwrap();
+        drop(first);
+        let mut e = Engine::default();
+        let left = leftovers(&root).remove(0);
+        assert!(recover(&mut e, &left).unwrap().is_empty());
+        let replacement = Autosaver::new(root.clone());
+        replacement.write(e.session_arc(), None, None);
+        replacement.flush().unwrap();
+        assert!(claim(&left).unwrap().retire_replaced(&mut e, Some(replacement.replacement())));
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir(&parent).unwrap();
+        let project = parent.join("New/Song.scraft");
+        let name = project.to_str().unwrap();
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("parent sync failed".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("parent sync failed"));
+        drop(replacement);
+        let mut back = Engine::default();
+        assert!(recover(&mut back, &leftovers(&root).remove(0)).unwrap().is_empty());
+        assert!(save_with_confirmation(&mut back, name, fail).unwrap_err().to_string().contains("parent sync failed"));
+        save_session(&mut back, name).unwrap();
+        assert!(leftovers(&root).is_empty());
+        assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn a_retry_after_an_unrecorded_save_still_confirms_each_new_directory() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-unrecorded");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir(&parent).unwrap();
+        let project = parent.join("Created/Nested/Song.scraft");
+        let name = project.to_str().unwrap();
+        // A held checkpoint cannot record either new directory. Fail the
+        // first sync, then allow recording again with both folders present.
+        let held = claim(&left).unwrap();
+        let fail = |dir: &Path| {
+            if dir.ends_with("Created") { Err(EngineError::Io("inner sync failed".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
+        assert!(project.is_file() && e.is_dirty() && e.recovered.is_some());
+        drop(held);
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("outer sync failed".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("outer sync failed"));
+        assert!(e.is_dirty() && !leftovers(&root).is_empty());
+        save_session(&mut e, name).unwrap();
+        assert!(leftovers(&root).is_empty() && e.recovered.is_none() && e.unconfirmed_dirs.is_empty());
+        assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn only_new_project_directories_need_their_parent_confirmed_even_on_retry() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-existing-parent");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root)[0]).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir_all(parent.join("There")).unwrap();
+        let fail_parent = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("parent sync failed".into())) } else { Ok(()) }
+        };
+        let new = parent.join("Created/Nested/Song.scraft");
+        for _ in 0..2 {
+            assert!(save_with_confirmation(&mut e, new.to_str().unwrap(), fail_parent).is_err());
+            assert!(new.is_file() && !leftovers(&root).is_empty());
+        }
+        let existing = parent.join("There/Song.scraft");
+        save_with_confirmation(&mut e, existing.to_str().unwrap(), fail_parent).unwrap();
+        assert!(existing.is_file() && leftovers(&root).is_empty());
+    }
+
+    #[test]
+    fn saving_or_copying_into_an_active_checkpoint_is_refused_before_writing_audio() {
+        use crate::autosave::Autosaver;
+        let scratch = Scratch::new("active-checkpoint");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        let working = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let checkpoint = working.join("version-0000000000000001");
+        assert!(checkpoint.is_dir());
+        let target = checkpoint.join("New Project");
+        let path = target.join("Edited.scraft");
+        let mut e = with_take(0.25);
+        assert!(save_session(&mut e, path.to_str().unwrap()).is_err());
+        assert!(save_session_copy(&mut e, path.to_str().unwrap()).is_err());
+        assert!(!target.exists());
+        save_session(&mut e, scratch.0.join("Outside.scraft").to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_write_root_inside_a_checkpoint_does_not_hide_its_active_writer() {
+        use crate::autosave::Autosaver;
+        use crate::file_access::{AutomationRoots, confine};
+        let scratch = Scratch::new("active-checkpoint-scope");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        let working = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let checkpoint = working.join("version-0000000000000001");
+        let project = scratch.0.join("Project");
+        std::fs::create_dir(&project).unwrap();
+        let roots = AutomationRoots::new(&[], &[&checkpoint, &project]).unwrap().unwrap();
+        let nested = checkpoint.join("New/Song.scraft");
+        let normal = project.join("New/Song.scraft");
+        confine(Some(&roots), || {
+            let mut e = with_take(0.25);
+            assert!(crate::file_access::check_write(&nested).is_ok());
+            assert!(crate::file_access::check_write(working.join(crate::autosave::LOCK)).is_err());
+            assert!(save_session(&mut e, nested.to_str().unwrap()).is_err());
+            assert!(save_session_copy(&mut e, nested.to_str().unwrap()).is_err());
+            save_session(&mut e, normal.to_str().unwrap()).unwrap();
+        });
+        assert!(!checkpoint.join("New").exists() && normal.is_file());
+        let resolved = checkpoint.canonicalize().unwrap();
+        assert!(crate::autosave::inside_active_folder(&resolved));
+        drop(writer);
+        assert!(!crate::autosave::inside_active_folder(&resolved));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_confirms_new_folders_when_retrying_without_the_original_link() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-link");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let mut e = Engine::default();
+        recover(&mut e, &leftovers(&root)[0]).unwrap();
+        let real = scratch.0.join("Actual");
+        let alias = scratch.0.join("Alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let fail = |dir: &Path| {
+            if dir.ends_with("Actual") { Err(EngineError::Io("parent sync failed".into())) } else { Ok(()) }
+        };
+        let name = "New/Song.scraft";
+        assert!(save_with_confirmation(&mut e, alias.join(name).to_str().unwrap(), fail).is_err());
+        std::fs::remove_file(alias).unwrap();
+        assert!(save_with_confirmation(&mut e, real.join(name).to_str().unwrap(), fail).is_err());
+        assert!(e.is_dirty() && !leftovers(&root).is_empty());
+        save_session(&mut e, real.join(name).to_str().unwrap()).unwrap();
+        assert!(leftovers(&root).is_empty());
+    }
+
     fn with_take(level: f32) -> Engine {
         let mut e = Engine::default();
         let s = e.session_mut();
@@ -1316,7 +1916,7 @@ mod save_tests {
         std::fs::write(dir.0.join("gone.wav"), b"gone").unwrap();
         let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
         let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-        write_session(e.session(), &path, false, &mut given, Some(&mut left_out)).unwrap();
+        write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None).unwrap();
         assert_eq!(left_out.links.len(), 1);
         assert_eq!(given.keys().collect::<Vec<_>>(), ["Audio Files/here.wav"]);
         assert!(given.values().all(|new| new.whole));
@@ -1348,7 +1948,7 @@ mod save_tests {
             }
         });
         let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
-        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out)).unwrap();
+        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out), None).unwrap();
         let paths: Vec<_> = saved.sources.iter().map(|src| src.path.clone()).collect();
         assert_eq!(paths.len(), 2);
         assert_ne!(paths[0], paths[1], "each import has a file of its own");
