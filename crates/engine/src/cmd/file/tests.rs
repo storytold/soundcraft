@@ -482,6 +482,26 @@ fn session_open_refuses_to_discard_unsaved_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Revert puts the saved session in place of the open one, so it throws the changes away as Open does.
+#[test]
+fn revert_refuses_to_discard_unsaved_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.scraft");
+    let mut e = Engine::default();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    e.execute("session.revert", &json!({})).unwrap_or_else(|err| panic!("a session without changes: {err}"));
+    e.execute("track.new", &json!({"name": "Keys"})).unwrap();
+
+    let err = e.execute("session.revert", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("unsaved changes") && err.contains("`replace: true`"), "{err}");
+    assert!(e.session().track_by_name("Keys").is_some() && e.can_undo() && e.is_dirty(), "the session and its history are kept");
+
+    let err = e.execute("session.revert", &json!({"replace": "true"})).unwrap_err().to_string();
+    assert!(err.contains("`replace` must be true or false"), "{err}");
+    e.execute("session.revert", &json!({"replace": true})).unwrap();
+    assert!(e.session().tracks.is_empty() && !e.is_dirty());
+}
+
 /// New and Close put another session in place of the open one, as Open does (#3446).
 #[test]
 fn new_and_close_refuse_to_discard_unsaved_changes() {
