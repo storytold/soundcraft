@@ -4,7 +4,8 @@
 //! The audio host fills [`crate::MixEngine::midi`] before each block. Notes reach the instrument
 //! at their sample offset; the sustain pedal (CC 64) holds note-offs back until it is released.
 //! Other controllers, pitch bend, aftertouch and program changes go to the instrument as they
-//! are (`Plugin::midi`), without their channel, like the ones in clips. When the track stops
+//! are (`Plugin::midi`). Live input is folded onto the instrument's first MIDI channel, whatever
+//! channel it came in on; clip notes and controllers keep their own channel. When the track stops
 //! playing live input, the instrument's controllers go back to what the clips say.
 //!
 //! Every byte comes from a device and is not trusted: data bytes are masked to 7 bits, an
@@ -13,8 +14,8 @@
 //!
 //! # Who holds a note
 //!
-//! Instruments take notes without a channel, so a track that listens to several devices or
-//! channels sends them all to one instrument. The strip still keeps the keys and the pedal of
+//! Live notes all go to the instrument's first channel, so a track that listens to several
+//! devices or channels sends them all to one instrument part. The strip still keeps the keys and the pedal of
 //! every *owner* (an input port and a channel) apart: a pitch sounds until the last owner that
 //! holds it lets go, and one owner's sustain pedal does not hold another's notes.
 //!
@@ -41,7 +42,12 @@
 //! the clips nor a source that is still there gives it a value, the instrument is sent the value
 //! MIDI names as the default (volume 100, pan in the middle): a device that turned the volume
 //! down to nothing and was unplugged does not leave the track silent. Other controllers the
-//! reset leaves alone have no default to go back to, and stay.
+//! reset leaves alone have no default to go back to, and stay. The default goes out right after
+//! the reset and before the clips' values, and only when the clips give the first channel no
+//! value: a hosted instrument that shares its controllers across channels ends on what a clip on
+//! another channel set. That is why such a restore also sends the clips' latest pitch bend,
+//! channel pressure and ordinary controllers of the other channels again (not their program
+//! changes, bank selects or channel mode messages).
 //!
 //! [`MAX_LIVE_CTRLS`] such values are kept; past that the oldest is forgotten. The strip still
 //! knows which ports and channels it forgot a value of: when one of them goes away the
@@ -76,7 +82,9 @@ use soundcraft_dsp::Plugin;
 use soundcraft_model::{MidiInput, Track, TrackId};
 use std::sync::OnceLock;
 
-/// Most input ports one engine tells apart; later ones still reach tracks that listen to all.
+/// Most input ports one engine tells apart; later ones still reach tracks that listen to all,
+/// except control ports ([`soundcraft_model::is_control_port`]), which the host does
+/// not pass on.
 pub const MAX_MIDI_PORTS: usize = 32;
 
 /// A MIDI channel message from a device, for the next block.
@@ -121,6 +129,11 @@ impl MidiPorts {
             }
         }
         u8::MAX
+    }
+
+    /// The index `name` has, if [`Self::assign`] gave it one.
+    pub fn index(&self, name: &str) -> Option<u8> {
+        self.names.iter().position(|slot| slot.get().is_some_and(|n| n == name)).and_then(|i| u8::try_from(i).ok())
     }
 
     pub fn name(&self, port: u8) -> Option<&str> {
@@ -363,7 +376,8 @@ pub(crate) struct LiveNotes {
     /// Which of [`KEPT_BY_RESET`] a live source that is gone had set: the next reset of the
     /// instrument's controllers does not undo that ([`Self::restore_defaults`]).
     defaults_owed: u8,
-    /// Pitches the track's clips hold on the same instrument right now ([`Self::set_clip_notes`]).
+    /// Pitches the track's clips hold on the instrument's first channel, the one live input plays,
+    /// right now ([`Self::set_clip_notes`]).
     clip: NoteSet,
     /// Pitches the editor auditions on this track ([`Self::audition`]).
     audition: NoteSet,
@@ -524,10 +538,12 @@ impl LiveNotes {
         }
     }
 
-    /// After the instrument's controllers were reset and set from the clips (`from_clips`: the
-    /// controllers the clips gave a value, bit `n` for CC `n`): the volume and the pan that a
-    /// live source which is gone had set go back to MIDI's defaults, unless the clips or a live
-    /// source that is still there say otherwise. See "Controllers" in the module text.
+    /// After the controllers of the instrument's first channel, where live input plays, were reset,
+    /// and before the clips' values are sent (`from_clips`: the controllers the clips give a value
+    /// on that channel, bit `n` for CC `n`): the volume and the pan that a live source which is
+    /// gone had set go back to MIDI's defaults, unless the clips or a live source that is still
+    /// there say otherwise. The clips' values follow, so a receiver that shares them across
+    /// channels ends on the clips' value. See "Controllers" in the module text.
     pub(crate) fn restore_defaults(&mut self, from_clips: u128, inst: &mut dyn Plugin) {
         let owed = std::mem::take(&mut self.defaults_owed);
         let live = self.ctrls.iter().filter(|c| c.msg.status != 0).fold(0, |m, c| m | kept_by_reset(&c.msg));
@@ -556,8 +572,8 @@ impl LiveNotes {
     }
 
     /// Whether a live owner holds `note` (a key down or the pedal). The clips ask before they end
-    /// a note of the same pitch: instruments release by pitch, so that note-off would silence
-    /// the key that is still down.
+    /// a note of the same pitch: live input shares the instrument's first channel, where a release
+    /// is by pitch, so that note-off would silence the key that is still down.
     pub(crate) fn holds(&self, note: u8) -> bool {
         self.audition.has(note) || self.owners.iter().any(|o| o.holds(note))
     }
@@ -684,12 +700,12 @@ impl LiveNotes {
         !self.audition.is_empty() || self.audition_tail > 0 || self.audition_ringing
     }
 
-    /// The pitches the track's clips hold on the instrument, told before each block's live
-    /// events. A live release of such a pitch is not sent on: the clip's note goes on sounding
+    /// The pitches the track's clips hold on the instrument's first channel (the one live input
+    /// plays), told before each block's live events. A live release of such a pitch is not sent on: the clip's note goes on sounding
     /// and ends with its own note-off.
-    pub(crate) fn set_clip_notes(&mut self, held: &[u8]) {
+    pub(crate) fn set_clip_notes(&mut self, held: impl IntoIterator<Item = u8>) {
         self.clip = NoteSet::default();
-        for &note in held {
+        for note in held {
             self.clip.set(note & 0x7F, true);
         }
     }
@@ -1037,7 +1053,7 @@ mod tests {
         live.audition(&mut log, [on(60), on(64)].into_iter(), false, 512, 1000);
         assert!(live.holds(60) && live.holds(64) && live.auditioning());
         // The clips hold 64 too: its audition's release leaves the clip's note sounding.
-        live.set_clip_notes(&[64]);
+        live.set_clip_notes([64]);
         live.audition(&mut log, [AuditionEvent::Off { note: 60 }, AuditionEvent::Off { note: 64 }].into_iter(), false, 512, 1000);
         assert_eq!(log.0, [(true, 60), (true, 64), (false, 60)]);
         assert!(!live.holds(60) && !live.holds(64), "nothing auditioned is left held");
@@ -1092,7 +1108,7 @@ mod tests {
     #[test]
     fn a_live_release_leaves_a_pitch_that_a_clip_holds() {
         let mut live = LiveNotes::default();
-        live.set_clip_notes(&[60]);
+        live.set_clip_notes([60]);
         assert_eq!(play(&mut live, &[ev(0, 0x90, 60, 100), ev(0, 0x90, 64, 100)]), [(true, 60), (true, 64)]);
         assert!(live.holds(60) && !live.holds(61));
         assert_eq!(play(&mut live, &[ev(0, 0x80, 60, 0), ev(0, 0x80, 64, 0)]), [(false, 64)], "the clip's note goes on");
@@ -1106,7 +1122,7 @@ mod tests {
         live.release_ports(midi_port_bit(0), &mut log);
         assert!(log.0.is_empty());
         // Once the clip's note is over, a live release ends the pitch as usual.
-        live.set_clip_notes(&[]);
+        live.set_clip_notes([]);
         assert_eq!(play(&mut live, &[ev(0, 0x90, 60, 100), ev(0, 0x80, 60, 0)]), [(true, 60), (false, 60)]);
     }
 
@@ -1124,11 +1140,11 @@ mod tests {
         // sample 32, or at sample 450: the note ends at the later of the two.
         for (release, ends) in [(32, 400), (450, 450)] {
             let (mut live, mut log) = (LiveNotes::default(), Log::default());
-            live.set_clip_notes(&[60]);
+            live.set_clip_notes([60]);
             live.play(t, &mut log, &[at(0, 0x90)], None, 512);
             live.begin_block();
             live.clip_off_held_back(60, 400);
-            live.set_clip_notes(&[]);
+            live.set_clip_notes([]);
             live.play(t, &mut log, &[at(release, 0x80)], None, 512);
             assert_eq!((log.0.last(), log.2.as_slice()), (Some(&(false, 60)), &[ends][..]), "key up at {release}");
         }
@@ -1136,11 +1152,11 @@ mod tests {
         // offsets of the note-offs the instrument gets.
         let block = |offs: &[usize], events: &[LiveMidi]| {
             let (mut live, mut log) = (LiveNotes::default(), Log::default());
-            live.set_clip_notes(&[60]);
+            live.set_clip_notes([60]);
             live.play(t, &mut log, &[at(0, 0x90)], None, 512);
             live.begin_block();
             offs.iter().for_each(|off| live.clip_off_held_back(60, *off));
-            live.set_clip_notes(&[]);
+            live.set_clip_notes([]);
             live.play(t, &mut log, events, None, 512);
             (log.2, live.holds(60))
         };
@@ -1405,6 +1421,22 @@ mod tests {
         assert!(!live.reconcile(s.track(id).unwrap(), 0, Some(&ports), &mut log), "the input still takes Keys");
         assert!(live.reconcile(pad_only.track(id).unwrap(), 0, Some(&ports), &mut log));
         assert!(!live.reconcile(pad_only.track(id).unwrap(), 0, Some(&ports), &mut log), "once");
+    }
+
+    #[test]
+    fn a_control_port_plays_only_on_a_track_that_chose_it() {
+        let ports = MidiPorts::default();
+        let control = ports.assign("Oxygen Pro Mini Mackie/HUI");
+        let mut s = soundcraft_model::Session::default();
+        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        // What the keyboard sent there while its controls were used: a high note, and controller 1.
+        let sent = [ev(control, 0x90, 96, 127), ev(control, 0x90, 96, 0), ev(control, 0xB0, 1, 71)];
+        let mut log = Log::default();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert!(log.0.is_empty() && log.1.is_empty(), "{:?} {:?}", log.0, log.1);
+        s.track_mut(id).unwrap().mixer.input = MidiInput { device: Some("Oxygen Pro Mini Mackie/HUI"), channel: None }.route();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert_eq!((log.0, log.1), (vec![(true, 96), (false, 96)], vec![[0xB0, 1, 71]]));
     }
 
     #[test]

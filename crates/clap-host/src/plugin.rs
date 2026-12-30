@@ -13,10 +13,10 @@ const MAX_BLOCK: usize = 1 << 16;
 const MAX_CALLBACKS_PER_IDLE: usize = 8;
 /// Most channels a host strip may ask for.
 const MAX_CHANNELS: usize = 64;
-/// Queue slots that only releases from `note_off` may take: one per key, so a queue that
-/// parameter changes, note-ons or other MIDI filled still has room to release every held key on
-/// a reset (#1464).
-const RELEASE_RESERVE: usize = 128;
+/// Queue slots that only note releases (from `note_off` or a MIDI note-off) may take: one per
+/// channel/key, so a queue that parameter changes, note-ons or other MIDI filled still has room
+/// to release every held key on a reset (#1464).
+const RELEASE_RESERVE: usize = 16 * 128;
 /// A burst of parameters cannot occupy these non-release slots ahead of the block's note-ons.
 /// Notes and other MIDI can use them; releases still get their own reserve.
 const NOTE_HEADROOM: usize = 128;
@@ -45,9 +45,10 @@ pub struct ClapPlugin {
     /// set by us). One the plugin could not report holds the reported default for display, and
     /// `param` does not pass it off as the plugin's own value.
     known: Vec<bool>,
-    /// Pending events, kept sorted by time (stable for equal times). Fixed capacity during
-    /// processing; offline instances reserve all listed parameters before preparation.
+    /// Pending events, sorted once before processing. Fixed capacity during processing; offline
+    /// instances reserve all listed parameters before preparation.
     queue: Vec<Event>,
+    event_order: Vec<(u32, usize)>,
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
@@ -55,7 +56,7 @@ pub struct ClapPlugin {
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
-    held: [bool; 128],
+    held: [[bool; 128]; 16],
     channels: usize,
     max_block: usize,
     /// The latency of the last block played, read during its turn: a restart right after the block
@@ -71,7 +72,16 @@ pub struct ClapPlugin {
 
 impl ClapPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
-        let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
+        let ids: Vec<u32> = info
+            .params
+            .iter()
+            .map(|p| {
+                p.id.parse::<u32>().unwrap_or_else(|e| {
+                    log::warn!("clap: parameter id {:?} is not a number: {e}", p.id);
+                    u32::MAX
+                })
+            })
+            .collect();
         let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map(|v| p.clamp(v as f32))).collect();
         let known = read.iter().map(Option::is_some).collect();
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
@@ -82,13 +92,14 @@ impl ClapPlugin {
             values,
             known,
             queue: Vec::with_capacity(EVENT_CAP),
+            event_order: vec![(0, 0); EVENT_CAP],
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
             out_main: None,
             notes: NoteMode::None,
             midi_in: false,
-            held: [false; 128],
+            held: [[false; 128]; 16],
             channels: 2,
             max_block: 0,
             latency: 0,
@@ -113,6 +124,26 @@ impl ClapPlugin {
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
     }
 
+    /// Hands a parameter's value to `queue`, and remembers it once it is in.
+    fn queue_value(&mut self, id: &str, value: f32, queue: impl FnOnce(&mut Vec<Event>, u32, f64) -> ParamAdmission) -> ParamAdmission {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let (Some(pi), Some(&cid), Some(slot)) = (self.info.params.get(i), self.ids.get(i), self.values.get_mut(i)) else {
+            return ParamAdmission::Rejected;
+        };
+        if cid == u32::MAX {
+            return ParamAdmission::Rejected; // CLAP_INVALID_ID, also used for malformed IDs.
+        }
+        let v = pi.clamp(value);
+        let admission = queue(&mut self.queue, cid, f64::from(v));
+        if admission == ParamAdmission::Accepted {
+            *slot = v;
+            if let Some(k) = self.known.get_mut(i) {
+                *k = true;
+            }
+        }
+        admission
+    }
+
     /// Queues an event other than a note release; see [`push_event`]. A note played while the plugin is off
     /// is dropped here: it is not to sound once the plugin is back.
     fn push(&mut self, e: Event) {
@@ -123,17 +154,24 @@ impl ClapPlugin {
     }
 }
 
-/// Drops the first `count` events, which a block had. When it failed (`ok` is false), the plugin may not have read them:
-/// the parameter changes among them stay for the next block, and its notes are gone.
+/// Removes the first `count` events, which a block had. On failure, it keeps that block's
+/// parameter changes in order at the start of the next block.
 fn finish_block(queue: &mut Vec<Event>, count: usize, ok: bool) {
     let mut i = 0;
-    queue.retain(|e| {
+    queue.retain_mut(|e| {
         i += 1;
-        i > count || (!ok && matches!(e, Event::Param { .. }))
+        if i > count {
+            return true;
+        }
+        if !ok && matches!(e, Event::Param { .. }) {
+            e.set_time(0);
+            return true;
+        }
+        false
     });
 }
 
-/// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
+/// Appends in arrival order; drops the event when the queue is full (never
 /// allocates on the audio thread). Only a `release` may take the last [`RELEASE_RESERVE`] slots.
 /// Returns whether the event was queued.
 fn push_event(queue: &mut Vec<Event>, e: Event, release: bool) -> bool {
@@ -141,24 +179,46 @@ fn push_event(queue: &mut Vec<Event>, e: Event, release: bool) -> bool {
     if queue.len() >= room {
         return false;
     }
-    let pos = queue.iter().rposition(|q| q.time() <= e.time()).map_or(0, |i| i + 1);
-    queue.insert(pos, e);
+    queue.push(e);
     true
 }
 
-/// A newer value for the same queued parameter is admitted even at capacity.
-fn queue_param(queue: &mut Vec<Event>, cid: u32, value: f64) -> ParamAdmission {
-    if let Some(Event::Param { value: pending, .. }) = queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
-        *pending = value;
+/// Puts a parameter value at `time`, before the notes there, as the values at a block's start are.
+fn insert_point(queue: &mut Vec<Event>, time: u32, id: u32, value: f64) {
+    let before = |q: &Event| q.time() < time || (q.time() == time && matches!(q, Event::Param { .. }));
+    let pos = queue.iter().rposition(before).map_or(0, |i| i + 1);
+    queue.insert(pos, Event::Param { time, id, value });
+}
+
+/// Whether a parameter that has nothing queued yet may take a slot.
+fn param_fits(queue: &Vec<Event>) -> bool {
+    queue.len() < queue.capacity().saturating_sub(RELEASE_RESERVE + NOTE_HEADROOM)
+}
+
+/// Queues a parameter value at `time` inside the block. When the queue is full the value takes the
+/// place of the parameter's last one, so the parameter still ends the block where it should.
+fn queue_point(queue: &mut Vec<Event>, time: u32, id: u32, value: f64) -> ParamAdmission {
+    if param_fits(queue) {
+        insert_point(queue, time, id, value);
         return ParamAdmission::Accepted;
     }
-    if queue.len() < queue.capacity().saturating_sub(RELEASE_RESERVE + NOTE_HEADROOM)
-        && push_event(queue, Event::Param { time: 0, id: cid, value }, false)
-    {
-        ParamAdmission::Accepted
-    } else {
-        ParamAdmission::Retry
+    let Some(Event::Param { value: last, .. }) = queue.iter_mut().rev().find(|e| matches!(e, Event::Param { id: i, .. } if *i == id)) else {
+        return ParamAdmission::Retry;
+    };
+    *last = value;
+    ParamAdmission::Accepted
+}
+
+/// Queues a parameter value at the block's start, replacing any pending values for that parameter
+/// even at capacity. This includes changes carried over from an earlier block.
+fn queue_param(queue: &mut Vec<Event>, cid: u32, value: f64) -> ParamAdmission {
+    let pending = |e: &Event| matches!(e, Event::Param { id, .. } if *id == cid);
+    if !queue.iter().any(pending) && !param_fits(queue) {
+        return ParamAdmission::Retry;
     }
+    queue.retain(|e| !pending(e));
+    insert_point(queue, 0, cid, value);
+    ParamAdmission::Accepted
 }
 
 /// Whether `e` starts a note (a MIDI note-on at velocity 0 is a release).
@@ -170,86 +230,82 @@ fn starts_note(e: &Event) -> bool {
     }
 }
 
-/// Queues the release of `key` at `time`. The key stays held when the queue has no room, so a
-/// later reset still releases it (#1464).
-fn queue_release(queue: &mut Vec<Event>, held: &mut [bool; 128], notes: NoteMode, time: u32, key: u8) {
-    if let Some(e) = release_event(notes, time, key)
-        && push_event(queue, e, true)
-        && let Some(h) = held.get_mut(usize::from(key))
-    {
-        *h = false;
-    }
-}
-
 /// The release of `key` in the note port's dialect (`None` without a note port).
-fn release_event(notes: NoteMode, time: u32, key: u8) -> Option<Event> {
+fn release_event(notes: NoteMode, time: u32, channel: u8, key: u8) -> Option<Event> {
     match notes {
-        NoteMode::Clap => Some(Event::NoteOff { time, key }),
-        NoteMode::Midi => Some(Event::Midi { time, data: [0x80, key, 0] }),
+        NoteMode::Clap => Some(Event::NoteOff { time, channel, key }),
+        NoteMode::Midi => Some(Event::Midi { time, data: [0x80 | channel, key, 0] }),
         NoteMode::None => None,
     }
 }
 
-/// The queue after a reset: [`keep_releases`], then a release at the start of the next block for
-/// every key still `held` that has none yet, so each key is released once. Clears `held`.
-///
-/// It never runs out of room: events other than `note_off` releases fill at most
-/// `capacity - RELEASE_RESERVE` slots, and the releases left are one per key.
-fn release_on_reset(queue: &mut Vec<Event>, held: &mut [bool; 128], notes: NoteMode) {
-    keep_releases(queue);
-    for e in queue.iter() {
-        let key = match *e {
-            Event::NoteOff { key, .. } => Some(key),
-            // Channel 1, where `note_off` sends them.
-            Event::Midi { data: [status, key, velocity], .. } if status & 0x0F == 0 && is_midi_note_off(status, velocity) => Some(key),
-            _ => None,
-        };
-        if let Some(h) = key.and_then(|k| held.get_mut(usize::from(k))) {
-            *h = false;
+/// Queues one release per sounding key, preserving pending releases and parameter edits.
+fn release_on_reset(queue: &mut Vec<Event>, held: &[[bool; 128]; 16], notes: NoteMode) {
+    let pending = keep_releases(queue);
+    // The retained non-release events used only the non-reserved part of the queue.
+    // The union of queued and sounding keys therefore always fits in the reserve.
+    for (channel, (held, pending)) in held.iter().zip(pending).enumerate() {
+        for (key, (&held, pending)) in held.iter().zip(pending).enumerate() {
+            if held
+                && !pending
+                && let Some(event) = release_event(notes, 0, channel as u8, key as u8)
+            {
+                push_event(queue, event, true);
+            }
         }
     }
-    for key in 0..128u8 {
-        if held.get(usize::from(key)).copied().unwrap_or(false)
-            && let Some(e) = release_event(notes, 0, key)
+}
+
+/// Records note state in sample order. On error the plugin may have processed only a
+/// prefix of the events, so attacks may have sounded but releases are unconfirmed.
+fn track_delivered_notes(held: &mut [[bool; 128]; 16], events: &[Event], complete: bool) {
+    for event in events {
+        if let Some((channel, key, sounding)) = note_state(*event)
+            && (complete || sounding)
+            && let Some(slot) = held.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(key)))
         {
-            let _ = push_event(queue, e, true);
+            *slot = sounding;
         }
     }
-    *held = [false; 128];
+}
+
+fn note_state(event: Event) -> Option<(u8, u8, bool)> {
+    match event {
+        Event::NoteOn { channel, key, .. } => Some((channel, key, true)),
+        Event::NoteOff { channel, key, .. } => Some((channel, key, false)),
+        Event::Midi { data: [status, key, velocity], .. } => {
+            let channel = status & 0x0F;
+            match status & 0xF0 {
+                0x80 => Some((channel, key, false)),
+                0x90 => Some((channel, key, velocity != 0)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// What a reset keeps of the pending events: parameter changes, and the releases (CLAP note-offs
 /// and MIDI note-offs, one per channel and key), all moved to the start of the next block. Note-ons
 /// and other MIDI belong to the position being left. One release per key leaves room in the queue
 /// for `all_notes_off`.
-fn keep_releases(queue: &mut Vec<Event>) {
-    let mut clap_off = [false; 128];
-    let mut midi_off = [[false; 128]; 16];
-    queue.retain(|e| match *e {
-        Event::Param { .. } => true,
-        Event::NoteOff { key, .. } => first_release(clap_off.get_mut(usize::from(key))),
-        Event::Midi { data: [status, key, velocity], .. } if is_midi_note_off(status, velocity) => {
-            first_release(midi_off.get_mut(usize::from(status & 0x0F)).and_then(|c| c.get_mut(usize::from(key))))
-        }
-        _ => false,
+fn keep_releases(queue: &mut Vec<Event>) -> [[bool; 128]; 16] {
+    let mut seen = [[false; 128]; 16];
+    queue.retain(|event| {
+        matches!(event, Event::Param { .. })
+            || note_state(*event).is_some_and(|(channel, key, sounding)| {
+                !sounding && first_release(seen.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(key))))
+            })
     });
-    for e in queue.iter_mut() {
-        e.set_time(0);
+    for event in queue.iter_mut() {
+        event.set_time(0);
     }
+    seen
 }
 
 /// Marks a key's release as seen; true only the first time (false for a key out of range).
 fn first_release(seen: Option<&mut bool>) -> bool {
     seen.is_some_and(|s| !std::mem::replace(s, true))
-}
-
-/// A MIDI 1.0 note-off: status 0x8n, or a note-on (0x9n) with velocity 0.
-fn is_midi_note_off(status: u8, velocity: u8) -> bool {
-    match status & 0xF0 {
-        0x80 => true,
-        0x90 => velocity == 0,
-        _ => false,
-    }
 }
 
 fn pick_main(ports: &[crate::ffi::PortInfo]) -> Option<usize> {
@@ -357,6 +413,10 @@ impl Plugin for ClapPlugin {
         self.latency = self.inst.latency() as usize;
     }
 
+    fn is_ready(&self) -> bool {
+        self.inst.is_active() && self.max_block > 0
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // A short offline render cannot defer part of its initial parameter map to another
         // block: there may be no next block. Before prepare, reserve enough for every listed
@@ -365,6 +425,8 @@ impl Plugin for ClapPlugin {
         if offline {
             let cap = offline_event_capacity(self.ids.len());
             self.queue.reserve_exact(cap.saturating_sub(self.queue.len()));
+            // The sort needs scratch for the whole queue.
+            self.event_order.resize(self.queue.capacity().max(self.event_order.len()), (0, 0));
             self.inst.reserve_input_events(self.queue.capacity());
         }
         // `clap.render`: plugins without it render the same way either way.
@@ -376,7 +438,8 @@ impl Plugin for ClapPlugin {
         // Keep pending releases and release whatever is still held: CLAP asks `reset` to kill
         // voices, but some plugins' doesn't (Surge XT's), and they would sound on with nothing
         // left to release them (#1464).
-        release_on_reset(&mut self.queue, &mut self.held, self.notes);
+        soundcraft_dsp::sort_timed_events(&mut self.queue, &mut self.event_order, Event::time);
+        release_on_reset(&mut self.queue, &self.held, self.notes);
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -384,22 +447,16 @@ impl Plugin for ClapPlugin {
     }
 
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
-        let (Some(pi), Some(&cid), Some(slot)) = (self.info.params.get(i), self.ids.get(i), self.values.get_mut(i)) else {
-            return ParamAdmission::Rejected;
-        };
-        if cid == u32::MAX {
-            return ParamAdmission::Rejected; // CLAP_INVALID_ID, also used for malformed IDs.
-        }
-        let v = pi.clamp(value);
-        let admission = queue_param(&mut self.queue, cid, f64::from(v));
-        if admission == ParamAdmission::Accepted {
-            *slot = v;
-            if let Some(k) = self.known.get_mut(i) {
-                *k = true;
-            }
-        }
-        admission
+        self.queue_value(id, value, queue_param)
+    }
+
+    fn takes_points(&self) -> bool {
+        true
+    }
+
+    fn admit_param_at(&mut self, offset: usize, id: &str, value: f32) -> ParamAdmission {
+        let time = u32::try_from(offset).unwrap_or(u32::MAX);
+        self.queue_value(id, value, |queue, cid, value| queue_point(queue, time, cid, value))
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -448,6 +505,7 @@ impl Plugin for ClapPlugin {
             self.queue.iter_mut().for_each(|e| e.set_time(0));
             return;
         }
+        soundcraft_dsp::sort_timed_events(&mut self.queue, &mut self.event_order, Event::time);
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
         for e in &mut self.queue {
             if e.time() > last {
@@ -477,6 +535,7 @@ impl Plugin for ClapPlugin {
                     transport: self.transport.as_ref(),
                 },
             );
+            track_delivered_notes(&mut self.held, events, r.is_ok());
             finish_block(&mut self.queue, k, r.is_ok());
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
@@ -528,41 +587,51 @@ impl Plugin for ClapPlugin {
     }
 
     fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
-        if note > 127 {
+        self.note_on_channel(offset, 0, note, velocity);
+    }
+
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        if channel >= 16 || note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         let vel = velocity.min(127);
-        match self.notes {
-            NoteMode::Clap => self.push(Event::NoteOn { time, key: note, velocity: f64::from(vel) / 127.0 }),
-            NoteMode::Midi => self.push(Event::Midi { time, data: [0x90, note, vel] }),
+        let event = match self.notes {
+            NoteMode::Clap => Event::NoteOn { time, channel, key: note, velocity: f64::from(vel) / 127.0 },
+            NoteMode::Midi => Event::Midi { time, data: [0x90 | channel, note, vel] },
             NoteMode::None => return,
-        }
-        if let Some(h) = self.held.get_mut(note as usize) {
-            *h = true;
-        }
+        };
+        self.push(event);
     }
 
     fn note_off(&mut self, offset: usize, note: u8) {
-        if note > 127 {
+        self.note_off_channel(offset, 0, note);
+    }
+
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        if channel >= 16 || note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        queue_release(&mut self.queue, &mut self.held, self.notes, time, note);
+        if let Some(event) = release_event(self.notes, time, channel, note) {
+            push_event(&mut self.queue, event, true);
+        }
     }
 
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         if self.midi_in {
-            self.push(Event::Midi { time: u32::try_from(offset).unwrap_or(u32::MAX), data: msg });
+            let event = Event::Midi { time: u32::try_from(offset).unwrap_or(u32::MAX), data: msg };
+            if note_state(event).is_some_and(|(_, _, sounding)| !sounding) {
+                push_event(&mut self.queue, event, true);
+            } else {
+                // A note-on while the plugin is off is dropped, as for `note_on_channel`.
+                self.push(event);
+            }
         }
     }
 
     fn all_notes_off(&mut self) {
-        for k in 0..128u8 {
-            if self.held.get(k as usize).copied().unwrap_or(false) {
-                self.note_off(0, k);
-            }
-        }
+        release_on_reset(&mut self.queue, &self.held, self.notes);
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
@@ -577,7 +646,7 @@ impl Plugin for ClapPlugin {
     fn open_editor(&mut self) -> Result<(), String> {
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         let link = self.inst.gui().ok_or_else(|| "this plugin has no editor".to_string())?;
-        link.open(self.info.name)
+        link.open(self.info.name, self.info.name)
     }
 
     fn close_editor(&mut self) {
@@ -588,7 +657,7 @@ impl Plugin for ClapPlugin {
 
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         let window = self.inst.gui().is_some();
-        Some(Box::new(ClapEditor { link: self.inst.link(), info: self.info, ids: self.ids.clone(), window }))
+        Some(Box::new(ClapEditor { link: self.inst.link(), info: self.info, ids: self.ids.clone(), window, track: None }))
     }
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
@@ -609,6 +678,8 @@ struct ClapEditor {
     ids: Vec<u32>,
     /// The plugin has an editor (`clap.gui`).
     window: bool,
+    /// The name of the track the plugin sits on, for the window title.
+    track: Option<String>,
 }
 
 impl PluginEditor for ClapEditor {
@@ -638,7 +709,13 @@ impl PluginEditor for ClapEditor {
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle();
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
-        self.link.open(self.info.name)
+        self.link.open(self.info.name, &soundcraft_dsp::editor_title(self.info.name, self.track.as_deref()))
+    }
+
+    fn set_track_name(&mut self, name: &str) {
+        self.link.set_track_name(name);
+        self.track = Some(name.to_string());
+        self.link.set_title(&soundcraft_dsp::editor_title(self.info.name, Some(name)));
     }
 
     fn close(&mut self) {
@@ -706,15 +783,17 @@ impl PluginEditor for ClapEditor {
 mod tests {
     use super::*;
 
-    /// The next block gets the parameter changes of a failed one, but not its notes.
+    /// A failed block's parameter changes are retried before newer automation points.
     #[test]
     fn a_failed_block_leaves_its_parameter_changes_for_the_next_one() {
-        let param = Event::Param { time: 0, id: 4, value: 0.5 };
-        let later = Event::NoteOff { time: 32, key: 60 };
-        let mut queue = vec![Event::NoteOn { time: 0, key: 60, velocity: 1.0 }, param, later];
-        finish_block(&mut queue, 2, false);
-        assert_eq!(queue, [param, later]);
-        finish_block(&mut queue, 1, true);
+        let initial = Event::Param { time: 0, id: 4, value: 0.25 };
+        let later = Event::NoteOff { time: 600, channel: 0, key: 60 };
+        let mut queue = Vec::with_capacity(EVENT_CAP);
+        queue.extend([initial, Event::NoteOn { time: 0, channel: 0, key: 60, velocity: 1.0 }, Event::Param { time: 500, id: 4, value: 0.5 }, later]);
+        finish_block(&mut queue, 3, false);
+        assert_eq!(queue_point(&mut queue, 200, 4, 0.75), ParamAdmission::Accepted);
+        assert_eq!(queue, [initial, Event::Param { time: 0, id: 4, value: 0.5 }, Event::Param { time: 200, id: 4, value: 0.75 }, later]);
+        finish_block(&mut queue, 3, true);
         assert_eq!(queue, [later]);
     }
 
@@ -732,14 +811,15 @@ mod tests {
             assert_eq!(queue.len(), EVENT_CAP - RELEASE_RESERVE - NOTE_HEADROOM);
             for key in 0..NOTE_HEADROOM as u8 {
                 let e = if notes == NoteMode::Clap {
-                    Event::NoteOn { time: 1, key, velocity: 1.0 }
+                    Event::NoteOn { time: 1, channel: 0, key, velocity: 1.0 }
                 } else {
                     Event::Midi { time: 1, data: [0x90, key, 127] }
                 };
                 assert!(push_event(&mut queue, e, false), "{notes:?}: note {key} survives the parameter burst");
             }
-            for key in 0..RELEASE_RESERVE as u8 {
-                assert!(push_event(&mut queue, release_event(notes, 2, key).unwrap(), true), "{notes:?}: release {key}");
+            for slot in 0..RELEASE_RESERVE {
+                let (channel, key) = ((slot / 128) as u8, (slot % 128) as u8);
+                assert!(push_event(&mut queue, release_event(notes, 2, channel, key).unwrap(), true), "{notes:?}: release {channel}/{key}");
             }
             assert_eq!(queue.len(), EVENT_CAP);
             assert_eq!(queue_param(&mut queue, 0, 0.75), ParamAdmission::Accepted);
@@ -756,17 +836,17 @@ mod tests {
     fn offline_initial_targets_fit_before_the_first_block_with_note_headroom() {
         for count in [769, 896, 4096] {
             let mut queue = Vec::with_capacity(offline_event_capacity(count));
-            for key in 0..RELEASE_RESERVE as u8 {
-                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, key).unwrap(), true));
+            for slot in 0..RELEASE_RESERVE {
+                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, (slot / 128) as u8, (slot % 128) as u8).unwrap(), true));
             }
             for id in 0..count as u32 {
                 assert_eq!(queue_param(&mut queue, id, 0.125), ParamAdmission::Accepted);
             }
             for key in 0..NOTE_HEADROOM as u8 {
-                assert!(push_event(&mut queue, Event::NoteOn { time: 0, key, velocity: 1.0 }, false));
+                assert!(push_event(&mut queue, Event::NoteOn { time: 0, channel: 0, key, velocity: 1.0 }, false));
             }
-            for key in 0..RELEASE_RESERVE as u8 {
-                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, key).unwrap(), true));
+            for slot in 0..RELEASE_RESERVE {
+                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, (slot / 128) as u8, (slot % 128) as u8).unwrap(), true));
             }
             assert_eq!(queue.iter().filter(|e| matches!(e, Event::Param { .. })).count(), count);
         }
@@ -778,10 +858,10 @@ mod tests {
     fn reset_keeps_params_and_one_release_per_key() {
         let mut q = vec![
             Event::Param { time: 0, id: 4, value: 0.5 },
-            Event::NoteOn { time: 3, key: 60, velocity: 1.0 },
-            Event::NoteOff { time: 5, key: 60 },
-            Event::NoteOff { time: 9, key: 60 },
-            Event::NoteOff { time: 12, key: 64 },
+            Event::NoteOn { channel: 0, time: 3, key: 60, velocity: 1.0 },
+            Event::NoteOff { channel: 0, time: 5, key: 60 },
+            Event::NoteOff { channel: 0, time: 9, key: 60 },
+            Event::NoteOff { channel: 0, time: 12, key: 64 },
             Event::Midi { time: 20, data: [0x90, 62, 90] },
             Event::Midi { time: 21, data: [0xB0, 64, 127] },
             Event::Midi { time: 22, data: [0x80, 62, 0] },
@@ -795,13 +875,28 @@ mod tests {
             q,
             vec![
                 Event::Param { time: 0, id: 4, value: 0.5 },
-                Event::NoteOff { time: 0, key: 60 },
-                Event::NoteOff { time: 0, key: 64 },
+                Event::NoteOff { channel: 0, time: 0, key: 60 },
+                Event::NoteOff { channel: 0, time: 0, key: 64 },
                 Event::Midi { time: 0, data: [0x80, 62, 0] },
                 Event::Midi { time: 0, data: [0x83, 62, 0] },
                 Event::Midi { time: 0, data: [0x91, 67, 0] },
             ]
         );
+    }
+
+    #[test]
+    fn a_full_controller_chase_leaves_room_for_bend_and_note_releases() {
+        let mut queue = Vec::with_capacity(EVENT_CAP);
+        for channel in 0..16u8 {
+            assert!(push_event(&mut queue, Event::Midi { time: 0, data: [0xB0 | channel, 121, 0] }, false));
+            for cc in 0..=127u8 {
+                assert!(push_event(&mut queue, Event::Midi { time: 0, data: [0xB0 | channel, cc, 1] }, false));
+            }
+        }
+        assert!(push_event(&mut queue, Event::Midi { time: 0, data: [0xEF, 0, 64] }, false));
+        let held = [[true; 128]; 16];
+        release_on_reset(&mut queue, &held, NoteMode::Clap);
+        assert_eq!(queue.iter().filter(|event| matches!(event, Event::NoteOff { .. })).count(), RELEASE_RESERVE);
     }
 
     /// A queue that parameter changes filled still releases every held key on a reset, once
@@ -816,18 +911,35 @@ mod tests {
             assert_eq!(q.len(), EVENT_CAP - RELEASE_RESERVE, "parameter changes leave the reserve free");
             // Keys 0..4 already have a release queued, and are held again after it.
             for key in 0..4u8 {
-                let _ = push_event(&mut q, release_event(notes, 7, key).unwrap(), true);
+                let _ = push_event(&mut q, release_event(notes, 7, 0, key).unwrap(), true);
             }
-            let mut held = [true; 128];
-            release_on_reset(&mut q, &mut held, notes);
-            assert_eq!(held, [false; 128]);
+            let mut held = [[true; 128]; 16];
+            release_on_reset(&mut q, &held, notes);
+            track_delivered_notes(&mut held, &q, true);
+            assert_eq!(held, [[false; 128]; 16]);
             assert_eq!(q.iter().filter(|e| matches!(e, Event::Param { .. })).count(), EVENT_CAP - RELEASE_RESERVE, "{notes:?}");
             for key in 0..128u8 {
-                let want = release_event(notes, 0, key).unwrap();
+                let want = release_event(notes, 0, 0, key).unwrap();
                 assert_eq!(q.iter().filter(|e| **e == want).count(), 1, "{notes:?}: key {key} is released once");
             }
             assert_eq!(q.len(), EVENT_CAP);
         }
+    }
+
+    #[test]
+    fn values_inside_a_block_come_before_the_notes_there_and_end_right_when_the_queue_is_full() {
+        let mut q = Vec::with_capacity(EVENT_CAP);
+        assert!(push_event(&mut q, release_event(NoteMode::Clap, 64, 0, 60).unwrap(), true));
+        assert_eq!(queue_point(&mut q, 64, 7, 0.5), ParamAdmission::Accepted);
+        assert_eq!(queue_point(&mut q, 128, 7, 0.75), ParamAdmission::Accepted);
+        assert!(matches!(q[..], [Event::Param { value: 0.5, .. }, Event::NoteOff { .. }, Event::Param { value: 0.75, .. }]), "{q:?}");
+
+        for time in 0..EVENT_CAP as u32 {
+            assert_eq!(queue_point(&mut q, 128 + time, 7, f64::from(time)), ParamAdmission::Accepted);
+        }
+        assert_eq!(q.len(), EVENT_CAP - RELEASE_RESERVE - NOTE_HEADROOM, "room for notes and releases is left");
+        assert!(matches!(q.last(), Some(Event::Param { value, .. }) if *value == EVENT_CAP as f64 - 1.0), "the last value is the one that stays");
+        assert_eq!(queue_point(&mut q, 9, 8, 1.0), ParamAdmission::Retry, "nor is there room for another parameter: it is told");
     }
 
     /// A release that finds the queue full (parameter changes plus duplicate releases) leaves its
@@ -837,25 +949,25 @@ mod tests {
     fn a_release_the_full_queue_drops_is_sent_by_the_next_reset() {
         for notes in [NoteMode::Clap, NoteMode::Midi] {
             let mut q = Vec::with_capacity(EVENT_CAP);
-            let mut held = [false; 128];
+            let mut held = [[false; 128]; 16];
             for id in 0..EVENT_CAP as u32 {
                 let _ = push_event(&mut q, Event::Param { time: 0, id, value: 0.0 }, false);
             }
             // Key 0 pressed and released over and over fills the reserve with its releases.
             for t in 0..RELEASE_RESERVE as u32 {
-                held[0] = true;
-                queue_release(&mut q, &mut held, notes, t, 0);
+                assert!(push_event(&mut q, release_event(notes, t, 0, 0).unwrap(), true));
             }
             assert_eq!(q.len(), EVENT_CAP, "{notes:?}: the queue is full");
-            held[5] = true;
-            queue_release(&mut q, &mut held, notes, 0, 5);
-            assert!(held[5], "{notes:?}: a release that was not queued leaves its key held");
-            release_on_reset(&mut q, &mut held, notes);
+            held[0][5] = true;
+            assert!(!push_event(&mut q, release_event(notes, 0, 0, 5).unwrap(), true));
+            assert!(held[0][5], "{notes:?}: a release that was not queued leaves its key held");
+            release_on_reset(&mut q, &held, notes);
             for key in [0u8, 5] {
-                let want = release_event(notes, 0, key).unwrap();
+                let want = release_event(notes, 0, 0, key).unwrap();
                 assert_eq!(q.iter().filter(|e| **e == want).count(), 1, "{notes:?}: key {key} is released once");
             }
-            assert_eq!(held, [false; 128]);
+            track_delivered_notes(&mut held, &q, true);
+            assert_eq!(held, [[false; 128]; 16]);
         }
     }
 
@@ -864,10 +976,29 @@ mod tests {
     fn reset_keeps_room_to_release_every_held_key() {
         let mut q = Vec::with_capacity(EVENT_CAP);
         for i in 0..EVENT_CAP {
-            q.push(Event::NoteOff { time: i as u32, key: (i % 4) as u8 });
+            q.push(Event::NoteOff { channel: 0, time: i as u32, key: (i % 4) as u8 });
         }
         keep_releases(&mut q);
-        let want: Vec<Event> = (0..4u8).map(|key| Event::NoteOff { time: 0, key }).collect();
+        let want: Vec<Event> = (0..4u8).map(|key| Event::NoteOff { channel: 0, time: 0, key }).collect();
         assert_eq!(q, want, "one release per key remains");
+    }
+
+    #[test]
+    fn reset_preserves_same_pitch_releases_on_different_channels() {
+        let mut q = vec![
+            Event::NoteOff { time: 2, channel: 0, key: 60 },
+            Event::NoteOff { time: 3, channel: 9, key: 60 },
+            Event::NoteOff { time: 4, channel: 9, key: 60 },
+        ];
+        keep_releases(&mut q);
+        assert_eq!(q, vec![Event::NoteOff { time: 0, channel: 0, key: 60 }, Event::NoteOff { time: 0, channel: 9, key: 60 }]);
+        for mode in [NoteMode::Clap, NoteMode::Midi] {
+            let e = release_event(mode, 7, 9, 60).unwrap();
+            match e {
+                Event::NoteOff { channel, key, .. } => assert_eq!((channel, key), (9, 60)),
+                Event::Midi { data, .. } => assert_eq!(data, [0x89, 60, 0]),
+                _ => panic!("expected note release"),
+            }
+        }
     }
 }
