@@ -6,12 +6,21 @@
 //!   JSON says the entry was verified (`people_entry`).
 //!
 //! A missing or malformed file gives empty tables (or no names) and a warning.
+//!
+//! It also embeds JetBrains Mono, the monospace face, from the craft-fonts checkout `CRAFT_FONTS_DIR` names, into
+//! `OUT_DIR/mono_face.rs` (`fonts.rs` includes it). Unset, or a checkout without the face, embeds nothing and
+//! monospace text draws in egui's Hack; so does the web build, to keep its download small. A checkout that lists the
+//! face but cannot give it is a warning, and an error with `CRAFT_FONTS_REQUIRED=1`.
 
 use std::fmt::Write as _;
 
+use craft_fonts_build::{Embed, Error};
 use serde_json::Value;
 
+const MONO_TABLE: &str = "mono_face.rs";
+
 fn main() {
+    write_mono_face();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
     let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
         serde_json::from_str::<Value>(t).map_err(|e| e.to_string())
@@ -22,6 +31,29 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("credits.rs");
     if let Err(e) = std::fs::write(&out, generate(&json, &people)) {
         println!("cargo::warning=writing {}: {e}", out.display());
+    }
+}
+
+/// Writes the table of the monospace face: one [`craft_fonts_build::EmbeddedFace`], or none.
+fn write_mono_face() {
+    if craft_fonts_build::target_is_wasm() {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join(MONO_TABLE);
+        if let Err(e) = std::fs::write(&out, "&[]") {
+            println!("cargo::error=writing {}: {e}", out.display());
+        }
+        return;
+    }
+    let faces = match Embed::new().filter(|f| f.is_mono() && f.style == "Regular").write(MONO_TABLE) {
+        Ok(faces) => faces,
+        // A sound checkout that is older than the face: let a required build pass too.
+        Err(Error::NoFaces { .. }) => Vec::new(),
+        Err(e) => {
+            println!("cargo::error={e}");
+            return;
+        }
+    };
+    if faces.is_empty() && std::env::var_os("CRAFT_FONTS_DIR").is_some_and(|d| !d.is_empty()) {
+        println!("cargo::warning=no monospace face from craft-fonts: monospace text draws in Hack");
     }
 }
 

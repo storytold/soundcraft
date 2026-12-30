@@ -21,6 +21,7 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && '["artcraft-k8s-main"]' || '["ubuntu-24.04"]' }}
       # Every push to main runs its CI at once: no commit is superseded, so each has a result
       # (the nightly signer needs one for its exact commit).
       main-ci-interval-minutes: 0
@@ -28,3 +29,5 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev libasound2-dev
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block

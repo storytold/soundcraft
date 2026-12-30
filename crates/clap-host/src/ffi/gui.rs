@@ -3,7 +3,7 @@ use super::host::{GUI_CLOSED, GUI_DESTROYED, HostState};
 use super::sizer::{GuiSizer, SizeTarget};
 use super::{
     Arc, CStr, CString, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_audio_ports, clap_plugin_gui,
-    clap_plugin_latency, clap_plugin_params, clap_plugin_state, clap_window, hostwin, read_name,
+    clap_plugin_latency, clap_plugin_params, clap_plugin_state, clap_plugin_track_info, clap_window, hostwin, read_name,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{clap_plugin_posix_fd_support, clap_plugin_timer_support};
@@ -51,6 +51,8 @@ pub(super) struct GuiInner {
     /// `clap.audio-ports` and `clap.latency` (null without them), for a restart while playing.
     pub(super) ports: *const clap_plugin_audio_ports,
     pub(super) latency: *const clap_plugin_latency,
+    /// The plugin's `clap.track-info` (null without it).
+    pub(super) track_info: *const clap_plugin_track_info,
     /// The plugin instance exists (cleared by `Instance::drop` before it destroys the plugin).
     pub(super) alive: bool,
     pub(super) created: bool,
@@ -63,7 +65,7 @@ pub(super) struct GuiInner {
     /// GUI is destroyed once that call returns (by the next `idle`).
     pub(super) closing: bool,
     /// The plugin's name, for the note that its editor is being freed.
-    pub(super) title: String,
+    pub(super) name: String,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(super) timer: *const clap_plugin_timer_support,
@@ -92,13 +94,14 @@ impl Default for GuiLink {
                 state: std::ptr::null(),
                 ports: std::ptr::null(),
                 latency: std::ptr::null(),
+                track_info: std::ptr::null(),
                 alive: false,
                 created: false,
                 visible: false,
                 window: None,
                 sizer: None,
                 closing: false,
-                title: String::new(),
+                name: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -132,13 +135,14 @@ impl GuiLink {
         (g.alive).then(|| unsafe { g.gui.as_ref() }.copied()).flatten()
     }
 
-    /// Opens (creates and shows) the plugin's floating editor window.
-    pub fn open(&self, title: &str) -> Result<(), String> {
+    /// Opens (creates and shows) the plugin's floating editor window. `plugin` is the plugin's own name,
+    /// for the crash note: `title` can name a track, which that note may not keep.
+    pub fn open(&self, plugin: &str, title: &str) -> Result<(), String> {
         if !on_main_thread() {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
-        g.title = title.to_owned();
+        g.name = plugin.to_owned();
         if g.closing {
             GuiLink::close_gui(&mut g);
             if g.closing {
@@ -345,15 +349,15 @@ impl GuiLink {
     }
 
     fn destroy(g: &mut GuiInner) {
-        let _activity = g.created.then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
+        let _activity = g.created.then(|| note(crate::FORMAT, &g.name, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the plugin once its GUI is going.
         if let Some(s) = g.sizer.take() {
             s.set_target(None, false);
         }
-        // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
-        // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
         if g.created
+            // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
+            // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
             && let Some(f) = unsafe { g.gui.as_ref() }.and_then(|v| v.destroy)
         {
             // SAFETY: the plugin exists and has a created GUI; destroyed exactly once.
@@ -383,6 +387,41 @@ impl GuiLink {
         unsafe { save(g.plugin, &stream) }.then_some(out)
     }
 
+    /// Gives the plugin the name of its track (`clap.track-info`): kept for the plugin's `get`, and
+    /// announced through its `changed` on the main thread (only kept elsewhere).
+    pub fn set_track_name(&self, name: &str) {
+        *self.host.track_name.lock().unwrap_or_else(PoisonError::into_inner) = Some(name.to_string());
+        if !on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        // SAFETY: `track_info` is null or the plugin's static extension vtable, valid while `alive`.
+        let changed = if g.alive { unsafe { g.track_info.as_ref() }.and_then(|t| t.changed) } else { None };
+        if let Some(f) = changed {
+            // SAFETY: live plugin (under the lock), main thread; it may call `get` back, which
+            // takes only the host state's own lock.
+            unsafe { f(g.plugin) };
+        }
+    }
+
+    /// Retitles the open editor: its host window, or a floating one through `suggest_title`. Main
+    /// thread only (no-op elsewhere, or with no editor open).
+    pub fn set_title(&self, title: &str) {
+        if !on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        if !g.created || g.closing {
+            return;
+        }
+        if let Some(w) = &g.window {
+            w.set_title(title);
+        } else if let (Some(f), Ok(t)) = (GuiLink::vt(&g).and_then(|v| v.suggest_title), CString::new(title)) {
+            // SAFETY: live plugin with a created floating GUI, main thread; `t` outlives the call.
+            unsafe { f(g.plugin, t.as_ptr()) };
+        }
+    }
+
     /// Closes (destroys) the editor.
     pub fn close(&self) {
         if !on_main_thread() {
@@ -405,6 +444,19 @@ impl GuiLink {
             && let Some(w) = &g.window
         {
             w.set_aside(aside);
+        }
+    }
+
+    /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
+    /// keeps the message queue busy (#1447). Main thread only.
+    pub fn service_window(&self) {
+        let g = self.lock();
+        if g.alive
+            && g.created
+            && !g.closing
+            && let Some(w) = &g.window
+        {
+            w.service();
         }
     }
 
@@ -434,11 +486,6 @@ impl GuiLink {
         if g.closing {
             GuiLink::close_gui(&mut g);
         } else if g.created {
-            // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
-            // the transport keeps the queue busy (#1447)
-            if let Some(w) = &g.window {
-                w.service();
-            }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
             // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0

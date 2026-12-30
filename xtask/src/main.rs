@@ -1,5 +1,6 @@
 //! `cargo xtask <ci|test|layers|assets|parity|wasm>` — repository gates, and `cargo xtask bench`.
 
+mod exchange;
 mod ico;
 mod plugins;
 mod unsafe_locations;
@@ -46,6 +47,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("clap-host", 1),
     ("vst3-host", 1),
     ("au-host", 1),
+    ("winmm-midi", 1),
     ("model", 2),
     ("mix", 3),
     ("interchange", 3),
@@ -297,8 +299,9 @@ fn main() -> ExitCode {
         Some("bench") => bench(args.get(1..).unwrap_or(&[])),
         Some("version") => version::run(args.get(1..).unwrap_or(&[])),
         Some("plugins") => plugins::run(args.get(1..).unwrap_or(&[])),
+        Some("exchange") => exchange::run(args.get(1..).unwrap_or(&[])),
         Some("ico") => ico::run(args.get(1..).unwrap_or(&[])),
-        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|bench|version|plugins>".into()),
+        _ => Err("usage: cargo xtask <ci|test|layers|assets|parity|wasm|bench|version|plugins|exchange>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
