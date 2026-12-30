@@ -29,6 +29,9 @@ use clap_sys::ext::params::{
 };
 use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
+use clap_sys::ext::track_info::{
+    CLAP_EXT_TRACK_INFO, CLAP_EXT_TRACK_INFO_COMPAT, CLAP_TRACK_INFO_HAS_TRACK_NAME, clap_host_track_info, clap_plugin_track_info, clap_track_info,
+};
 #[cfg(all(unix, not(target_os = "macos")))]
 use clap_sys::ext::{
     posix_fd_support::{CLAP_EXT_POSIX_FD_SUPPORT, clap_host_posix_fd_support, clap_plugin_posix_fd_support},
@@ -113,6 +116,17 @@ fn read_name(buf: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Writes `s` into a fixed-size `char[N]` name buffer as UTF-8, cut on a character boundary to
+/// leave room for the NUL it always ends with. NULs in `s` are left out: the name would end there.
+fn write_name(s: &str, dst: &mut [c_char]) {
+    let Some(room) = dst.len().checked_sub(1) else { return };
+    let s = s.replace('\0', "");
+    let text = &s[..s.floor_char_boundary(room)];
+    for (d, b) in dst.iter_mut().zip(text.bytes().chain(Some(0))) {
+        *d = c_char::from_ne_bytes([b]);
+    }
+}
+
 // ---- host window for embedded editors ------------------------------------------------------
 
 /// The Windows host window for embedded editors: a top-level window owned by the app's active
@@ -136,6 +150,25 @@ mod hostwin;
 #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 #[path = "ffi/hostwin/other.rs"]
 mod hostwin;
+
+/// Ends this process at once. Not with `exit`: that would run the exit code of the plugin, which may hang.
+pub(crate) fn end_now() -> ! {
+    // `abort` counts as a crash on Windows, which then writes a report, and holds the process for as long as that takes.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: no pointers are passed, and the pseudo handle of this process is always valid and is not closed.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    }
+    // So does it on macOS. `_exit` runs no exit code either.
+    #[cfg(unix)]
+    // SAFETY: ends the process without returning, and takes no pointers.
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
+}
 
 #[cfg(test)]
 mod tests {

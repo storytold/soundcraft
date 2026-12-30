@@ -1,5 +1,5 @@
 //! Bounded path compensation for acyclic Aux/Folder graphs.
-use super::routing::{processing_order, structure_fingerprint};
+use super::routing::{can_play_bus, feeds_itself, processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::{BusId, ChannelFormat, Route, Session, TrackId, is_aux, is_live};
 use std::collections::HashMap;
@@ -201,9 +201,13 @@ struct Edge {
 }
 
 struct Node {
+    /// A return: an aux or folder, or an audio track while it hears its bus.
     aux: bool,
     track: TrackId,
+    /// The bus that it plays.
     input: Option<usize>,
+    /// The bus that is the input of an audio track, and whether what the track plays leads back into it.
+    hearable: Option<(usize, bool)>,
     first: usize,
     end: usize,
     arrival: usize,
@@ -298,6 +302,10 @@ impl PreparedPathPdc {
                 continue;
             }
             let input = if is_aux(t) { if let Route::Bus(bus) = t.mixer.input { Some(*buses.get(&bus)?) } else { None } } else { None };
+            let hearable = match t.mixer.input {
+                Route::Bus(bus) if !is_aux(t) && can_play_bus(t) => buses.get(&bus).map(|&bus| (bus, feeds_itself(s, t))),
+                _ => None,
+            };
             let first = edge_meta.len();
             let routes = std::iter::once((0, &t.mixer.output))
                 .chain(t.mixer.sends.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|slot| (i + 1, &slot.target))));
@@ -327,7 +335,7 @@ impl PreparedPathPdc {
                 };
                 edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch));
             }
-            nodes.push(Node { aux: is_aux(t), track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0, held: 0 });
+            nodes.push(Node { aux: is_aux(t), track: t.id, input, hearable, first, end: edge_meta.len(), arrival: 0, intrinsic: 0, held: 0 });
         }
         // Prepare even without returns. Adding the first folder or restoring the
         // last one must not switch unrelated playback onto cold delay lines.
@@ -422,6 +430,16 @@ impl PreparedPathPdc {
         if let Some(&i) = self.tracks.get(&id) {
             self.nodes[i].held = held;
         }
+    }
+
+    /// An audio track is a return while it hears the bus that is its input. False if it then hears itself: feedback
+    /// has no exact delay.
+    pub(crate) fn set_hears_bus(&mut self, id: TrackId, hears: bool) -> bool {
+        let Some(&i) = self.tracks.get(&id) else { return true };
+        let node = &mut self.nodes[i];
+        let heard = node.hearable.filter(|_| hears);
+        (node.aux, node.input) = (hears, heard.map(|(bus, _)| bus));
+        !heard.is_some_and(|(_, feedback)| feedback)
     }
 
     pub(crate) fn bypassed(&self) -> bool {

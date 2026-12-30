@@ -1,4 +1,4 @@
-use super::host::ConnProxy;
+use super::host::{ConnProxy, HostAttributes};
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
@@ -331,8 +331,10 @@ pub(super) struct EditorInner {
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The controller gave no view when the editor was last asked to open: the plugin has none.
+    pub(super) viewless: bool,
     /// The plugin's name, for the note that its view is being taken away.
-    pub(super) title: String,
+    pub(super) name: String,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -353,6 +355,11 @@ impl EditorLink {
 
     pub(super) fn has_controller(&self) -> bool {
         self.lock().controller.is_some()
+    }
+
+    /// Whether opening the editor showed that the plugin has no view.
+    pub fn viewless(&self) -> bool {
+        self.lock().viewless
     }
 
     /// A new view from the controller (`None` once the instance is gone).
@@ -413,13 +420,14 @@ impl EditorLink {
         Ok(out)
     }
 
-    /// Opens (or raises) the editor in a host window. Main thread only.
-    pub fn open(&self, title: &str) -> Result<(), String> {
+    /// Opens (or raises) the editor in a host window. `plugin` is the plugin's own name, for the crash
+    /// note: `title` can name a track, which that note may not keep. Main thread only.
+    pub fn open(&self, plugin: &str, title: &str) -> Result<(), String> {
         if !window::on_main_thread() {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
-        g.title = title.to_owned();
+        g.name = plugin.to_owned();
         if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
@@ -433,7 +441,9 @@ impl EditorLink {
                 return Err("the editor is still closing".into());
             }
         }
-        let view = EditorLink::create_view(g.controller.as_ref())?;
+        let view = EditorLink::create_view(g.controller.as_ref());
+        g.viewless = view.is_err() && g.controller.is_some();
+        let view = view?;
         let platforms = EditorLink::supported_platforms(&view, true)?;
         let controller = g.controller.clone();
         let g = &mut *g;
@@ -537,7 +547,7 @@ impl EditorLink {
     }
 
     fn teardown(g: &mut EditorInner) {
-        let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
+        let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.name, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the view once it is being removed.
         if let Some(f) = &g.frame {
@@ -603,7 +613,9 @@ impl EditorLink {
     /// Closes the editor. Main thread only (no-op elsewhere).
     pub fn close(&self) {
         if window::on_main_thread() {
-            EditorLink::close_view(&mut self.lock());
+            let mut g = self.lock();
+            g.viewless = false;
+            EditorLink::close_view(&mut g);
         }
     }
 
@@ -838,6 +850,43 @@ impl EditorLink {
             Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
             Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
             Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
+    /// Tells the plugin the name of its track: `IInfoListener::setChannelContextInfos` on the
+    /// controller (or else the component), with the name and its length. Main thread only; no-op
+    /// when the plugin doesn't listen or is gone.
+    pub fn set_channel_name(&self, name: &str) {
+        use sv::ChannelContext::{IInfoListener, IInfoListenerTrait as _, kChannelNameKey, kChannelNameLengthKey};
+        use sv::IAttributeListTrait as _;
+        if !window::on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        let listener =
+            g.controller.as_ref().and_then(|c| c.cast::<IInfoListener>()).or_else(|| g.component.as_ref().and_then(|c| c.cast::<IInfoListener>()));
+        let (Some(listener), Some(list)) = (listener, ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>()) else {
+            return;
+        };
+        let text: Vec<u16> = name.encode_utf16().filter(|&c| c != 0).chain(Some(0)).collect();
+        // SAFETY: our own attribute list, which copies the value; the keys are static NUL-terminated
+        // strings and `text` is NUL-terminated UTF-16 that outlives the call.
+        unsafe {
+            list.setString(kChannelNameKey, text.as_ptr());
+            list.setInt(kChannelNameLengthKey, i64::try_from(text.len().saturating_sub(1)).unwrap_or(0));
+        }
+        // SAFETY: valid listener (the instance clears the controller and component under this lock
+        // before it terminates), main thread; the list is alive for the call and the plugin takes its
+        // own reference if it keeps it.
+        unsafe { listener.setChannelContextInfos(list.as_ptr()) };
+    }
+
+    /// Retitles the open editor's window. Main thread only (no-op elsewhere, or with no window).
+    pub fn set_title(&self, title: &str) {
+        if window::on_main_thread()
+            && let Some(w) = &self.lock().window
+        {
+            w.set_title(title);
         }
     }
 
