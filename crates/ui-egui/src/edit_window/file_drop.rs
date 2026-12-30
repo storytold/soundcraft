@@ -15,6 +15,8 @@ use soundcraft_engine::io::DecodedImport;
 use soundcraft_model::{Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
 /// The height of the ghost of a clip that would make a new track.
@@ -63,12 +65,16 @@ pub struct FileDrops {
 struct Hover {
     path: PathBuf,
     rate: u32,
+    /// How a file at another rate is converted, as set when the decode started.
+    quality: soundcraft_engine::SrcQuality,
     /// The file's size and modification time when the decode started. A drop reuses the decode only if the file
     /// still has them: one written to meanwhile is read again. `None` when they could not be read.
     stamp: Option<Stamp>,
-    /// The worker's answer to come; `None` once it came (or the worker is gone).
+    /// The worker's answer to come; `None` once it came (or the worker is gone), and for a file kept online.
     rx: Option<Receiver<Result<DecodedImport, String>>>,
     decoded: Option<DecodedImport>,
+    /// The length of a file that is not decoded before it is dropped, once it is known (0 until then).
+    length: Arc<AtomicUsize>,
 }
 
 /// What tells that a file was written to: its size and modification time.
@@ -161,7 +167,7 @@ impl FileDrops {
 impl FileDrops {
     /// The length of the hovering file, once it is known.
     pub(crate) fn hover_frames(&self) -> Option<usize> {
-        self.hover.as_ref().and_then(|h| h.decoded.as_ref()).map(DecodedImport::frames)
+        self.hover.as_ref().and_then(Hover::frames)
     }
 
     /// Stands in for a hover decode that is still running, until the returned value is dropped.
@@ -200,10 +206,14 @@ fn landing_at(app: &SoundApp, p: Pos2, time: Option<Samples>, flip: bool) -> Opt
 /// taken for its soundtrack (the audio decoder reads these too).
 const MOVIE_CONTAINERS: [&str; 5] = ["mp4", "mov", "m4v", "mkv", "webm"];
 
+/// Whether `path` is named as a movie, in any case.
+pub(crate) fn is_movie(path: &Path) -> bool {
+    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)))
+}
+
 /// A file this app can place from its path: audio by its name, named in full. Movies are left to the shell.
-fn placeable(path: &Path) -> bool {
-    let movie = path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)));
-    path.is_absolute() && !movie && crate::sampler_window::is_audio_name(path)
+pub(crate) fn placeable(path: &Path) -> bool {
+    path.is_absolute() && !is_movie(path) && crate::sampler_window::is_audio_name(path)
 }
 
 /// Place the dropped audio file at `path`, released at `pos`, where [`landing`] says. False when
@@ -228,7 +238,7 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
     // What hovering already has of this file: its audio, or the decode under way, which the import waits for.
     let prepared = match app.file_drops.hover.take() {
         // A file that changed since the decode started (or whose state is unknown) is read again.
-        Some(mut h) if h.path == path && h.rate == rate && h.stamp.is_some() && h.stamp == stamp(path) => {
+        Some(mut h) if h.path == path && (h.rate, h.quality) == (rate, app.engine.src_quality()) && h.stamp.is_some() && h.stamp == stamp(path) => {
             h.poll();
             match (h.decoded, h.rx) {
                 (Some(decoded), _) => Prepared::Ready(Box::new(decoded)),
@@ -245,25 +255,53 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
 
 impl Hover {
     #[cfg(not(target_arch = "wasm32"))]
-    /// Starts decoding `path` on a worker that holds `running` until it is done.
-    fn start(path: &Path, rate: u32, ctx: &egui::Context, running: std::sync::Arc<()>) -> Option<Hover> {
+    /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`).
+    /// A `saved` session gets its own copy of a file long enough to play from disk, made when it is dropped:
+    /// until then only its header is read. A file kept online is left alone: reading it would download it,
+    /// and it may never be released here.
+    fn start(
+        path: &Path,
+        rate: u32,
+        quality: soundcraft_engine::SrcQuality,
+        saved: bool,
+        ctx: &egui::Context,
+        running: std::sync::Arc<()>,
+    ) -> Option<Hover> {
         let text = crate::dialogs::unicode(path).ok()?.to_string();
         // Taken before the file is read, so a write during the decode shows.
         let stamp = stamp(path);
+        if std::fs::metadata(path).is_ok_and(|m| soundcraft_engine::io::kept_online(&m)) {
+            return Some(Hover { path: path.to_path_buf(), rate, quality, stamp, rx: None, decoded: None, length: Arc::default() });
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
+        let length = Arc::new(AtomicUsize::new(0));
+        let known = Arc::clone(&length);
         let work = move || {
-            let _ = tx.send(soundcraft_engine::io::decode_import(&text, rate).map_err(|e| e.to_string()));
+            let frames = if saved { soundcraft_engine::io::frames_on_disk(Path::new(&text), rate) } else { None };
+            let _ = tx.send(match frames {
+                Some(frames) => {
+                    known.store(frames, Ordering::Relaxed);
+                    Err("read when it is dropped".to_owned())
+                }
+                None => soundcraft_engine::io::decode_import(&text, rate, quality).map_err(|e| e.to_string()),
+            });
             drop(running);
             ctx.request_repaint();
         };
         std::thread::Builder::new().name("audio-hover".into()).spawn(work).ok()?;
-        Some(Hover { path: path.to_path_buf(), rate, stamp, rx: Some(rx), decoded: None })
+        Some(Hover { path: path.to_path_buf(), rate, quality, stamp, rx: Some(rx), decoded: None, length })
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start(_: &Path, _: u32, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
+    fn start(_: &Path, _: u32, _: soundcraft_engine::SrcQuality, _: bool, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
         None
+    }
+
+    /// The file's length, once it is known.
+    fn frames(&self) -> Option<usize> {
+        let header = Some(self.length.load(Ordering::Relaxed)).filter(|frames| *frames > 0);
+        self.decoded.as_ref().map(DecodedImport::frames).or(header)
     }
 
     fn poll(&mut self) {
@@ -317,15 +355,15 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     };
     // Decoded only over a place that would take it, and one file at a time.
     if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
-        app.file_drops.hover = Hover::start(&path, rate, ctx, app.file_drops.decoding.clone());
+        app.file_drops.hover = Hover::start(&path, rate, app.engine.src_quality(), app.engine.path.is_some(), ctx, app.file_drops.decoding.clone());
         #[cfg(test)]
-        if app.file_drops.hover.is_some() {
+        if app.file_drops.hover.as_ref().is_some_and(|h| h.rx.is_some()) {
             app.file_drops.hover_starts += 1;
         }
     }
     let frames = app.file_drops.hover.as_mut().and_then(|h| {
         h.poll();
-        h.decoded.as_ref().map(DecodedImport::frames)
+        h.frames()
     });
     let Some(land) = land else { return };
     let Some(tl) = app.file_drops.tl else { return };
@@ -351,7 +389,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::placeable;
+    use super::{Hover, placeable};
     use std::path::Path;
 
     #[test]
@@ -364,5 +402,24 @@ mod tests {
             assert!(!placeable(Path::new(&format!("{root}{name}"))), "{name}");
         }
         assert!(!placeable(Path::new("door.wav")), "a bare name cannot be read");
+    }
+
+    /// A saved session copies a long file when it is dropped, which reads it: while it hovers its header is enough.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_long_file_over_a_saved_session_is_not_read_before_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("long.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 9_000_000]] };
+        std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        for saved in [false, true] {
+            let mut h =
+                Hover::start(&wav, 48_000, soundcraft_engine::SrcQuality::Better, saved, &egui::Context::default(), Default::default()).unwrap();
+            while h.rx.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                h.poll();
+            }
+            assert_eq!((h.frames(), h.decoded.is_some()), (Some(9_000_000), !saved), "saved: {saved}");
+        }
     }
 }

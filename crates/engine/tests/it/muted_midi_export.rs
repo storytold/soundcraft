@@ -33,3 +33,29 @@ fn a_muted_midi_clip_is_not_in_the_exported_file() {
     assert_eq!(notes(&back, "Keys"), heard);
     assert_eq!(notes(&back, "Lead"), notes(&e, "Lead"), "the other track is whole");
 }
+
+/// The pedal stays down between clips, but not one that only a muted clip pressed.
+#[test]
+fn a_muted_clips_pedal_does_not_hold_the_notes_after_it() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    let mut e = Engine::default();
+    let made = e.execute("track.new", &json!({"kind": "instrument", "name": "Pedal", "instrument": "subtractive_synth"})).unwrap();
+    let new_clip = |e: &mut Engine, start| {
+        let clip = e.execute("midi.new_clip", &json!({"track": made["tracks"][0], "start": start, "length": 48_000})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 100, "length_ticks": 200})).unwrap();
+        clip
+    };
+    let muted = new_clip(&mut e, 0);
+    new_clip(&mut e, 48_000);
+    let id = e.session().tracks[0].clips()[0].id;
+    if let ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(id).unwrap().content {
+        sequence.ctrls = vec![CtrlEvent { tick: 10, channel: 0, kind: CtrlKind::Cc(64), value: 127 }];
+    }
+    let pedals = |e: &Engine| {
+        let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, None).unwrap()).unwrap();
+        smf.tracks[0].sequence.ctrls.iter().filter(|c| c.kind == CtrlKind::Cc(64)).count()
+    };
+    assert_eq!(pedals(&e), 2, "down, and up at the end");
+    e.execute("edit.mute_clips", &json!({"clips": [muted]})).unwrap();
+    assert_eq!(pedals(&e), 0);
+}

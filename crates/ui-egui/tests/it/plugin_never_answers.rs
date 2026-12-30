@@ -22,7 +22,7 @@ fn a_plugin_that_never_answered_is_left_alone_until_it_is_asked_again() {
     std::fs::create_dir_all(&root).unwrap();
     // As the run that it held up leaves it.
     let saver = soundcraft_engine::autosave::Autosaver::with_answer_time(root.clone(), Duration::from_millis(1));
-    let held = saver.watch(soundcraft_engine::Engine::default().session_arc(), None, None, Vec::new());
+    let held = saver.watch(soundcraft_engine::Engine::default().session_arc(), None, None, Default::default());
     held.asking((soundcraft_model::TrackId(1), 0), PLUGIN, "Gain");
     while soundcraft_engine::autosave::unanswering(&root).is_empty() {
         std::thread::sleep(Duration::from_millis(5));
@@ -130,7 +130,7 @@ fn a_plugin_that_is_left_alone_can_be_moved_and_widened() {
     h.state_mut().run("track.change_width", json!({"track": t.0, "format": "stereo"})).unwrap();
     h.step();
     assert!(h.state().ui.status.contains("Vox"), "{}", h.state().ui.status);
-    let live = h.state().player().unwrap().capture_state(t, 0);
+    let live = h.state().player().unwrap().capture_states_of(&[(t, 0)]).pop().map(|s| s.2);
     assert_eq!(live, Some(settings(0.5)), "made again from what the session has");
     // Said once, however often the width changes.
     for format in ["mono", "stereo"] {
@@ -179,7 +179,8 @@ fn a_save_held_up_by_a_plugin_has_a_recovery_copy_until_it_goes_on() {
                 let folder = folders().find(|d| d.join("unanswered-plugin.json").is_file())?;
                 let named = std::fs::read_to_string(folder.join("unanswered-plugin.json")).ok()?;
                 // (the name is there first, then the copy)
-                Some((named, Session::from_json(&std::fs::read_to_string(folder.join("session.scraft")).ok()?).ok()?))
+                let copy = Session::from_json(&std::fs::read_to_string(folder.join("session.scraft")).ok()?).ok()?;
+                Some((named, copy, folder))
             });
             let saved = song.exists();
             std::fs::remove_file(hold).unwrap();
@@ -188,18 +189,18 @@ fn a_save_held_up_by_a_plugin_has_a_recovery_copy_until_it_goes_on() {
     });
     app.run("session.save_as", json!({"path": song})).unwrap();
     let (found, saved) = looks.join().unwrap();
-    let (named, copy) = found.expect("a recovery copy");
+    let (named, copy, folder) = found.expect("a recovery copy");
     assert!(named.contains("Vox"), "{named}");
     let kept = stored(&copy);
-    // Slots are asked in no fixed order: the first has its live settings when it was asked before the one that hangs.
-    assert!(kept[0] == settings(2.0) || kept[0] == settings(0.5), "{kept:?}");
+    assert_eq!(kept[0], settings(2.0), "answered before the one that hangs");
     assert_eq!(kept[1], settings(0.5), "the last known settings, not none");
     assert!(!saved, "the song isn't written before every plugin has answered");
 
     let song = Session::from_json(&std::fs::read_to_string(&song).unwrap()).unwrap();
     assert_eq!(stored(&song), [settings(2.0), settings(0.3125)]);
     drop(app);
-    assert!(soundcraft_engine::autosave::leftovers(&root).is_empty());
+    // (one that only holds what the song holds isn't offered: the files themselves are gone)
+    assert!(!folder.join("session.scraft").exists(), "the copy is still there");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
