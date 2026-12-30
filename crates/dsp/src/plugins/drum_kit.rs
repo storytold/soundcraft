@@ -200,6 +200,8 @@ struct Voice {
     sf1: Biquad,
     sf2: Biquad,
     rng: Rng,
+    /// The noise's level: see [`Voice::white`].
+    noise_gain: f32,
 }
 
 impl Voice {
@@ -245,7 +247,15 @@ impl Voice {
             sf1: Biquad::default(),
             sf2: Biquad::default(),
             rng: Rng::new(seed),
+            noise_gain: 1.0,
         }
+    }
+
+    /// White noise, equally loud at every sample rate: a higher rate spreads the same energy over
+    /// more frequencies, so less of it would be heard.
+    #[inline]
+    fn white(&mut self) -> f32 {
+        self.rng.bipolar() * self.noise_gain
     }
 }
 
@@ -451,6 +461,7 @@ fn init_synth(v: &mut Voice, ratio: f32, sr: f32) {
     let (tone, snappy) = (v.tone, v.snappy);
     v.sweep = 1.0;
     v.noise = 1.0;
+    v.noise_gain = (sr / 48_000.0).sqrt();
     let bp = |f: f32, q: f32| Biquad::design(FilterType::BandPass, f, q, 0.0, sr);
     let hp = |f: f32| Biquad::design(FilterType::HighPass, f, 0.7, 0.0, sr);
     let lp = |f: f32| Biquad::design(FilterType::LowPass, f, 0.7, 0.0, sr);
@@ -537,13 +548,14 @@ fn synth_sample(v: &mut Voice, pitch: f32, sr: f32) -> f32 {
     if matches!(v.synth, 2 | 9) && v.pitch_amount != 0.0 && v.t.is_multiple_of(32) {
         tune_noise(v, pitch, sr);
     }
+    let white = if v.synth == 8 { 0.0 } else { v.white() };
     match v.synth {
         0 | 3 => {
             v.sweep = flush(v.sweep * v.sweep_coef);
             let f = v.freq * (1.0 + if v.synth == 0 { 2.4 } else { 0.6 } * v.sweep);
             advance(&mut v.phase, f);
             let body = (v.phase * TAU).sin();
-            let click = v.sf1.process_sample(v.rng.bipolar()) * v.noise * if v.synth == 0 { 0.2 + 0.6 * v.tone } else { 0.15 };
+            let click = v.sf1.process_sample(white) * v.noise * if v.synth == 0 { 0.2 + 0.6 * v.tone } else { 0.15 };
             v.noise = flush(v.noise * v.noise_coef);
             body + click
         }
@@ -551,7 +563,7 @@ fn synth_sample(v: &mut Voice, pitch: f32, sr: f32) -> f32 {
             v.sweep = flush(v.sweep * v.sweep_coef);
             advance(&mut v.phase, v.freq * (1.0 + 0.4 * v.sweep));
             let body = (v.phase * TAU).sin() * (0.8 - 0.4 * v.snappy);
-            let rattle = v.sf2.process_sample(v.sf1.process_sample(v.rng.bipolar())) * v.noise * (0.4 + v.snappy);
+            let rattle = v.sf2.process_sample(v.sf1.process_sample(white)) * v.noise * (0.4 + v.snappy);
             v.noise = flush(v.noise * v.noise_coef);
             body + rattle
         }
@@ -564,7 +576,7 @@ fn synth_sample(v: &mut Voice, pitch: f32, sr: f32) -> f32 {
             if v.t >= gap.saturating_mul(2) {
                 v.noise = flush(v.noise * v.noise_coef);
             }
-            v.sf1.process_sample(v.rng.bipolar()) * env * 1.8
+            v.sf1.process_sample(white) * env * 1.8
         }
         4..=6 => {
             let scale = if v.synth == 6 { 1.0 } else { 1.9 } * v.freq;
@@ -574,14 +586,14 @@ fn synth_sample(v: &mut Voice, pitch: f32, sr: f32) -> f32 {
                 *m -= m.floor();
                 metal += if *m < 0.5 { 1.0 } else { -1.0 };
             }
-            let raw = metal / 6.0 * (1.0 - v.snappy * 0.5) + v.rng.bipolar() * v.snappy * 0.6;
+            let raw = metal / 6.0 * (1.0 - v.snappy * 0.5) + white * v.snappy * 0.6;
             v.sf2.process_sample(v.sf1.process_sample(raw))
         }
         7 => {
             v.sweep = flush(v.sweep * v.sweep_coef);
             advance(&mut v.phase, v.freq);
             let knock = (v.phase * TAU).sin() * (0.5 + 0.5 * v.sweep);
-            let click = v.sf1.process_sample(v.rng.bipolar()) * v.noise;
+            let click = v.sf1.process_sample(white) * v.noise;
             v.noise = flush(v.noise * v.noise_coef);
             knock * 0.8 + click
         }
@@ -593,7 +605,7 @@ fn synth_sample(v: &mut Voice, pitch: f32, sr: f32) -> f32 {
         }
         _ => {
             let onset = (v.t as f32 / (sr * 0.006)).min(1.0);
-            let y = v.sf2.process_sample(v.sf1.process_sample(v.rng.bipolar())) * (onset * (0.3 + 0.7 * v.noise));
+            let y = v.sf2.process_sample(v.sf1.process_sample(white)) * (onset * (0.3 + 0.7 * v.noise));
             v.noise = flush(v.noise * v.noise_coef);
             y
         }
@@ -839,6 +851,22 @@ mod tests {
                     assert!(out.iter().flatten().all(|v| v.is_finite()), "{sr} Hz, max {top}, voice {voice}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn noise_is_as_loud_at_every_sample_rate() {
+        let energy = |sr: f32, voice: f32| {
+            let mut k = kit(2, &[("p1_voice", voice), ("p1_snappy", 100.0), ("p1_decay", 5000.0)]);
+            k.prepare(sr, 512, 2);
+            let frames = (sr * 0.2) as usize;
+            let mut band = Biquad::design(FilterType::BandPass, 8000.0, 1.0, 0.0, sr);
+            render(&mut k, 2, &[(0, 36)], frames, 512)[0].iter().map(|x| band.process_sample(*x).powi(2)).sum::<f32>() / sr
+        };
+        // Clap, hats, cymbal and shaker, in the octave around 8 kHz.
+        for voice in [2.0, 4.0, 5.0, 6.0, 9.0] {
+            let ratio = energy(192_000.0, voice) / energy(SR, voice);
+            assert!((0.5..2.0).contains(&ratio), "voice {voice}: {ratio}");
         }
     }
 
