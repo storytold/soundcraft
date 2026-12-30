@@ -51,6 +51,22 @@ fn record_ready_queued_play_protects_the_take_from_a_restart() {
     }
 }
 
+/// Half-Speed is refused in Record Ready, judged by the requests still waiting: a Record button queued before it
+/// arms, and a Stop queued after that disarms again.
+#[test]
+fn half_speed_is_refused_in_record_ready_after_the_waiting_requests() {
+    for (before, refused) in [(&["transport.record_ready"][..], true), (&["transport.record_ready", "transport.stop"][..], false)] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("mix.record_arm", &json!({"value": true})).unwrap();
+        for id in before {
+            e.execute(id, &json!({})).unwrap();
+        }
+        let result = e.execute("transport.half_speed", &json!({}));
+        assert_eq!(result.is_err(), refused, "{before:?}: {result:?}");
+    }
+}
+
 #[test]
 fn what_starts_playback_over_waits_for_the_take() {
     let mut e = Engine::default();

@@ -2773,7 +2773,7 @@ impl SoundApp {
                 // A pass cannot record at half speed yet: Record Ready stays for Play, and says so (as
                 // `transport.half_speed` does once Record Ready is on; this one was queued after a
                 // Record button in the same batch).
-                TransportRequest::HalfSpeed if self.record_ready() => self.ui.status = half_speed_refused(),
+                TransportRequest::HalfSpeed if self.record_ready() => self.ui.say(half_speed_refused()),
                 TransportRequest::HalfSpeed => {
                     // The take ends before the speed changes: it was played at the earlier one.
                     self.end_pass_before_starting_over();

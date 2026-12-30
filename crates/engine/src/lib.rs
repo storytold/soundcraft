@@ -2535,9 +2535,19 @@ impl Engine {
     /// Whether a take runs once the requests already waiting for the host have run. A Play or Space
     /// in Record Ready (on now, or turned on by a Record button waiting before it) starts one.
     pub(crate) fn records_on(&self) -> bool {
+        self.after_requests().0
+    }
+
+    /// Whether the transport is in Record Ready once the requests already waiting for the host have run.
+    pub(crate) fn record_ready_on(&self) -> bool {
+        self.after_requests().1
+    }
+
+    /// (recording, Record Ready, playing) once the requests already waiting for the host have run.
+    fn after_requests(&self) -> (bool, bool, bool) {
         use TransportRequest as R;
         let start = (self.transport.recording, self.transport.record_ready, self.transport.playing);
-        let (recording, ..) = self.transport_requests.iter().fold(start, |(recording, ready, playing), r| match r {
+        self.transport_requests.iter().fold(start, |(recording, ready, playing), r| match r {
             R::Record | R::RecordInto(_) => (!recording, false, playing || !recording),
             // The Record buttons from stop arm or disarm; otherwise they record as Record does.
             R::RecordReady if !recording && !playing => (false, !ready, false),
@@ -2559,8 +2569,7 @@ impl Engine {
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, ready, playing),
             _ => (recording, ready, playing),
-        });
-        recording
+        })
     }
 
     /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run

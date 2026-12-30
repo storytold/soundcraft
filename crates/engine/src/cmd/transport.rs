@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{} — from stop, arms or disarms the transport (Play starts the pass); while playing or recording, as transport.record", always, |e, _| { e.transport_requests.push(TransportRequest::RecordReady); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{} — refused in Record Ready (half-speed recording is not available yet)", always, |e, _| {
             // Armed, it would be a half-speed pass: refused, so scripts see it too.
-            if e.transport.record_ready {
+            if e.record_ready_on() {
                 return Err(crate::EngineError::Unsupported(crate::HALF_SPEED_RECORD_REFUSED.into()));
             }
             e.transport_requests.push(TransportRequest::HalfSpeed);
