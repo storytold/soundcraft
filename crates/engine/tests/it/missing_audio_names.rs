@@ -74,6 +74,41 @@ fn a_take_gets_another_name_than_a_missing_file() {
     }
 }
 
+/// `한` in its two Unicode forms: split, as macOS often writes it, and composed. Both are letters, so both stay as they
+/// are in a file name.
+const FORMS: [(&str, &str); 2] = [("\u{1112}\u{1161}\u{11ab}", "\u{d55c}"), ("\u{d55c}", "\u{1112}\u{1161}\u{11ab}")];
+
+/// macOS finds a file by either Unicode form of its name, so new audio takes neither from a missing file.
+#[test]
+fn a_missing_file_keeps_its_name_in_either_unicode_form() {
+    for (gone, new) in FORMS {
+        let dir = Folder::new("missing-name-form");
+        let path = dir.0.join("Song.scraft");
+        let mut e = with_a_missing_file(&path, gone);
+        add(&mut e, new, -0.25);
+        save(&mut e, &path);
+        assert_ne!(e.session().sources[1].path, format!("Audio Files/{new}.wav"));
+        let mut again = Engine::default();
+        let missing = io::open_session(&mut again, &path).unwrap();
+        let s = again.session();
+        let plays: Vec<_> = s.sources.iter().map(|src| s.pool.get(src.id).map(|a| a.buffer.channels[0][0])).collect();
+        assert_eq!((missing.len(), plays), (1, vec![None, Some(-0.25)]));
+    }
+}
+
+#[test]
+fn a_take_keeps_off_a_missing_name_in_either_unicode_form() {
+    for (gone, new) in FORMS {
+        let dir = Folder::new("missing-take-form");
+        let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), &format!("{gone}_02"));
+        let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        e.execute("track.rename", &json!({"track": track.0, "name": new})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+        let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
+        assert_ne!(take.file_name().unwrap().to_str(), Some(format!("{new}_02.wav").as_str()));
+    }
+}
+
 /// The song as last saved, and the versions Undo and Redo bring back, still play their files: one that
 /// is gone from the folder keeps its name there too.
 #[test]

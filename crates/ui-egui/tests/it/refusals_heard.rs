@@ -1,4 +1,4 @@
-//! Why a command was refused is shown on the status line, away from the focus: screen readers hear it too (#1899), once.
+//! Why something was refused or failed is shown on the status line, away from the focus: screen readers hear it too (#1899), once.
 
 use egui::accesskit::{Live, Role};
 use egui::{Event, Key, Modifiers, vec2};
@@ -167,4 +167,144 @@ fn a_refusal_that_is_said_where_it_happened_is_not_said_again() {
     h.run_steps(2);
     press(&mut h, Key::Enter);
     assert_eq!(saying(&h, "cannot use the template").len(), 1, "{}", h.state().ui.status);
+}
+
+/// A disk that can't be written fails again after every edit: screen readers hear of it once, not over and over.
+#[test]
+fn a_failing_autosave_is_heard_once() {
+    let blocked = std::env::temp_dir().join(format!("soundcraft-autosave-heard-{}", std::process::id()));
+    std::fs::write(&blocked, "a file where the autosave folder should be").unwrap();
+    let mut h = harness(demo_engine(), |app| app.autosave_dir = Some(blocked.clone()));
+    let before = h.state().ui.announcements;
+    h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+    h.state_mut().ui.status = "Something else".into();
+    until_status(&mut h, "Autosave failed");
+    h.run_steps(10);
+    assert_eq!(saying(&h, "Autosave failed").len(), 1, "{}", h.state().ui.status);
+    assert_eq!(h.state().ui.announcements, before + 1);
+    // The announcement is kept for a while, and goes. Then a plain message takes the status line, and the same failure
+    // after the next edit must not bring the old announcement back.
+    for edit in 1..4 {
+        h.state_mut().ui.status = "Something else".into();
+        h.run_steps(60);
+        assert!(saying(&h, "Autosave failed").is_empty(), "edit {edit}: the kept announcement went");
+        h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+        until_status(&mut h, "Autosave failed");
+        h.run_steps(10);
+        assert!(saying(&h, "Autosave failed").is_empty(), "edit {edit}: {}", h.state().ui.status);
+        assert_eq!(h.state().ui.announcements, before + 1, "edit {edit}");
+    }
+    std::fs::remove_file(&blocked).unwrap();
+}
+
+/// Runs until the autosave writer answers with `status` on the status line.
+fn until_status(h: &mut Harness<'_, SoundApp>, status: &str) {
+    for _ in 0..300 {
+        h.run_steps(1);
+        if h.state().ui.status.starts_with(status) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("no {status}: {}", h.state().ui.status);
+}
+
+/// Autosave that worked in between, in the background, makes the next failure news again, also with the same words.
+#[test]
+fn a_failing_autosave_is_heard_again_after_one_that_worked() {
+    let root = std::env::temp_dir().join(format!("soundcraft-autosave-again-{}", std::process::id()));
+    let mut h = harness(demo_engine(), |app| app.autosave_dir = Some(root.clone()));
+    let edit = |h: &mut Harness<'_, SoundApp>| {
+        h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+        h.state_mut().ui.status.clear();
+    };
+    let session = || std::fs::read_dir(&root).ok()?.map(|f| f.unwrap().path().join("session.scraft")).find(|p| p.exists());
+    // An edit, until the writer has written it.
+    let edit_and_write = |h: &mut Harness<'_, SoundApp>| {
+        let written = || session().and_then(|p| std::fs::metadata(p).unwrap().modified().ok());
+        let before = written();
+        edit(h);
+        for _ in 0..300 {
+            h.run_steps(1);
+            if written() != before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(written(), before, "autosave works");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        h.run_steps(1);
+    };
+    // Not the whole folder moved away: Windows keeps one with an open file in it where it is.
+    let edit_and_fail = |h: &mut Harness<'_, SoundApp>| {
+        let links = session().unwrap().with_file_name("links");
+        let _ = std::fs::remove_file(&links);
+        std::fs::create_dir(&links).unwrap();
+        edit(h);
+        until_status(h, "Autosave failed");
+        std::fs::remove_dir(&links).unwrap();
+        h.state().ui.status.clone()
+    };
+    edit_and_write(&mut h);
+    let before = h.state().ui.announcements;
+    let first = edit_and_fail(&mut h);
+    assert_eq!(h.state().ui.announcements, before + 1);
+    edit_and_write(&mut h);
+    let second = edit_and_fail(&mut h);
+    assert_eq!(h.state().ui.announcements, before + 2, "{first} / {second}");
+    drop(h);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Another message in the same pass takes the status line, but the failure, said only once, is heard too.
+#[test]
+fn a_failing_autosave_is_heard_when_another_message_replaces_it_at_once() {
+    let blocked = std::env::temp_dir().join(format!("soundcraft-autosave-replaced-{}", std::process::id()));
+    std::fs::write(&blocked, "a file where the autosave folder should be").unwrap();
+    let mut app = SoundApp::new(demo_engine(), None, Services::default());
+    app.autosave_dir = Some(blocked.clone());
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                if app.ui.status.starts_with("Autosave failed") {
+                    app.ui.say("Cleared the list".into());
+                }
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+    until_status(&mut h, "Cleared the list");
+    assert_eq!(saying(&h, "Cleared the list").len(), 1);
+    assert_eq!(saying(&h, "Autosave failed").len(), 1);
+    drop(h);
+    std::fs::remove_file(&blocked).unwrap();
+}
+
+/// The Playback Engine window's warning that a change made elsewhere replaced its edits is heard even when a new edit
+/// in the same pass takes it off the status line.
+#[test]
+fn replaced_audio_edits_are_heard_when_a_new_edit_follows_at_once() {
+    let mut h = harness(demo_engine(), |app| app.ui.show_playback_engine = true);
+    // Opens the list and holds the button down on `size`; letting go picks it.
+    let press_on = |h: &mut Harness<'_, SoundApp>, size: &str| {
+        h.get_by_role_and_label(Role::ComboBox, "Buffer size").click();
+        h.run_steps(3);
+        let pos = h.get_by_label(size).rect().center();
+        h.event(Event::PointerMoved(pos));
+        h.event(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }
+    };
+    let release = press_on(&mut h, "256 samples");
+    h.event(release);
+    h.run_steps(3);
+    let release = press_on(&mut h, "512 samples");
+    h.state_mut().ui.audio.buffer_size = Some(1024);
+    h.event(release);
+    h.run_steps(1);
+    assert!(!h.state().ui.status.contains("changed outside this window"), "the new edit cleared it: {}", h.state().ui.status);
+    assert_eq!(saying(&h, "changed outside this window").len(), 1);
 }
