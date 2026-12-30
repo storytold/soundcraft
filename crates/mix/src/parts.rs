@@ -89,7 +89,17 @@ struct Larger {
     aux_fed_outputs: Vec<usize>,
     overlaps: Overlaps,
     folder_solo: FolderSolo,
+    /// The listen bus's lookup tables.
+    listen_by_id: Vec<(TrackId, usize)>,
+    listen_folders: Vec<(BusId, usize)>,
+    listen_heard: Vec<TrackId>,
+    listen_seen: Vec<bool>,
+    listen_stack: Vec<usize>,
+    listen_expanded: Vec<bool>,
+    listen_back: [Vec<bool>; 2],
+    listen_back_stack: Vec<usize>,
     on_main: Vec<Option<usize>>,
+    listen_on_main: Vec<Option<usize>>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -344,7 +354,18 @@ impl MixEngine {
             swap_larger_vec(&mut self.overlaps.spans, &mut l.overlaps.spans);
             swap_larger_vec(&mut self.overlaps.member, &mut l.overlaps.member);
             self.folder_solo.swap_larger(&mut l.folder_solo);
+            swap_larger_vec(&mut self.listen.by_id, &mut l.listen_by_id);
+            swap_larger_vec(&mut self.listen.folders, &mut l.listen_folders);
+            swap_larger_vec(&mut self.listen.heard, &mut l.listen_heard);
+            swap_larger_vec(&mut self.listen.walk.seen, &mut l.listen_seen);
+            swap_larger_vec(&mut self.listen.walk.stack, &mut l.listen_stack);
+            swap_larger_vec(&mut self.listen.walk.expanded, &mut l.listen_expanded);
+            let [back_seen, back_expanded] = &mut l.listen_back;
+            swap_larger_vec(&mut self.listen.walk_back.seen, back_seen);
+            swap_larger_vec(&mut self.listen.walk_back.expanded, back_expanded);
+            swap_larger_vec(&mut self.listen.walk_back.stack, &mut l.listen_back_stack);
             swap_larger_vec(&mut self.on_main, &mut l.on_main);
+            swap_larger_vec(&mut self.listen_on_main, &mut l.listen_on_main);
         }
         self.offered.clip_fx_current = true;
         self.offered.offers.push(parts);
@@ -659,7 +680,16 @@ impl Larger {
             aux_fed_outputs: Vec::with_capacity(outputs),
             overlaps: Overlaps { spans: Vec::with_capacity(outputs), member: Vec::with_capacity(outputs) },
             folder_solo: FolderSolo::with_room(tracks),
+            listen_by_id: Vec::with_capacity(tracks),
+            listen_folders: Vec::with_capacity(tracks),
+            listen_heard: Vec::with_capacity(tracks),
+            listen_seen: Vec::with_capacity(tracks),
+            listen_stack: Vec::with_capacity(tracks),
+            listen_expanded: Vec::with_capacity(tracks),
+            listen_back: [Vec::with_capacity(tracks), Vec::with_capacity(tracks)],
+            listen_back_stack: Vec::with_capacity(tracks),
             on_main: Vec::with_capacity(tracks),
+            listen_on_main: Vec::with_capacity(tracks),
         })
     }
 }

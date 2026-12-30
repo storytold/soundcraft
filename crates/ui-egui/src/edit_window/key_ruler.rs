@@ -52,7 +52,7 @@ fn stops(painter: &egui::Painter, s: &Session, place: &RulerRow) -> Vec<Stop> {
         if next < row.min.x || xs[i] > row.max.x {
             continue;
         }
-        let width = painter.layout_no_wrap(stop.name.clone(), bold(11.0), INK).size().x;
+        let width = painter.layout_no_wrap(stop.name.clone(), bold(super::rulers::RULER_FONT), INK).size().x;
         // The key in force at the left edge of the view keeps its name there.
         let left = xs[i].max(row.min.x);
         let area = Rect::from_x_y_ranges(left - 2.0..=(left + width + 10.0).min(next - 2.0), row.y_range()).intersect(row);
@@ -136,7 +136,13 @@ pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter
             painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, LINE));
         }
         let ink = if stop.stored { INK } else { START_INK };
-        painter.with_clip_rect(area).text(pos2(x.max(row.min.x) + 5.0, row.center().y), Align2::LEFT_CENTER, &stop.name, bold(11.0), ink);
+        painter.with_clip_rect(area).text(
+            pos2(x.max(row.min.x) + 5.0, row.center().y),
+            Align2::LEFT_CENTER,
+            &stop.name,
+            bold(super::rulers::RULER_FONT),
+            ink,
+        );
     }
     // The pointer only: the keyboard stops at each key below, not at the bare ruler.
     let resp = ui.interact(row, ui.scope_id().with("key_ruler"), Sense::CLICK | Sense::DRAG);
