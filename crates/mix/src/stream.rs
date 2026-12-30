@@ -612,7 +612,8 @@ impl StreamedAudio {
     /// one block keeps its own slot (up to [`HINTS`]) instead of overwriting the others. A clip
     /// that plays (`playing`) takes a slot from the first one up, before any clip about to start,
     /// which only takes a slot from the last one down while one is free: a playing clip is never
-    /// left without read-ahead by clips that have not started. Only the audio thread writes.
+    /// left without read-ahead by clips that have not started. Only the audio thread writes, and
+    /// [`hand_over`] before the audio thread has the stream.
     fn hint(&self, frame: u64, playing: bool) {
         let block = render_round();
         self.budget.round.store(block, Ordering::Relaxed);
@@ -1067,8 +1068,9 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 }
 
 /// Gives `to`, a copy of `from` in another file, the blocks playback wants of `from` that are read
-/// already, and the places cued. Playback that moves from one to the other goes on without waiting
-/// for the disk. Does nothing unless both play from disk and have the same length.
+/// already, and the places cued and played. Playback that moves from one to the other goes on without
+/// waiting for the disk. Does nothing unless both play from disk and have the same length. Call it
+/// before the audio thread has `to`.
 pub fn hand_over(from: &SourceAudio, to: &SourceAudio) {
     let (Some(old), Some(new)) = (streamed(from), streamed(to)) else { return };
     if (old.frames, old.channels, old.rate) != (new.frames, new.channels, new.rate) || Arc::ptr_eq(&old, &new) {
@@ -1078,6 +1080,16 @@ pub fn hand_over(from: &SourceAudio, to: &SourceAudio) {
         now.store(was.load(Ordering::Relaxed), Ordering::Relaxed);
     }
     new.next_cue.store(old.next_cue.load(Ordering::Relaxed), Ordering::Relaxed);
+    // The playback hints too: until the audio thread asks for `new` itself, what plays stays cached
+    // in it as in `old`, also when the cache is full.
+    let round = old.round.load(Ordering::Acquire);
+    for ((frame, at), (to_frame, to_at)) in old.hints.iter().flatten().zip(new.hints.iter().flatten()) {
+        let at = at.load(Ordering::Acquire);
+        to_frame.store(frame.load(Ordering::Acquire), Ordering::Release);
+        to_at.store(at, Ordering::Release);
+    }
+    new.round.store(round, Ordering::Release);
+    new.round_block.store(old.round_block.load(Ordering::Relaxed), Ordering::Relaxed);
     // Least urgent first, so the most urgent blocks get the newest ticks in `new`.
     for (_, idx) in old.wanted_ranked().into_iter().rev() {
         // The samples are shared, not copied: the cache of `from` goes when nothing plays it.
@@ -2371,6 +2383,25 @@ mod tests {
         assert!(essential.len() > STREAM_CACHE_BLOCKS, "{}", essential.len());
         essential.iter().for_each(|&idx| assert!(st.load(idx).is_some()));
         assert!(essential.iter().all(|&idx| st.cached(idx).is_some()));
+        // Nor when playback is about to move to a copy of the file.
+        let copy = mono_streams(1, 400);
+        hand_over(&streams[0].0, &copy[0].0);
+        assert!(essential.iter().all(|&idx| copy[0].1.cached(idx).is_some()));
+    }
+
+    /// The copy isn't rendered yet when the cache is trimmed: what plays stays in it all the same.
+    #[test]
+    fn what_was_handed_to_a_copy_stays_when_there_is_no_room() {
+        let _cues = cue_round();
+        let own = own_budget(1);
+        let streams = mono_streams(2, 40);
+        let (was, now) = (&streams[0].1, &streams[1].1);
+        next_render_round();
+        was.hint(10 * STREAM_BLOCK as u64, true);
+        assert!(was.load(10).is_some() && was.load(11).is_some());
+        hand_over(&streams[0].0, &streams[1].0);
+        own.trim();
+        assert!(now.cached(10).is_some() && now.cached(11).is_some());
     }
 
     /// Going to another file is what takes long on a hard disk.

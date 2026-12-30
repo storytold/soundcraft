@@ -425,7 +425,6 @@ fn rebind_streams(
                     stuck.push(why);
                     continue;
                 }
-                soundcraft_mix::hand_over(&old, &audio);
                 s.pool.insert(src.id, Arc::clone(&audio));
                 #[cfg(not(target_arch = "wasm32"))]
                 super::note_saved(&audio, abs, rate, before);
@@ -437,6 +436,10 @@ fn rebind_streams(
                 st.path().display()
             )),
         }
+    }
+    // Once every copy is open: opening them can take longer than what is read ahead lasts.
+    for (old, new) in &moved {
+        soundcraft_mix::hand_over(old, new);
     }
     (moved, stuck)
 }
