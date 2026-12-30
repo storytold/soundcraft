@@ -839,14 +839,39 @@ fn a_channel_count_change_takes_the_new_stereo_peaks() {
     assert_eq!(acc.peak, [0.9, 0.0]);
 }
 
+/// A plugin's window stays open while the session gets another sample rate, which takes a new engine.
+#[test]
+fn a_watched_insert_stays_watched_through_a_rate_change() {
+    let (_, mut st, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = (**st.session).clone();
+    s.track_mut(track).unwrap().mixer.inserts[2] = Some(soundcraft_model::Insert::new("gain"));
+    tx.send(Cmd::WatchInserts(track, 1 << 2)).unwrap();
+    for rate in [48_000, 44_100] {
+        s.sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+        publish(&mut side, &tx, s.clone());
+        tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut [0.0; 1024], 2);
+        assert!(st.mix.meters[&track].insert_levels[2].before[0] > 0.0, "at {rate}");
+    }
+}
+
 #[test]
 fn gain_reduction_keeps_its_maximum_until_taken() {
     let mut acc = StripMeter::default();
     for gr in [1.0, 9.0, 2.0, f32::NAN] {
-        acc.accumulate(&StripMeter { peak: [0.1, 0.1], peaks: vec![0.1], gain_reduction_db: gr, ..StripMeter::default() });
+        let mut block = StripMeter { peak: [0.1, 0.1], peaks: vec![0.1], gain_reduction_db: gr, ..StripMeter::default() };
+        block.insert_gain_reduction_db[2] = gr / 2.0;
+        block.insert_levels[2].after[1] = gr / 4.0;
+        acc.accumulate(&block);
     }
-    assert_eq!(acc.gain_reduction_db, 9.0);
+    assert_eq!((acc.gain_reduction_db, acc.insert_gain_reduction_db[2], acc.insert_levels[2].after), (9.0, 4.5, [0.0, 2.25]));
+    let mut taken = StripMeter::default();
+    taken.copy_from(&acc);
+    assert_eq!(taken, acc);
     acc.reset_levels();
+    let empty = StripMeter::default();
+    assert_eq!((acc.insert_gain_reduction_db, acc.insert_levels), (empty.insert_gain_reduction_db, empty.insert_levels));
     assert_eq!((acc.gain_reduction_db, acc.peak, acc.peaks.len()), (0.0, [0.0; 2], 1));
 }
 

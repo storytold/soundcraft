@@ -212,7 +212,7 @@ pub(crate) fn is_movie(path: &Path) -> bool {
 }
 
 /// A file this app can place from its path: audio by its name, named in full. Movies are left to the shell.
-fn placeable(path: &Path) -> bool {
+pub(crate) fn placeable(path: &Path) -> bool {
     path.is_absolute() && !is_movie(path) && crate::sampler_window::is_audio_name(path)
 }
 
