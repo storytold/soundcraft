@@ -636,7 +636,7 @@ impl SoundApp {
         let names_one = command_names_hosted_plugin(id, &params);
         let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
-        if crate::work::refuses(self, id) {
+        if !releasing_audition && crate::work::refuses(self, id) {
             return Err(self.ui.status.clone());
         }
         midi_editor::patterns::name_open_clip(self, id, &mut params);
