@@ -772,6 +772,7 @@ struct HeldInputs {
 }
 
 pub use cmd::midi_clipboard::NoteClipboard;
+pub use cmd::view::{MIDI_ZOOM_KEY, midi_zoom};
 /// A take recording placed. Undo hands out the ids of what it takes back again, so a take goes by a
 /// number of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1116,6 +1117,9 @@ fn open_with_view_in_range(s: &mut Session) {
     z.samples_per_px = z.samples_per_px.clamp(cmd::view::MIN_SPP, cmd::view::MAX_SPP);
     z.waveform_zoom = z.waveform_zoom.clamp(cmd::view::MIN_WAVEFORM_ZOOM, cmd::view::MAX_WAVEFORM_ZOOM);
     z.scroll = z.scroll.clamp(0, soundcraft_time::MAX_POSITION);
+    if let Some(m) = s.edit.values.get_mut(cmd::view::MIDI_ZOOM_KEY) {
+        *m = f64::from(cmd::view::clamp_midi_zoom(*m));
+    }
 }
 
 /// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
@@ -1523,6 +1527,12 @@ impl Engine {
     pub fn zoom_mut(&mut self) -> &mut ZoomState {
         self.dirty = true;
         &mut Arc::make_mut(&mut self.doc).edit.zoom
+    }
+
+    /// Like `zoom_mut`, for view-only entries in `edit.values` without bumping `revision`.
+    pub(crate) fn view_values_mut(&mut self) -> &mut std::collections::BTreeMap<String, f64> {
+        self.dirty = true;
+        &mut Arc::make_mut(&mut self.doc).edit.values
     }
 
     /// Replace the whole document (open / new); clears history. A session saved before "no

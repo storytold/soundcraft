@@ -710,7 +710,13 @@ fn draw_midi_notes(
 ) {
     let crate::waveform::Canvas { painter: p, s, tl } = canvas;
     let vis = p.clip_rect();
-    let range = f32::from(hi.saturating_sub(lo).max(1));
+    let base_range = f32::from(hi.saturating_sub(lo).max(1));
+    let mid = f32::from(lo) + base_range * 0.5;
+    let zoom = soundcraft_engine::midi_zoom(&s.edit);
+    let eff_range = (base_range / zoom).max(1.0);
+    let eff_lo = mid - eff_range * 0.5;
+    let max_nh = (6.0 * zoom).clamp(6.0, 12.0);
+    let nh = ((body_r.height() - 6.0) / eff_range).clamp(1.5, max_nh);
     let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
     // A note is drawn at least 2 points wide, so one ending up to 2 points before `vis` may still reach
     // into it. A note's ends round to the nearest sample, so the window reaches one sample further each
@@ -728,8 +734,10 @@ fn draw_midi_notes(
         if nx1 < vis.min.x || nx0 > vis.max.x {
             continue;
         }
-        let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
-        let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
+        let y = body_r.max.y - 3.0 - ((f32::from(n.pitch) - eff_lo) / eff_range) * (body_r.height() - 6.0);
+        if y + nh * 0.5 < vis.min.y || y - nh * 0.5 > vis.max.y {
+            continue;
+        }
         let vcol = if crate::theme::is_light() {
             Color32::from_rgb(20, 20 + n.velocity, 40)
         } else {

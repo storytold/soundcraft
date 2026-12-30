@@ -131,12 +131,12 @@ pub struct EditLayout {
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
-    /// Whether the active wheel/trackpad scroll gesture is Option/Alt-zooming the timeline.
+    /// Which zoom axis the active Option/Alt wheel/trackpad gesture owns.
     #[serde(skip)]
-    pub(super) alt_zoom: bool,
-    /// Whether the last finger swipe Option/Alt-zoomed: the inertia after it keeps that.
+    pub(super) wheel_zoom: super::scroll::WheelZoom,
+    /// Which zoom axis the last finger swipe owned, kept through its OS inertia.
     #[serde(skip)]
-    pub(super) alt_swipe: bool,
+    pub(super) wheel_zoom_swipe: super::scroll::WheelZoom,
     /// Between the `Start` and `End` of a wheel/trackpad gesture (a mouse wheel has neither).
     #[serde(skip)]
     pub(super) in_touch: bool,

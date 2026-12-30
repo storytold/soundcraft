@@ -236,10 +236,11 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
 /// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list.
-const REPEATING: [&str; 7] = [
+const REPEATING: [&str; 8] = [
     "view.zoom_in",
     "view.zoom_out",
     "view.waveform_zoom",
+    "view.midi_zoom",
     "ui.midi_zoom_in",
     "ui.midi_zoom_out",
     "ui.midi_zoom_in_vertical",
@@ -1199,6 +1200,12 @@ fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_js
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
+        Key::OpenBracket | Key::CloseBracket | Key::OpenCurlyBracket | Key::CloseCurlyBracket
+            if mods_match(Modifiers::COMMAND | Modifiers::SHIFT, m, mac) =>
+        {
+            let zoom_in = matches!(key, Key::CloseBracket | Key::CloseCurlyBracket);
+            Some(("view.midi_zoom", json!({"factor": if zoom_in { 2.0 } else { 0.5 }})))
+        }
         _ => None,
     }
 }
@@ -2121,11 +2128,12 @@ mod tests {
     #[test]
     fn the_keys_of_a_command_run_that_command() {
         // The texts that stand for several keys; those have code of their own.
-        const SEVERAL_KEYS: [&str; 9] = [
+        const SEVERAL_KEYS: [&str; 10] = [
             "F1-F4, Alt+1-4, `",
             "Cmd+Alt+0-5",
             "Cmd+Ctrl+1-5",
             "Cmd+Alt+[ / ]",
+            "Cmd+Shift+[ / ]",
             "Shift+=/-",
             "Alt+Shift+=/-",
             "Plus/Minus",
@@ -2363,6 +2371,24 @@ mod tests {
                 }
             });
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn midi_zoom_keys_accept_brackets_and_curly_brackets() {
+        for (mac, mods) in [(true, Modifiers { shift: true, ..MAC_CMD }), (false, Modifiers { shift: true, ..PC_CTRL })] {
+            for (in_key, out_key) in [(Key::CloseBracket, Key::OpenBracket), (Key::CloseCurlyBracket, Key::OpenCurlyBracket)] {
+                let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 1.0);
+                let (id, params) = super::zoom_key(in_key, mods, mac).expect("zoom in key");
+                assert_eq!(id, "view.midi_zoom");
+                app.run(id, params).unwrap();
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 2.0);
+                let (id, params) = super::zoom_key(out_key, mods, mac).expect("zoom out key");
+                assert_eq!(id, "view.midi_zoom");
+                app.run(id, params).unwrap();
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 1.0);
+            }
         }
     }
 }
