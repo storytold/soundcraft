@@ -2781,6 +2781,25 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// A key held in the MIDI Keyboard window is let go when the window is hidden: a hidden tick runs
+/// no UI pass that would see the button come up.
+#[test]
+fn a_hidden_tick_lets_go_of_the_midi_keyboard_key() {
+    let ctx = egui::Context::default();
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("midi-keyboard-held"), Some(48u8)));
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+    let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
+    let raw = egui::RawInput { screen_rect: Some(rect), viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    let (count, last) = app.midi_inputs.as_ref().unwrap().feed().activity();
+    let last = last.expect("a note off arrived");
+    assert_eq!((count, last.status & 0xF0, last.data1), (1, 0x80, 48));
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert_eq!(app.midi_inputs.as_ref().unwrap().feed().activity().0, 1, "let go once");
+}
+
 /// Merge Markers that leaves out a copied track marker says so on the status line.
 #[test]
 fn merge_markers_status_line_reports_skipped_track_markers() {
@@ -2943,8 +2962,8 @@ fn holding_rewind_or_fast_forward_during_a_pass_ends_the_take_on_release() {
         app.handle_transport(1.0 / 60.0);
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
-        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100 });
-        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0 });
+        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         let mut h = transport_harness(app);
         assert!(h.state().engine.transport.recording);
         let at = toolbar_key(&h, label);
@@ -3089,13 +3108,13 @@ fn an_audio_file_dropped_beside_the_recovery_question_lands_at_the_pointer() {
     let ctx = egui::Context::default();
     crate::framework::install_headless(&ctx);
     let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
-    app.leftovers = vec![soundcraft_engine::autosave::Leftover {
-        dir: std::env::temp_dir().join("no-such-autosave"),
-        name: "Song".into(),
-        origin: None,
-        saved: std::time::SystemTime::now(),
-        recording: false,
-    }];
+    let root = tempfile::tempdir().unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.path().to_owned());
+    writer.write(app.engine.session_arc(), None, None);
+    writer.flush().unwrap();
+    drop(writer);
+    app.leftovers = soundcraft_engine::autosave::leftovers(root.path());
+    assert_eq!(app.leftovers.len(), 1);
     let wav = drop_tone("beside-recovery.wav");
     for _ in 0..4 {
         drop_frame(&mut app, &ctx, None, &[], &[]);
@@ -3224,6 +3243,42 @@ fn a_hovering_file_is_measured_and_its_drop_lands_without_a_second_read() {
     drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
     drop_frame(&mut app, &ctx, Some(p), &[], &[]);
     assert_eq!(app.file_drops.hover_frames(), None);
+}
+
+/// Files dropped together are heard once, with the last one, also when the first was read while it hovered and is
+/// placed before the others are in the queue.
+#[test]
+fn files_dropped_together_are_heard_once_when_the_first_was_ready() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, _) = drop_app();
+    let (first, second) = (drop_tone("heard-first.wav"), drop_tone("heard-second.wav"));
+    let p = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some()))
+        .unwrap();
+    for (dropped, last) in
+        [(vec![first.as_path(), second.as_path()], "Imported heard-second.wav"), (vec![first.as_path()], "Imported heard-first.wav")]
+    {
+        for _ in 0..2_000 {
+            drop_frame(&mut app, &ctx, Some(p), &[&first], &[]);
+            if app.file_drops.hover_frames().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.file_drops.hover_frames().is_some(), "the first file is ready");
+        let before = app.ui.announcements;
+        drop_frame(&mut app, &ctx, Some(p), &[], &dropped);
+        for _ in 0..2_000 {
+            if !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+        }
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements - before), (last, 1));
+    }
 }
 
 /// A file at another rate that hovered before the drop is converted at the quality set for imports, as one picked in
@@ -6008,8 +6063,9 @@ fn a_linked_send_rides_from_the_level_its_curve_plays() {
         app.run("transport.locate", json!({"at": sec})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 40);
-        // Grabbed twice: the second ride goes on from where the first one left a send in Latch.
-        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-3.0, -4.0], if mode == "latch" { -34.0 } else { -32.0 })] {
+        // Grabbed twice, from 0 dB: let go, the held send is back on its curve. The second ride goes on from where the
+        // first one left a send in Latch.
+        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-1.0, -2.0], if mode == "latch" { -34.0 } else { -32.0 })] {
             app.pointer_down = true;
             for db in dbs {
                 crate::mix_window::move_send_fader(&mut app, kick, 5, db);
@@ -6172,7 +6228,8 @@ fn undo_of_a_stopped_group_move_returns_the_members_to_their_curves() {
         let_go(app);
         app.pointer_down = true;
         crate::mix_window::move_track_fader(app, kick, -10.0, -12.0);
-        crate::mix_window::move_send_fader(app, kick, 5, -5.0);
+        // Its curve holds the send at -30 dB, so this too is a move of a few dB.
+        crate::mix_window::move_send_fader(app, kick, 5, -35.0);
         let_go(app);
     };
 

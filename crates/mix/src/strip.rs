@@ -3,7 +3,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{ChaseEvent, chase_controllers, chase_scratch, schedule_notes};
-use super::pan::{PanSpec, apply_matrix, build_matrix};
+use super::pan::{PanSpec, apply_matrix_span, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
 use super::routing::{active_vca, reads_bus};
@@ -50,6 +50,33 @@ impl BusAge<'_> {
         let ages = if resting { &mut self.resting_age } else { &mut self.age };
         ages.include(age);
         *self.fed |= open;
+    }
+}
+
+impl BusBuf {
+    /// Write frames `span` of the bus over what `out` holds there, as a track of `format` hears them.
+    pub(crate) fn write_to(&self, out: &mut [Vec<f32>], format: ChannelFormat, span: std::ops::Range<usize>) {
+        let (ns, nd) = (self.buf.len(), out.len());
+        // A mono bus feeds both sides of a stereo track.
+        let duplicate = ns == 1 && nd == 2;
+        let unity = ((self.fmt == format && ns == nd) || duplicate) && nd <= MAX_CHANNELS;
+        for (i, output) in out.iter_mut().enumerate() {
+            let end = span.end.min(output.len());
+            let Some(output) = output.get_mut(span.start..end) else { continue };
+            // A unity mapping writes the whole span at once. Adding positive zero
+            // preserves the signed-zero behavior of the matrix accumulator.
+            let input = self.buf.get(if duplicate { 0 } else { i }).filter(|_| unity).and_then(|b| b.get(span.start..)).unwrap_or_default();
+            let (head, tail) = output.split_at_mut(output.len().min(input.len()));
+            for (y, x) in head.iter_mut().zip(input) {
+                *y = 0.0 + *x;
+            }
+            tail.fill(0.0);
+        }
+        if !unity {
+            let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
+            let m = build_matrix(self.fmt, ns, format, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3);
+            apply_matrix_span(&self.buf, span, out, &m, 1.0);
+        }
     }
 }
 
@@ -1059,6 +1086,9 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) direct_monitor_available: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
+    /// The position whose audio the track's bus holds in this block, for an audio track that hears one: behind the
+    /// block's by the bus's delay compensation. `armed_input` is worked out there too.
+    pub(crate) bus_pos: Samples,
 }
 
 /// Where in a block record-armed audio tracks hear their input instead of their clips.
@@ -1122,7 +1152,7 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
 /// input, nothing) in place of what the strip held there. Each frame of the span is written once.
 fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
     let first = match &t.mixer.input {
-        Route::None => None,
+        Route::None | Route::Bus(_) => None,
         Route::Hardware(h) => Some(crate::routing::input_channel(h).unwrap_or(0)),
         _ => Some(0),
     };
@@ -1190,46 +1220,51 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
-/// The bus an aux or folder has as its input.
+/// The bus a track has as its input.
 fn bus_read<'a>(t: &Track, busses: &'a HashMap<BusId, BusBuf>) -> Option<&'a BusBuf> {
     if let Route::Bus(b) = &t.mixer.input { busses.get(b) } else { None }
 }
 
-/// An aux or folder reads the bus its input is routed from.
-fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, frames: usize) -> SignalAge {
+/// A track plays frames `span` of the bus its input is routed from, in place of what the strip held there.
+fn read_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, span: std::ops::Range<usize>) -> SignalAge {
     if let Some(src) = bus_read(t, busses) {
         strip.resting = src.age == SignalAge::Empty;
         let input_age = src.age.input(src.resting_age.input(strip.fed_age));
         if src.fed {
             strip.fed_age = input_age;
         }
-        let (ns, nd) = (src.buf.len(), strip.buf.len());
-        let dst_fmt = strip_format(t, nd);
-        // A unity mapping writes the whole strip. Adding positive zero
-        // preserves the signed-zero behavior of the matrix accumulator.
-        let duplicate = ns == 1 && nd == 2;
-        if ((src.fmt == dst_fmt && ns == nd) || duplicate) && nd <= MAX_CHANNELS {
-            for (i, output) in strip.buf.iter_mut().enumerate() {
-                let input = src.buf.get(if duplicate { 0 } else { i }).map(Vec::as_slice).unwrap_or_default();
-                let n = frames.min(output.len()).min(input.len());
-                let (head, tail) = output.split_at_mut(n);
-                for (y, x) in head.iter_mut().zip(input) {
-                    *y = 0.0 + *x;
-                }
-                tail.iter_mut().take(frames - n).for_each(|x| *x = 0.0);
-            }
-        } else {
-            zero_buf(&mut strip.buf, frames);
-            let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
-            let m = build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3);
-            apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
-        }
+        let format = strip_format(t, strip.buf.len());
+        src.write_to(&mut strip.buf, format, span);
         return input_age;
     }
-    zero_buf(&mut strip.buf, frames);
+    silence_span(strip, span.start, span.end);
     // Without an input, it may still play what went in before.
     strip.resting = true;
     strip.fed_age
+}
+
+/// An audio track plays the bus that it hears ([`hears_bus`]), or its clips where it records and the block is outside the
+/// punch range. Returns the age of what it plays, and whether the block ends on the bus.
+fn hear_bus(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) -> (SignalAge, bool) {
+    let always = t.mixer.input_monitor || live.monitor_only;
+    let (from, to) = match live.armed_input {
+        ArmedInput::Punch { from, to } if !always => (from, to),
+        ArmedInput::Clips if !always => (0, 0),
+        _ => {
+            // Keep streamed clips ready for a punch-out, as for a hardware input.
+            if !live.monitor_only {
+                render_audio_clips(s, t, strip, blk);
+            }
+            return (read_bus(t, strip, busses, 0..blk.frames), true);
+        }
+    };
+    // The clips play as late as the bus is, so that the two meet at the edges of the punch.
+    render_audio_clips(s, t, strip, Block { pos: live.bus_pos, ..blk });
+    read_bus(t, strip, busses, from..to);
+    // The clip outside the punch still sets the clock downstream, even on an empty bus.
+    strip.resting = false;
+    let late = u64::try_from(blk.pos.saturating_sub(live.bus_pos)).unwrap_or(0);
+    (SignalAge::Known(late), from < to && to == blk.frames)
 }
 
 /// Render the track's instrument into the strip.
@@ -1536,14 +1571,17 @@ fn gate_mute_automation(t: &Track, vca: Option<&Track>, clock: Clock, frames: us
     }
 }
 
-/// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
-/// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
-/// recording, and an aux or folder on a hardware input always. A punch-out does not change it, so
-/// the input heard up to there plays out.
-pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
+/// Whether `t` may be fed its live input: an audio track with its input-monitor switch on, or
+/// record-enabled with Options > Monitor Input on Record-Enabled Tracks on when `armed`, while stopped or
+/// recording, and an aux or folder on a hardware input always. A punch-out does not change it, so the input heard up to there plays out.
+pub(crate) fn listens(s: &Session, t: &Track, armed: bool) -> bool {
     crate::plays_live_input(t)
-        || t.kind == TrackKind::Audio
-            && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+        || t.kind == TrackKind::Audio && (t.mixer.input_monitor || (t.mixer.record_arm && armed && crate::monitors_armed_input(s)))
+}
+
+/// Whether an audio track plays a bus in this block: its input is one, and it hears its input ([`listens`]).
+pub(crate) fn hears_bus(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
+    matches!(t.mixer.input, Route::Bus(_)) && listens(s, t, live.monitor_only || live.recording)
 }
 
 /// Whether `t` may hear its live input at all, whatever the transport: [`listens`] for some block.
@@ -1555,8 +1593,8 @@ pub(crate) fn may_hear_input(s: &Session, t: &Track) -> bool {
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, .. } = blk;
-    // Bus readers initialize the entire strip in read_aux_bus. A frozen track's render is played into a zeroed one.
-    if strip.plays_frozen || !crate::routing::reads_bus(t) || crate::plays_live_input(t) {
+    // An aux or folder initializes the entire strip in read_bus. A frozen track's render is played into a zeroed one.
+    if strip.plays_frozen || !reads_bus(t) || crate::plays_live_input(t) {
         zero_buf(&mut strip.buf, frames);
     }
     strip.input_level = [0.0; MAX_CHANNELS];
@@ -1579,7 +1617,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // compensation still holds, instead of playing it out after the switch. Only when the last block
     // ended on that input: after a pre-roll, post-roll or punch-out the lines hold clip audio, which
     // plays out.
-    if strip.listening && (direct_input || !listens(s, t, live)) {
+    if strip.listening && (direct_input || !listens(s, t, live.monitor_only || live.recording)) {
         strip.forget_all_delay();
     }
     if direct_monitor && !strip.direct_monitor {
@@ -1622,6 +1660,12 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
+        // Its input is a bus: no audio input device is needed to hear that (#1931).
+        TrackKind::Audio if hears_bus(s, t, live) => {
+            (input_age, ends_on_input) = hear_bus(s, t, strip, busses, live, blk);
+            // A monitored bus is already aligned. No frames bypassed delay compensation.
+            heard = frames..frames;
+        }
         TrackKind::Audio if hears_input => {
             // While playing, its clips are rendered under the input that replaces them, as below.
             if !live.monitor_only {
@@ -1687,7 +1731,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             ends_on_input = !live.input.is_empty();
         }
         TrackKind::Aux | TrackKind::Folder => {
-            input_age = read_aux_bus(t, strip, busses, frames);
+            input_age = read_bus(t, strip, busses, 0..frames);
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}
@@ -1830,6 +1874,7 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
     strip.latency = latency.min(MAX_LATENCY);
 }
 
+/// Sets the parameters for a block that starts at `pos`.
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     push_params(slot, ins, t, i, pos);
     // A built-in plugin glides to a new value, and a reset ends the glide. Nothing has played yet
@@ -1840,11 +1885,19 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 }
 
 fn push_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
-    apply_params_at(slot, ins, t, i, pos, pos);
+    apply_params_at(slot, ins, t, i, (pos, 0), pos);
 }
 
-/// Sets the parameters for `pos`, inside a block that starts at `block`.
-pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, block: Samples, pos: Samples) {
+/// Sets the parameters for `pos`, which is at sample `offset` of a block whose sound starts at `block`.
+/// A plugin that takes points gets them at that place of its next `process` call.
+pub(crate) fn apply_params_at(
+    slot: &mut PluginSlot,
+    ins: &soundcraft_model::Insert,
+    t: &Track,
+    i: usize,
+    (block, offset): (Samples, usize),
+    pos: Samples,
+) {
     // Automation lanes address insert slots by index and the instrument (`INSTRUMENT_SLOT`) by
     // `INSTRUMENT_AUTO_SLOT`, so the instrument never picks up slot A's lanes.
     // Out-of-range inserts still apply stored values, but release all holds and skip audition.
@@ -1897,8 +1950,8 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
         order.dedup_by(|later, kept| name(*later) == name(*kept));
     }
-    // A hosted plugin gets the whole block at once, so it keeps the value at the block's start.
-    let pos = if super::is_third_party(&ins.plugin) { pos } else { step_at(driving(&order, lanes), pos).0 };
+    // A plugin that takes one value a block gets the one at the block's start.
+    let pos = if super::is_third_party(&ins.plugin) && !slot.plugin.takes_points() { pos } else { step_at(driving(&order, lanes), pos).0 };
     // The strip was lined up with the latency at the block's start.
     let latency_params = slot.plugin.latency_params();
     let pos = |param: &str| if latency_params.contains(&param) { block } else { pos };
@@ -1937,7 +1990,7 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
     let mut solo_lane = None;
     for range in [start..end, 0..start] {
         let mut next = order.iter().copied().peekable();
-        if !apply_values(slot, ins, range.start.min(stored)..range.end.min(stored), |k, val| {
+        if !apply_values(slot, ins, range.start.min(stored)..range.end.min(stored), offset, |k, val| {
             if let Some(band) = audition
                 && k == crate::AUDITION_PARAM
             {
@@ -1963,7 +2016,11 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
             if keys.peek() != Some(&n) {
                 if n == crate::AUDITION_PARAM && built_in {
                     solo_lane = Some(lane);
-                } else if !drive_unstored_lane(slot, n, lane, pos(n)) {
+                } else if !drive_unstored_lane(slot, n, lane, pos(n), offset) {
+                    if offset > 0 {
+                        defer(slot, index);
+                        continue;
+                    }
                     slot.deferred_target = index;
                     slot.lanes = order;
                     return;
@@ -1972,8 +2029,11 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         }
     }
     slot.lanes = order;
-    // Every stored value has been given to the plugin once.
-    slot.restoring = false;
+    // Every stored value has been given to the plugin once. Only a block's start says so: inside a
+    // block the refused ones are passed over.
+    if offset == 0 {
+        slot.restoring = false;
+    }
     // An insert stored without `solo` plays its audition, its lane or the plugin's default, whatever was
     // last sent (the stored-values pass never visits a key the map lacks).
     // Built-ins only: a third-party plugin's baseline is its saved state, not its defaults.
@@ -2087,7 +2147,7 @@ fn release_inactive_holds(slot: &mut PluginSlot, ins: &soundcraft_model::Insert,
 }
 
 /// False when the plugin's queue is full, as in [`drive_hold`].
-fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples) -> bool {
+fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples, offset: usize) -> bool {
     let Some(param) = plugin_param_index(slot, name) else { return true };
     let index = match slot.params.get(param).and_then(|s| s.hold) {
         Some(i) => i,
@@ -2107,11 +2167,11 @@ fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane,
             i
         }
     };
-    drive_hold(slot, index, lane, pos)
+    drive_hold(slot, index, lane, pos, offset)
 }
 
 /// False when the plugin's queue is full: the lane's value is sent again.
-fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples) -> bool {
+fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples, offset: usize) -> bool {
     let Some((param, last, settled)) = slot.holds.get(index).map(|h| (h.param, h.last, h.settled)) else { return true };
     // An active lane has points, so the fallback is never used.
     let value = lane.value_at(pos, 0.0);
@@ -2121,7 +2181,7 @@ fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: S
     // raw lane target would stay true forever when the plugin clamps or rounds the write.
     let diverged = slot.plugin.param(id).is_some_and(|live| live_differs_from_lane(live, settled));
     if changed || diverged {
-        if slot.plugin.admit_param(id, value) == ParamAdmission::Retry {
+        if admit_at(slot.plugin.as_mut(), offset, id, value) == ParamAdmission::Retry {
             return false;
         }
         let settled_now = slot.plugin.param(id).unwrap_or(value);
@@ -2131,6 +2191,18 @@ fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: S
         }
     }
     true
+}
+
+fn admit_at(plugin: &mut dyn Plugin, offset: usize, id: &str, value: f32) -> ParamAdmission {
+    if offset > 0 { plugin.admit_param_at(offset, id, value) } else { plugin.admit_param(id, value) }
+}
+
+/// The plugin had no room for the target `index` inside the block: the first one refused is where the
+/// next block starts.
+fn defer(slot: &mut PluginSlot, index: usize) {
+    if slot.deferred_target == 0 {
+        slot.deferred_target = index;
+    }
 }
 
 /// Lines `applied` up with the stored keys. When they are not the ones of last time (another
@@ -2158,11 +2230,13 @@ fn prepare_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) {
 /// Sends the stored values in this part of the map that changed since last time. `value` maps the
 /// stored value to the one to play, and says whether a lane gives it: then it is also sent again when
 /// an edit in a third-party plugin's own window moved the plugin off it, as in [`drive_hold`].
-/// Stops at the first refusal for lack of room, and is false then.
+/// Stops at the first refusal for lack of room, and is false then. Inside a block (`offset` past 0)
+/// it goes on: a parameter that already has a value in the block still gets its last one.
 fn apply_values(
     slot: &mut PluginSlot,
     ins: &soundcraft_model::Insert,
     range: std::ops::Range<usize>,
+    offset: usize,
     mut value: impl FnMut(&str, f32) -> (f32, bool),
 ) -> bool {
     if range.is_empty() {
@@ -2192,8 +2266,14 @@ fn apply_values(
             // asking a full queue about every pending target, even when it never drains.
             // This bound is per apply_params call: delay-compensated aux/master inserts can
             // be visited in both latency discovery and processing in a single audio block.
-            let admission = if restore { slot.plugin.admit_restored_param(k, val) } else { slot.plugin.admit_param(k, val) };
+            let admission = if restore { slot.plugin.admit_restored_param(k, val) } else { admit_at(slot.plugin.as_mut(), offset, k, val) };
             if admission == ParamAdmission::Retry {
+                if offset > 0 {
+                    if slot.deferred_target == 0 {
+                        slot.deferred_target = index;
+                    }
+                    continue;
+                }
                 slot.deferred_target = index;
                 return false;
             }

@@ -59,6 +59,9 @@ cfb = "0.17"
 # Session bundles (one file holding a session and its audio, for the browser): stored entries only.
 zip = { version = "9", default-features = false }
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
+# The installed ASIO drivers by name, without loading them (soundcraft-playback's `asio` feature,
+# Windows only). Taken from the same storytold/cpal rev as `cpal` above; both `rev` values must move together.
+asio-sys = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input devices. Pinned: it talks to the system's MIDI service and runs on its threads.
 # Only soundcraft-playback depends on it, and only on Linux and macOS; there it builds alsa
 # (already used by cpal) or coremidi + coremidi-sys. On Windows, MIDI input goes through
@@ -118,7 +121,7 @@ eframe = { version = "0.37", default-features = false }
 web-time = "1.1"
 egui_kittest = "0.37"
 rfd = "0.18"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

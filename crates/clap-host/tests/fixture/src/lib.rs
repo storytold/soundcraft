@@ -15,13 +15,17 @@
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
+//! - `org.soundcraft.test.invalid_id`: the gain, but its "Gain" parameter reports `CLAP_INVALID_ID`.
 //! - `org.soundcraft.test.mono_in`: the gain with a mono input port and a stereo output port.
 //! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
 //!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
 //!
 //! The gain plugin also implements `clap.state` (gain and mode as two little-endian f64s) and a
 //! floating-only `clap.gui` without a real window: showing it "edits" the gain to 0.25 in the GUI,
-//! reported as an output parameter event by the next `process`.
+//! reported as an output parameter event by the next `process`. It implements `clap.track-info`
+//! too: told the track info changed, it asks the host for it. It logs the track name it gets and
+//! the editor titles the host suggests as warnings through the host's `clap.log`, where the editor
+//! test reads them.
 #![allow(clippy::missing_safety_doc, non_upper_case_globals)]
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -35,14 +39,16 @@ use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
 use clap_sys::ext::render::*;
 use clap_sys::ext::state::*;
+use clap_sys::ext::track_info::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
-use clap_sys::id::clap_id;
+use clap_sys::id::{CLAP_INVALID_ID, clap_id};
 use clap_sys::plugin::*;
 use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
 
 struct Features<const N: usize>([*const c_char; N]);
 unsafe impl<const N: usize> Sync for Features<N> {}
@@ -106,6 +112,9 @@ static REPORTER_DESC: clap_plugin_descriptor =
     clap_plugin_descriptor { id: c"org.soundcraft.test.reporter".as_ptr(), name: c"Fixture Reporter".as_ptr(), ..GAIN_DESC };
 static REPORTER_SYNTH_DESC: clap_plugin_descriptor =
     clap_plugin_descriptor { id: c"org.soundcraft.test.reporter-synth".as_ptr(), name: c"Fixture Reporter Synth".as_ptr(), ..SYNTH_DESC };
+/// The gain whose "Gain" parameter reports `CLAP_INVALID_ID` as its id.
+static INVALID_ID_DESC: clap_plugin_descriptor =
+    clap_plugin_descriptor { id: c"org.soundcraft.test.invalid_id".as_ptr(), name: c"Fixture Invalid Id".as_ptr(), ..GAIN_DESC };
 const fn menu_isolation_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descriptor {
     clap_plugin_descriptor {
         clap_version: CLAP_VERSION,
@@ -448,6 +457,8 @@ unsafe extern "C" fn params_get_info(p: *const clap_plugin, index: u32, info: *m
     let (id, name, flags, min, max, def): (clap_id, &CStr, u32, f64, f64, f64) = match index {
         0 if synth => (12, c"Volume", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         _ if synth => return false,
+        // SAFETY: `p` is the live plugin the host passed to this callback, and its `desc` points to one of the static descriptors.
+        0 if unsafe { (*(*p).desc).id } == INVALID_ID_DESC.id => (CLAP_INVALID_ID, c"Gain", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         0 => (7, c"Gain", CLAP_PARAM_IS_AUTOMATABLE, 0.0, 2.0, 1.0),
         1 => (3, c"Mode", CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_ENUM, 0.0, 2.0, 0.0),
         2 => (9, c"Secret", CLAP_PARAM_IS_HIDDEN, 0.0, 1.0, 0.0),
@@ -652,9 +663,38 @@ unsafe extern "C" fn gui_set_scale(_p: *const clap_plugin, scale: f64) -> bool {
 }
 
 unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_char) {
-    assert!(unsafe { fx(p) }.gui_created);
-    assert!(!unsafe { CStr::from_ptr(title) }.to_bytes().is_empty());
+    let f = unsafe { fx(p) };
+    assert!(f.gui_created);
+    let title = unsafe { CStr::from_ptr(title) }.to_string_lossy();
+    assert!(!title.is_empty());
+    unsafe { tell_host(f, &format!("title: {title}")) };
 }
+
+/// Logs `msg` as a warning through the host's `clap.log`.
+unsafe fn tell_host(f: &Fx, msg: &str) {
+    let host = unsafe { &*f.host };
+    let log = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
+    let log = unsafe { log.as_ref() }.and_then(|l| l.log).expect("host log extension");
+    let msg = std::ffi::CString::new(msg).unwrap();
+    unsafe { log(f.host, CLAP_LOG_WARNING, msg.as_ptr()) };
+}
+
+/// `clap.track-info`: the host says the track info changed; ask for it and log the name.
+unsafe extern "C" fn track_info_changed(p: *const clap_plugin) {
+    let f = unsafe { fx(p) };
+    let host = unsafe { &*f.host };
+    let ext = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_TRACK_INFO.as_ptr()) } as *const clap_host_track_info;
+    let get = unsafe { ext.as_ref() }.and_then(|t| t.get).expect("host track-info extension");
+    let mut info: clap_track_info = unsafe { std::mem::zeroed() };
+    let name = if unsafe { get(f.host, &mut info) } && info.flags & CLAP_TRACK_INFO_HAS_TRACK_NAME != 0 {
+        unsafe { CStr::from_ptr(info.name.as_ptr()) }.to_string_lossy().into_owned()
+    } else {
+        "(none)".to_string()
+    };
+    unsafe { tell_host(f, &format!("track name: {name}")) };
+}
+
+static TRACK_INFO: clap_plugin_track_info = clap_plugin_track_info { changed: Some(track_info_changed) };
 
 unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
@@ -729,6 +769,8 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
         &STATE as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI && (!synth || unsafe { fx(p) }.reporter) {
         &GUI as *const _ as *const c_void
+    } else if id == CLAP_EXT_TRACK_INFO && !synth {
+        &TRACK_INFO as *const _ as *const c_void
     } else if id == CLAP_EXT_RENDER && unsafe { fx(p) }.wide.is_some() {
         &RENDER as *const _ as *const c_void
     } else {
@@ -754,7 +796,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    11
+    12
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -770,7 +812,34 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         8 => &WIDE49_DESC,
         9 => &REPORTER_DESC,
         10 => &REPORTER_SYNTH_DESC,
+        11 => &INVALID_ID_DESC,
         _ => std::ptr::null(),
+    }
+}
+
+/// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
+/// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
+/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+fn note_made(synth: bool) {
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
+        writeln!(log, "{}", std::process::id()).expect("fixture log");
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
+        while !std::path::Path::new(&path).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
+        std::process::abort();
     }
 }
 
@@ -785,6 +854,8 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         (&REPORTER_DESC as *const _, false, None)
     } else if id == c"org.soundcraft.test.reporter-synth" {
         (&REPORTER_SYNTH_DESC as *const _, true, None)
+    } else if id == c"org.soundcraft.test.invalid_id" {
+        (&INVALID_ID_DESC as *const _, false, None)
     } else if id == c"org.soundcraft.test.menu_isolation_a" {
         (&MENU_ISOLATION_A_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.menu_isolation_b" {
@@ -802,6 +873,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
     } else {
         return std::ptr::null();
     };
+    note_made(synth);
     let b = Box::new(Fx {
         plugin: clap_plugin {
             desc,

@@ -340,6 +340,47 @@ pub(crate) fn drop_collapsed_at_rate(clips: &mut Vec<Clip>, from: u32, to: u32) 
     });
 }
 
+/// A missing file retains its own rate on session import. Its clips already use timeline samples.
+pub fn audio_frames_at(src: &soundcraft_model::Source, rate: u32) -> u64 {
+    if src.sample_rate == 0 || src.sample_rate == rate {
+        src.frames
+    } else {
+        soundcraft_dsp::offline::converted_len(src.frames, src.sample_rate, rate)
+    }
+}
+
+/// The length of the whole recording in the clip's timeline samples. Session import can round
+/// a whole clip to either side of the scaled file length. Only that clip, file and stretch share the result.
+pub fn whole_audio_length(s: &Session, c: &Clip, frames: u64) -> Samples {
+    let frames = Samples::try_from(frames).unwrap_or(Samples::MAX);
+    let stretch = c.stretch;
+    let whole =
+        if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (frames as f64 * stretch).round() as Samples } else { frames };
+    if c.length <= whole
+        && !s.edit.values.is_empty()
+        && let Some(key) = imported_span(c)
+        && let Some(&length) = s.edit.values.get(&key)
+        && length > 0.0
+    {
+        return length as Samples;
+    }
+    whole
+}
+
+pub(crate) const IMPORT_SPAN: &str = "import_span.";
+
+fn imported_span(c: &Clip) -> Option<String> {
+    let ClipContent::Audio { source, .. } = c.content else { return None };
+    Some(format!("{IMPORT_SPAN}{}.{}.{}", c.id.0, source.0, c.stretch.to_bits()))
+}
+
+/// Keep the converted span for the Clip List without moving either endpoint or changing playback.
+pub(crate) fn remember_whole(s: &mut Session, c: &Clip) {
+    if let Some(key) = imported_span(c) {
+        s.edit.values.insert(key, c.length as f64);
+    }
+}
+
 /// Gives a clip from a session at `from` Hz the same place, length and fades in `s`, which has its file already. Clips
 /// that touch still do, unless the converted file of the first ends a sample too early for that, or the first is shorter
 /// than a sample at the new rate (see [`drop_collapsed_at_rate`], to call first). Returns where the clip ends if its file
@@ -1235,6 +1276,39 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
         pl.clips.push(clip);
         pl.sort();
     }
+}
+
+/// Place `clip`, a copy of what `from` holds on the same track, as [`place_clip`] does. With
+/// Automation Follows Edit the automation under `from` is copied with it, as [`copy_clips`] does.
+/// Where the tempo differs, each point keeps its musical place in the copy, as its notes do.
+/// Returns whether automation that was already there was replaced.
+pub fn place_copy(s: &mut Session, track: TrackId, from: Range, clip: Clip) -> bool {
+    let mut points = copy_automation(s, track, from);
+    let samples = |tick| s.tempo.tick_to_samples(tick, s.sample_rate);
+    let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+    let moved = tick(clip.start).saturating_sub(tick(from.start));
+    let last = clip.length.saturating_sub(1).max(0);
+    for (_, p) in &mut points {
+        let to = tick(from.start.saturating_add(p.at)).saturating_add(moved);
+        let at = samples(to).saturating_sub(clip.start);
+        // Up to two ticks away is only the rounding to ticks: at the same tempo a point stays put.
+        if at.saturating_sub(p.at).abs() > samples(to.saturating_add(2)).saturating_sub(samples(to)) {
+            p.at = at;
+        }
+        p.at = p.at.clamp(0, last);
+    }
+    let mut replaced = false;
+    if let Some(t) = s.track_mut(track) {
+        let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
+        for param in params {
+            let lane = t.lane_mut(param);
+            replaced |= lane.points.iter().any(|p| clip.range().contains(p.at));
+            lane.clear_range(clip.start, clip.end());
+        }
+    }
+    put_automation(s, track, clip.start, &points);
+    place_clip(s, track, clip);
+    replaced
 }
 
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;

@@ -29,6 +29,29 @@ fn clips(s: &Session, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
     s.track(t).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect()
 }
 
+#[test]
+fn the_imported_whole_length_follows_a_copy_and_leaves_with_it() {
+    let (mut s, t) = session_with_clip();
+    let mut c = s.track(t).unwrap().clips()[0].clone();
+    c.content = ClipContent::Audio { source: SourceId(500), offset: 0 };
+    c.length = 9_999;
+    remember_whole(&mut s, &c);
+    let mut copy = c.clone();
+    copy.id = crate::clip_effects::id_for_copy(&mut s, c.id);
+    assert_eq!(whole_audio_length(&s, &copy, 10_000), 9_999);
+    copy.stretch = 2.0;
+    assert_eq!(whole_audio_length(&s, &copy, 10_000), 20_000);
+    copy.stretch = 1.0;
+    copy.content = ClipContent::Audio { source: SourceId(501), offset: 0 };
+    assert_eq!(whole_audio_length(&s, &copy, 10_000), 10_000);
+
+    let mut after = std::sync::Arc::new(s.clone());
+    std::sync::Arc::make_mut(&mut after).track_mut(t).unwrap().playlist_mut().unwrap().clips.clear();
+    crate::clip_effects::forget_gone(&s, &mut after);
+    assert_eq!(whole_audio_length(&after, &c, 10_000), 10_000);
+    assert_eq!(whole_audio_length(&s, &c, 10_000), 9_999);
+}
+
 /// Sessions at `to` Hz, each with a file of `frames` samples at `from` Hz that was converted for it, and `from`.
 fn converted_files(frames: usize) -> impl Iterator<Item = (Session, SourceId, u32)> {
     [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (22_050, 96_000)].into_iter().map(move |(from, to)| {

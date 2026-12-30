@@ -36,6 +36,7 @@ pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
 mod scroll_to_track;
+pub mod send_new_track;
 pub(crate) mod setup_forms;
 pub mod spot;
 mod value_forms;
@@ -51,6 +52,8 @@ pub enum Dialog {
         error: String,
     },
     NewTracks(new_tracks::NewTracks),
+    // A send's "new track...": the track the send will feed.
+    SendToNewTrack(send_new_track::SendToNewTrack),
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
     NewSession {
         name: String,
@@ -79,6 +82,12 @@ pub enum Dialog {
     },
     RenameClip {
         id: ClipId,
+        name: String,
+    },
+    // The MIDI Editor's piano keys › Name…: the name of one key of a track; empty for none.
+    NameKey {
+        track: TrackId,
+        key: u8,
         name: String,
     },
     BatchRenameTracks(Box<crate::batch_rename::BatchRename>),
@@ -401,6 +410,7 @@ impl Dialogs {
         self.open.as_ref().map(|d| match d {
             Dialog::RelinkAudio { .. } => "relink_audio",
             Dialog::NewTracks(_) => "new_tracks",
+            Dialog::SendToNewTrack(_) => "send_new_track",
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
             Dialog::ClipGain { .. } => "clip_gain",
@@ -408,6 +418,7 @@ impl Dialogs {
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
             Dialog::RenameClip { .. } => "rename_clip",
+            Dialog::NameKey { .. } => "name_key",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
             Dialog::MemoryLocation(_) => "edit_memory_location",
             Dialog::RenamePath { .. } => "rename_path",
@@ -474,6 +485,7 @@ impl Dialogs {
                     | Dialog::RenameTrack { .. }
                     | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
+                    | Dialog::NameKey { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
@@ -488,6 +500,7 @@ impl Dialogs {
                     | Dialog::KeyChange { .. }
                     | Dialog::Position(_)
                     | Dialog::ScrollToTrack(_)
+                    | Dialog::SendToNewTrack(_)
             )
         ) {
             self.open = None;
@@ -510,6 +523,10 @@ impl Dialogs {
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
+    }
+
+    pub(crate) fn open_name_key(&mut self, track: TrackId, key: u8, name: &str) {
+        self.set(Dialog::NameKey { track, key, name: name.to_string() });
     }
 
     /// Rename… on the Input or Output selector `origin`: renames the bus (`bus`) or output path called `old`.
@@ -630,6 +647,7 @@ impl Dialogs {
                     | Dialog::ScrollToTrack(_)
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
+                    | Dialog::NameKey { .. }
                     | Dialog::ClipGain { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Elastic { .. }
@@ -1424,6 +1442,7 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
 fn dialog_title(d: &Dialog) -> &str {
     match d {
         Dialog::NewTracks(_) => "New Tracks",
+        Dialog::SendToNewTrack(_) => "New Track",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::ClipGain { .. } => "Clip Gain",
@@ -1431,6 +1450,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::BatchRenameTracks(_) => "Batch Rename Tracks",
         Dialog::RenameClip { .. } => "Rename Clip",
+        Dialog::NameKey { .. } => "Name Key",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
         Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::RenamePath { bus: true, .. } => "Rename Bus",
@@ -1478,6 +1498,45 @@ fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<cr
     }
 }
 
+fn prepare_first_dialog_frame(app: &mut SoundApp, ctx: &egui::Context, d: &Dialog) -> bool {
+    let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
+    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
+        app.dialogs.bounce_replace_announced = None;
+    }
+    if first_frame {
+        app.dialogs.remember_focus(ctx, d);
+        ctx.memory_mut(|m| {
+            m.stop_text_input();
+            m.data.remove::<bool>(name_field_focused_id());
+            // A preset save's outcome belongs to the dialog that made it, however that one closed
+            // (Cancel, OK, or a replaced session).
+            m.data.remove::<String>(attribute_preset_outcome_key());
+        });
+    }
+    first_frame
+}
+
+fn show_shared_form(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    d: &mut Dialog,
+    title: &str,
+    keep: &mut bool,
+    action: &mut Option<(String, Value)>,
+) -> bool {
+    let shared = value_forms::handles(d) || setup_forms::handles(d);
+    if shared {
+        let outcome = if setup_forms::handles(d) { setup_forms::show(app, ctx, d, title) } else { value_forms::show(ui, d, title) };
+        match outcome {
+            value_forms::Outcome::Open => {}
+            value_forms::Outcome::Cancelled => *keep = false,
+            value_forms::Outcome::Accepted(cmd, params) => *action = Some((cmd, params)),
+        }
+    }
+    shared
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -1498,20 +1557,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     };
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
-    let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
-    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
-        app.dialogs.bounce_replace_announced = None;
-    }
-    if first_frame {
-        app.dialogs.remember_focus(ctx, &d);
-        ctx.memory_mut(|m| {
-            m.stop_text_input();
-            m.data.remove::<bool>(name_field_focused_id());
-            // A preset save's outcome belongs to the dialog that made it, however that one closed
-            // (Cancel, OK, or a replaced session).
-            m.data.remove::<String>(attribute_preset_outcome_key());
-        });
-    }
+    let first_frame = prepare_first_dialog_frame(app, ctx, &d);
     if let Dialog::BatchRenameTracks(dialog) = d {
         show_batch_rename(app, ctx, dialog, first_frame);
         return;
@@ -1542,19 +1588,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let owns_enter = filter_floating_dialog_keys(app, ctx, d.floats());
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
-    let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
-    let esc = crate::framework::escape_pressed(ctx);
+    let mut esc = false;
     // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
     // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
-    let shared = value_forms::handles(&d) || setup_forms::handles(&d);
-    if shared {
-        let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
-        match outcome {
-            value_forms::Outcome::Open => {}
-            value_forms::Outcome::Cancelled => keep = false,
-            value_forms::Outcome::Accepted(cmd, params) => action = Some((cmd, params)),
-        }
-    }
+    let shared = show_shared_form(app, ui, ctx, &mut d, &title, &mut keep, &mut action);
     let mut hidden = false;
     let window = egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
         .id(egui::Id::unique(&title))
@@ -1565,316 +1602,337 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     } else {
         window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
     };
-    let shown = window.hidden_when(shared, &mut hidden).show(ctx, |ui| {
-            // Escape owns the whole frame: no focused button or other control may act first.
-            if esc {
-                return;
-            }
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            match &mut d {
-                form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
-                Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
-                Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
-                    bounce_file_row(app, ui, path, format);
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
-                            for &f in EncodeFormat::ALL {
-                                ui.selectable_value(format, f, f.container().name());
-                            }
-                        });
-                        bit_depth_combo(ui, bit_depth);
+    let floating = d.floats();
+    let body = |ui: &mut egui::Ui| {
+        let context = ui.ctx().clone();
+        let ctx = &context;
+        let enter = !first_frame && owns_enter && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
+        esc |= crate::framework::escape_pressed(ctx);
+        // Escape owns the whole frame: no focused button or other control may act first.
+        if esc {
+            return;
+        }
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        match &mut d {
+            form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
+            Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
+            Dialog::SendToNewTrack(d) => action = d.show(ui, enter).map(|params| ("mix.send_new_track".into(), params)),
+            Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
+                bounce_file_row(app, ui, path, format);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
+                        for &f in EncodeFormat::ALL {
+                            ui.selectable_value(format, f, f.container().name());
+                        }
                     });
-                    ui.horizontal(|ui| {
-                        let label = ui.label(crate::localization::text("Sample Rate"));
-                        let presets = egui::ComboBox::from_id_salt("bounce_sample_rate").selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                            for rate in soundcraft_time::SampleRate::COMMON {
-                                ui.selectable_value(sample_rate, rate, format!("{rate} Hz"));
-                            }
-                        });
-                        presets.response.labelled_by(label.id);
-                        let custom = ui.label(crate::localization::text("Custom"));
-                        ui.add(egui::DragValue::new(sample_rate).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
+                    bit_depth_combo(ui, bit_depth);
+                });
+                ui.horizontal(|ui| {
+                    let label = ui.label(crate::localization::text("Sample Rate"));
+                    let presets = egui::ComboBox::from_id_salt("bounce_sample_rate").selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+                        for rate in soundcraft_time::SampleRate::COMMON {
+                            ui.selectable_value(sample_rate, rate, format!("{rate} Hz"));
+                        }
                     });
-                    crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
-                    // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
-                    // scope of its own, so a drag from Normalize still reaches it.
-                    crate::widgets::checkbox_enabled(ui, bit_depth.as_str() != "32f", dither, crate::localization::text("Dither (TPDF)"))
-                        .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
-                    ui.label(
-                        egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
-                            .small()
-                            .color(Tokens::current().text_dim),
+                    presets.response.labelled_by(label.id);
+                    let custom = ui.label(crate::localization::text("Custom"));
+                    ui.add(egui::DragValue::new(sample_rate).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
+                });
+                crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
+                // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
+                // scope of its own, so a drag from Normalize still reaches it.
+                crate::widgets::checkbox_enabled(ui, bit_depth.as_str() != "32f", dither, crate::localization::text("Dither (TPDF)")).on_hover_text(
+                    crate::localization::text(
+                        "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers.",
+                    ),
+                );
+                ui.label(
+                    egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
+                        .small()
+                        .color(Tokens::current().text_dim),
+                );
+                let p = bounce_path(path, *format);
+                let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
+                // A change away from focus (including editing the path) must be heard, not just painted.
+                let previous = &mut app.dialogs.bounce_replace_announced;
+                if replace {
+                    let warning = crate::localized_format!(
+                        "“{}” already exists. Do you want to replace it?",
+                        p.file_name().unwrap_or_default().to_string_lossy()
                     );
-                    let p = bounce_path(path, *format);
-                    let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
-                    // A change away from focus (including editing the path) must be heard, not just painted.
-                    let previous = &mut app.dialogs.bounce_replace_announced;
-                    if replace {
-                        let warning = crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy());
-                        if previous.as_ref() != Some(&p) {
-                            announce(ctx, warning.clone(), Politeness::Polite);
-                            *previous = Some(p.clone());
-                        }
-                        ui.label(warning);
-                    } else if previous.take().is_some() {
-                        announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
+                    if previous.as_ref() != Some(&p) {
+                        announce(ctx, warning.clone(), Politeness::Polite);
+                        *previous = Some(p.clone());
                     }
-                    // Enter never replaces a file by itself, so the focus doesn't start on Replace.
-                    let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
-                    if buttons_with_focus(ui, ok, enter && !replace, true, focus) {
-                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
-                        if *sample_rate != app.engine.session().sample_rate.hz() {
-                            params["sample_rate"] = json!(sample_rate);
+                    ui.label(warning);
+                } else if previous.take().is_some() {
+                    announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
+                }
+                // Enter never replaces a file by itself, so the focus doesn't start on Replace.
+                let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
+                if buttons_with_focus(ui, ok, enter && !replace, true, focus) {
+                    let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
+                    if *sample_rate != app.engine.session().sample_rate.hz() {
+                        params["sample_rate"] = json!(sample_rate);
+                    }
+                    bounce_params = Some(params);
+                }
+            }
+            Dialog::BatchRenameTracks(_) => {} // Drawn as its own modal above.
+            Dialog::ClipGain { .. } => {}      // Drawn as its own modal above.
+            Dialog::RenamePath { bus, bus_id, old, name, .. } => {
+                // A bus picked by id is renamed by the name it has now; one that is gone closes the dialog.
+                let current = match bus_id {
+                    Some(id) => app.engine.session().bus(*id).map(|b| b.name.clone()),
+                    None => Some(old.clone()),
+                };
+                match current {
+                    Some(current) => action = rename_path_action(ui, *bus, old, &current, name, enter),
+                    None => keep = false,
+                }
+            }
+            Dialog::ClearClips { clips, sources, message, shown, plugins } => {
+                ui.set_max_width(340.0);
+                // The question this pass draws: what a Remove in the next pass answers, even when this one rewords it.
+                let drawn = message.clone();
+                // A live region: the question can change while the keyboard focus stays on Remove.
+                let question = ui.label(message.as_str());
+                let _ = question.ctx.accesskit_node_builder(question.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                // Only a fresh Enter or Space presses Remove: a held key's repeats must not answer the reworded question.
+                if buttons(ui, "Remove", enter) {
+                    // Remove answers the question the last pass drew. When a command reworded it since, or the
+                    // session now brings down something else (other plugins, or an id that is gone), nothing is
+                    // removed: the new question is shown.
+                    let (live_clips, live_sources) = clear_targets(app.engine.session(), clips, sources);
+                    let current = clear_message(app.engine.session(), &live_clips, &live_sources);
+                    let live_plugins = clear_plugins(app.engine.session(), &live_sources);
+                    let refusal = crate::localization::text("The question changed since Clear was chosen; read it again. Nothing was removed.");
+                    let unchanged = *message == *shown
+                        && *clips == live_clips
+                        && *sources == live_sources
+                        && *plugins == live_plugins
+                        && current.as_ref().is_some_and(|c| c == message);
+                    if unchanged {
+                        // The refusal of an earlier Remove is answered now; any other status stays.
+                        if app.ui.status == refusal {
+                            app.ui.status.clear();
                         }
-                        bounce_params = Some(params);
+                        action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
+                    } else {
+                        // With nothing left to clear, the question closes instead of refusing for ever.
+                        match current {
+                            Some(c) => {
+                                (*clips, *sources, *message, *plugins) = (live_clips, live_sources, c, live_plugins);
+                                ctx.request_repaint();
+                            }
+                            None => keep = false,
+                        }
+                        app.ui.say(refusal.to_owned());
                     }
                 }
-                Dialog::BatchRenameTracks(_) => {} // Drawn as its own modal above.
-                Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
-                Dialog::RenamePath { bus, bus_id, old, name, .. } => {
-                    // A bus picked by id is renamed by the name it has now; one that is gone closes the dialog.
-                    let current = match bus_id {
-                        Some(id) => app.engine.session().bus(*id).map(|b| b.name.clone()),
-                        None => Some(old.clone()),
+                *shown = drawn;
+            }
+            Dialog::DeleteTracks { tracks, names, message } => {
+                ui.set_max_width(340.0);
+                ui.label(message.as_str());
+                // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
+                if buttons_focused(ui, "Delete", enter, first_frame) {
+                    if delete_tracks_unchanged(app.engine.session(), tracks, names) {
+                        action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
+                    } else {
+                        // Something replaced the named tracks while the question was open: delete nothing.
+                        keep = false;
+                        app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
+                    }
+                }
+            }
+            Dialog::ScrollToTrack(form) => {
+                if let Some(track) = form.show(ui, app.engine.session(), enter, first_frame) {
+                    action = Some(("track.scroll_to".into(), json!({"track": track.0})));
+                }
+            }
+            Dialog::DeletePlaylists { rows } => {
+                if let Some(params) = delete_playlists::form(ui, rows, enter, first_frame) {
+                    if delete_playlists::unchanged(app.engine.session(), rows) {
+                        action = Some(("track.playlist_delete_unused".into(), params));
+                    } else {
+                        keep = false;
+                        app.ui.say(crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned());
+                    }
+                }
+            }
+            Dialog::Unloop { clips } => {
+                ui.set_max_width(340.0);
+                ui.label(crate::localization::text(
+                    "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.",
+                ));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(crate::localization::text("Flatten")).clicked() {
+                        action = Some(unloop_action(clips, false));
+                    }
+                    // A Flatten click in the same frame as Enter wins, also when the focused Remove took the Enter.
+                    if buttons(ui, "Remove", enter && action.is_none()) && action.is_none() {
+                        action = Some(unloop_action(clips, true));
+                    }
+                });
+            }
+            Dialog::PathPrompt { cmd, path, key, .. } => {
+                if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
+                    action = Some(c);
+                }
+            }
+            Dialog::Number { .. }
+            | Dialog::TempoChange { .. }
+            | Dialog::KeyChange { .. }
+            | Dialog::Fades { .. }
+            | Dialog::Elastic { .. }
+            | Dialog::Session { .. }
+            | Dialog::MidiInputFilter { .. }
+            | Dialog::Position(_)
+            | Dialog::ScoreSetup { .. }
+            | Dialog::NewSession { .. }
+            | Dialog::MemoryLocation(_)
+            | Dialog::RenameTrack { .. }
+            | Dialog::RenameClip { .. }
+            | Dialog::NameKey { .. }
+            | Dialog::AutoRename { .. } => {}
+            Dialog::Spot(d) => {
+                d.refresh(app.engine.session(), app.engine.revision);
+                crate::spot::fields(ui, app.engine.session(), d);
+                if buttons(ui, "OK", enter) {
+                    keep = false;
+                    action = d.command(app.engine.session());
+                }
+            }
+            Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
+                let mut values = [*threshold, *min_ms, *pre_ms, *post_ms];
+                let (a, r) = strip_silence_form(ui, &mut values, &strip_names, enter);
+                [*threshold, *min_ms, *pre_ms, *post_ms] = values;
+                action = a.or(action.take());
+                rename_from = r.or(rename_from);
+            }
+            Dialog::StripSilenceRename { names, .. } => {
+                strip_name_fields(ui, names, STRIP_NAME_LABELS);
+                let cleared = ui.button(crate::localization::text("Clear")).clicked();
+                if cleared {
+                    *names = StripNames::default();
+                }
+                // Enter on a focused Clear clicks it, and leaves the dialog open.
+                if buttons(ui, "OK", enter) && !cleared {
+                    renamed = Some(names.clone());
+                }
+            }
+            Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
+                // The form is taller than a short window: it scrolls, and OK below it stays in
+                // view (room is left for the title bar and the OK row).
+                let body = (ui.ctx().content_rect().height() - 140.0).max(120.0);
+                egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("Name"));
+                        let field = ui.text_edit_singleline(name);
+                        // The form starts on its name, so Space can't confirm it by accident as on a focused OK.
+                        if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+                            field.request_focus();
+                        }
+                        crate::widgets::named_text_field(field, crate::localization::text("Name"));
+                    });
+                    ui.horizontal(|ui| {
+                        crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
+                        crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
+                    });
+                    ui.label(crate::localization::text("Tracks"));
+                    egui::ScrollArea::vertical().id_salt("group_tracks").max_height(180.0).show(ui, |ui| {
+                        for (_, n, on) in members.iter_mut() {
+                            crate::widgets::checkbox(ui, on, n.as_str());
+                        }
+                    });
+                    group_attribute_boxes(ui, attributes);
+                    group_attribute_presets(app, ui, attributes);
+                    // egui doesn't scroll to a control Tab moves the focus to: bring one of the
+                    // form's into view, so Space never toggles a box the user can't see.
+                    let ctx = ui.ctx().clone();
+                    let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
+                    if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                });
+                let any = members.iter().any(|m| m.2);
+                // Both commands reject an empty group, so don't offer an OK that can only fail.
+                if buttons_enabled(ui, "OK", enter && !preset_name_focused(ctx), any) {
+                    let duplicate_of = app.dialogs.duplicate_of;
+                    let mut params = group_params(id.is_none() && duplicate_of.is_none(), name, *edit, *mix, members, attributes, attributes_were);
+                    let cmd = group_dialog_command(*id, duplicate_of, &mut params);
+                    action = Some((cmd.into(), params));
+                }
+            }
+            Dialog::Loop(fields) => {
+                let s = app.engine.session();
+                ui.horizontal(|ui| {
+                    let count_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Count, crate::localization::text("Number of Loops"));
+                    ui.add_enabled(fields.by == LoopBy::Count, egui::DragValue::new(&mut fields.count).range(1..=1000)).labelled_by(count_label.id);
+                });
+                ui.horizontal(|ui| {
+                    let length_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Length, crate::localization::text("Loop Length"));
+                    ui.add_enabled(fields.by == LoopBy::Length, egui::TextEdit::singleline(&mut fields.length).desired_width(140.0))
+                        .labelled_by(length_label.id);
+                    ui.label(crate::localization::text(fields.format.label()));
+                });
+                crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
+                crate::widgets::checkbox(ui, &mut fields.fit, crate::localization::text("Fit to Grid"));
+                let params = loop_params(s, fields);
+                if buttons_enabled(ui, "OK", enter, params.is_some()) {
+                    action = params.map(|p| ("clip.loop".into(), p));
+                }
+            }
+            Dialog::SaveChanges { then } => {
+                let name = &app.engine.session().name;
+                let revert = then.0 == "session.revert";
+                // Discarding here is the whole point: carry `replace: true` so the command doesn't refuse it (#2027, #3446).
+                let discard = || {
+                    let mut params = then.1.clone();
+                    if let (true, Value::Object(map)) = (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
+                        map.insert("replace".into(), json!(true));
+                    }
+                    (then.0.clone(), params)
+                };
+                if revert || cfg!(target_arch = "wasm32") {
+                    let (question, ok) = if revert {
+                        (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
+                    } else {
+                        (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
                     };
-                    match current {
-                        Some(current) => action = rename_path_action(ui, *bus, old, &current, name, enter),
-                        None => keep = false,
+                    ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
+                    // Enter doesn't press a button that throws work away, and the focus starts on Cancel.
+                    if buttons_with_focus(ui, ok, false, true, DialogFocus::Cancel) {
+                        action = Some(discard());
                     }
-                }
-                Dialog::ClearClips { clips, sources, message, shown, plugins } => {
-                    ui.set_max_width(340.0);
-                    // The question this pass draws: what a Remove in the next pass answers, even when this one rewords it.
-                    let drawn = message.clone();
-                    // A live region: the question can change while the keyboard focus stays on Remove.
-                    let question = ui.label(message.as_str());
-                    let _ = question.ctx.accesskit_node_builder(question.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                    // Only a fresh Enter or Space presses Remove: a held key's repeats must not answer the reworded question.
-                    if buttons(ui, "Remove", enter) {
-                        // Remove answers the question the last pass drew. When a command reworded it since, or the
-                        // session now brings down something else (other plugins, or an id that is gone), nothing is
-                        // removed: the new question is shown.
-                        let (live_clips, live_sources) = clear_targets(app.engine.session(), clips, sources);
-                        let current = clear_message(app.engine.session(), &live_clips, &live_sources);
-                        let live_plugins = clear_plugins(app.engine.session(), &live_sources);
-                        let refusal = crate::localization::text("The question changed since Clear was chosen; read it again. Nothing was removed.");
-                        let unchanged = *message == *shown
-                            && *clips == live_clips
-                            && *sources == live_sources
-                            && *plugins == live_plugins
-                            && current.as_ref().is_some_and(|c| c == message);
-                        if unchanged {
-                            // The refusal of an earlier Remove is answered now; any other status stays.
-                            if app.ui.status == refusal {
-                                app.ui.status.clear();
-                            }
-                            action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
-                        } else {
-                            // With nothing left to clear, the question closes instead of refusing for ever.
-                            match current {
-                                Some(c) => {
-                                    (*clips, *sources, *message, *plugins) = (live_clips, live_sources, c, live_plugins);
-                                    ctx.request_repaint();
-                                }
-                                None => keep = false,
-                            }
-                            app.ui.say(refusal.to_owned());
-                        }
-                    }
-                    *shown = drawn;
-                }
-                Dialog::DeleteTracks { tracks, names, message } => {
-                    ui.set_max_width(340.0);
-                    ui.label(message.as_str());
-                    // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
-                    if buttons_focused(ui, "Delete", enter, first_frame) {
-                        if delete_tracks_unchanged(app.engine.session(), tracks, names) {
-                            action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
-                        } else {
-                            // Something replaced the named tracks while the question was open: delete nothing.
-                            keep = false;
-                            app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
-                        }
-                    }
-                }
-                Dialog::ScrollToTrack(form) => {
-                    if let Some(track) = form.show(ui, app.engine.session(), enter, first_frame) {
-                        action = Some(("track.scroll_to".into(), json!({"track": track.0})));
-                    }
-                }
-                Dialog::DeletePlaylists { rows } => {
-                    if let Some(params) = delete_playlists::form(ui, rows, enter, first_frame) {
-                        if delete_playlists::unchanged(app.engine.session(), rows) {
-                            action = Some(("track.playlist_delete_unused".into(), params));
-                        } else {
-                            keep = false;
-                            app.ui.say(crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned());
-                        }
-                    }
-                }
-                Dialog::Unloop { clips } => {
-                    ui.set_max_width(340.0);
-                    ui.label(crate::localization::text(
-                        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.",
-                    ));
+                } else {
+                    ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                    warn_of_unsaved_recording(ui, &app.engine);
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button(crate::localization::text("Flatten")).clicked() {
-                            action = Some(unloop_action(clips, false));
-                        }
-                        // A Flatten click in the same frame as Enter wins, also when the focused Remove took the Enter.
-                        if buttons(ui, "Remove", enter && action.is_none()) && action.is_none() {
-                            action = Some(unloop_action(clips, true));
-                        }
-                    });
-                }
-                Dialog::PathPrompt { cmd, path, key, .. } => {
-                    if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
-                        action = Some(c);
-                    }
-                }
-                Dialog::Number { .. }
-                | Dialog::TempoChange { .. }
-                | Dialog::KeyChange { .. }
-                | Dialog::Fades { .. }
-                | Dialog::Elastic { .. }
-                | Dialog::Session { .. }
-                | Dialog::MidiInputFilter { .. }
-                | Dialog::Position(_)
-                | Dialog::ScoreSetup { .. }
-                | Dialog::NewSession { .. }
-                | Dialog::MemoryLocation(_)
-                | Dialog::RenameTrack { .. }
-                | Dialog::RenameClip { .. }
-                | Dialog::AutoRename { .. } => {}
-                Dialog::Spot(d) => {
-                    d.refresh(app.engine.session(), app.engine.revision);
-                    crate::spot::fields(ui, app.engine.session(), d);
-                    if buttons(ui, "OK", enter) {
-                        keep = false;
-                        action = d.command(app.engine.session());
-                    }
-                }
-                Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
-                    let mut values = [*threshold, *min_ms, *pre_ms, *post_ms];
-                    let (a, r) = strip_silence_form(ui, &mut values, &strip_names, enter);
-                    [*threshold, *min_ms, *pre_ms, *post_ms] = values;
-                    action = a.or(action.take());
-                    rename_from = r.or(rename_from);
-                }
-                Dialog::StripSilenceRename { names, .. } => {
-                    strip_name_fields(ui, names, STRIP_NAME_LABELS);
-                    let cleared = ui.button(crate::localization::text("Clear")).clicked();
-                    if cleared {
-                        *names = StripNames::default();
-                    }
-                    // Enter on a focused Clear clicks it, and leaves the dialog open.
-                    if buttons(ui, "OK", enter) && !cleared {
-                        renamed = Some(names.clone());
-                    }
-                }
-                Dialog::Group { id, name, edit, mix, members, attributes, attributes_were } => {
-                    // The form is taller than a short window: it scrolls, and OK below it stays in
-                    // view (room is left for the title bar and the OK row).
-                    let body = (ui.ctx().content_rect().height() - 140.0).max(120.0);
-                    egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(crate::localization::text("Name"));
-                            let field = ui.text_edit_singleline(name);
-                            // The form starts on its name, so Space can't confirm it by accident as on a focused OK.
-                            if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
-                                field.request_focus();
-                            }
-                            crate::widgets::named_text_field(field, crate::localization::text("Name"));
-                        });
-                        ui.horizontal(|ui| {
-                            crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
-                            crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
-                        });
-                        ui.label(crate::localization::text("Tracks"));
-                        egui::ScrollArea::vertical().id_salt("group_tracks").max_height(180.0).show(ui, |ui| {
-                            for (_, n, on) in members.iter_mut() {
-                                crate::widgets::checkbox(ui, on, n.as_str());
-                            }
-                        });
-                        group_attribute_boxes(ui, attributes);
-                        group_attribute_presets(app, ui, attributes);
-                        // egui doesn't scroll to a control Tab moves the focus to: bring one of the
-                        // form's into view, so Space never toggles a box the user can't see.
-                        let ctx = ui.ctx().clone();
-                        let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
-                        if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
-                            ui.scroll_to_rect(rect, None);
-                        }
-                    });
-                    let any = members.iter().any(|m| m.2);
-                    // Both commands reject an empty group, so don't offer an OK that can only fail.
-                    if buttons_enabled(ui, "OK", enter && !preset_name_focused(ctx), any) {
-                        let duplicate_of = app.dialogs.duplicate_of;
-                        let mut params = group_params(id.is_none() && duplicate_of.is_none(), name, *edit, *mix, members, attributes, attributes_were);
-                        let cmd = group_dialog_command(*id, duplicate_of, &mut params);
-                        action = Some((cmd.into(), params));
-                    }
-                }
-                Dialog::Loop(fields) => {
-                    let s = app.engine.session();
-                    ui.horizontal(|ui| {
-                        let count_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                        ui.add_enabled(fields.by == LoopBy::Count, egui::DragValue::new(&mut fields.count).range(1..=1000)).labelled_by(count_label.id);
-                    });
-                    ui.horizontal(|ui| {
-                        let length_label = crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Length, crate::localization::text("Loop Length"));
-                        ui.add_enabled(fields.by == LoopBy::Length, egui::TextEdit::singleline(&mut fields.length).desired_width(140.0))
-                            .labelled_by(length_label.id);
-                        ui.label(crate::localization::text(fields.format.label()));
-                    });
-                    crate::widgets::radio_value(ui, &mut fields.by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
-                    crate::widgets::checkbox(ui, &mut fields.fit, crate::localization::text("Fit to Grid"));
-                    let params = loop_params(s, fields);
-                    if buttons_enabled(ui, "OK", enter, params.is_some()) {
-                        action = params.map(|p| ("clip.loop".into(), p));
-                    }
-                }
-                Dialog::SaveChanges { then } => {
-                    let name = &app.engine.session().name;
-                    let revert = then.0 == "session.revert";
-                    // Discarding here is the whole point: carry `replace: true` so the command doesn't refuse it (#2027, #3446).
-                    let discard = || {
-                        let mut params = then.1.clone();
-                        if let (true, Value::Object(map)) = (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
-                            map.insert("replace".into(), json!(true));
-                        }
-                        (then.0.clone(), params)
-                    };
-                    if revert || cfg!(target_arch = "wasm32") {
-                        let (question, ok) = if revert {
-                            (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
-                        } else {
-                            (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
-                        };
-                        ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
-                        // Enter doesn't press a button that throws work away, and the focus starts on Cancel.
-                        if buttons_with_focus(ui, ok, false, true, DialogFocus::Cancel) {
+                        if ui.button(crate::localization::text("Don't Save")).clicked() {
                             action = Some(discard());
                         }
-                    } else {
-                        ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
-                        warn_of_unsaved_recording(ui, &app.engine);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.button(crate::localization::text("Don't Save")).clicked() {
-                                action = Some(discard());
-                            }
-                            if buttons(ui, "Save", enter) {
-                                save_first = Some(then.clone());
-                            }
-                        });
-                    }
+                        if buttons(ui, "Save", enter) {
+                            save_first = Some(then.clone());
+                        }
+                    });
                 }
             }
-        });
-    hold_focus(ctx, &d, shown.as_ref().map(|r| &r.response));
-    app.dialogs.floating_layer = shown.filter(|_| d.floats()).map(|r| r.response.layer_id);
+        }
+    };
+    // Hosted forms handle their own keys. Strip Silence keeps its layer for deciding which Enter can remove audio.
+    app.dialogs.floating_layer = if shared || floating || confirmed || !crate::os_dialog::native(ctx) {
+        let shown = window.hidden_when(shared, &mut hidden).show(ctx, body);
+        hold_focus(ctx, &d, shown.as_ref().map(|r| &r.response));
+        shown.filter(|_| floating).map(|r| r.response.layer_id)
+    } else {
+        let closed = crate::os_dialog::show(ctx, window, &title, true, crate::os_dialog::Size::Content, body);
+        esc |= closed;
+        None
+    };
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
     match &d {
         Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
@@ -2038,7 +2096,13 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Value) -> bool {
+fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: Value) -> bool {
+    // A new send starts at the Sends Default to preference, as from the send menu; re-targeting keeps the send's level.
+    if let Dialog::SendToNewTrack(d) = d
+        && d.new_send
+    {
+        params["level_db"] = json!(app.ui.sends_default.level_db());
+    }
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
@@ -2058,6 +2122,12 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Valu
                 app.dialogs.pending_session = None;
             }
             report(app, cmd, &v);
+            // As with a new bus, a new send opens its Send window, so its fader is on screen.
+            if let Dialog::SendToNewTrack(d) = d
+                && d.new_send
+            {
+                app.ui.send_window = Some((d.track, d.slot));
+            }
         }
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
@@ -4021,8 +4091,8 @@ mod tests {
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
         assert!(app.engine.transport.recording);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
-        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         app.handle_transport(0.5);
         for id in ["track.new", "track.duplicate", "track.delete"] {
             assert!(!app.dialogs.open_for_command(&app.engine, id), "{id}: no dialog");
@@ -4053,7 +4123,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
         app.handle_transport(0.5);
         let enabled = |app: &SoundApp, cmd: &str| crate::edit_window::track_menu_item_enabled(app, cmd, &[keys.0]);
         for cmd in ["track.delete", "track.split_into_mono", "track.move_to_new_folder"] {
@@ -4083,7 +4153,7 @@ mod tests {
         app.run("track.rename", json!({"track": keys.0, "name": "Lead"})).unwrap();
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
         app.handle_transport(0.5);
         for (id, path) in [
             ("session.new", "File > New Session..."),
@@ -4146,7 +4216,7 @@ mod tests {
             }
             app.run("transport.record", json!({})).unwrap();
             app.handle_transport(0.0);
-            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
             app.handle_transport(0.5);
             assert_eq!(app.engine.is_dirty(), modified);
             for way in ["quit", "close", "drop", "browser"] {
@@ -4187,7 +4257,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
         app.handle_transport(0.5);
         let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
         let cmd_shift = egui::Modifiers { shift: true, ..cmd };

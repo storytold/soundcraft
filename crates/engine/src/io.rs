@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+mod in_memory;
 #[cfg(any(unix, windows))]
 pub(crate) fn relink_path(path: &Path) -> Result<&str> {
     import::Link::storable(path)
@@ -50,26 +51,29 @@ pub(crate) use import::{ImportLimit, WHOLE_READS};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
+pub(crate) use in_memory::{InMemory, is_short, noted};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, add_midi_recording,
-    add_midi_recording_from, add_midi_take, add_retro_recording, midi_inputs_of, midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, MidiTakePart,
+    add_midi_recording, add_midi_recording_from, add_midi_recording_parts, add_midi_take, add_retro_recording, midi_inputs_of, midi_record_inputs,
+    records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, add_loop_playlists, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span,
-    place_recording, record_folder, take_file_samples, take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, TakePlan, add_loop_playlists, add_recording, delete_takes, finish_recording, finish_recording_cut_off,
+    finish_recording_keeping, live_span, place_recording, record_folder, refused_takes, take_file_samples, take_header, take_inputs, take_into,
+    take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
-    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
+    FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
     render_clip_gain, render_limit, sanitize_name,
 };
 pub(crate) use render::{
-    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins,
-    report_missing_audio, with_ending,
+    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_track_checked,
+    report_failed_plugins, report_missing_audio, report_missing_plugins, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -1038,6 +1042,8 @@ pub struct Bounced {
     pub loudness: Option<LoudnessOutcome>,
     /// The plugins missing from part of it.
     pub failed_plugins: Vec<FailedPlugin>,
+    /// The plugins that could not be loaded: the file is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
     /// The audio it was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
 }
@@ -1182,6 +1188,11 @@ impl Bounce {
 
     pub fn range(&self) -> Range {
         self.range
+    }
+
+    /// The session as it was when the bounce started.
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     /// How far along the bounce is, from 0 to 1.
@@ -1428,6 +1439,8 @@ impl Bounce {
     }
 
     fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
+        let mut missing_plugins = Vec::new();
+        note_missing_plugins(&mut missing_plugins, &self.session, &self.render.missing_plugins(&self.session));
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -1451,6 +1464,7 @@ impl Bounce {
             gain_db: self.gain_db,
             loudness: self.outcome,
             failed_plugins: std::mem::take(&mut self.failed_plugins),
+            missing_plugins,
             missing_audio: std::mem::take(&mut self.missing_audio),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
@@ -1903,6 +1917,7 @@ mod bounce_publication_tests {
                 gain_db: 0.0,
                 loudness: None,
                 failed_plugins: Vec::new(),
+                missing_plugins: Vec::new(),
                 missing_audio: Vec::new(),
             })
         }));
@@ -2097,7 +2112,7 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 /// Command ID for bulk file export, shared by non-UI dispatchers.
 pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
 /// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
-/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
+/// some point and turned up at some point, there or by automation, into a bus the mix can hear. Only a
 /// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
 fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
     use soundcraft_model::{AutoParam, Route};
@@ -2115,7 +2130,7 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
             is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
         };
         let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
-        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        let heard = |o: &soundcraft_model::Track| soundcraft_mix::plays_its_bus(o) && !o.inactive && o.mixer.input == send.target;
         mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
             && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
             && s.tracks.iter().any(heard)
@@ -2124,7 +2139,7 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 
 /// Whether the main mix of `s`, in time with `alignment`, plays anything at all over `r`. Renders it up to the first
 /// sound. A part that can't be read plays as silence, so silence with a failed read is an error, which names `stem`.
-/// Silence for want of a missing file or of a plugin that dropped out is noted in `out`, as there is no stem to name
+/// Silence for want of a missing file or of a plugin that could not be loaded or dropped out is noted in `out`, as there is no stem to name
 /// them with.
 fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem: &str, out: &mut Stems) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
@@ -2139,6 +2154,7 @@ fn plays_sound(s: &Session, r: Range, alignment: soundcraft_mix::Alignment, stem
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
+    note_missing_plugins(&mut out.missing_plugins, s, &render.missing_plugins(s));
     out.note_missing_audio(missing_audio(s, &render.tracks_heard(s), r));
     Ok(false)
 }
@@ -2165,9 +2181,8 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
         // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
         // A solo reaches only the first aux behind a track. The ones after it belong to the stem, too.
         t.mixer.solo_safe = behind.contains(&t.id) || t.mixer.solo_safe && matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
-        // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
-        // track's own clips through.
-        if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+        // Keep monitored returns, but do not let an unused bus route pass clips through the solo.
+        if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !soundcraft_mix::plays_its_bus(t) {
             t.mixer.input = soundcraft_model::Route::None;
         }
     }
@@ -2181,7 +2196,7 @@ fn stem_session(s: &Session, id: TrackId, r: Range) -> Session {
     for (t, muted) in solo.tracks.iter_mut().zip(muted).filter(|(t, _)| t.id != id) {
         let plays = matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
         let returns = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
-        if plays || (returns && muted) {
+        if (plays && !soundcraft_mix::plays_its_bus(t)) || ((returns || soundcraft_mix::plays_its_bus(t)) && muted) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
         // Muted and sending nothing, it can't be heard: none of its plugins are made. With every track's plugins made
@@ -2210,6 +2225,8 @@ pub struct Stems {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The audio a stem was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The plugins that could not be loaded: a stem is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
 }
 
 impl Stems {
@@ -2359,6 +2376,11 @@ impl StemBounce {
                 }
             }
         }
+        for m in done.missing_plugins {
+            if !self.out.missing_plugins.contains(&m) {
+                self.out.missing_plugins.push(m);
+            }
+        }
         self.out.note_missing_audio(done.missing_audio);
         self.out.files.push(path.to_string_lossy().into_owned());
         self.written.push(path);
@@ -2374,6 +2396,7 @@ impl StemBounce {
         let mut reply = serde_json::json!({"files": self.out.files});
         report_missing_audio(&mut reply, &self.out.missing_audio);
         report_failed_plugins(&mut reply, &self.out.failed_plugins);
+        report_missing_plugins(&mut reply, &self.out.missing_plugins);
         reply
     }
 }
@@ -2472,6 +2495,72 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
     Ok(path)
 }
 
+// Resolve the existing prefix before remembering the missing suffix. A retry
+// can reach the same project through another link, or without the original link.
+fn project_base(file: &Path) -> Result<(PathBuf, PathBuf)> {
+    let full = std::path::absolute(file).map_err(|err| EngineError::Io(err.to_string()))?;
+    let dir = full.parent().ok_or_else(|| EngineError::Io("Missing session folder".into()))?;
+    for parent in dir.ancestors() {
+        if crate::file_access::check_write(parent).is_err() {
+            break;
+        }
+        match parent.canonicalize() {
+            Ok(base) => {
+                let suffix = dir.strip_prefix(parent).map_err(|err| EngineError::Io(err.to_string()))?;
+                // Creating a missing folder can make a later ".." resolve
+                // into a live checkpoint outside the prefix we checked.
+                if suffix.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                    return Err(EngineError::Io("Choose a destination without parent traversal through a missing folder.".into()));
+                }
+                return Ok((base, suffix.to_owned()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", parent.display()))),
+        }
+    }
+    Ok((dir.to_owned(), PathBuf::new()))
+}
+
+// The writer may rotate a checkpoint or close the entire working folder.
+// Never put a user project inside one that is still in use.
+fn check_active_backup(file: &Path) -> Result<()> {
+    let (base, _) = project_base(file)?;
+    let active = || EngineError::Io("Choose a project folder outside the active autosave.".into());
+    if crate::autosave::inside_active_folder(&base) {
+        return Err(active());
+    }
+    // A different process has its own registry. Consult its lock only
+    // inside the write scope. At a checkpoint boundary an inaccessible
+    // parent cannot establish that the writer is gone.
+    let mut at_checkpoint = false;
+    for folder in base.ancestors() {
+        let marker = folder.join(crate::autosave::LOCK);
+        if crate::file_access::check_write(&marker).is_err() {
+            if at_checkpoint {
+                return Err(active());
+            }
+            break;
+        }
+        at_checkpoint = folder
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.strip_prefix("version-"))
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit()))
+            && ["digest", "session.scraft"].iter().all(|name| {
+                let item = folder.join(name);
+                crate::file_access::check_write(&item).is_ok() && item.symlink_metadata().is_ok_and(|m| m.is_file())
+            });
+        if !marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let lock = std::fs::OpenOptions::new().write(true).open(&marker);
+        if !lock.is_ok_and(|f| f.try_lock().is_ok()) {
+            return Err(active());
+        }
+    }
+    Ok(())
+}
+
 /// The imports a save could not copy, because their originals can't be read any more.
 #[derive(Default)]
 struct LeftOut {
@@ -2509,8 +2598,9 @@ fn write_session(
     overwrite: bool,
     given: &mut NewFiles,
     left_out: Option<&mut LeftOut>,
+    confirm: Option<ConfirmDirectory>,
 ) -> Result<(Session, usize, PathBuf)> {
-    write_session_at(session, session_file(path), overwrite, given, left_out, false)
+    write_session_at(session, session_file(path), overwrite, given, left_out, confirm, false)
 }
 
 // Browser downloads cannot reuse a file in a native session folder.
@@ -2575,7 +2665,6 @@ fn publish_session_copy(path: &Path, bytes: &[u8]) -> Result<()> {
     Err(EngineError::Io(format!("{}: no free temporary name", path.display())))
 }
 
-/// [`write_session`] to the already chosen destination, without probing for another extension.
 /// Write to the already chosen destination, without probing for another extension.
 /// An import whose original can no longer be read fails the save, unless `left_out` is given: then
 /// the file saved links to the original, and that is noted there.
@@ -2585,11 +2674,13 @@ fn write_session_at(
     overwrite: bool,
     given: &mut NewFiles,
     mut left_out: Option<&mut LeftOut>,
+    confirm: Option<ConfirmDirectory>,
     explicit_copy: bool,
 ) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     // Before any audio is written: a session saved outside the write root changes nothing.
     crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    check_active_backup(&p)?;
     check_replaceable(&p)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
@@ -2651,7 +2742,13 @@ fn write_session_at(
                 .map_err(|_| EngineError::Io("missing audio file path is not valid Unicode".into()))?;
         }
         let reusable = |path: &Path| {
-            !src.unsaved && if explicit_copy { s.pool.get(src.id).is_some_and(|audio| holds_memory_audio(path, audio)) } else { file_found(path) }
+            if src.unsaved {
+                return false;
+            }
+            // A scoped save may have set this path without confirming it.
+            // Don't retire the checkpoint on the strength of a file name.
+            let audio = s.pool.get(src.id);
+            if explicit_copy || confirm.is_some() { audio.is_some_and(|a| holds_memory_audio(path, a)) } else { file_found(path) }
         };
         let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && reusable(&dir.join(&src.path));
         let shared = shared_paths.get(i).copied().unwrap_or(false);
@@ -2737,7 +2834,7 @@ fn write_session_at(
         };
         let mut store = || {
             let mut to = Storing { dir: &audio_dir, stem, named: &named, made: &mut made };
-            match store_long(&mut to, session, sources, audio, left_out.as_deref_mut()) {
+            match store_long(&mut to, session, sources, audio, left_out.as_deref_mut(), confirm.is_some()) {
                 Ok(Some(stored)) => return Ok(stored),
                 Ok(None) => {}
                 Err(err) => {
@@ -2801,6 +2898,11 @@ fn write_session_at(
                 hook();
             }
         });
+        // Streamed copies are checked when rebinding. Check short takes too,
+        // before publishing a project that could retire the last good copy.
+        if confirm.is_some() && soundcraft_mix::streamed(audio).is_none() && !holds_memory_audio(&audio_dir.join(&name), audio) {
+            return Err(EngineError::Io(format!("{name}: could not verify the saved audio. The recovery copy was kept.")));
+        }
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -2808,7 +2910,24 @@ fn write_session_at(
         }
         written += usize::from(new);
     }
-    if written > 0 {
+    // A scoped save may have updated the in-memory paths without confirming
+    // publication. Even with nothing queued, those WAVs still need their entry.
+    if let Some(sync) = confirm {
+        let local_audio = |src: &Source| {
+            let path = Path::new(&src.path);
+            !linked(src) && (path.starts_with("Audio Files") || path.starts_with(&audio_dir))
+        };
+        // A missing-media recovery may only have references to offline
+        // files. Skip their directory only if it is definitely absent.
+        // Still confirm every new or reused copy, and fail closed on errors.
+        let absent = || audio_dir.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !pending.is_empty()
+            || s.sources.iter().any(|src| local_audio(src) && s.pool.contains(src.id))
+            || s.sources.iter().any(local_audio) && !absent()
+        {
+            sync(&audio_dir)?;
+        }
+    } else if written > 0 {
         sync_dir(&audio_dir);
     }
     let text = match checked {
@@ -2829,7 +2948,7 @@ fn write_session_at(
         publish_session_copy(&p, text.as_bytes())?;
         return Ok((s, written, p));
     }
-    replace_file(&tmp, &p, text.as_bytes())?;
+    replace_file_checked(&tmp, &p, text.as_bytes(), confirm)?;
     Ok((s, written, p))
 }
 
@@ -2842,19 +2961,55 @@ fn unreachable_link(src: &Source, file: &Path) -> bool {
 /// Write `bytes` to `tmp`, flush it to disk and rename it over `file`, so `file` holds either the
 /// old or the new contents, never a mix.
 pub fn replace_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file_checked(tmp, file, bytes, None)
+}
+
+type ConfirmDirectory = fn(&Path) -> Result<()>;
+
+/// Publish a checkpoint marker with the same durability as a recovered project.
+pub(crate) fn replace_recovery_file(tmp: &Path, file: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file_checked(tmp, file, bytes, Some(confirm_directory))
+}
+
+fn replace_file_checked(tmp: &Path, file: &Path, bytes: &[u8], confirm: Option<ConfirmDirectory>) -> Result<()> {
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
     crate::file_access::check_write(tmp).map_err(EngineError::Io)?;
-    replace_with(tmp, file, write_synced(tmp, bytes))
+    publish_written(tmp, file, write_synced(tmp, bytes), confirm)
 }
 
 /// Renames `tmp` over `file` once it is `written`, or removes it when writing or renaming failed.
 /// The caller has checked both paths ([`crate::file_access::check_write`]).
 fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result<()> {
+    publish_written(tmp, file, written, None)
+}
+
+fn publish_written(tmp: &Path, file: &Path, written: std::io::Result<()>, confirm: Option<ConfirmDirectory>) -> Result<()> {
+    let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if let Err(err) = written.and_then(|()| readonly_target(file)).and_then(|()| std::fs::rename(tmp, file)) {
         let _ = std::fs::remove_file(tmp);
         return Err(EngineError::Io(format!("{}: {err}", file.display())));
     }
-    sync_dir(file.parent().unwrap_or(Path::new("")));
+    if let Some(sync) = confirm {
+        // Windows cannot flush directories through File::open. Flush the
+        // published file handle after replacement as well as the staging file.
+        #[cfg(windows)]
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.sync_all())
+            .map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
+        sync(dir)?;
+    } else {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
+fn confirm_directory(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
@@ -3728,10 +3883,14 @@ fn store_long(
     sources: &[usize],
     audio: &Arc<SourceAudio>,
     left_out: Option<&mut LeftOut>,
+    confirming: bool,
 ) -> Result<Option<Long>> {
     let Some(st) = soundcraft_mix::streamed(audio) else { return Ok(None) };
     let rate = session.sample_rate.hz();
-    if let Some(name) = saved_copy(to.dir, audio, rate) {
+    // A previous scoped save can leave this file waiting for confirmation.
+    // Compare its contents before releasing recovery, even when a replacement
+    // has the same size and timestamp as the original.
+    if !confirming && let Some(name) = saved_copy(to.dir, audio, rate) {
         return Ok(Some(Ok((name, false))));
     }
     let failed = std::cell::Cell::new(Failed::Before);
@@ -3755,7 +3914,7 @@ fn store_long(
 
 /// The browser holds all audio in memory.
 #[cfg(target_arch = "wasm32")]
-fn store_long(_: &mut Storing, _: &Session, _: &[usize], _: &Arc<SourceAudio>, _: Option<&mut LeftOut>) -> Result<Option<Long>> {
+fn store_long(_: &mut Storing, _: &Session, _: &[usize], _: &Arc<SourceAudio>, _: Option<&mut LeftOut>, _: bool) -> Result<Option<Long>> {
     Ok(None)
 }
 
@@ -5099,14 +5258,11 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 }
 
 /// Whether a record pass would record audio: [`plan_takes`] makes a take for a record-enabled,
-/// active audio track. Any other kind keeps its record button (a basic folder's may come from a
-/// session file) but records no audio, so it does not make the pass an audio one.
+/// active audio track that doesn't record its own output ([`refused_takes`]). Any other kind keeps
+/// its record button (a basic folder's may come from a session file) but records no audio, so it
+/// does not make the pass an audio one.
 pub fn records_audio(e: &Engine) -> bool {
-    e.session().tracks.iter().any(records_audio_on)
-}
-
-fn records_audio_on(t: &soundcraft_model::Track) -> bool {
-    t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive
+    take_inputs(e.session(), 0).next().is_some()
 }
 
 /// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
@@ -5119,13 +5275,10 @@ fn input_start(t: &soundcraft_model::Track) -> usize {
 
 /// The first record-enabled audio track whose input channels do not all exist on a device with
 /// `input_channels` ([`plan_takes`] refuses such a track), with its name and the number
-/// of input channels it needs ("In 3" on a mono track needs 3). A track with no input records
-/// silence and needs none.
+/// of input channels it needs ("In 3" on a mono track needs 3). A bus or no input needs none.
 pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, usize)> {
-    e.session()
-        .tracks
-        .iter()
-        .filter(|t| records_audio_on(t) && t.mixer.input != soundcraft_model::Route::None)
+    record::audio_takes(e.session())
+        .filter(|t| !matches!(t.mixer.input, soundcraft_model::Route::None | soundcraft_model::Route::Bus(_)))
         .map(|t| (t.name.clone(), input_start(t).saturating_add(t.channels())))
         .find(|(_, needed)| *needed > input_channels)
 }
@@ -5157,16 +5310,14 @@ impl std::fmt::Display for MissingInput {
     }
 }
 
-/// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2; with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL),
-/// which records silence) and a new take file `<track>_<NN>.wav` in the `Audio Files` of the
-/// session's folder (`unsaved_dir` until it is saved). A track whose input names a channel beyond
-/// the open input's `input_channels` is refused, never recorded from another channel. Only a
-/// one-channel input goes to every channel of a track that starts at In 1.
+/// The record-enabled audio tracks, each with what it records ([`take_inputs`]) and a new take file
+/// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
+/// A track whose input names a channel beyond the open input's `input_channels` is refused, never
+/// recorded from another channel.
 /// A name whose first file or any later part is already there, or is played by a source whose file
 /// is missing from that folder, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, TakePlan, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
@@ -5178,19 +5329,17 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
-    for t in s.tracks.iter().filter(|t| records_audio_on(t)) {
-        let first = input_start(t);
-        let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
-            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-        } else if input_channels == 1 && first == 0 {
-            // A one-channel microphone goes to every channel of the track.
-            vec![0; t.channels()]
-        } else {
-            (0..t.channels()).map(|k| first.saturating_add(k)).collect()
-        };
-        let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
-        if !missing.is_empty() {
-            return Err(EngineError::MissingInput(MissingInput { track: t.name.clone(), missing, available: input_channels, width: t.channels() }));
+    for (t, from) in take_inputs(s, input_channels) {
+        if let TakePlan::Input(inputs) = &from {
+            let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
+            if !missing.is_empty() {
+                return Err(EngineError::MissingInput(MissingInput {
+                    track: t.name.clone(),
+                    missing,
+                    available: input_channels,
+                    width: t.channels(),
+                }));
+            }
         }
         // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
         let name = sanitize_name(&t.name);
@@ -5203,7 +5352,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
             EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
         })?;
         chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
-        plan.push((t.id, inputs, path));
+        plan.push((t.id, from, path));
     }
     Ok(plan)
 }
@@ -6407,6 +6556,32 @@ mod export_replacement_tests {
         std::fs::set_permissions(&path, permissions).unwrap();
         path
     }
+    #[test]
+    fn save_as_cannot_reach_a_live_checkpoint_through_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let writer = crate::autosave::Autosaver::new(root.clone());
+        writer.write(Engine::default().session_arc(), None, None);
+        writer.flush().unwrap();
+        let active = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let checkpoint = active.join("version-0000000000000001/session.scraft");
+        let before = std::fs::read(&checkpoint).unwrap();
+        let missing = root.join("missing");
+        let hidden = missing.join("..").join(checkpoint.strip_prefix(&root).unwrap());
+        let mut e = Engine::default();
+        e.session_mut().name = "Different project".into();
+        assert!(e.execute("session.save_as", &serde_json::json!({"path": hidden, "replace": true})).is_err());
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(checkpoint).unwrap(), before);
+        assert!(e.path.is_none());
+
+        // A parent reached through an existing directory is unambiguous,
+        // even when the new project's own folders do not exist yet.
+        let outside = root.join("../Projects/New/Song.scraft");
+        e.execute("session.save_as", &serde_json::json!({"path": outside})).unwrap();
+        assert!(dir.path().join("Projects/New/Song.scraft").is_file());
+    }
+
     /// Saving over a read-only session is refused before a backup of it is rotated or audio is written.
     #[test]
     fn saving_over_a_readonly_session_changes_nothing_beside_it() {

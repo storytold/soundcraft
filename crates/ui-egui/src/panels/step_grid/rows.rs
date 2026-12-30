@@ -1,5 +1,5 @@
 //! The controls a Step Sequencer row has beside its name: how many steps it repeats and how long each one is.
-use super::{STEP_TICKS, row_name};
+use super::STEP_TICKS;
 use crate::SoundApp;
 use crate::localization::{error_text, text};
 use crate::panels::midi_editor::announce;
@@ -82,7 +82,7 @@ pub(super) fn controls(
     (change, focused)
 }
 
-pub(super) fn apply(app: &mut SoundApp, clip: u64, pitch: u8, mut params: Value) {
+pub(super) fn apply(app: &mut SoundApp, clip: u64, pitch: u8, row: &str, mut params: Value) {
     params["clip"] = json!(clip);
     params["pitch"] = json!(pitch);
     match app.run("midi.step_row", params) {
@@ -91,7 +91,7 @@ pub(super) fn apply(app: &mut SoundApp, clip: u64, pitch: u8, mut params: Value)
                 (Some(length), Some(size)) => summary(&Setup { length, size: size.to_string() }),
                 _ => text("Plain row").to_string(),
             };
-            announce(app, crate::localized_format!("{row}: {setup}", row = row_name(pitch), setup = setup));
+            announce(app, crate::localized_format!("{row}: {setup}", row = row, setup = setup));
         }
         Err(e) => {
             // Said here, so the status line only shows it.

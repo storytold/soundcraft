@@ -13,7 +13,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessIoCounters, IO_COUNTERS};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA, DefWindowProcW,
@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetPropW, GetWindow, GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow,
     IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
     SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION,
+    SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION,
     WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_NCDESTROY,
     WM_PARENTNOTIFY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
     WS_THICKFRAME,
@@ -340,6 +340,13 @@ impl HostWindow {
                 ShowWindow(h, SW_SHOW);
                 SetForegroundWindow(h);
             }
+        }
+    }
+
+    pub fn set_title(&self, title: &str) {
+        if let Some(h) = self.live() {
+            // SAFETY: a live window of this thread; a NUL-terminated string that outlives the call.
+            unsafe { SetWindowTextW(h, wide(title).as_ptr()) };
         }
     }
 
@@ -862,16 +869,34 @@ unsafe extern "system" fn in_front(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 /// it freed, and the plugin crashes. Messages of the app and of other plugins stay where they are, and
 /// so do those for windows a plugin gets from another library, unless they sit inside one of its own.
 pub fn deliver_waiting(code: *const c_void) {
+    // A window that keeps sending itself messages must not hold the app up, nor use up the time
+    // of the ones after it: each gets what a plugin leaves waiting for one, whatever the time.
+    deliver(code, &windows_of_thread(), 16, DELIVER_FOR);
+}
+
+/// The same between two blocks of an offline render, where no message loop runs: some instruments
+/// load their sounds through these messages and stay silent without them. A render calls it for every
+/// plugin after every block, so it looks for new windows only every [`LOOK_AGAIN`], and hands messages
+/// out for [`DELIVER_BETWEEN_BLOCKS`]; what is left waits for the next block. Each window gets one
+/// whatever the time, or a slow one could keep those after it from ever getting any.
+pub fn deliver_between_blocks(code: *const c_void) {
+    thread_local! {
+        static KNOWN: RefCell<Option<(std::time::Instant, Vec<HWND>)>> = const { RefCell::new(None) };
+    }
+    // Taken out for the time a plugin runs, which may get back here through a message loop of its own.
+    let known = KNOWN.take().filter(|(looked, _)| looked.elapsed() < LOOK_AGAIN);
+    let (looked, windows) = known.unwrap_or_else(|| (std::time::Instant::now(), windows_of_thread()));
+    deliver(code, &windows, 1, DELIVER_BETWEEN_BLOCKS);
+    KNOWN.set(Some((looked, windows)));
+}
+
+/// This thread's top-level and message-only windows. Goes through the message-only windows of all
+/// programs, some hundreds, which takes about a quarter of a millisecond.
+fn windows_of_thread() -> Vec<HWND> {
     unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> i32 {
         // SAFETY: `out` is the vector passed to `EnumThreadWindows` below, which outlives the call.
         unsafe { (*(out as *mut Vec<HWND>)).push(h) };
         1
-    }
-    let mut module = std::ptr::null_mut();
-    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    // SAFETY: with `FROM_ADDRESS` the second argument is an address, only looked up; `module` is writable.
-    if unsafe { GetModuleHandleExW(flags, code.cast(), &mut module) } == 0 {
-        return;
     }
     // SAFETY: takes no arguments and cannot fail.
     let thread = unsafe { GetCurrentThreadId() };
@@ -896,21 +921,35 @@ pub fn deliver_waiting(code: *const c_void) {
             }
             break;
         }
-        windows.push(h);
+        // SAFETY: accepts any handle, also one of a window that is gone by now.
+        if unsafe { GetWindowThreadProcessId(h, std::ptr::null_mut()) } == thread {
+            windows.push(h);
+        }
     }
+    windows
+}
+
+/// Hands the plugin whose code holds `code` the messages waiting for those of `windows` that are its
+/// own and hidden: `always` of them for each window, and more until `time` is up.
+fn deliver(code: *const c_void, windows: &[HWND], always: usize, time: std::time::Duration) {
+    let mut module = std::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: with `FROM_ADDRESS` the second argument is an address, only looked up; `module` is writable.
+    if unsafe { GetModuleHandleExW(flags, code.cast(), &mut module) } == 0 {
+        return;
+    }
+    // SAFETY: takes no arguments and cannot fail.
+    let thread = unsafe { GetCurrentThreadId() };
     let started = std::time::Instant::now();
-    for h in windows {
+    for &h in windows {
         // SAFETY: these accept any handle, also one of a window that is gone by now.
         let own = unsafe {
             GetWindowThreadProcessId(h, std::ptr::null_mut()) == thread
                 && GetWindowLongPtrW(h, GWLP_HINSTANCE) == module as isize
                 && IsWindowVisible(h) == 0
         };
-        // A window that keeps sending itself messages must not hold the app up, nor use up the time
-        // of the ones after it: each gets what a plugin leaves waiting for one, whatever the time.
-        const ALWAYS: usize = 16;
         let mut done = 0;
-        while own && done < 1000 && (done < ALWAYS || started.elapsed() < DELIVER_FOR) && dispatch(h, 0, 1) {
+        while own && done < 1000 && (done < always || started.elapsed() < time) && dispatch(h, 0, 1) {
             done += 1;
         }
     }
@@ -918,6 +957,13 @@ pub fn deliver_waiting(code: *const c_void) {
 
 /// The longest [`deliver_waiting`] keeps handing out messages.
 const DELIVER_FOR: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The longest [`deliver_between_blocks`] goes on to a next message: a plugin that never stops sending
+/// itself some must not make a render take many times as long.
+const DELIVER_BETWEEN_BLOCKS: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// How long [`deliver_between_blocks`] goes by the windows it found.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Dispatches up to `limit` messages waiting on this thread for `hwnd` (null: any window), only
 /// those numbered `only` unless that is 0. False once none is waiting.
@@ -940,6 +986,13 @@ fn dispatch(hwnd: HWND, only: u32, limit: usize) -> bool {
         }
     }
     true
+}
+
+/// How many times this process has read from files and devices, on any thread. `None` when Windows doesn't say.
+pub fn reads_of_process() -> Option<u64> {
+    let mut counters = IO_COUNTERS::default();
+    // SAFETY: the handle stands for this process and needs no closing; `counters` is writable.
+    (unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) } != 0).then_some(counters.ReadOperationCount)
 }
 
 /// The longest [`pump_timers`] goes on to a next timer.
