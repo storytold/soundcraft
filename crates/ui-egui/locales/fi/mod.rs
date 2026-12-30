@@ -15,6 +15,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "⬆" => "⬆",
         "<factory default>" => "<tehdasasetus>",
         "About SoundCraft" => "Tietoja SoundCraftista",
+        "Hide Others" => "Piilota muut",
+        "Hide SoundCraft" => "Piilota SoundCraft",
+        "Quit SoundCraft" => "Lopeta SoundCraft",
+        "Services" => "Palvelut",
+        "Settings..." => "Asetukset...",
+        "Show All" => "Näytä kaikki",
         "Add" => "Lisää",
         "Add a row below" => "Lisää rivi alle",
         "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers." => {
