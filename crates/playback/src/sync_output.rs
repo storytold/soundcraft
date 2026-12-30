@@ -979,7 +979,7 @@ impl Held {
             if answer.send(()).is_err() {
                 // The hold stopped waiting before this, and is not let go of yet: the inputs may
                 // have opened again beside what the open had open.
-                log::info!("MIDI output: a port being opened settled after the MIDI inputs opened again; they are opened again");
+                log::info!("MIDI output: a port being opened settled after the MIDI inputs stopped waiting; they are opened again");
                 SETTLED_LATE.store(true, std::sync::atomic::Ordering::Release);
                 self.late = true;
             }
@@ -1182,7 +1182,7 @@ fn drive_ports<C: SyncPort>(
     // Ended while a hold waits for an open under way, or after it stopped waiting (the `Output`
     // was dropped): the opening thread closes what it opens, and only then is the hold answered,
     // or, when it stopped waiting, the inputs told to open again. The worker does not wait for it.
-    // An open under way while no hold is is closed the same way, and nobody is told: a hold that
+    // An open under way while no hold is under way is closed the same way, and nobody is told: a hold that
     // comes before it has ended does not know of it.
     let (answer, draining) = (hold.answer.take(), hold.draining);
     open.end(Box::new(move || {

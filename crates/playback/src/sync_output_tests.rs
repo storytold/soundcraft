@@ -1845,6 +1845,51 @@ fn an_open_that_ends_after_its_hold_ran_out_but_before_its_release_says_so() {
     handle.thread().unpark();
 }
 
+/// An open that panics counts as one that failed: a hold waiting for it is answered, and the
+/// worker is not left waiting for it.
+#[test]
+fn a_hold_waiting_for_an_open_that_panics_is_answered() {
+    let _late = settled_late_tests();
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opener = {
+        let opens = opens.clone();
+        ports::Opener::new(move |_: &str| -> Result<(FakePort, Option<String>), String> {
+            opens.fetch_add(1, Relaxed);
+            let _ = gate.lock().unwrap().recv();
+            panic!("the MIDI system failed while opening");
+        })
+    };
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while opens.load(Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let workers = list_of(vec![worker.clone()]);
+    let (answered, answer) = channel();
+    let waiter = std::thread::spawn(move || {
+        let (held, all) = hold(workers, Duration::from_secs(4));
+        let _ = answered.send(all);
+        held
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lock(workers).holds == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    release.send(()).unwrap();
+    assert_eq!(answer.recv_timeout(Duration::from_secs(4)), Ok(true), "answered once the open has failed");
+    drop(waiter.join().unwrap());
+    lock(workers).forget(handle.thread().id());
+    drop(worker);
+    handle.thread().unpark();
+}
+
 /// A hold released while its answer still waits for an open, then held again before that open
 /// ends: the worker stays held until the second release.
 #[test]
@@ -1886,12 +1931,14 @@ fn a_second_hold_before_a_late_open_ends_keeps_the_ports_closed_until_it_is_let_
     std::thread::sleep(PARKED + Duration::from_millis(300));
     assert!(!stats.connected().contains("VOUT"), "held by the second hold");
     assert_eq!(opens.load(Relaxed), 1);
+    // The second hold stopped waiting before the open ended: let go of, the worker stays parked
+    // as one that settled late, then opens VOUT.
     drop(second);
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + PARKED + Duration::from_secs(4);
     while !stats.connected().contains("VOUT") && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(stats.connected().contains("VOUT"), "opened once let go of");
+    assert!(stats.connected().contains("VOUT"), "opened once let go of and no longer parked");
     lock(workers).forget(handle.thread().id());
     drop(worker);
     handle.thread().unpark();
