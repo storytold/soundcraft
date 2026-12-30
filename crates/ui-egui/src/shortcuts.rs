@@ -236,10 +236,11 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
 /// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
 /// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list.
-const REPEATING: [&str; 7] = [
+const REPEATING: [&str; 8] = [
     "view.zoom_in",
     "view.zoom_out",
     "view.waveform_zoom",
+    "view.midi_zoom",
     "ui.midi_zoom_in",
     "ui.midi_zoom_out",
     "ui.midi_zoom_in_vertical",
@@ -349,6 +350,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // must not wipe the main window's.
     if root {
         app.presses_after_panels.clear();
+        app.midi.keys_elsewhere = keys_are_elsewhere(app);
     }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -615,7 +617,7 @@ pub(crate) fn run_after_panels(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if !(midi_editor_drawn(app) && roll_has_pointer(app)) {
+        if !(notes_take_keys(app) && roll_has_pointer(app)) {
             dispatch(app, press, mac, windows);
             ctx.request_repaint();
         }
@@ -631,14 +633,16 @@ fn roll_pointer_decides(app: &SoundApp, press: Press, mac: bool, windows: bool) 
         Some(_) => false,
         None => press.mods.is_none() && matches!(press.key, Key::I | Key::O) && !given_to_command(press, mac),
     };
-    decides && midi_editor_drawn(app)
+    decides && notes_take_keys(app)
 }
 
 /// Runs what a press stands for. Returns whether it stood for anything.
 fn dispatch(app: &mut SoundApp, press: Press, mac: bool, windows: bool) -> bool {
     // The MIDI editor's own cut, copy, paste, duplicate, split and join run instead of the clip ones, and so does its
     // delete by a key given to Clear.
-    if notes_take(app, press, mac, windows) || given_to_command(press, mac) && deletes_notes(press, mac) && editor_has_notes(app) {
+    if notes_take(app, press, mac, windows)
+        || given_to_command(press, mac) && deletes_notes(press, mac) && notes_take_keys(app) && editor_has_notes(app)
+    {
         return true;
     }
     if let Some(id) = roll_zoom(app, press, mac) {
@@ -801,22 +805,23 @@ fn run_shortcut(app: &mut SoundApp, id: &str) {
 /// whatever else is selected: the other clips are out of sight there. With no clip open, Clear and Cut take
 /// nothing and say so. False when `id` is another command, or no editor is under the pointer.
 fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
-    use crate::panels::midi_editor::target_clip;
+    use crate::panels::midi_editor::{selected_clip, target_clip};
     if !matches!(id, "edit.select_all" | "edit.clear" | "edit.cut") {
         return false;
     }
     // (the MIDI Event List can float over the docked editor)
     let listed = event_list_has_pointer(app);
-    let on_screen = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
     let grid = app
         .docking_context
         .as_ref()
         .is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c) || crate::panels::roll_has_keyboard(c));
-    let docked = !listed && on_screen && midi_dock_drawn(app) && (grid || midi_dock_has_pointer(app));
+    let docked = !listed && midi_editor_front(app) && (grid || midi_dock_has_pointer(app));
     if !docked && !listed {
         return false;
     }
-    let Some(open) = target_clip(app) else {
+    // The list follows the track selection also while the editor stays on its clip.
+    let open_clip = if listed { selected_clip } else { target_clip };
+    let Some(open) = open_clip(app) else {
         if id == "edit.select_all" {
             return false;
         }
@@ -834,7 +839,8 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     let Some((track, part)) = selected_part(app, open) else { return true };
     let s = app.engine.session();
     if s.edit.selection != part || s.edit.selected_tracks != [track] {
-        let whole = s.find_clip(open).is_some_and(|(_, c)| c.range() == part);
+        // Selecting the list's clip itself would open it in the editor too, which stays on another.
+        let whole = target_clip(app) == Some(open) && s.find_clip(open).is_some_and(|(_, c)| c.range() == part);
         let only = if whole { json!({"clips": [open]}) } else { json!({"tracks": [track], "start": part.start, "end": part.end, "exact": true}) };
         let _ = app.run("edit.select", only);
     }
@@ -844,7 +850,7 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
         return true;
     }
     // In Shuffle the next clip moves into the gap: the next Delete must not take it as well.
-    if target_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
+    if open_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
         let _ = app.run("edit.select", json!({"start": part.start}));
     }
     true
@@ -1050,7 +1056,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
                 // No MIDI target can consume the notes any more: drop the stale selection.
                 app.midi.selected.clear();
             }
-            if midi_editor_drawn(app) && !app.midi.selected.is_empty() {
+            if notes_take_keys(app) && !app.midi.selected.is_empty() {
                 return false;
             }
             run_shortcut(app, "edit.clear");
@@ -1059,12 +1065,12 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // +/- nudge the notes selected in the MIDI editor, not the clips. With an audio clip selected since, the editor
         // has no clip and its old note selection counts for nothing.
         Key::Plus | Key::Equals | Key::Minus
-            if plain && midi_editor_drawn(app) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some() =>
+            if plain && notes_take_keys(app) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some() =>
         {
             true
         }
         // I and O set the range's ends while the pointer is over the piano roll.
-        Key::I | Key::O if plain && midi_editor_drawn(app) && roll_has_pointer(app) => true,
+        Key::I | Key::O if plain && notes_take_keys(app) && roll_has_pointer(app) => true,
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
         Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && edit_has_keys(app) => {
             let step = if key == Key::Minus { -1 } else { 1 };
@@ -1167,6 +1173,9 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         Key::ArrowLeft | Key::ArrowRight if plain && edit_has_keys(app) && !piano_roll_has_pointer(app) => {
             centre_on_selection(app, key == Key::ArrowRight)
         }
+        // Previous and next pattern are the MIDI Editor's: with it out of sight the keys do nothing, rather than
+        // move the edit selection to another clip.
+        Key::ArrowUp | Key::ArrowDown if mods_match(Modifiers::ALT, m, mac) => !midi_editor_front(app),
         // Commands Keyboard Focus: single-key editing (Edit window only).
         k if !m.command
             && !m.alt
@@ -1199,6 +1208,12 @@ fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_js
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
+        Key::OpenBracket | Key::CloseBracket | Key::OpenCurlyBracket | Key::CloseCurlyBracket
+            if mods_match(Modifiers::COMMAND | Modifiers::SHIFT, m, mac) =>
+        {
+            let zoom_in = matches!(key, Key::CloseBracket | Key::CloseCurlyBracket);
+            Some(("view.midi_zoom", json!({"factor": if zoom_in { 2.0 } else { 0.5 }})))
+        }
         _ => None,
     }
 }
@@ -1222,8 +1237,8 @@ fn roll_zoom(app: &SoundApp, Press { key, physical, mods }: Press, mac: bool) ->
         "view.zoom_in" => Some("ui.midi_zoom_in"),
         "view.zoom_out" => Some("ui.midi_zoom_out"),
         "view.zoom_fit" => Some("ui.midi_fit"),
-        // The waveform zoom's keys change the height of the rows.
-        "view.waveform_zoom" => {
+        // The vertical zooms' keys change the height of the rows.
+        "view.waveform_zoom" | "view.midi_zoom" => {
             Some(if params["factor"].as_f64().is_some_and(|f| f < 1.0) { "ui.midi_zoom_out_vertical" } else { "ui.midi_zoom_in_vertical" })
         }
         _ => None,
@@ -1442,15 +1457,33 @@ fn edit_has_keys(app: &SoundApp) -> bool {
 /// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
-fn midi_editor_drawn(app: &SoundApp) -> bool {
-    piano_roll_shown(app)
-        // The Mix window has no MIDI Editor, and leaves the rect as it was. A key pressed in one of its own never
-        // reaches the editor.
-        && edit_has_keys(app)
-        && midi_dock_drawn(app)
+pub(crate) fn midi_editor_drawn(app: &SoundApp) -> bool {
+    // A key pressed in a Mix window of its own never reaches the editor.
+    piano_roll_shown(app) && edit_has_keys(app) && midi_editor_front(app)
 }
 
-/// [`midi_editor_drawn`] in any of its views.
+/// Whether a key can mean the notes selected in the piano roll: it is on screen, and the key isn't for something else
+/// ([`keys_are_elsewhere`]).
+fn notes_take_keys(app: &SoundApp) -> bool {
+    midi_editor_drawn(app) && !keys_are_elsewhere(app)
+}
+
+/// Whether a key now is not for the notes selected in the piano roll: the editor stays on a clip the selection has
+/// left, the pointer isn't over the editor, and no note in the roll has the keyboard.
+pub(crate) fn keys_are_elsewhere(app: &SoundApp) -> bool {
+    use crate::panels::midi_editor::{selected_clip, target_clip};
+    let over_editor =
+        midi_dock_has_pointer(app) && !window_has_pointer(app, crate::panels::windows::EVENT_LIST) && !window_has_pointer(app, "Score Editor");
+    let focused = app.docking_context.as_ref().is_some_and(crate::panels::roll_has_keyboard);
+    selected_clip(app) != target_clip(app) && !over_editor && !focused
+}
+
+/// Whether the MIDI editor is on screen, in any of its views. The Mix window has none, and leaves the rect as it was.
+fn midi_editor_front(app: &SoundApp) -> bool {
+    (app.ui.mix_separate || app.ui.window == MainWindow::Edit) && midi_dock_drawn(app)
+}
+
+/// Whether the MIDI editor's dock drew it, in any of its views.
 fn midi_dock_drawn(app: &SoundApp) -> bool {
     app.ui.show_midi_editor
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
@@ -1507,7 +1540,7 @@ pub(crate) fn pressed_for_itself(i: &egui::InputState, key: Key, mac: bool, fits
 /// they work, and the others wherever it is.
 fn notes_take(app: &SoundApp, press: Press, mac: bool, windows: bool) -> bool {
     let Some(action) = note_key(press, mac, windows) else { return false };
-    midi_editor_drawn(app)
+    notes_take_keys(app)
         && match action {
             NoteKey::Paste => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
             NoteKey::Split => roll_has_pointer(app) && !app.midi.selected.is_empty(),
@@ -1575,10 +1608,12 @@ fn midi_dock_has_pointer(app: &SoundApp) -> bool {
 
 /// Whether the pointer is over the MIDI Event List window.
 fn event_list_has_pointer(app: &SoundApp) -> bool {
-    app.ui.show_event_list
-        && app.docking_context.as_ref().is_some_and(|c| {
-            c.pointer_hover_pos().and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.id == egui::Id::unique(crate::panels::windows::EVENT_LIST))
-        })
+    app.ui.show_event_list && window_has_pointer(app, crate::panels::windows::EVENT_LIST)
+}
+
+/// Whether the pointer is over the floating window with this id.
+fn window_has_pointer(app: &SoundApp, id: &str) -> bool {
+    app.docking_context.as_ref().is_some_and(|c| c.pointer_hover_pos().and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.id == egui::Id::unique(id)))
 }
 
 /// The MIDI editor is open on the piano roll: the Step Sequencer view has no notes to select or move.
@@ -2121,11 +2156,12 @@ mod tests {
     #[test]
     fn the_keys_of_a_command_run_that_command() {
         // The texts that stand for several keys; those have code of their own.
-        const SEVERAL_KEYS: [&str; 9] = [
+        const SEVERAL_KEYS: [&str; 10] = [
             "F1-F4, Alt+1-4, `",
             "Cmd+Alt+0-5",
             "Cmd+Ctrl+1-5",
             "Cmd+Alt+[ / ]",
+            "Cmd+Shift+[ / ]",
             "Shift+=/-",
             "Alt+Shift+=/-",
             "Plus/Minus",
@@ -2184,7 +2220,9 @@ mod tests {
                     let asked = asked.dialogs.open.as_ref().map(std::mem::discriminant);
                     assert_eq!(Some(std::mem::discriminant(opened)), asked, "{shortcut:?} opened {opened:?}, mac: {mac}");
                 } else if taken {
-                    assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
+                    // The pattern keys do nothing while the MIDI Editor is out of sight, as it is here.
+                    let ran = (!command.id.starts_with("midi.pattern_")).then_some(command.id);
+                    assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), ran, "{shortcut:?}, mac: {mac}");
                 }
             }
             for (id, _, _, _) in crate::menus::UI_COMMANDS {
@@ -2363,6 +2401,24 @@ mod tests {
                 }
             });
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn midi_zoom_keys_accept_brackets_and_curly_brackets() {
+        for (mac, mods) in [(true, Modifiers { shift: true, ..MAC_CMD }), (false, Modifiers { shift: true, ..PC_CTRL })] {
+            for (in_key, out_key) in [(Key::CloseBracket, Key::OpenBracket), (Key::CloseCurlyBracket, Key::OpenCurlyBracket)] {
+                let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 1.0);
+                let (id, params) = super::zoom_key(in_key, mods, mac).expect("zoom in key");
+                assert_eq!(id, "view.midi_zoom");
+                app.run(id, params).unwrap();
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 2.0);
+                let (id, params) = super::zoom_key(out_key, mods, mac).expect("zoom out key");
+                assert_eq!(id, "view.midi_zoom");
+                app.run(id, params).unwrap();
+                assert_eq!(soundcraft_engine::midi_zoom(&app.engine.session().edit), 1.0);
+            }
         }
     }
 }

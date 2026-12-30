@@ -1158,8 +1158,11 @@ fn an_open_step_menu_keeps_its_row_when_that_row_goes() {
     assert_eq!(notes(&h), [(50, 0), (50, 960), (50, 1920), (50, 2880)]);
     // Opened again it works on the row the cursor is in by then.
     press(&mut h, Key::Escape);
-    // The row above, which is in view.
-    h.query_all_by_role(Role::Cell).find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("(F#1), step 2"))).unwrap().click();
+    // The row above, brought into view.
+    let above = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l.ends_with("(F#1), step 2"));
+    h.query_all_by_role(Role::Cell).find(above).unwrap().scroll_to_me();
+    h.run_steps(3);
+    h.query_all_by_role(Role::Cell).find(above).unwrap().click();
     h.run_steps(3);
     click_button(&mut h, "Fill");
     click_button(&mut h, "Every 4th step");

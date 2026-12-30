@@ -345,7 +345,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     if h >= 37.0 && !is_master {
         // A basic folder has no audio path yet, so it has nothing to solo or mute.
         let (records, mixes) = (track.kind.has_playlist(), track.kind != TrackKind::BasicFolder);
-        let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
+        let implied = soundcraft_mix::solo_shades(app.engine.session(), track);
         let record_safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
         let keys = [
             (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
@@ -371,8 +371,11 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 HeaderKey::Input => resp.on_hover_text(crate::solo_mute::record_input_hint(video)),
                 HeaderKey::Solo | HeaderKey::Mute => resp,
             };
-            if key == HeaderKey::Solo && m.solo_safe {
+            if key == HeaderKey::Solo && crate::solo_mute::shows_solo_safe(app.engine.session(), track) {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
+            }
+            if key == HeaderKey::Solo {
+                crate::solo_mute::solo_press(app, &resp);
             }
             if resp.clicked() {
                 let mods = ui.input(|i| i.modifiers);
