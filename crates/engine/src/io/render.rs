@@ -818,7 +818,7 @@ mod long_render_tests {
     type Call = (&'static str, fn(u64, u64) -> Value);
 
     /// What can run on a worker thread: one of each kind.
-    const APART: [Call; 8] = [
+    const APART: [Call; 11] = [
         ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
         ("audiosuite.process", |_, c| json!({"process": "gain", "params": {"db": 3.0}, "clips": [c]})),
         ("audiosuite.process", |_, c| json!({"process": "maximizer", "clips": [c]})),
@@ -826,7 +826,10 @@ mod long_render_tests {
         ("audiosuite.process", |_, c| json!({"process": "pitch_shift", "params": {"semitones": 3.0}, "clips": [c]})),
         ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
         ("track.commit", |t, _| json!({"tracks": [t]})),
+        ("track.bounce", |t, _| json!({"tracks": [t]})),
         ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
+        ("clip.gain_render", |_, c| json!({"clips": [c]})),
+        ("clip.effects_render", |_, c| json!({"clips": [c]})),
     ];
 
     /// Run on a worker thread, a command does what it does run at once: the same document and audio,
@@ -963,9 +966,11 @@ mod long_render_tests {
         let (mut e, t, _) = session_with_a_clip();
         e.execute("track.new", &json!({"format": "stereo"})).unwrap();
         let other = e.session().tracks[1].id;
-        let commit = |e: &Engine, tracks: Value| e.work("track.commit", &json!({"tracks": tracks})).is_ok();
         e.session_mut().track_mut(other).unwrap().mixer.inserts[1] = Some(soundcraft_model::Insert::new("clap:does.not.exist"));
-        assert!(commit(&e, json!([t])) && !commit(&e, json!([other.0])) && !commit(&e, json!([t, other.0])));
+        for command in ["track.commit", "track.bounce"] {
+            let commit = |tracks: Value| e.work(command, &json!({"tracks": tracks})).is_ok();
+            assert!(commit(json!([t])) && !commit(json!([other.0])) && !commit(json!([t, other.0])), "{command}");
+        }
     }
 
     /// What a plugin's window, playback or a scroll changes meanwhile is kept, and Undo takes back
@@ -986,6 +991,39 @@ mod long_render_tests {
         assert!(is.mixer == was.mixer && is.automation == was.automation && e.session().edit == now.edit);
         assert!(is.playlists != was.playlists);
         assert!(e.undo() && e.session().tracks == now.tracks);
+    }
+
+    /// Clip Effects are kept with the view settings. Rendering them takes them off the clip, also when
+    /// the view scrolled meanwhile, and leaves another clip's alone.
+    #[test]
+    fn rendering_clip_effects_apart_takes_them_off_while_the_view_scrolls() {
+        let (mut e, t, c) = session_with_a_clip();
+        e.execute("edit.duplicate", &json!({"tracks": [t], "start": 0, "end": LEN})).unwrap();
+        let other = e.session().track(TrackId(t)).unwrap().clips().iter().map(|c| c.id.0).find(|id| *id != c).unwrap();
+        for clip in [c, other] {
+            e.execute("clip.effects_set", &json!({"clips": [clip], "params": {"gain": 3.0}})).unwrap();
+        }
+        let effects = |e: &Engine, clip: u64| e.session().edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{clip}.")));
+        assert!(effects(&e, c) && effects(&e, other));
+        let p = json!({"clips": [c]});
+        let render = |e: &Engine| e.work("clip.effects_render", &p).unwrap().run().unwrap();
+
+        let done = render(&e);
+        e.execute("view.scroll", &json!({"to": 500})).unwrap();
+        let view = e.session().edit.clone();
+        assert!(e.offer_work(done));
+        e.execute("clip.effects_render", &p).unwrap();
+        assert!(!effects(&e, c) && effects(&e, other));
+        let mut now = e.session().edit.clone();
+        let of_c = format!("clip_fx.{c}.");
+        now.values.extend(view.values.iter().filter(|(k, _)| k.starts_with(&of_c)).map(|(k, v)| (k.clone(), *v)));
+        assert!(now == view, "the scrolled view stays");
+        assert!(e.undo() && effects(&e, c));
+
+        // Changed while they were rendered, they aren't what was heard.
+        let done = render(&e);
+        e.execute("clip.effects_set", &json!({"clips": [c], "params": {"gain": 6.0}})).unwrap();
+        assert!(!e.offer_work(done));
     }
 
     /// Moving the playhead during the run takes away the selection the command began with. It is

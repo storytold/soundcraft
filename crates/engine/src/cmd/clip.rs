@@ -1,5 +1,6 @@
 //! Clip menu commands.
 use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, str_param, track_param};
+use soundcraft_dsp::follow::part;
 use soundcraft_model::ClipId;
 use soundcraft_time::Samples;
 
@@ -100,9 +101,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("clip.gain_nudge_down", "Nudge Clip Gain Down", [], Some("Ctrl+Shift+Down"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, -1.0)),
         cmd!("clip.gain_render", "Render", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
             let ids = clip_ids_param(e, p);
+            let all = ids.len().max(1) as f32;
             let mut n = 0;
-            for id in ids {
-                if crate::io::render_clip_gain(e, "clip.gain_render", id)? {
+            for (i, id) in ids.into_iter().enumerate() {
+                if part(i as f32 / all, (i + 1) as f32 / all, || crate::io::render_clip_gain(e, "clip.gain_render", id))? {
                     n += 1
                 }
             }

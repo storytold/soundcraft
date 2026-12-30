@@ -9,17 +9,21 @@ use crate::dirty::same_document;
 use crate::{Clipboard, Engine, EngineError, Result, find_command, io, panic_message};
 use serde_json::Value;
 use soundcraft_dsp::follow::Follow;
-use soundcraft_model::Session;
+use soundcraft_model::{EditState, Session};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The commands that can run this way. They only change the document and the
 /// clipboard.
-const COMMANDS: [&str; 7] = [
+const COMMANDS: [&str; 10] = [
     "audiosuite.process",
+    "clip.effects_render",
+    "clip.gain_render",
     "edit.consolidate",
     "edit.copy_audio_as_midi",
     "edit.separate_at_transients",
     "edit.strip_silence",
+    "track.bounce",
     "track.commit",
     "track.split_into_mono",
 ];
@@ -141,7 +145,7 @@ impl Engine {
             return Err(EngineError::Unsupported(format!("`{id}` can't run in the background")));
         }
         self.check_available(spec, params)?;
-        if id == "track.commit" && crate::cmd::track::commit_runs_hosted_plugins(self, params) {
+        if matches!(id, "track.commit" | "track.bounce") && crate::cmd::track::commit_runs_hosted_plugins(self, params) {
             return Err(EngineError::Unsupported("hosted plugins run only on the thread that made them".into()));
         }
         Ok(Work {
@@ -180,6 +184,16 @@ impl Engine {
     }
 }
 
+/// The clips' effects, taken out of the view and edit settings they are kept among.
+fn take_clip_effects(edit: &mut EditState) -> (BTreeMap<String, f64>, BTreeSet<String>) {
+    let of_clip = |key: &str| key.starts_with("clip_fx.");
+    let (values, rest) = std::mem::take(&mut edit.values).into_iter().partition(|(key, _)| of_clip(key));
+    edit.values = rest;
+    let (flags, rest) = std::mem::take(&mut edit.flags).into_iter().partition(|key| of_clip(key));
+    edit.flags = rest;
+    (values, flags)
+}
+
 /// `made` with what changed from `start` to `now` in each track's mixer, instrument and automation and
 /// in the view and edit settings. `None` when anything else changed, or `made` changed the same thing.
 /// A plugin's own window stays usable while a command renders, and playback goes on: neither must
@@ -194,7 +208,15 @@ fn carry_over(start: &Session, now: &Session, made: &Session) -> Option<Session>
         Some(())
     }
     let (mut rest, mut made) = (now.clone(), made.clone());
-    carry(&start.edit, &mut rest.edit, Some(&mut made.edit))?;
+    // A command may take off the effects it rendered while the view scrolls: each is carried alone.
+    let mut was = start.edit.clone();
+    let (fx_was, mut fx_rest, mut fx_made) = (take_clip_effects(&mut was), take_clip_effects(&mut rest.edit), take_clip_effects(&mut made.edit));
+    carry(&fx_was, &mut fx_rest, Some(&mut fx_made))?;
+    carry(&was, &mut rest.edit, Some(&mut made.edit))?;
+    for (edit, (values, flags)) in [(&mut rest.edit, fx_rest), (&mut made.edit, fx_made)] {
+        edit.values.extend(values);
+        edit.flags.extend(flags);
+    }
     for t in &mut rest.tracks {
         let was = start.track(t.id)?;
         carry(&was.mixer, &mut t.mixer, made.track_mut(t.id).map(|m| &mut m.mixer))?;

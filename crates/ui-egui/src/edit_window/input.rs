@@ -682,7 +682,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ("Send to Back", "clip.send_to_back"),
     ] {
         if menu_button(ui, label, cmd, same_clips) {
-            let _ = app.run(cmd, target.clone());
+            let _ = crate::work::run(app, cmd, target.clone());
         }
     }
     // Split and join act on the edit selection, as their Edit menu items do; each is offered only

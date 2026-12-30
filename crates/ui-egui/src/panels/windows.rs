@@ -1123,7 +1123,7 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = app.run("clip.effects_bypass", json!({"clips": [cid.0]}));
             }
             if ui.button(crate::localization::text("Render")).clicked() {
-                let _ = app.run("clip.effects_render", json!({"clips": [cid.0]}));
+                let _ = crate::work::run(app, "clip.effects_render", json!({"clips": [cid.0]}));
             }
             if ui.button(crate::localization::text("Clear")).clicked() {
                 let _ = app.run("edit.clear_clip_effects", json!({"clips": [cid.0]}));
