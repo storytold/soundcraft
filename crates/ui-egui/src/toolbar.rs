@@ -799,7 +799,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2, fac
         icons::draw(ui.painter(), r, "loop", ink);
         icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 10.0)), "play", ink);
     } else {
-        icons::draw(ui.painter(), r.shrink(5.0), "play", ink);
+        icons::draw(ui.painter(), r.shrink(3.0), "play", ink);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
@@ -868,7 +868,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         let resp = keys::button(id, &tip("Stop (Space)", "transport.stop", mac)).show_at(&mut top, r).response;
         face(ui.painter(), r, &resp, off_fill(&t, resp.hovered()));
         show_focus(ui.painter(), r, &resp);
-        icons::draw(ui.painter(), r.shrink(5.0), "stop", if playing { t.text } else { t.accent });
+        icons::draw(ui.painter(), r.shrink(3.0), "stop", if playing { t.text } else { t.accent });
         if resp.clicked() {
             let _ = app.run("transport.stop", json!({}));
         }
@@ -879,7 +879,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         let resp = keys::button(id, &name).selected(recording).show_at(&mut top, r).response;
         face(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { off_fill(&t, resp.hovered()) });
         show_focus(ui.painter(), r, &resp);
-        icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
+        icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
         if let Some(why) = app.record_hint() {
             // Below the whole group, so the hint covers none of its buttons.
             let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));

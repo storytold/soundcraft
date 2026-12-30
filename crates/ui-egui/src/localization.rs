@@ -539,6 +539,11 @@ mod tests {
             assert!(ratio.contains("12,500"), "{language:?}: {ratio}");
             assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
         }
+        // The MIDI inputs section's errors (soundcraft_playback::midi): the system's reason stays as it is.
+        let _scope = enter(Language::PortugueseBrazil);
+        assert_eq!(error_text("MIDI is not available: no MIDI service"), "MIDI não está disponível: no MIDI service");
+        assert_eq!(error_text("the system's MIDI service failed"), "o serviço MIDI do sistema falhou");
+        assert_ne!(error_text("MIDI devices are not supported on this system yet"), "MIDI devices are not supported on this system yet");
     }
 
     #[test]

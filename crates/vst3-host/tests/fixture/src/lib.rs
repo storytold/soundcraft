@@ -9,7 +9,8 @@
 //!   Reports 3 samples of latency, 16 in mode C (at once, but never announced with
 //!   `restartComponent`, like a plugin that announces it later from a timer). State: the component
 //!   stores the gain (one LE f64), the controller the Freq value, latest connection report and
-//!   Shape value (three LE f64s; Shape may be left out). The controller is introduced by a component message while the halves connect
+//!   Shape value (three LE f64s; Shape may be left out), then the track name the host last gave its
+//!   `IInfoListener` (UTF-8; nothing before it was given one, and not read back). The controller is introduced by a component message while the halves connect
 //!   and reports no parameters before that answer. In an offline `process` the component posts a
 //!   message to the controller through its connection point (like NI's content-driven processors);
 //!   the controller's `notify` reports the thread it ran on both in its state and as a Level edit —
@@ -61,6 +62,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::{c_char, c_int, c_void};
+use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use vst3::Steinberg::Vst::*;
@@ -502,6 +504,8 @@ struct GainController {
     /// The host's component handler, kept so `notify` can report back as an edit.
     handler: Mutex<Option<ComPtr<IComponentHandler>>>,
     conn_check: Mutex<ConnCheck>,
+    /// The track name from the host's last `setChannelContextInfos` (empty before one).
+    channel: Mutex<String>,
     _live: Live,
 }
 
@@ -572,7 +576,27 @@ impl Drop for GainController {
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController, IConnectionPoint, IMidiMapping);
+    type Interfaces = (IEditController, IConnectionPoint, IMidiMapping, ChannelContext::IInfoListener);
+}
+
+impl ChannelContext::IInfoListenerTrait for GainController {
+    unsafe fn setChannelContextInfos(&self, list: *mut IAttributeList) -> tresult {
+        check_controller_thread(&self.thread);
+        let Some(l) = (unsafe { ComRef::from_raw(list) }) else { return kInvalidArgument };
+        let mut name: String128 = [0; 128];
+        if unsafe { l.getString(ChannelContext::kChannelNameKey, name.as_mut_ptr(), size_of::<String128>() as u32) } != kResultOk {
+            return kResultFalse;
+        }
+        let units: Vec<u16> = name.iter().copied().take_while(|&c| c != 0).collect();
+        let mut length = 0i64;
+        let told = if unsafe { l.getInt(ChannelContext::kChannelNameLengthKey, &mut length) } == kResultOk && length == units.len() as i64 {
+            String::from_utf16_lossy(&units)
+        } else {
+            "(a name length that does not match the name)".to_string()
+        };
+        *self.channel.lock().unwrap() = told;
+        kResultOk
+    }
 }
 
 impl IMidiMappingTrait for GainController {
@@ -701,12 +725,13 @@ impl IEditControllerTrait for GainController {
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
-        let mut bytes = [0u8; 24];
+        let mut bytes = vec![0u8; 24];
         bytes[..8].copy_from_slice(&f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes());
         bytes[8..16].copy_from_slice(&self.conn_report.load(Ordering::Relaxed).to_le_bytes());
         bytes[16..].copy_from_slice(&f64::from_bits(self.shape.load(Ordering::Relaxed)).to_le_bytes());
+        bytes.extend_from_slice(self.channel.lock().unwrap().as_bytes());
         let mut n = 0;
-        unsafe { s.write(bytes.as_mut_ptr().cast(), 24, &mut n) }
+        unsafe { s.write(bytes.as_mut_ptr().cast(), bytes.len() as i32, &mut n) }
     }
     unsafe fn getParameterCount(&self) -> i32 {
         check_controller_thread(&self.thread);
@@ -1776,6 +1801,9 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         set_up_late_state();
         let cid = unsafe { *(cid as *const TUID) };
+        if cid != GAIN_CTRL_CID {
+            note_made(cid == SYNTH_CID);
+        }
         let unknown = if cid == GAIN_CID && ONE_COPY.load(Ordering::SeqCst) && GAINS.load(Ordering::SeqCst) > 0 {
             None
         } else if cid == GAIN_CID {
@@ -1802,6 +1830,7 @@ impl IPluginFactoryTrait for Factory {
                 conn_report: AtomicU64::new(f64::NAN.to_bits()),
                 handler: Mutex::new(None),
                 conn_check: Mutex::new(ConnCheck::default()),
+                channel: Mutex::new(String::new()),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
@@ -1959,6 +1988,32 @@ fn module_entry() -> bool {
         unsafe { atexit(static_teardown) };
     }
     true
+}
+
+/// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
+/// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
+/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+fn note_made(synth: bool) {
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
+        writeln!(log, "{}", std::process::id()).expect("fixture log");
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
+        while !std::path::Path::new(&path).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
+        std::process::abort();
+    }
 }
 
 /// Called whenever the factory makes a plugin object.

@@ -36,6 +36,7 @@ pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
 mod scroll_to_track;
+pub mod send_new_track;
 pub(crate) mod setup_forms;
 pub mod spot;
 mod value_forms;
@@ -51,6 +52,8 @@ pub enum Dialog {
         error: String,
     },
     NewTracks(new_tracks::NewTracks),
+    // A send's "new track...": the track the send will feed.
+    SendToNewTrack(send_new_track::SendToNewTrack),
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
     NewSession {
         name: String,
@@ -80,6 +83,12 @@ pub enum Dialog {
     },
     RenameClip {
         id: ClipId,
+        name: String,
+    },
+    // The MIDI Editor's piano keys › Name…: the name of one key of a track; empty for none.
+    NameKey {
+        track: TrackId,
+        key: u8,
         name: String,
     },
     BatchRenameTracks(Box<crate::batch_rename::BatchRename>),
@@ -402,6 +411,7 @@ impl Dialogs {
         self.open.as_ref().map(|d| match d {
             Dialog::RelinkAudio { .. } => "relink_audio",
             Dialog::NewTracks(_) => "new_tracks",
+            Dialog::SendToNewTrack(_) => "send_new_track",
             Dialog::NewSession { .. } => "new_session",
             Dialog::TrackBounce(_) => "track_bounce",
             Dialog::Bounce { .. } => "bounce",
@@ -410,6 +420,7 @@ impl Dialogs {
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
             Dialog::RenameClip { .. } => "rename_clip",
+            Dialog::NameKey { .. } => "name_key",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
             Dialog::MemoryLocation(_) => "edit_memory_location",
             Dialog::RenamePath { .. } => "rename_path",
@@ -476,6 +487,7 @@ impl Dialogs {
                     | Dialog::RenameTrack { .. }
                     | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
+                    | Dialog::NameKey { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
@@ -490,6 +502,7 @@ impl Dialogs {
                     | Dialog::KeyChange { .. }
                     | Dialog::Position(_)
                     | Dialog::ScrollToTrack(_)
+                    | Dialog::SendToNewTrack(_)
             )
         ) {
             self.open = None;
@@ -512,6 +525,10 @@ impl Dialogs {
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
+    }
+
+    pub(crate) fn open_name_key(&mut self, track: TrackId, key: u8, name: &str) {
+        self.set(Dialog::NameKey { track, key, name: name.to_string() });
     }
 
     /// Rename… on the Input or Output selector `origin`: renames the bus (`bus`) or output path called `old`.
@@ -632,6 +649,7 @@ impl Dialogs {
                     | Dialog::ScrollToTrack(_)
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
+                    | Dialog::NameKey { .. }
                     | Dialog::ClipGain { .. }
                     | Dialog::AutoRename { .. }
                     | Dialog::Elastic { .. }
@@ -1427,6 +1445,7 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
 fn dialog_title(d: &Dialog) -> &str {
     match d {
         Dialog::NewTracks(_) => "New Tracks",
+        Dialog::SendToNewTrack(_) => "New Track",
         Dialog::NewSession { .. } => "New Session",
         Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
         Dialog::Bounce { .. } => "Bounce Mix",
@@ -1435,6 +1454,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::BatchRenameTracks(_) => "Batch Rename Tracks",
         Dialog::RenameClip { .. } => "Rename Clip",
+        Dialog::NameKey { .. } => "Name Key",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
         Dialog::MemoryLocation(_) => "Edit Memory Location",
         Dialog::RenamePath { bus: true, .. } => "Rename Bus",
@@ -1601,6 +1621,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         match &mut d {
             form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
             Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
+            Dialog::SendToNewTrack(d) => action = d.show(ui, enter).map(|params| ("mix.send_new_track".into(), params)),
             Dialog::TrackBounce(request) => {
                 action = request.form(ui, &mut app.engine, enter, first_frame).map(|params| ("track.bounce".into(), params));
             }
@@ -1782,6 +1803,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             | Dialog::MemoryLocation(_)
             | Dialog::RenameTrack { .. }
             | Dialog::RenameClip { .. }
+            | Dialog::NameKey { .. }
             | Dialog::AutoRename { .. } => {}
             Dialog::Spot(d) => {
                 d.refresh(app.engine.session(), app.engine.revision);
@@ -2094,7 +2116,13 @@ fn submit_dialog(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, cmd: &
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Value) -> bool {
+fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, mut params: Value) -> bool {
+    // A new send starts at the Sends Default to preference, as from the send menu; re-targeting keeps the send's level.
+    if let Dialog::SendToNewTrack(d) = d
+        && d.new_send
+    {
+        params["level_db"] = json!(app.ui.sends_default.level_db());
+    }
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
@@ -2114,6 +2142,12 @@ fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Valu
                 app.dialogs.pending_session = None;
             }
             report(app, cmd, &v);
+            // As with a new bus, a new send opens its Send window, so its fader is on screen.
+            if let Dialog::SendToNewTrack(d) = d
+                && d.new_send
+            {
+                app.ui.send_window = Some((d.track, d.slot));
+            }
         }
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
@@ -4077,8 +4111,8 @@ mod tests {
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
         assert!(app.engine.transport.recording);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
-        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         app.handle_transport(0.5);
         for id in ["track.new", "track.duplicate", "track.delete"] {
             assert!(!app.dialogs.open_for_command(&app.engine, id), "{id}: no dialog");
@@ -4109,7 +4143,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
         app.handle_transport(0.5);
         let enabled = |app: &SoundApp, cmd: &str| crate::edit_window::track_menu_item_enabled(app, cmd, &[keys.0]);
         for cmd in ["track.delete", "track.split_into_mono", "track.move_to_new_folder"] {
@@ -4139,7 +4173,7 @@ mod tests {
         app.run("track.rename", json!({"track": keys.0, "name": "Lead"})).unwrap();
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
         app.handle_transport(0.5);
         for (id, path) in [
             ("session.new", "File > New Session..."),
@@ -4202,7 +4236,7 @@ mod tests {
             }
             app.run("transport.record", json!({})).unwrap();
             app.handle_transport(0.0);
-            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
             app.handle_transport(0.5);
             assert_eq!(app.engine.is_dirty(), modified);
             for way in ["quit", "close", "drop", "browser"] {
@@ -4243,7 +4277,7 @@ mod tests {
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(0.0);
-        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
         app.handle_transport(0.5);
         let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
         let cmd_shift = egui::Modifiers { shift: true, ..cmd };

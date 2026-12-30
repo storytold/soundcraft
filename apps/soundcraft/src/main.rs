@@ -35,6 +35,7 @@ mod nightly_session;
 #[cfg(any(windows, test))]
 mod overdue;
 mod process_identity;
+mod start_failure;
 mod switch;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11_errors;
@@ -537,11 +538,25 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(early.passthrough_args)
 }
 
+/// For a helper that tries a plugin: macOS lists it as an app of its own once the plugin touches the window system. As an
+/// accessory it gets no Dock icon, and a window the plugin opens (a licence dialog, say) can still be used.
+#[cfg(target_os = "macos")]
+fn stay_out_of_the_dock() {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        NSApplication::sharedApplication(main_thread).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+}
+
 fn main() -> eframe::Result {
     // A plugin-scan helper, started by the app itself to load one plugin file out of process
     // (`soundcraft_vst3_host::isolated`): answer and exit before anything else, so it never opens
     // a window, the user's log file or a launch profile.
     let helper_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if helper_args.get(2).is_some_and(|arg| arg == soundcraft_clap_host::isolated::TRY_ARG) {
+        stay_out_of_the_dock();
+    }
     if let Some(code) =
         soundcraft_vst3_host::isolated::worker_main(&helper_args).or_else(|| soundcraft_clap_host::isolated::worker_main(&helper_args))
     {
@@ -611,6 +626,8 @@ fn main() -> eframe::Result {
     }
     let config::Start { ui: prefs, notice: settings_notice, save } = load_prefs(&env).unwrap_or_default();
     env.keep_settings_file = !save;
+    // The start-up failure dialog speaks the user's language, even when the window never opens.
+    let language = prefs.language;
     #[cfg(any(unix, windows))]
     {
         engine.set_media_catalog(prefs.media_catalog.clone());
@@ -836,6 +853,13 @@ fn main() -> eframe::Result {
     plugin_activity::finish();
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+    // Say why instead of exiting silently (`start_failure`). The session has finished first: the
+    // process may be ended from outside while the dialog is up, and the next start should not
+    // then report this one as interrupted. The wait on the dialog is bounded, so a run with no
+    // desktop to show it on still returns the error.
+    if let Err(e) = &result {
+        start_failure::report(e, language);
+    }
     result
 }
 

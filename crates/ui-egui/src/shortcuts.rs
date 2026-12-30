@@ -654,24 +654,11 @@ fn dispatch(app: &mut SoundApp, press: Press, mac: bool, windows: bool) -> bool 
         run_shortcut(app, id);
         return true;
     }
-    mac_preferences(app, key, mods, mac)
-        || (!released(key, mods, mac) && fixed(app, key, mods, mac))
+    (!released(key, mods, mac) && fixed(app, key, mods, mac))
         || registered(app, key, mods, mac)
         || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
         || bracket_typing_plus(key, physical, mods, mac)
             .is_some_and(|key| !released(key, mods, mac) && fixed(app, key, mods, mac) || registered(app, key, mods, mac))
-}
-
-/// ⌘, opens Preferences on macOS, as in every Mac app, while Preferences has that key (`keymap::shortcut_on`); elsewhere
-/// Ctrl+, stays Identify Sync Point. Returns whether the press was that one: it opens nothing over another dialog.
-fn mac_preferences(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
-    if key != Key::Comma || !mods_match(Modifiers::COMMAND, mods, mac) || !crate::keymap::comma_is_preferences(mac) {
-        return false;
-    }
-    if crate::menus::item_state(app, "", Some("setup.preferences")).0 {
-        let _ = app.run("setup.preferences", json!({"value": true}));
-    }
-    true
 }
 
 /// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
@@ -806,7 +793,7 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 fn run_shortcut(app: &mut SoundApp, id: &str) {
     if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
         // A key bound to Revert to Saved reads the session on a worker, like its menu entry.
-        let _ = crate::opening::run(app, id, json!({}));
+        app.run_chosen(id, json!({}));
     }
 }
 
@@ -887,12 +874,12 @@ fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> 
 
 /// Whether these keys were the default of a command the person changed (`keymap::released`).
 fn released(key: Key, mods: Modifiers, mac: bool) -> bool {
-    crate::keymap::released(|m, k| k == key && mods_match(m, mods, mac))
+    crate::keymap::on_platform(mac, || crate::keymap::released(|m, k| k == key && mods_match(m, mods, mac)))
 }
 
 /// The command a shortcut the person set (`keymap`) runs for this press.
 fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
-    crate::keymap::rebound_command(|m, k| k == key && mods_match(pressed(m, k, mac), mods, mac))
+    crate::keymap::on_platform(mac, || crate::keymap::rebound_command(|m, k| k == key && mods_match(pressed(m, k, mac), mods, mac)))
 }
 
 /// The key by which a shortcut the person set names this press: the one reported or, for a shifted character, the one it
@@ -1344,7 +1331,7 @@ fn cycle_edit_mode(app: &mut SoundApp) {
 }
 
 /// Single-key commands. Returns true when `key` was handled.
-fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
+pub(crate) fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
     let id = match key {
         Key::Z if shift => "edit.redo",
         Key::P if shift => "edit.extend_selection_up",
@@ -1393,7 +1380,7 @@ fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
         _ => return false,
     };
     if !edit_open_midi_clip(app, id) {
-        let _ = app.run(id, json!({}));
+        app.run_chosen(id, json!({}));
     }
     true
 }

@@ -858,6 +858,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.insert_slots = app.ui.insert_slots;
     st.show_frame_time = app.ui.show_frame_time;
+    st.plugin_skins = app.ui.plugin_skins.clone();
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
     // window layout.
@@ -866,6 +867,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
     st.src_quality = app.ui.src_quality.clone();
+    // The audio device choice is a per-machine preference, and the device open now stays open.
+    st.audio = app.ui.audio.clone();
     st.loop_record_new_playlists = app.ui.loop_record_new_playlists;
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
@@ -905,7 +908,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 /// and on Refresh, not every frame). While the output device has not answered (`blocked`) the audio
 /// system may be stuck, and enumerating asks it on the UI thread: the list as last enumerated, else
 /// none, until the device has answered.
-fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
+fn audio_systems(ctx: &egui::Context, app: &SoundApp, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
     let cached = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id));
     if blocked {
@@ -914,9 +917,51 @@ fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<A
     if !refresh && let Some(s) = cached {
         return s;
     }
-    let s = Arc::new(soundcraft_playback::devices::audio_systems());
+    let s = Arc::new(soundcraft_playback::devices::audio_systems(&systems_in_use(app)));
     ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&s)));
     s
+}
+
+/// The audio systems the open output and input run on: the ones their devices were opened on,
+/// not the saved choice, which changes without reopening them (`ui.set`, a recalled configuration).
+fn systems_in_use(app: &SoundApp) -> Vec<&str> {
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| p.audio_system.as_deref());
+    let input = app.recorder.as_ref().and_then(|r| r.audio_system.as_deref());
+    output.into_iter().chain(input).collect()
+}
+
+/// The open output or input device (its system and name) that the list `systems` holds by name
+/// only: what it offers is known since it opened, so the list is to be read again. `None` for any
+/// other device, or no device. It reads the list, not the devices, so it is cheap to ask every frame.
+fn opened_name_only(app: &SoundApp, systems: &[AudioSystem]) -> Option<(String, String)> {
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| Some((p.audio_system.as_deref()?, p.device_name.as_str(), true)));
+    let input = app.recorder.as_ref().and_then(|r| Some((r.audio_system.as_deref()?, r.device_name.as_str(), false)));
+    [output, input].into_iter().flatten().find_map(|(system, name, is_output)| {
+        systems
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(system))
+            .flat_map(|s| if is_output { s.outputs.iter() } else { s.inputs.iter() })
+            .any(|d| d.name_only && d.name == name)
+            .then(|| (system.to_string(), name.to_string()))
+    })
+}
+
+/// `systems`, read again once when an open device is one the list holds by name only
+/// ([`opened_name_only`]): the driver then shows its channels and rates without Refresh, whether
+/// it opened on Apply, after a slow open (`await_output`), or for the input. Asked every frame; the
+/// listing is taken once per device (a device the list still holds by name only is not listed
+/// again each frame), and not while the output has not answered (`blocked`).
+fn reread_for_opened(ctx: &egui::Context, app: &SoundApp, systems: Arc<Vec<AudioSystem>>, blocked: bool) -> Arc<Vec<AudioSystem>> {
+    let id = egui::Id::unique("audio_systems_reread");
+    let Some(key) = opened_name_only(app, &systems) else {
+        ctx.data_mut(|d| d.remove_temp::<(String, String)>(id));
+        return systems;
+    };
+    if blocked || ctx.data(|d| d.get_temp::<(String, String)>(id)).as_ref() == Some(&key) {
+        return systems;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, key));
+    audio_systems(ctx, app, true, blocked)
 }
 
 /// The system a config means (its own, else the default one) in an enumeration.
@@ -940,7 +985,9 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
         for d in devices {
-            ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
+            // A driver known by name only (ASIO, while another one is open) has no channel count yet.
+            let label = if d.name_only { d.name.clone() } else { format!("{} ({} ch)", d.name, d.max_channels) };
+            ui.selectable_value(value, Some(d.name.clone()), label);
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
@@ -998,68 +1045,77 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
 fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
     let ch = e.channel() + 1;
     match e.status & 0xF0 {
-        0x90 if e.data2 > 0 => format!("note {} on, velocity {}, channel {ch}", soundcraft_midi::note_name(e.data1), e.data2),
-        0x80 | 0x90 => format!("note {} off, channel {ch}", soundcraft_midi::note_name(e.data1)),
-        0xA0 => format!("aftertouch {} on note {}, channel {ch}", e.data2, soundcraft_midi::note_name(e.data1)),
-        0xB0 => format!("controller {} = {}, channel {ch}", e.data1, e.data2),
-        0xC0 => format!("program {}, channel {ch}", u16::from(e.data1) + 1),
-        0xD0 => format!("aftertouch {}, channel {ch}", e.data1),
-        0xE0 => format!("pitch bend {}, channel {ch}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192),
-        0xF0 if e.status == 0xF0 => "System Exclusive (SysEx)".to_string(),
-        _ => format!("message {:#04x}", e.status),
+        0x90 if e.data2 > 0 => crate::localized_format!("note {} on, velocity {}, channel {}", soundcraft_midi::note_name(e.data1), e.data2, ch),
+        0x80 | 0x90 => crate::localized_format!("note {} off, channel {}", soundcraft_midi::note_name(e.data1), ch),
+        0xA0 => crate::localized_format!("aftertouch {} on note {}, channel {}", e.data2, soundcraft_midi::note_name(e.data1), ch),
+        0xB0 => crate::localized_format!("controller {} = {}, channel {}", e.data1, e.data2, ch),
+        0xC0 => crate::localized_format!("program {}, channel {}", u16::from(e.data1) + 1, ch),
+        0xD0 => crate::localized_format!("aftertouch {}, channel {}", e.data1, ch),
+        0xE0 => crate::localized_format!("pitch bend {}, channel {}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192, ch),
+        0xF0 if e.status == 0xF0 => crate::localization::text("System Exclusive (SysEx)").to_string(),
+        _ => crate::localized_format!("message {}", format!("{:#04x}", e.status)),
     }
 }
 
 /// The MIDI inputs of Setup › Playback Engine: every input port with a switch, and on request what
 /// arrives from it, to see that a keyboard gets through.
 fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
-    ui.strong("MIDI inputs");
+    ui.strong(crate::localization::text("MIDI inputs"));
     let Some(m) = &app.midi_inputs else {
-        ui.weak("No audio engine, so MIDI devices are not opened.");
+        ui.weak(crate::localization::text("No audio engine, so MIDI devices are not opened."));
         return;
     };
     // A system that does not answer keeps the ports it last listed: they and their switches stay, under the message.
     if let Some(e) = m.error() {
-        ui.colored_label(ui.visuals().warn_fg_color, e);
+        ui.colored_label(ui.visuals().warn_fg_color, crate::localization::error_text(e));
         if m.ports().is_empty() {
             return;
         }
     }
     let ports = m.ports().to_vec();
     if ports.is_empty() {
-        ui.weak("No MIDI input device found. Plug one in: it shows up here by itself.");
+        ui.weak(crate::localization::text("No MIDI input device found. Plug one in: it shows up here by itself."));
     }
-    // Per port name: whether its debug readout is shown, and the last message seen from it.
+    // Per port name: whether its debug readout is shown, and the last message seen from it with
+    // its number among all devices. Kept as the message, so the text follows a language switch.
     let debug_id = egui::Id::unique("playback-engine-midi-debug");
-    let mut debug: std::collections::BTreeMap<String, (bool, Option<String>)> = ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
+    let mut debug: std::collections::BTreeMap<String, (bool, Option<(soundcraft_mix::LiveMidi, u32)>)> =
+        ui.data(|d| d.get_temp(debug_id)).unwrap_or_default();
     let (count, last) = m.feed().activity();
     let dropped = m.feed().dropped();
     if dropped > 0 {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            format!("{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released."),
+            crate::localized_format!(
+                "{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released.",
+                dropped
+            ),
         );
     }
     if let Some(e) = last
         && let Some(from) = m.feed().ports().name(e.port)
     {
-        debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
+        debug.entry(from.to_string()).or_default().1 = Some((e, count));
     }
     // A drag across the switches can change several in one frame: apply each of them.
     let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
-            if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
+            if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text(crate::localization::text("Play and record from this device")).changed() {
                 toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
-                (false, _) => ui.weak("off"),
-                (true, true) => ui.label("connected"),
-                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, "could not be opened"),
+                (false, _) => ui.weak(crate::localization::text("off")),
+                (true, true) => ui.label(crate::localization::text("connected")),
+                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, crate::localization::text("could not be opened")),
             };
             let shown = &mut debug.entry(p.name.clone()).or_default().0;
-            if ui.selectable_label(*shown, "Test").on_hover_text("Show what arrives from this device").clicked() {
+            if ui
+                .selectable_label(*shown, crate::localization::text("Test"))
+                .on_hover_text(crate::localization::text("Show what arrives from this device"))
+                .clicked()
+            {
                 *shown = !*shown;
             }
             ui.end_row();
@@ -1072,10 +1128,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         let Some((true, seen)) = debug.get(&p.name) else { continue };
         ui.separator();
         ui.label(&p.name);
-        ui.weak(format!("Enabled: {}, open: {}", if p.enabled { "yes" } else { "no" }, if p.open { "yes" } else { "no" }));
+        let yes_no = |b: bool| crate::localization::text(if b { "yes" } else { "no" });
+        ui.weak(crate::localized_format!("Enabled: {}, open: {}", yes_no(p.enabled), yes_no(p.open)));
         ui.weak(match seen {
-            Some(text) => format!("Last received: {text}"),
-            None => "Last received: nothing yet".to_string(),
+            Some((e, n)) => {
+                crate::localized_format!("Last received: {}", crate::localized_format!("{} (message {} of all devices)", midi_event_text(e), n))
+            }
+            None => crate::localization::text("Last received: nothing yet").to_string(),
         });
         // Keep the readout live while it is shown.
         ui.ctx().request_repaint_after_secs(0.1);
@@ -1126,7 +1185,7 @@ fn playback_engine_scroll_target(section: crate::PlaybackEngineSection) -> crate
 /// Setup › Playback Engine / Hardware: choose the audio system, devices, rate and buffer size.
 pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-    let systems = app.ui.show_playback_engine.then(|| audio_systems(ctx, false, waiting));
+    let systems = app.ui.show_playback_engine.then(|| audio_systems(ctx, app, false, waiting));
     playback_engine_with_systems(app, ctx, systems);
 }
 
@@ -1139,12 +1198,15 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     // Set while the window shows a choice made elsewhere that replaced its unapplied edits.
     let replaced_id = playback_engine_replaced_id();
     if !open {
-        // Closed from the menu or by command: unapplied edits go, as with the close button.
+        // Closed from the menu or by command: unapplied edits and the device list (read afresh on
+        // the next open) go, as with the close button.
         clear_replaced_edits_status(app);
         app.playback_engine_section_request = None;
         ctx.data_mut(|d| {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
+            d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
+            d.remove_temp::<(String, String)>(egui::Id::unique("audio_systems_reread"));
         });
         return;
     }
@@ -1166,7 +1228,10 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     let mut refresh = false;
     let mut apply = false;
     let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-    let systems = systems.unwrap_or_else(|| audio_systems(ctx, false, waiting));
+    let systems = systems.unwrap_or_else(|| audio_systems(ctx, app, false, waiting));
+    // A device opened since the list was read (by Apply, elsewhere, late, or the input) and held
+    // by name only shows what it offers (read again once, not every frame).
+    let systems = reread_for_opened(ctx, app, systems, waiting);
     let title = playback_engine_title(app.playback_engine_section);
     scroll_win(ctx, &mut open, title, playback_engine_window_id(), vec2(460.0, 640.0), |ui| {
         let scroll_target = app.playback_engine_section_request.take().map(playback_engine_scroll_target);
@@ -1345,10 +1410,18 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
         }
     });
     if refresh {
-        audio_systems(ctx, true, waiting);
+        audio_systems(ctx, app, true, waiting);
     }
-    if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.say(e);
+    if apply {
+        match app.apply_audio_config(draft.clone()) {
+            // A driver listed by name only may be the one opened now: what it offers is known
+            // since it opened, so the list is read again (once, not every frame).
+            Ok(()) => {
+                let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+                reread_for_opened(ctx, app, Arc::clone(&systems), pending);
+            }
+            Err(e) => app.ui.say(e),
+        }
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
@@ -1360,6 +1433,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
             d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
+            d.remove_temp::<(String, String)>(egui::Id::unique("audio_systems_reread"));
         });
     }
     app.ui.show_playback_engine = open;
@@ -1453,7 +1527,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         // Not while the output device has not answered: the audio system may be stuck, and
         // listing asks it on the UI thread. `systems` is null until the device has answered.
         let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
+        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems(&systems_in_use(app))) };
     }
     Ok(out)
 }

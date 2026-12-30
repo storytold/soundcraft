@@ -1022,7 +1022,7 @@ impl Plugin for Vst3Plugin {
 
     fn open_editor(&mut self) -> Result<(), String> {
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
-        self.inst.editor().ok_or_else(|| "this plugin has no editor".to_string())?.open(self.info.name)
+        self.inst.editor().ok_or_else(|| "this plugin has no editor".to_string())?.open(self.info.name, self.info.name)
     }
 
     fn close_editor(&mut self) {
@@ -1044,6 +1044,7 @@ impl Plugin for Vst3Plugin {
             ids: self.ids.clone(),
             maps: self.maps.clone(),
             edits: Arc::clone(&self.edits),
+            track: None,
         }))
     }
 
@@ -1080,6 +1081,8 @@ struct Vst3Editor {
     ids: Vec<u32>,
     maps: Vec<Mapping>,
     edits: Arc<EditorEdits>,
+    /// The name of the track the plugin sits on, for the window title.
+    track: Option<String>,
 }
 
 impl Vst3Editor {
@@ -1119,7 +1122,13 @@ impl PluginEditor for Vst3Editor {
             let _ = self.host.take_edits();
         }
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
-        self.link.open(self.info.name)
+        self.link.open(self.info.name, &soundcraft_dsp::editor_title(self.info.name, self.track.as_deref()))
+    }
+
+    fn set_track_name(&mut self, name: &str) {
+        self.link.set_channel_name(name);
+        self.track = Some(name.to_string());
+        self.link.set_title(&soundcraft_dsp::editor_title(self.info.name, Some(name)));
     }
 
     fn close(&mut self) {
