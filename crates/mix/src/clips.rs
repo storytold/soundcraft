@@ -14,6 +14,12 @@ pub(crate) struct ClipFx {
     /// Whether it was set up or processed anything since it was made or reset: a value set up just before a Stop still
     /// glides, also when nothing was processed.
     played: bool,
+    /// Most frames the effects may still sound for after the clip. 0: nothing rings.
+    pub(crate) ringing: usize,
+    /// Frames in a row since the clip that came out silent.
+    quiet: usize,
+    /// Played in this block.
+    ran_in_block: bool,
     /// Where on the timeline the clip's audio goes on: up to here the modules have heard it. None
     /// after a reset.
     fed: Option<Samples>,
@@ -115,7 +121,20 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, played: false, fed: None, place: None, starting: true }
+        ClipFx {
+            eq: None,
+            comp: None,
+            gain_db: 0.0,
+            sr,
+            ch,
+            played: false,
+            ringing: 0,
+            quiet: 0,
+            ran_in_block: false,
+            fed: None,
+            place: None,
+            starting: true,
+        }
     }
     /// With the modules asked for made already.
     pub(crate) fn with_modules(sr: f32, ch: usize, (eq, comp): (bool, bool)) -> ClipFx {
@@ -151,12 +170,15 @@ impl ClipFx {
         self.played |= other.played;
         if other.played {
             (self.fed, self.place, self.starting) = (other.fed, other.place, other.starting);
+            (self.ringing, self.quiet, self.ran_in_block) = (other.ringing, other.quiet, other.ran_in_block);
         }
     }
     /// Clear filter, detector and lookahead history and end every glide (transport stop / locate, and once a
     /// clip that starts has its settings).
     pub(crate) fn reset(&mut self) {
         self.starting = true;
+        self.ringing = 0;
+        self.quiet = 0;
         if !std::mem::take(&mut self.played) {
             return;
         }
@@ -267,6 +289,36 @@ impl ClipFx {
     fn feed(&mut self, s: &Session, clip: &Clip, at: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
         render_silenced(s, clip, at, frames, buf, hint);
         self.process(buf, frames);
+    }
+    /// After each block: forget what rings when the clip didn't play in it (muted, bypassed, deleted, or moved
+    /// out of reach of the block). Otherwise it would come out whenever the clip is back.
+    pub(crate) fn end_block(&mut self) {
+        if !std::mem::take(&mut self.ran_in_block) && self.ringing > 0 {
+            (self.ringing, self.quiet) = (0, 0);
+            (self.fed, self.place) = (None, None);
+            // As after an insert's bypass: the compressor keeps its gain, so it doesn't come back wide open in a clip.
+            for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
+                p.resume();
+            }
+        }
+    }
+    /// [`ClipFx::render`] in playback, where the effects ring on after the clip (`in_clip` is false for a block
+    /// without it), as far as Consolidate renders them.
+    pub(crate) fn play(&mut self, s: &Session, clip: &Clip, pos: Samples, frames: usize, io: &mut [Vec<f32>], in_clip: bool) {
+        self.render(s, clip, pos, frames, io);
+        self.ran_in_block = true;
+        if in_clip {
+            self.ringing = (f64::from(self.sr) * crate::offline::MAX_CLIP_FX_TAIL_SECONDS) as usize;
+            self.quiet = 0;
+            return;
+        }
+        if self.ringing == 0 {
+            return;
+        }
+        let silent = io.iter().flat_map(|ch| ch.iter().take(frames)).all(|x| x.abs() < crate::offline::CLIP_FX_TAIL_FLOOR);
+        self.quiet = if silent { self.quiet.saturating_add(frames) } else { 0 };
+        // A short block can fall in a gap that a lookahead still holds sound behind.
+        self.ringing = if self.quiet >= crate::offline::CLIP_FX_BLOCK { 0 } else { self.ringing.saturating_sub(frames) };
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         self.played = true;

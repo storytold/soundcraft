@@ -1182,6 +1182,7 @@ impl MixEngine {
             // well, not in the first block that filters.
             if t.inactive {
                 strip.lfe.reset();
+                strip.clip_fx.values_mut().for_each(clips::ClipFx::end_block);
                 strip.forget_faders();
                 // Nor is it on the listen bus: once active again it starts there from nothing.
                 strip.forget_listen();
