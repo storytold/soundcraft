@@ -139,6 +139,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.import", "Import Look", "", None),
     ("ui.theme.look", "Choose Look", "", None),
     ("ui.plugin_skin", "Plugin Skin", "", None),
+    ("ui.reverb_advanced", "Advanced View of Convolution Reverb", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
@@ -1463,6 +1464,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.plugin_skin" => return Some(crate::skin::command(app, p)),
+        "ui.reverb_advanced" => {
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.reverb_advanced = *value,
+                Some(_) => return Some(Err("`value` must be true or false".to_string())),
+            }
+            json!({"value": app.ui.reverb_advanced})
+        }
         "ui.reduce_visual_effects" => {
             let Some(mode) = p.get("mode").and_then(Value::as_str) else {
                 return Some(Ok(json!({"mode": app.ui.reduce_visual_effects.id()})));

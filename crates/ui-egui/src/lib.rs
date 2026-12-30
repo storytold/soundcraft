@@ -295,6 +295,11 @@ pub struct UiState {
     /// The folder of impulse responses that the Convolution Reverb's window goes through: one for all
     /// sessions, and not part of the layout.
     pub impulse_folder: String,
+    /// Whether the Convolution Reverb's window shows its graph in the picture's place.
+    pub reverb_advanced: bool,
+    /// Where the pictures of impulse responses are, by the response: a saved session has its own copy of the response, and
+    /// none of the picture.
+    pub impulse_pictures: std::collections::BTreeMap<String, String>,
     /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
     pub workspace_sort: panels::workspace::Column,
     pub workspace_descending: bool,
@@ -459,6 +464,8 @@ impl Default for UiState {
             video_window_rect: None,
             workspace_dir: String::new(),
             impulse_folder: String::new(),
+            reverb_advanced: false,
+            impulse_pictures: Default::default(),
             workspace_sort: Default::default(),
             workspace_descending: false,
             workspace_volume: 0.0,

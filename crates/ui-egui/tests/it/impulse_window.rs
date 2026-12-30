@@ -204,3 +204,90 @@ fn next_and_previous_load_the_neighbour() {
     assert_eq!((h.state().ui.impulse_folder.as_str(), Path::new(&folder)), (folder.as_str(), dir.as_path()));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A response of two seconds of noise that dies away, for a graph to show.
+fn ringing(path: &Path) {
+    let mut seed = 1_u32;
+    let one: Vec<f32> = (0..96_000)
+        .map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed as f32 / u32::MAX as f32 - 0.5) * (-6.9 * i as f32 / 48_000.0).exp()
+        })
+        .collect();
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![one] };
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int24);
+    std::fs::write(path, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
+}
+
+fn decay(h: &Harness<'_, SoundApp>, t: TrackId) -> f32 {
+    h.state().engine.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.get("mf_decay").copied().unwrap_or(100.0)
+}
+
+#[test]
+fn advanced_shows_the_graph_whose_circles_set_how_long_a_band_rings() {
+    const CIRCLE: &str = "MF, Mid Decay";
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-advanced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("noise.wav");
+    ringing(&path);
+    let (mut h, kick) = harness(Some(path));
+    h.get_by_label("Load Impulse Response…").click();
+    h.run_steps(3);
+    assert!(h.query_by_label(CIRCLE).is_none(), "the picture comes first");
+    h.get_by_label("Advanced").click();
+    h.run_steps(3);
+    let at = h.get_by_label(CIRCLE).rect().center();
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(Event::PointerMoved(at));
+    h.event(button(at, true));
+    h.run_steps(2);
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(at - vec2(20.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    let left = at - vec2(120.0, 0.0);
+    h.event(button(left, false));
+    h.run_steps(3);
+    let dragged = decay(&h, kick);
+    assert!(dragged < 95.0, "{dragged}");
+    let now = h.get_by_label(CIRCLE).rect().center();
+    assert!((now.x - left.x).abs() < 6.0, "the circle is where the pointer left it: {now:?}, not {left:?}");
+    // The whole drag is one undo step.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!((decay(&h, kick) - 100.0).abs() < 1e-3);
+    h.run_steps(2);
+    h.get_by_label(CIRCLE).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    assert!(decay(&h, kick) > 100.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_image_with_the_responses_name_is_its_picture() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-picture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["hall", "stairs"] {
+        ringing(&dir.join(format!("{name}.wav")));
+    }
+    image::RgbImage::from_pixel(8, 4, image::Rgb([200, 90, 30])).save(dir.join("hall.png")).unwrap();
+    let (mut h, kick) = harness(None);
+    for (name, own) in [("hall", true), ("stairs", false)] {
+        h.state_mut().run("mix.impulse_load", json!({"track": kick.0, "slot": 0, "path": dir.join(format!("{name}.wav"))})).unwrap();
+        let picture = format!("Picture of the impulse response: {name}");
+        // It is read in the background.
+        for _ in 0..200 {
+            h.run_steps(1);
+            if h.query_by_label(&picture).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(h.query_by_label(&picture).is_some(), own, "{name}");
+        assert_eq!(h.query_by_label(&format!("Sound of the impulse response, pitch over time: {name}")).is_some(), !own, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

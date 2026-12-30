@@ -239,10 +239,16 @@ after a frame's drain paints SoundCraft's own painting and egui's widgets in tha
 craft-ui's widgets from the next frame.
 
 `ui.plugin_skin {"plugin":"eq_7band","skin":"metal"}` sets how every window of that built-in plugin looks: `flat`,
-`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`) and the
-Compressor (`compressor`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and
+`stock`, `metal` or `hardware`, or `preferences` to take the plugin's own skin away. EQ 7-Band (`eq_7band`), the
+Compressor (`compressor`) and the Convolution Reverb (`ir_reverb`) have skins. Without `plugin` it sets the skin of the plugins without one of their own, and
 without `skin` it only reads. It returns `{"plugin","skin","same_as_preferences"}`, or `{"skin"}` without `plugin`. The
 choice is saved with the settings, not in the session.
+
+`ui.reverb_advanced {"value":true}` turns on Advanced in the Convolution Reverb's windows: the graph of how long each
+band rings, in place of the response's picture. Without `value` it only reads. It returns `{"value"}`. The picture is the
+image (`.jpg`, `.jpeg` or `.png`) with the response's name beside its file, or the only image in that folder; without one
+the window draws the response's sound. The graph's circles set the parameters `lf_decay`, `lmf_decay`, `mf_decay`,
+`hmf_decay` and `hf_decay`, which `mix.insert_param` sets too, as it does each band's `_level` and `_on`.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as

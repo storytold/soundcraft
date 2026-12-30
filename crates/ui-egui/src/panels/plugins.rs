@@ -41,6 +41,7 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
 fn drawn_window(plugin: &str) -> Option<(egui::Vec2, crate::skin::Window)> {
     match plugin {
         super::eq_panel::PLUGIN => Some((super::eq_panel::WINDOW, crate::skin::Window::Equalizer)),
+        super::impulse_window::REVERB => Some((super::convolution_panel::WINDOW, crate::skin::Window::Convolution)),
         super::dynamics_panel::PLUGIN => Some((super::dynamics_panel::WINDOW, crate::skin::Window::Dynamics)),
         _ => None,
     }
@@ -206,7 +207,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     top_row_style(ui, look);
                 }
                 ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
+                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics | crate::skin::Window::Convolution))) {
                         // Buttons have the body's font. The EQ 7-Band's still have its own size.
                         let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
@@ -332,7 +333,6 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if !instrument && ins.plugin == super::impulse_window::REVERB {
                     super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
-                    ui.add_space(4.0);
                 }
                 if !instrument && soundcraft_dsp::keeps_file(&ins.plugin) {
                     amp_file_row(app, ui, tid, slot, &ins.plugin);
@@ -376,6 +376,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 if super::eq_panel::shows(&at_param) {
                     super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params, skin.as_ref());
+                    return;
+                }
+                if !instrument && ins.plugin == super::impulse_window::REVERB {
+                    super::convolution_panel::convolution_panel(app, ui, &at_param, info, skin.as_ref());
                     return;
                 }
                 if super::dynamics_panel::shows(&at_param) {
