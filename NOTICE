@@ -16,6 +16,15 @@ Original SoundCraft material: icons are drawn in code; demo audio is synthesised
 The egui default fonts (Ubuntu-Light, Hack, Noto Emoji, Emoji Icon Font) ship inside the egui crate
 under their own open licenses (see ATTRIBUTION.md).
 
+Interface and monospace fonts
+-----------------------------
+The craft-ui dependency embeds subsets of Inter Regular and SemiBold. Builds made with a craft-fonts
+checkout that has it also embed JetBrains Mono, unmodified. Both are licensed under the SIL Open Font
+License, Version 1.1; its text is below, under "Noto Emoji font".
+
+Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+
 Default egui fonts (dependency assets)
 
 The pinned egui 0.37 dependency embeds these faces through `default_fonts` and

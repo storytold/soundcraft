@@ -65,20 +65,26 @@ pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde
     Ok(json!({"value": app.extra.show_ui_customization, "section": shown}))
 }
 
-pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+/// Returns whether the pointer is still held in Appearance, which can have a window of its own (`os_dialog`): the
+/// interface scale waits for its release.
+pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) -> bool {
     let mut open = app.extra.show_ui_customization;
     if !open {
-        return;
+        return false;
     }
-    let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+    let mut held = false;
+    let (size, min) = (vec2(700.0, 540.0), vec2(520.0, 380.0));
+    let window = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
-        .open(&mut open)
-        .default_size(vec2(700.0, 540.0))
-        .min_size(vec2(520.0, 380.0))
-        .resizable(true)
-        .show(ctx, |ui| body(app, ui));
-    crate::panels::escape_window(ctx, &shown, &mut open);
+        .default_size(size)
+        .min_size(min)
+        .resizable(true);
+    crate::os_dialog::tool(ctx, window, &mut open, "Appearance", crate::os_dialog::Size::Free(size, min), |ui| {
+        held = ui.input(|i| i.focused && i.pointer.any_down());
+        body(app, ui);
+    });
     app.extra.show_ui_customization = open;
+    open && held
 }
 
 fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
