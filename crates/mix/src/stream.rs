@@ -1539,7 +1539,7 @@ pub(crate) fn set_render_round(round: u64) {
     RENDER_ROUND.with(|r| r.set(round));
 }
 
-fn render_round() -> u64 {
+pub(crate) fn render_round() -> u64 {
     RENDER_ROUND.with(std::cell::Cell::get)
 }
 

@@ -288,7 +288,8 @@ impl Lane {
             return false;
         }
         let (epoch, at) = (back.epoch, back.at);
-        super::stream::set_render_round(at);
+        // Counted in blocks, as on the audio thread: both write the clock that tells which files still play.
+        super::stream::set_render_round(now.round.load(Ordering::Acquire) + 1 + self.filled() as u64);
         if !back.render(frames, no_busses) {
             return false;
         }
@@ -317,6 +318,8 @@ fn copy_part(dst: &mut [f32], to: usize, src: &[f32], from: usize, n: usize) {
 struct Now {
     epoch: AtomicU64,
     at: AtomicU64,
+    /// The audio thread's hint round.
+    round: AtomicU64,
 }
 
 impl Now {
@@ -448,7 +451,7 @@ impl Ahead {
     fn new(cfg: AheadConfig, raise: Raise) -> Result<Self, String> {
         let blocks = cfg.blocks.max(1);
         let shared = Arc::new(Shared {
-            now: Now { epoch: AtomicU64::new(1), at: AtomicU64::new(0) },
+            now: Now { epoch: AtomicU64::new(1), at: AtomicU64::new(0), round: AtomicU64::new(0) },
             lanes: (0..LANES).map(|_| Lane::new(blocks)).collect(),
             used: AtomicUsize::new(0),
             quit: AtomicBool::new(false),
@@ -601,6 +604,8 @@ impl Ahead {
             back.last_end = self.last_end;
             back.start = self.start;
             back.at = self.at;
+            // Nothing to render until it is briefed.
+            (back.quantum, back.looped) = (0, None);
             st.away = true;
             st.gone = false;
             (st.gone_for, st.gone_since) = (0, None);
@@ -1018,6 +1023,7 @@ impl MixEngine {
         let Some(mut a) = self.ahead.take() else { return self.render_inner(s, pos, frames, out, prepared) };
         a.began = Instant::now();
         a.shared.now.at.store(a.at, Ordering::Release);
+        a.shared.now.round.store(super::stream::render_round(), Ordering::Release);
         let frames = frames.min(self.max_block);
         let playing = !self.monitor_only;
         let (now, synced) = self.brief_ahead(&mut a, s, pos, frames);
@@ -1174,7 +1180,10 @@ impl MixEngine {
         }
         self.sync_now(s);
         swap(&mut self.strips);
-        for (lane, _) in shared.lanes.iter().zip(gone).filter(|(_, gone)| *gone) {
+        for ((lane, back), _) in shared.lanes.iter().zip(&mut backs).zip(gone).filter(|(_, gone)| *gone) {
+            if let Some(b) = back {
+                a.old.extend(b.session.take());
+            }
             lane.active.store(false, Ordering::Release);
             // The next track in this lane must not play what was made ahead for this one.
             lane.read.store(lane.written.load(Ordering::Acquire), Ordering::Release);
@@ -1300,6 +1309,27 @@ mod tests {
 
     fn active(shared: &Shared) -> Vec<&Lane> {
         shared.lanes.iter().filter(|l| l.active.load(Ordering::Acquire)).collect()
+    }
+
+    /// The disk reader takes a file for stopped when the round of its last block is far from the round written last, and
+    /// both the helpers and the audio thread write it.
+    #[test]
+    fn helpers_and_the_audio_thread_count_the_same_rounds() {
+        let s = Arc::new(song(2));
+        let mut m = engine();
+        let mut out = vec![vec![0.0; FRAMES]; 2];
+        for k in 0..20 {
+            m.render_shared(&s, k * FRAMES as Samples, FRAMES, &mut out);
+            let here = crate::stream::render_round();
+            let shared = lanes(&m);
+            let helper = || {
+                let made = active(&shared).iter().filter(|l| l.advance(&shared.now, &HashMap::new())).count();
+                (made, crate::stream::render_round())
+            };
+            let (made, there) = std::thread::scope(|scope| scope.spawn(helper).join().unwrap());
+            assert!(made > 0, "block {k}: the helper has work");
+            assert!(there.abs_diff(here) <= 3, "block {k}: the helper is at {there}, the audio thread at {here}");
+        }
     }
 
     /// A helper must not render the old song with the new song's plug-ins.

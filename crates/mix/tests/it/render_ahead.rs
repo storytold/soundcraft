@@ -984,3 +984,45 @@ fn a_plugin_on_a_helper_gets_a_value_again_on_request_only() {
     p.ahead.resend_param(&s, track, 0, "b");
     assert_eq!(play(&mut p), ["b"]);
 }
+
+/// What the player does between blocks: the sessions the lanes are done with go back to be dropped.
+fn give_back(e: &mut MixEngine) {
+    let mut room = MixEngine::room_for_old_sessions();
+    e.swap_old_sessions(&mut room);
+}
+
+/// Session A with four tracks plays and stops, session B with one track is opened and plays.
+#[test]
+fn another_session_lets_go_of_the_audio_of_the_last_one() {
+    let mut a = Session::default();
+    for i in 0..4 {
+        audio_track(&mut a, 1 + i, &[]);
+    }
+    let audio = Arc::downgrade(a.pool.get(SourceId(1001)).unwrap());
+    let a = Arc::new(a);
+    let mut p = Pair::new();
+    for k in 0..20 {
+        p.ahead.render_shared(&a, k * 128, 128, &mut p.outs[1]);
+        p.settle();
+    }
+    // Stop, as the player's idle callback does it.
+    p.ahead.reset();
+    p.ahead.flush_edits();
+    drop(a);
+    let mut b = Session::default();
+    // Another id: none of the old tracks is in it.
+    for _ in 0..5 {
+        b.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    }
+    b.tracks.drain(..4);
+    let b = Arc::new(b);
+    for k in 0..200 {
+        p.ahead.render_shared(&b, k * 128, 128, &mut p.outs[1]);
+        p.settle();
+        give_back(&mut p.ahead);
+    }
+    p.ahead.reset();
+    p.ahead.flush_edits();
+    give_back(&mut p.ahead);
+    assert_eq!(audio.strong_count(), 0, "the closed session's audio is still in memory");
+}
