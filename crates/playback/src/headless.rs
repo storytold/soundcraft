@@ -341,7 +341,9 @@ fn trouble_text(t: OutputTrouble) -> &'static str {
     match t {
         OutputTrouble::Bug => "the audio engine stopped after an internal error",
         OutputTrouble::Gone => "the audio output device was disconnected",
+        OutputTrouble::Reset => "the audio output device asked to be reopened",
         OutputTrouble::Stalled => "the audio output device stopped",
+        OutputTrouble::ClockTooSlow => "the audio output device stopped providing audio at its configured rate",
     }
 }
 
