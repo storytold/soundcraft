@@ -1,6 +1,7 @@
 //! Batch track naming controls; all planning and mutation live in engine commands.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::dialogs::Dialog;
 use crate::localization::{error_text, text};
 use crate::theme::Tokens;
@@ -293,7 +294,7 @@ pub fn open_for_track(app: &mut SoundApp, id: TrackId, selected: &[TrackId]) -> 
 }
 
 pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: egui::Id, selected: &[TrackId]) {
-    if ui.button(text("Batch Rename Tracks…")).clicked() {
+    if ui.action(text("Batch Rename Tracks…")).clicked() {
         if open_for_track(app, id, selected) {
             app.dialogs.return_focus_to(opener);
         }

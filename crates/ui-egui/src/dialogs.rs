@@ -1206,15 +1206,15 @@ fn path_prompt_form(
         if preview["ready"] != true {
             let missing = preview["missing_audio"].as_u64().unwrap_or_default();
             let invalid = preview["invalid_audio"].as_u64().unwrap_or_default();
-            ui.label(crate::localized_format!("Restore missing or invalid audio before copying (missing: {}, invalid: {}).", missing, invalid));
+            ui.caption(crate::localized_format!("Restore missing or invalid audio before copying (missing: {}, invalid: {}).", missing, invalid));
             buttons_enabled(ui, "Copy", false, false);
             return None;
         }
         let linked = preview["linked_audio"].as_u64().unwrap_or_default();
         if linked > 0 {
-            ui.label(crate::localized_format!("Audio sources that will stay linked outside the copy: {}.", linked));
+            ui.caption(crate::localized_format!("Audio sources that will stay linked outside the copy: {}.", linked));
         }
-        ui.label(crate::localization::text("Video and external plugin assets are not checked."));
+        ui.caption(crate::localization::text("Video and external plugin assets are not checked."));
     }
     if replaces {
         ui.caption(crate::localized_format!(
@@ -1489,7 +1489,7 @@ fn dialog_title(d: &Dialog) -> &str {
 fn warn_of_unsaved_recording(ui: &mut egui::Ui, e: &Engine) {
     if e.has_unsaved_recording() {
         let lost = crate::localization::text("The new recording isn't saved yet. If you don't save, it will be lost.");
-        ui.label(egui::RichText::new(lost).font(bold(13.0)));
+        ui.caption(egui::RichText::new(lost).font(bold(13.0)));
     }
 }
 
@@ -2079,7 +2079,7 @@ fn new_tracks_form(app: &mut SoundApp, ui: &mut egui::Ui, tracks: &mut new_track
 fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services, enter: bool) -> Option<(String, Value)> {
     let Dialog::RelinkAudio { source, name, path, confirmed, error } = form else { return None };
     ui.label(name.as_str());
-    ui.label(crate::localization::text("Keep the selected file available. Matching missing references will share this link."));
+    ui.caption(crate::localization::text("Keep the selected file available. Matching missing references will share this link."));
     ui.horizontal(|ui| {
         let field = egui::TextEdit::singleline(path).desired_width(320.0).hint_text(crate::localization::text("Audio file"));
         if ui.add(field).changed() {
@@ -2087,7 +2087,7 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
             error.clear();
         }
         if let Some(pick) = &services.pick_open
-            && ui.button(crate::localization::text("Browse…")).clicked()
+            && ui.action(crate::localization::text("Browse…")).clicked()
             && let Some(selected) = pick("media.relink", &[])
         {
             *confirmed = false;
@@ -2103,7 +2103,7 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
             }
         }
     });
-    ui.checkbox(confirmed, crate::localization::text("I have checked that this is the original audio"));
+    crate::widgets::checkbox(ui, confirmed, crate::localization::text("I have checked that this is the original audio"));
     if !error.is_empty() {
         ui.colored_label(Tokens::current().rec, error.as_str());
     }

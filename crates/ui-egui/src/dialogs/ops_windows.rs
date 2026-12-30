@@ -408,10 +408,11 @@ fn subdivision_menu(ui: &mut egui::Ui, value: &mut String) {
     let options: Vec<(String, String)> = std::iter::once((String::new(), text("Every hit").to_owned())).chain(options).collect();
     let shown = options.iter().find(|(id, _)| id == value).or(options.first()).map(|(_, name)| name.clone()).unwrap_or_default();
     ui.horizontal(|ui| {
-        let label = ui.label(text("Subdivision"));
-        let menu = egui::ComboBox::from_id_salt("beat_subdivision").width(140.0).height(320.0).selected_text(shown).show_ui(ui, |ui| {
+        let label = ui.caption(text("Subdivision"));
+        ui.spacing_mut().combo_height = 320.0;
+        let menu = crate::controls::Picker::new("beat_subdivision").width(140.0).selected_text(shown).show_ui(ui, |ui| {
             for (id, name) in options {
-                ui.selectable_value(value, id, name);
+                ui.choose(value, id, name);
             }
         });
         menu.response.labelled_by(label.id).on_hover_text(text("Keeps the hit nearest each line of this note value, by the session's tempo"));
@@ -660,16 +661,16 @@ pub(crate) fn humanize_controls(ui: &mut egui::Ui, ops: &mut OpsState) -> egui::
         .num_columns(2)
         .spacing([8.0, 6.0])
         .show(ui, |ui| {
-            ui.label(crate::localization::text("Velocity"));
+            ui.caption(crate::localization::text("Velocity"));
             let first =
                 ui.add(egui::Slider::new(&mut ops.humanize_velocity, 0..=64).prefix("± ")).accessible_name(crate::localization::text("Velocity"));
             ui.end_row();
-            ui.label(crate::localization::text("Timing"));
+            ui.caption(crate::localization::text("Timing"));
             ui.add(egui::Slider::new(&mut ops.humanize_timing, 0..=120).prefix("± ").suffix(crate::localization::text(" ticks")))
                 .accessible_name(crate::localization::text("Timing"))
                 .on_hover_text(crate::localization::text("960 ticks = one quarter note"));
             ui.end_row();
-            ui.label(crate::localization::text("Duration"));
+            ui.caption(crate::localization::text("Duration"));
             ui.add(egui::Slider::new(&mut ops.humanize_duration, 0..=50).prefix("± ").suffix(" %"))
                 .accessible_name(crate::localization::text("Duration"));
             ui.end_row();
