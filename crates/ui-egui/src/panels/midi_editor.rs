@@ -177,6 +177,11 @@ impl VelocityDrag {
 }
 
 impl MidiEditorState {
+    /// Resume playback follow after a stop or a scrolling-mode selection.
+    pub(crate) fn resume_follow(&mut self) {
+        self.follow = follow::State::default();
+    }
+
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
     /// any gesture in progress are dropped when the clip changes. So are the other tracks seen: the
     /// edited track is never among them, so they differ by clip without anyone changing them. The new
@@ -1215,8 +1220,13 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     app.midi.reference = Some(shown);
     scroll_and_zoom(app, ui, full, [roll, keys, vel]);
-    // Keep the view still while a pointer gesture owns the roll or its controls.
-    let interacting = ui.input(|i| i.pointer.any_down()) && ui.rect_contains_pointer(full)
+    // A click is handled on release, even if the pointer has left the editor.
+    // Keep both event frames still, including a press and release in one frame.
+    let (pointer_event, down, origin) =
+        ui.input(|i| (i.pointer.any_pressed() || i.pointer.any_released(), i.pointer.any_down(), i.pointer.press_origin()));
+    let pressed_in_editor = origin.is_some_and(|p| full.intersect(ui.clip_rect()).contains(p));
+    let interacting = pointer_event
+        || (down && (pressed_in_editor || ui.rect_contains_pointer(full)))
         || app.midi.drag.is_some()
         || app.midi.band.is_some()
         || app.midi.edge_drag.is_some()
