@@ -56,8 +56,7 @@ fn an_exit_without_quit_offers_unsaved_changes_at_the_next_launch() {
     let path = dir.join("Song.scraft");
     let mut first = launch(&root);
     first.run("session.save_as", json!({"path": path})).unwrap();
-    // Leftovers are offered only when newer than their session file; on filesystems with coarse
-    // timestamps (tmpfs) the save and the autosave right after it can share one mtime (#579).
+    // Keep the original eligible for an in-place save even with coarse timestamps (#579).
     let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(then).unwrap();
     first.run("track.new", json!({"name": "Vocal"})).unwrap();
@@ -104,6 +103,52 @@ fn every_change_is_autosaved_within_a_second() {
         assert!(eventually(|| autosaved(&root).contains(name)), "{name}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saving_with_missing_audio_announces_the_retained_folder_once() {
+    use egui::accesskit::{Live, Role};
+    use soundcraft_engine::{Engine, autosave::Autosaver, io};
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Recovery");
+    let project = dir.path().join("Source/Song.scraft");
+    let mut e = Engine::default();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480]] };
+    io::add_source(e.session_mut(), "Vocal", audio, None, soundcraft_model::FileFormat::Wav);
+    io::save_session(&mut e, project.to_str().unwrap()).unwrap();
+    let writer = Autosaver::new(root.clone());
+    writer.write(e.session_arc(), e.path.clone(), None);
+    writer.flush().unwrap();
+    drop(writer);
+    drop(e);
+    std::fs::rename(dir.path().join("Source/Audio Files"), dir.path().join("Offline")).unwrap();
+    let left = leftovers(&root).remove(0);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            launch(&root),
+        );
+    h.run_steps(3);
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    assert!(h.state().engine.path.is_none());
+    assert!(h.state_mut().run("session.save_as", json!({"path":project.join("Blocked.scraft")})).is_err());
+    assert!(leftovers(&root).contains(&left));
+    let result = h.state_mut().run("session.save_as", json!({"path":dir.path().join("Copy.scraft")})).unwrap();
+    assert_eq!(result["recovery_folder"], json!(left.dir));
+    assert_eq!(result["recovery_acknowledged"], true);
+    h.run_steps(3);
+    let notice = &h.state().ui.status;
+    assert!(notice.contains(&*left.dir.to_string_lossy()), "{notice}");
+    let status = h.get_by_role_and_label(Role::Status, notice.as_str());
+    assert_eq!(status.accesskit_node().data().live(), Some(Live::Polite));
+    assert!(left.dir.join("session.scraft").is_file());
+    assert!(eventually(|| leftovers(&root).is_empty()));
+    assert!(h.state_mut().run("session.save", json!({})).unwrap().get("recovery_folder").is_none());
 }
 
 #[test]
@@ -199,6 +244,8 @@ fn discarding_work_another_soundcraft_is_recovering_says_that() {
     h.run_steps(3);
     h.get_by_label("Discard").click();
     h.run_steps(3);
+    h.get_by_label("Delete all recovery versions").click();
+    h.run_steps(3);
     assert_eq!(h.state().ui.status, why);
     drop(held);
     assert_eq!(leftovers(&root).len(), 1, "nothing was deleted");
@@ -215,7 +262,7 @@ fn recovering_says_that_a_file_may_be_cut_off() {
     first.engine = soundcraft_engine::demo::demo_engine();
     let path = dir.join("Song").join("Song.scraft");
     first.run("session.save_as", json!({"path": path})).unwrap();
-    // The autosave must be newer than the session file, also with coarse timestamps (#579).
+    // Keep the original eligible for an in-place save even with coarse timestamps (#579).
     let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(then).unwrap();
     first.run("track.new", json!({"name": "Vocal"})).unwrap();
@@ -251,6 +298,73 @@ fn closing_the_session_or_quitting_drops_its_autosave() {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{end}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn recovered_with_scoped_save(root: &Path, project: &Path, by_command: bool) -> SoundApp {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let mut first = launch(root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let mut app = launch(root);
+    let left = app.leftovers.remove(0);
+    if by_command {
+        app.engine.recovery.folder = Some(root.to_path_buf());
+        app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
+        app.run("session.recovery.open", json!({"dir": left.dir})).unwrap();
+    } else {
+        app.recover(&left);
+    }
+    assert!(app.engine.needs_recovery_copy());
+    confine(Some(&AutomationRoots::local()), || app.run("session.save_as", json!({"path": project}))).unwrap();
+    assert!(!app.engine.is_dirty() && app.engine.needs_recovery_copy());
+    app
+}
+
+#[test]
+fn discarding_edits_after_a_scoped_save_keeps_only_the_existing_checkpoint() {
+    let _one = one_at_a_time();
+    for by_command in [false, true] {
+        for end in ["session.close", "app.quit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Autosave");
+            let mut app = recovered_with_scoped_save(&root, &dir.path().join("New/Song.scraft"), by_command);
+            app.run("track.new", json!({"name": "Discard me"})).unwrap();
+            assert!(app.engine.is_dirty());
+            app.run(end, json!({"replace": true})).unwrap();
+            app.close_autosave();
+            let mut restarted = launch(&root);
+            assert_eq!(restarted.leftovers.len(), 1, "{end}, by_command={by_command}");
+            let kept = restarted.leftovers.remove(0);
+            assert_eq!(kept.number(), 1, "discard must not write a new checkpoint");
+            restarted.recover(&kept);
+            assert!(restarted.engine.session().track_by_name("Vocal").is_some());
+            assert!(restarted.engine.session().track_by_name("Discard me").is_none());
+        }
+    }
+}
+
+#[test]
+fn a_failed_recovery_leaves_the_previous_scoped_save_ready_for_confirmation() {
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let mut app = recovered_with_scoped_save(&root, &dir.path().join("New/Song.scraft"), false);
+    let other = dir.path().join("Other");
+    let mut second = launch(&other);
+    second.run("track.new", json!({"name": "Drums"})).unwrap();
+    second.close_autosave();
+    let left = leftovers(&other).remove(0);
+    // The claim must succeed. Invalidate the selected document only after the scan.
+    let file = left.dir.join(format!("version-{:016}", left.number())).join("session.scraft");
+    std::fs::write(file, b"broken").unwrap();
+    app.recover(&left);
+    assert!(app.leftovers.contains(&left));
+    assert!(app.engine.session().track_by_name("Vocal").is_some());
+    assert!(leftovers(&root).is_empty(), "the original writer must still hold the checkpoint");
+    app.run("session.save", json!({})).unwrap();
+    assert!(!app.engine.needs_recovery_copy());
+    app.close_autosave();
+    assert!(leftovers(&root).is_empty());
 }
 
 /// A script isn't asked to save, so its quit leaves unsaved work for the next launch, however it is
@@ -660,6 +774,8 @@ fn space_during_a_take_leaves_the_next_question_alone() {
     h.run_steps(2);
     h.get_by_label("Discard").click();
     h.run_steps(3);
+    h.get_by_label("Delete all recovery versions").click();
+    h.run_steps(3);
     assert_eq!(h.state().leftovers.len(), 1, "the first question is answered");
     h.key_press(egui::Key::Space);
     h.run_steps(3);
@@ -758,21 +874,35 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
         first.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
         let path = root.join("Untitled").join("Audio Files").join("Vocal_01.wav");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1 };
+        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1, bus: false };
         std::fs::write(&path, [io::take_header(&path, 48_000, 1, 480).unwrap(), vec![0; 1_920]].concat()).unwrap();
-        let plan = io::Recording { start: 1_000, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] };
+        let plan = io::Recording {
+            start: 1_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![take],
+            new_playlists: false,
+        };
         let writer = autosave::Autosaver::new(root.clone());
-        writer.write(first.engine.session_arc(), None, Some(plan));
+        // Save As moved the session while this take was recording.
+        let moved = dir.join(case).join("Moved/Song.scraft").display().to_string();
+        writer.write(first.engine.session_arc(), Some(moved), Some(plan));
         writer.flush().unwrap();
         drop(writer);
         let left = leftovers(&root).remove(0);
-        let note = left.dir.join("recording.json");
+        // The list remembers the original recording folder across Save As,
+        // even when the writer only publishes the last of the two edits.
+        let folders = json!([path.parent().unwrap(), dir.join(case).join("Moved/Audio Files")]);
+        std::fs::write(left.dir.join("take-folders.json"), folders.to_string()).unwrap();
+        let note = left.dir.join(format!("version-{:016}", left.number())).join("recording.json");
         let whole = std::fs::read(&note).unwrap();
         std::fs::write(&note, damage).unwrap();
-        // A Save As while it recorded: the session would record elsewhere now, the take is where it was.
-        let saved_as = autosave::Leftover { origin: Some(dir.join(case).join("Moved/Song.scraft").display().to_string()), ..left.clone() };
         let mut next = launch(&root);
-        next.recover(&saved_as);
+        let offered = next.leftovers[0].clone();
+        next.recover(&offered);
         assert!(next.engine.session().track_by_name("Vocal").is_some());
         assert!(next.ui.status.contains(&path.parent().unwrap().display().to_string()), "{case}: {}", next.ui.status);
         assert_eq!(std::fs::read(&note).unwrap(), damage, "{case}");
@@ -782,4 +912,180 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
         assert!(!note.exists(), "{case}: nothing is left to recover");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn earlier_version_opens_as_a_copy_and_keeps_newer_work() {
+    let _one = one_at_a_time();
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard = Clean(soundcraft_engine::autosave::create_unique_folder(&std::env::temp_dir(), "recover-earlier-version").unwrap());
+    let dir = &guard.0;
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("session.save_as", json!({"path":dir.join("song.scraft")})).unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.clone());
+    for name in ["Vocal", "Bass"] {
+        first.run("track.new", json!({"name":name})).unwrap();
+        writer.write(first.engine.session_arc(), first.engine.path.clone(), None);
+        writer.flush().unwrap();
+    }
+    drop(writer);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            launch(&root),
+        );
+    h.run_steps(3);
+    h.get_by_label("Earlier versions").click();
+    h.run_steps(5);
+    let version = h.get_by_label_contains("Open version 1");
+    let label = version.accesskit_node().label().unwrap();
+    assert!(label.contains("ago") && !label.contains("seconds"), "{label}");
+    // Another window has the folder. A failed attempt must leave both
+    // versions in the same offer so either one can be tried again.
+    let offered = h.state().leftovers.clone();
+    let held = soundcraft_engine::autosave::claim(&offered[0]).unwrap();
+    let why = soundcraft_engine::autosave::claim(&offered[0].earlier()[0]).err().unwrap().to_string();
+    version.click();
+    h.run_steps(3);
+    assert!(h.state().ui.status.contains(&why), "{}", h.state().ui.status);
+    assert_eq!(h.state().leftovers, offered);
+    drop(held);
+    h.get_by_label_contains("Open version 1").click();
+    h.run_steps(3);
+    assert!(h.state().leftovers.is_empty());
+    let engine = &h.state().engine;
+    assert!(engine.session().track_by_name("Vocal").is_some());
+    assert!(engine.session().track_by_name("Bass").is_none());
+    assert!(engine.path.is_none());
+    h.state_mut().run("session.save_as", json!({"path":dir.join("Earlier.scraft")})).unwrap();
+    let latest = leftovers(&root).remove(0);
+    let mut restored = soundcraft_engine::Engine::default();
+    soundcraft_engine::autosave::recover(&mut restored, &latest).unwrap();
+    assert!(restored.session().track_by_name("Bass").is_some());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
+    use soundcraft_engine::{
+        autosave::Autosaver,
+        io::{Recording, Take, take_header, take_into},
+    };
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let media = dir.path().join("Media");
+    let away = dir.path().join("Disconnected");
+    std::fs::create_dir(&media).unwrap();
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name":"Voice","format":"mono"})).unwrap();
+    let track = first.engine.session().tracks[0].id;
+    let take = take_into(&media, Path::new("Voice_01.wav"));
+    let samples = [0.25f32; 480];
+    let header = take_header(&take, 48_000, 1, samples.len() as u64).unwrap();
+    std::fs::write(&take, [header, samples.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
+    let pending = Recording {
+        start: 0,
+        pass: None,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        takes: vec![Take { track, path: take, channels: 1, bus: false }],
+        new_playlists: false,
+    };
+    let writer = Autosaver::new(root.clone());
+    writer.write(first.engine.session_arc(), None, Some(pending));
+    writer.flush().unwrap();
+    drop(writer);
+    let mut next = launch(&root);
+    next.run("media.configure", json!({"enabled":true, "folders":[media]})).unwrap();
+    let left = next.leftovers[0].clone();
+    std::fs::rename(&media, &away).unwrap();
+    next.recover(&left);
+    assert!(next.engine.session().track(track).unwrap().clips().is_empty());
+    assert!(next.ui.status.contains("reconnect"), "{}", next.ui.status);
+    next.run("session.save_as", json!({"path":dir.path().join("Partial.scraft")})).unwrap();
+    drop(next);
+
+    std::fs::rename(&away, &media).unwrap();
+    let mut retry = launch(&root);
+    retry.run("media.configure", json!({"enabled":true, "folders":[media]})).unwrap();
+    let pending = retry.leftovers.iter().find(|saved| saved.dir == left.dir && saved.recording).unwrap().clone();
+    retry.recover(&pending);
+    let clips = retry.engine.session().track(track).unwrap().clips();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].length, samples.len() as i64);
+    assert!(!pending.dir.exists(), "a complete replacement now holds the take");
+}
+
+#[test]
+fn tab_returns_to_recovery_after_work_begins() {
+    let _one = one_at_a_time();
+    for key in [egui::Key::Space, egui::Key::Enter] {
+        let (dir, _, mut h) = launch_with_a_leftover("recovery-tab-return");
+        h.state_mut().run("track.new", json!({"name":"Drums"})).unwrap();
+        h.run_steps(3);
+        assert!(!h.get_by_label("Recover").is_focused());
+        // Follow the real focus chain from the session into the floating window.
+        for _ in 0..400 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(2);
+            if h.get_by_label("Recover").is_focused() {
+                break;
+            }
+        }
+        assert!(h.get_by_label("Recover").is_focused(), "Tab can return to Recover");
+        assert_eq!(track_names(&h), ["Drums"]);
+        h.key_press(key);
+        h.run_steps(4);
+        assert_eq!(track_names(&h), ["Vocal"], "{key:?} answers the focused question");
+        assert!(h.state().leftovers.is_empty());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn the_delete_confirmation_leaves_session_keys_alone_after_work_begins() {
+    let _one = one_at_a_time();
+    for label in ["Delete all recovery versions", "Cancel", "Later"] {
+        let (dir, root, mut h) = launch_with_a_leftover("recovery-confirm");
+        h.get_by_label("Discard").click();
+        h.run_steps(3);
+        // Give the button focus before editing. Starting work must release it.
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        assert!(h.get_by_label(label).is_focused());
+        h.state_mut().run("track.new", json!({"name":"Drums"})).unwrap();
+        h.run_steps(2);
+        assert!(!h.get_by_label(label).is_focused(), "{label} kept focus");
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            h.key_press(key);
+            h.run_steps(2);
+            assert!(h.query_by_label("Delete all recovery versions").is_some(), "{label} answered on {key:?}");
+            assert_eq!(track_names(&h), ["Drums"]);
+            assert!(!leftovers(&root).is_empty());
+            if h.state().dialogs.open.is_some() {
+                h.key_press(egui::Key::Escape);
+                h.run_steps(3);
+            }
+        }
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        h.get_by_label("Later").click();
+        h.run_steps(3);
+        assert!(h.state().leftovers.is_empty() && !leftovers(&root).is_empty());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
