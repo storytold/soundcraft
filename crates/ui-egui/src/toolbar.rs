@@ -1033,9 +1033,27 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     }
 }
 
-/// Draws the compact stereo main-output meter.
+/// Draws the main-output meter and its monitoring switch.
 fn output_meter(app: &mut SoundApp, ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(26.0, SECTION), Sense::hover());
+    // Share the meter's column so the switch never pushes the clip light off screen.
+    let (column, _) = ui.allocate_exact_size(vec2(26.0, SECTION), Sense::hover());
+    let button = Rect::from_min_max(column.left_bottom() - vec2(0.0, 24.0), column.max);
+    let r = Rect::from_min_max(column.min, button.right_top() - vec2(0.0, 2.0));
+    let name = crate::localization::text("Mono Listen");
+    let resp = keys::button(ui.scope_id().with("mono_listen"), name).selected(app.mono_listen).tooltip(name).show_at(ui, button).response;
+    let (fill, ink) = solo_key_colours(&Tokens::current(), app.mono_listen, resp.hovered());
+    face(ui.painter(), button, &resp, fill);
+    ui.painter().text(button.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "M", bold(11.0), ink);
+    if let Some(bar) = solo_key_cue(button, app.mono_listen) {
+        ui.painter().rect_filled(bar, 0.0, ink);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(button.expand(1.0), 0.0, Stroke::new(1.5, Tokens::current().accent), StrokeKind::Outside);
+    }
+    if resp.clicked() {
+        let _ = app.run("ui.mono_listen", json!({"value": !app.mono_listen}));
+    }
+
     let m = app.main_meter;
     let w = (r.width() - 6.0) / 2.0;
     for c in 0..2 {
@@ -1053,6 +1071,25 @@ mod tests {
     use super::*;
     use crate::Services;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn mono_listen_key_toggles_the_monitor_without_an_extra_announcement() {
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                output_meter(app, ui);
+            },
+            app,
+        );
+        let before = h.state().ui.announcements;
+        for enabled in [true, false] {
+            h.get_by_label("Mono Listen").click();
+            h.run_steps(3);
+            assert_eq!(h.state().mono_listen, enabled);
+            assert_eq!(h.state().ui.announcements, before);
+        }
+    }
 
     /// Builds a compact Grid/Nudge toolbar test harness.
     fn harness() -> Harness<'static, SoundApp> {

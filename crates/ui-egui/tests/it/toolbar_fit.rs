@@ -77,6 +77,15 @@ fn every_section_fits_a_1470_point_window_without_a_scroll_bar() {
     assert!(p.right <= p.panel.max.x, "toolbar content reaches x = {} in a {} pt window", p.right, p.panel.max.x);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn the_main_meter_and_mono_listen_fit_a_1512_point_window() {
+    let p = paint(1512.0);
+    assert!(p.groups.len() >= 7, "toolbar groups painted: {}", p.groups.len());
+    assert!(p.bars.is_empty(), "scroll bar at 1512 pt: {:?}", p.bars);
+    assert!(p.right <= p.panel.max.x, "toolbar reaches x = {} in a {} pt window", p.right, p.panel.max.x);
+}
+
 #[test]
 fn a_scroll_bar_in_a_narrow_window_does_not_cover_the_controls() {
     let p = paint(1280.0);

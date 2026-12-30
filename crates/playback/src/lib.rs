@@ -305,6 +305,7 @@ enum Cmd {
     },
     Stop,
     Locate(Samples),
+    MonoListen(bool),
     /// Auditions queued before this place in the audition queue never sound
     /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
     CutAuditions(usize),
@@ -1712,6 +1713,11 @@ impl Player {
     /// Why the last preview could not be played, or not to its end; told once.
     pub fn take_preview_error(&self) -> Option<String> {
         self.shared.preview.take_error()
+    }
+
+    /// Listen to the live main output in mono.
+    pub fn set_mono_listen(&self, enabled: bool) {
+        let _ = self.tx.send(Cmd::MonoListen(enabled));
     }
 
     /// Switch recording on or off. A record pass begun here gets its record stamp from the first

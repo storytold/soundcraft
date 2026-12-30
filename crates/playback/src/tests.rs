@@ -599,6 +599,33 @@ fn a_wider_main_mix_leaves_the_named_outputs_playing() {
 }
 
 #[test]
+fn mono_listen_folds_live_stereo_and_restores_stereo_when_disabled() {
+    let (mut state, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.5; 4800], vec![0.25; 4800]]);
+    let render = |state: &mut AudioState| {
+        let mut out = [0.0; 64];
+        state.fill(&mut out, 2);
+        [out[62], out[63]]
+    };
+
+    let stereo = render(&mut state);
+    assert!((stereo[0] - 0.5).abs() < 1e-6 && (stereo[1] - 0.25).abs() < 1e-6, "{stereo:?}");
+
+    tx.send(Cmd::MonoListen(true)).unwrap();
+    let mono = render(&mut state);
+    let expected = (stereo[0] + stereo[1]) * 0.5;
+    assert!(mono.iter().all(|sample| (sample - expected).abs() < 1e-6), "{mono:?}");
+
+    let mut surround = [1.0; 6 * 32];
+    state.fill(&mut surround, 6);
+    let frame = surround.last_chunk::<6>().unwrap();
+    assert_eq!(&frame[..2], &mono);
+    assert_eq!(&frame[2..], &[0.0; 4], "only the monitor pair should sound");
+
+    tx.send(Cmd::MonoListen(false)).unwrap();
+    assert_eq!(render(&mut state), stereo);
+}
+
+#[test]
 fn a_spike_in_one_block_among_quiet_ones_reaches_the_ui() {
     // Eight 512-frame blocks per callback, as between two UI polls; the spike is in the 3rd.
     let (shared, mut st, _tx, t) = spike_session(2 * 512 + 100);
