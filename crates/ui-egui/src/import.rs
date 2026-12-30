@@ -128,8 +128,9 @@ enum Worker {
     /// This queue, in the file's turn.
     Queue(std::sync::mpsc::Receiver<Result<Ready, String>>),
     /// The Edit window, while the file hovered over it, before it was dropped ([`Prepared::Decoding`]). It holds
-    /// the audio in memory and so refuses a file too long for that: when it fails, the file is read again in its
-    /// turn, as a picked file is, which converts such a file instead.
+    /// the audio in memory and so refuses a file too long for that, or for the room the session has for audio that
+    /// could play from disk: when it fails, the file is read again in its turn, as a picked file is, which converts
+    /// such a file instead.
     Hover(Decoding),
 }
 
@@ -359,8 +360,7 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
     let has_path = job.params.get("path").and_then(Value::as_str).is_some();
     let idle = !app.imports.busy();
     match prepared {
-        // Read again in its turn, which copies it into the session.
-        Prepared::Ready(decoded) if lacks_copy(app, &decoded) => app.imports.queue.push_back(job),
+        Prepared::Ready(decoded) if needs_reading(app, &decoded) => app.imports.queue.push_back(job),
         Prepared::Ready(decoded) if idle => place_ready(app, job, *decoded),
         Prepared::Ready(decoded) => {
             job.ready = Some(decoded);
@@ -381,10 +381,12 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
     }
 }
 
-/// Whether `decoded`, read while its file hovered, plays the original although the open session would have
-/// its own copy of a file that was picked: the original may be on a card about to be ejected.
-fn lacks_copy(app: &SoundApp, decoded: &soundcraft_engine::io::DecodedImport) -> bool {
-    decoded.lacks_copy(app.engine.path.is_some())
+/// Whether the file of `decoded`, read while it hovered, is to be read again in its turn, as a picked file is.
+/// Either it plays the original although the open session would have its own copy of a picked file (the original
+/// may be on a card about to be ejected), or the session has filled up since and its audio would now take the
+/// memory kept for what can't play from disk.
+fn needs_reading(app: &SoundApp, decoded: &soundcraft_engine::io::DecodedImport) -> bool {
+    decoded.lacks_copy(app.engine.path.is_some()) || !decoded.fits_beside_disk(app.engine.session())
 }
 
 /// Places `job`'s file from its audio, decoded already.
@@ -418,8 +420,8 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             && let Some(mut job) = app.imports.queue.pop_front()
         {
             match job.ready.take() {
-                // The session was saved while this file waited: read it again in its turn, which copies it in.
-                Some(decoded) if !lacks_copy(app, &decoded) => place_ready(app, job, *decoded),
+                // Not when the session was saved or filled up while this file waited: it is then read again.
+                Some(decoded) if !needs_reading(app, &decoded) => place_ready(app, job, *decoded),
                 _ => {
                     spawn(app, job, ctx);
                     break;
@@ -555,20 +557,21 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { job, rx, cancelled: false, .. }) = app.imports.running.take() else { return };
+    let Some(Running { job, rx, converts_into, cancelled: false, .. }) = app.imports.running.take() else { return };
     // Meant for a session that is no longer open: not placed in the one that is.
     if job.doc.is_some_and(|doc| doc != app.doc_epoch) {
         return;
     }
     // What the decode started while hovering could not do, reading the file in its turn may: a file too long
     // for memory is converted there, and one that plays from disk is copied into a saved session. Its failure
-    // is the one that is shown.
+    // is the one that is shown. A movie whose soundtrack the session filled up on while it was read is read again
+    // too, when there is a folder to convert the soundtrack into.
     let read_in_turn = match &done {
-        Ok(Ready::Audio(decoded)) => lacks_copy(app, decoded),
-        Ok(Ready::Movie(_)) => false,
-        Err(_) => true,
+        Ok(Ready::Audio(decoded)) => matches!(rx, Worker::Hover(_)) && needs_reading(app, decoded),
+        Ok(Ready::Movie(movie)) => converts_into.is_some() && !movie.fits(app.engine.session()),
+        Err(_) => matches!(rx, Worker::Hover(_)),
     };
-    if read_in_turn && matches!(rx, Worker::Hover(_)) {
+    if read_in_turn {
         app.imports.queue.push_front(job);
         return;
     }

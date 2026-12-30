@@ -369,6 +369,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A soundtrack that a nearly full session has no room for is converted to a file, as an audio import is. One
+    /// read into memory before the session filled up says that it no longer fits, for the app to read it again.
+    #[test]
+    fn a_nearly_full_session_converts_a_movies_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, _) = movie_and_talk(dir.path());
+        let mut e = Engine::default();
+        e.execute("session.save_as", &json!({"path": dir.path().join("song.scraft").to_string_lossy()})).unwrap();
+        let read = crate::io::prepare_movie(&movie, 48_000, crate::SrcQuality::Better, u64::MAX, None).unwrap();
+        let _room = crate::io::SessionAudioLimit::set(100);
+        assert!(!read.fits(e.session()));
+        let r = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        assert!(r["audio"].is_object() && r["audio_error"].is_null(), "{r}");
+        let src = e.session().sources.last().unwrap();
+        assert_eq!(std::path::Path::new(&src.path).parent(), Some(dir.path().join("Audio Files").as_path()));
+    }
+
     /// A movie with a second of stereo sound, and the same file with its picture track marked as something else, so
     /// that only the sound is left.
     fn movie_and_talk(dir: &std::path::Path) -> (String, String) {

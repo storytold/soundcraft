@@ -93,6 +93,12 @@ pub fn remaining_decoded_audio(s: &Session) -> u64 {
     DecodedAudioUse::from_session(s).remaining()
 }
 
+/// [`remaining_decoded_audio`] of `s` for audio that could play from disk instead: what a decode that
+/// converts no file itself may take, where the file can still be read again and converted.
+pub fn remaining_beside_disk(s: &Session) -> u64 {
+    room_beside_disk(remaining_decoded_audio(s))
+}
+
 /// What of `room` goes to audio that can play from disk too. The last quarter of the limit is kept for
 /// what has to be in memory: an impulse response, a sample, a compressed file.
 pub(super) fn room_beside_disk(room: u64) -> u64 {
@@ -643,6 +649,11 @@ impl DecodedImport {
         buffer_samples(&self.audio.buffer) <= remaining_decoded_audio(s)
     }
 
+    /// Whether its audio fits in [`remaining_beside_disk`] of `s`. Audio that plays from a file takes none of it.
+    pub fn fits_beside_disk(&self, s: &Session) -> bool {
+        buffer_samples(&self.audio.buffer) <= remaining_beside_disk(s)
+    }
+
     /// Refuses audio that `s` has no room for in memory by now, though it had when this was made.
     pub(crate) fn fit_in(&self, s: &Session) -> Result<()> {
         if self.fits(s) { Ok(()) } else { Err(EngineError::Io(NO_ROOM.into())) }
@@ -963,6 +974,11 @@ impl PreparedMovie {
         self.picture.is_err() && self.audio.is_err()
     }
 
+    /// Whether `s` has room in memory for the soundtrack. One converted to a file, or missing, takes none.
+    pub fn fits(&self, s: &Session) -> bool {
+        self.audio.as_ref().ok().is_none_or(|d| d.fits(s))
+    }
+
     /// This movie, whose soundtrack had nowhere to be converted to because of `why`: when it is missing because it is
     /// too long to hold in memory, or there is no memory left for it, its error says so.
     pub fn without_a_folder(mut self, why: &str) -> PreparedMovie {
@@ -990,10 +1006,10 @@ pub(crate) fn soundtrack_name(path: &str) -> String {
 
 /// Reads the movie at `path` and prepares it for a session at `rate` (converting its soundtrack at `quality`).
 /// The picture is only described and the soundtrack is read a block at a time, so a movie of any size is never held
-/// in memory whole. A soundtrack too long to hold in memory is converted to a file in `large`'s folder, as
-/// [`decode_import_into`] converts an audio file, and refused without one. Thread-safe and slow (the soundtrack is
-/// decoded): run it off the UI thread. Fails only when the file cannot be read or the conversion is cancelled.
-/// `room` is as for [`decode_import`]: a soundtrack larger than that is not held in memory, and the movie says why.
+/// in memory whole. A soundtrack too long to hold in memory, or that the session has no room for, is converted to a
+/// file in `large`'s folder, as [`decode_import_into`] converts an audio file, and refused without one (the movie
+/// says why). Thread-safe and slow (the soundtrack is decoded): run it off the UI thread. Fails only when the file
+/// cannot be read or the conversion is cancelled. `room` is as for [`decode_import_into`].
 pub fn prepare_movie(path: &str, rate: u32, quality: SrcQuality, room: u64, large: Option<&LargeImport>) -> Result<PreparedMovie> {
     // The file's name and stamp are taken before the read, name first: a file that changes while it is read has
     // another stamp when it is placed, and a link pointed at another file meanwhile names another file by then, so

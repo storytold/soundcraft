@@ -255,10 +255,10 @@ pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Op
 
 impl Hover {
     #[cfg(not(target_arch = "wasm32"))]
-    /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`), for a
-    /// session with `room` samples left to hold audio in memory ([`soundcraft_engine::io::remaining_decoded_audio`]).
-    /// A `saved` session gets its own copy of a file long enough to play from disk, made when it is dropped:
-    /// until then only its header is read.
+    /// Starts decoding `path` on a worker that holds `running` until it is done (converting at `quality`), holding
+    /// at most `room` samples in memory ([`soundcraft_engine::io::remaining_beside_disk`]): a longer file fails
+    /// here, and is read again in its turn once dropped, which can convert it to disk. A `saved` session gets its
+    /// own copy of a file long enough to play from disk, made when it is dropped: until then only its header is read.
     fn start(
         path: &Path,
         rate: u32,
@@ -353,7 +353,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     };
     // Decoded only over a place that would take it, and one file at a time.
     if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
-        let room = soundcraft_engine::io::remaining_decoded_audio(app.engine.session());
+        let room = soundcraft_engine::io::remaining_beside_disk(app.engine.session());
         app.file_drops.hover =
             Hover::start(&path, rate, app.engine.src_quality(), room, app.engine.path.is_some(), ctx, app.file_drops.decoding.clone());
         #[cfg(test)]

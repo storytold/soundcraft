@@ -47,7 +47,7 @@ pub(crate) use import::{
 };
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, frames_on_disk, import_audio_bytes,
-    load_sampler_bytes, prepare_movie, relink_videos, remaining_decoded_audio,
+    load_sampler_bytes, prepare_movie, relink_videos, remaining_beside_disk, remaining_decoded_audio,
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, SessionAudioLimit, WHOLE_READS};
