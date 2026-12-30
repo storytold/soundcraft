@@ -400,12 +400,14 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     assert!(names.iter().any(|l| l == "Fixture Synth" || l.starts_with("Fixture Wide")), "the scan's plugins are listed: {names:?}");
     assert!(!names.iter().any(|l| l.starts_with("Fixture Gain")), "but not the hidden one: {names:?}");
     // The same open picker's search finds it, from the scan, and says it is hidden.
-    h.get_by_role(Role::TextInput).click();
+    // Not one of the boxes over the Tracks and Groups lists.
+    h.get_all_by_role(Role::TextInput).find(|n| !n.accesskit_node().label().is_some_and(|l| l.starts_with("Find "))).unwrap().click();
     h.run_steps(3);
     h.event(Event::Text("fixture gain".into()));
     h.run_steps(3);
-    let found = h.get_by_label_contains("Fixture Gain").accesskit_node().label().unwrap_or_default();
-    assert!(found.contains("hidden"), "found and marked: {found}");
+    // Another test may have installed the VST3 fixture, whose "Fixture Gain" isn't hidden.
+    let found: Vec<String> = h.get_all_by_label_contains("Fixture Gain").filter_map(|n| n.accesskit_node().label()).collect();
+    assert!(found.iter().any(|l| l.contains("(CLAP)") && l.contains("hidden")), "the CLAP build is found and marked: {found:?}");
 }
 
 /// The highlighted search match stays highlighted when a mark set meanwhile (here by an agent) moves it up the list:

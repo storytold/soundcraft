@@ -6,6 +6,10 @@ use soundcraft_model::{ChannelFormat, TrackKind};
 
 const MAX_TRACKS: usize = 128;
 const NAME_WIDTH: f32 = 260.0;
+/// The narrowest the Name field gets to keep the row on a small screen.
+const MIN_NAME_WIDTH: f32 = 80.0;
+/// What the dialog window adds around a row, with a little air on both sides.
+const WINDOW_MARGIN: f32 = 40.0;
 const ROW_BUTTON_WIDTH: f32 = 22.0;
 
 /// Track kinds in the order the picker lists them, one slice per separated group: folders,
@@ -16,12 +20,12 @@ const KIND_GROUPS: [&[TrackKind]; 3] = [
     &[TrackKind::Vca, TrackKind::Video],
 ];
 
-/// Every track kind in picker order, each with its group; kinds missing from `KIND_GROUPS`
-/// form a last group so a newly added kind still appears.
+/// Every track kind `track.new` can make, in picker order, each with its group; kinds missing
+/// from `KIND_GROUPS` form a last group so a newly added kind still appears.
 fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
     let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
     let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
-    listed.chain(rest)
+    listed.chain(rest).filter(|(_, k)| soundcraft_engine::cmd::can_create_track(*k))
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +47,15 @@ impl Default for NewTrackRow {
 }
 
 impl NewTrackRow {
+    /// Changes the row's kind. A timebase that is the old kind's default becomes the new kind's; another one was chosen
+    /// and stays.
+    fn set_kind(&mut self, next: TrackKind) {
+        if TrackKind::from_id(&self.kind).is_some_and(|old| self.timebase == default_timebase(old)) {
+            self.timebase = default_timebase(next).to_string();
+        }
+        set_new_track_kind(&mut self.kind, &mut self.name, next);
+    }
+
     /// Builds one `track.new` row without values belonging to hidden controls.
     fn params(&self) -> Value {
         let mut params = json!({"count": self.count, "kind": self.kind, "name": self.name});
@@ -146,7 +159,7 @@ impl NewTracks {
                         let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
                         let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
                         if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
-                            set_new_track_kind(&mut row.kind, &mut row.name, *next);
+                            row.set_kind(*next);
                         }
                     }
                     _ => return true,
@@ -226,7 +239,7 @@ impl NewTracks {
                                 }
                                 previous = Some(group);
                                 if ui.selectable_label(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
-                                    set_new_track_kind(&mut row.kind, &mut row.name, k);
+                                    row.set_kind(k);
                                 }
                             }
                         })
@@ -252,7 +265,7 @@ impl NewTracks {
                     };
                     let label = ui.label(crate::localization::text("Name:"));
                     let name = crate::widgets::named_text_field(
-                        ui.add(egui::TextEdit::singleline(&mut row.name).id(id.with("name")).desired_width(NAME_WIDTH)).labelled_by(label.id),
+                        ui.add(egui::TextEdit::singleline(&mut row.name).id(id.with("name")).desired_width(widths.name)).labelled_by(label.id),
                         crate::localization::text("Name:"),
                     );
                     if format.iter().chain(timebase.iter()).chain([&kind, &name]).any(|r| r.clicked() || r.has_focus()) {
@@ -305,25 +318,31 @@ struct RowWidths {
     format: f32,
     kind: f32,
     timebase: f32,
+    name: f32,
 }
 
 impl RowWidths {
     /// Measures every possible choice so row columns stay fixed while values change.
+    /// The Name field gives way on a screen too narrow for the whole row.
     fn new(ui: &Ui) -> Self {
-        Self {
+        let mut widths = Self {
             count: (styled_text_width(ui, "128", &ui.style().drag_value_text_style) + 2.0 * ui.spacing().button_padding.x)
                 .ceil()
                 .max(ui.spacing().interact_size.x),
             format: combo_width(ui, ChannelFormat::ALL.iter().map(|f| f.label())),
             kind: combo_width(ui, TrackKind::ALL.iter().map(|k| k.label())),
             timebase: combo_width(ui, ["Samples", "Ticks"].into_iter()),
-        }
+            name: NAME_WIDTH,
+        };
+        let over = widths.total(ui) + WINDOW_MARGIN - ui.ctx().content_rect().width();
+        widths.name = (NAME_WIDTH - over.max(0.0)).max(MIN_NAME_WIDTH);
+        widths
     }
 
     /// Returns the complete width required by one row, including labels and buttons.
     fn total(&self, ui: &Ui) -> f32 {
         let labels: f32 = ["Create", "new", "in", "Name:"].iter().map(|s| text_width(ui, s)).sum();
-        labels + self.count + self.format + self.kind + self.timebase + NAME_WIDTH + 2.0 * ROW_BUTTON_WIDTH + 10.0 * ui.spacing().item_spacing.x + 8.0
+        labels + self.count + self.format + self.kind + self.timebase + self.name + 2.0 * ROW_BUTTON_WIDTH + 10.0 * ui.spacing().item_spacing.x + 8.0
     }
 }
 
@@ -360,6 +379,11 @@ fn has_format(kind: &str) -> bool {
 /// Reports whether a track kind exposes a samples/ticks control.
 fn has_timebase(kind: &str) -> bool {
     !matches!(TrackKind::from_id(kind), Some(TrackKind::Video))
+}
+
+/// The timebase a new track of this kind has when `track.new` is given none.
+fn default_timebase(kind: TrackKind) -> &'static str {
+    if kind.is_midi() { "ticks" } else { "samples" }
 }
 
 /// Moves one position through a circular choice list in either direction.
@@ -420,19 +444,24 @@ mod tests {
         &[TrackKind::Vca, TrackKind::Video],
     ];
 
-    /// Every kind in the expected order: the named groups, then any kind they leave out.
+    /// Kinds a session can hold but New Tracks cannot make yet.
+    const NOT_OFFERED: [TrackKind; 1] = [TrackKind::BasicFolder];
+
+    /// Every offered kind in the expected order: the named groups, then any kind they leave out.
     fn expected_order() -> Vec<TrackKind> {
         let named = EXPECTED_GROUPS.concat();
-        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k));
+        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k) && !NOT_OFFERED.contains(k));
         named.iter().copied().chain(rest).collect()
     }
 
-    /// The kind picker lists every kind exactly once, in the issue's order and groups.
+    /// The kind picker lists every offered kind exactly once, in the issue's order and groups,
+    /// and leaves out the kinds `track.new` refuses.
     #[test]
     fn kind_picker_lists_every_kind_once_in_the_issue_order_and_groups() {
         let listed: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
         for k in TrackKind::ALL {
-            assert_eq!(listed.iter().filter(|other| **other == k).count(), 1, "{}", k.label());
+            let want = usize::from(!NOT_OFFERED.contains(&k));
+            assert_eq!(listed.iter().filter(|other| **other == k).count(), want, "{}", k.label());
         }
         assert_eq!(listed, expected_order());
 
@@ -459,6 +488,9 @@ mod tests {
         h.get_by_value("Audio Track").click();
         h.run_steps(2);
         let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::Button, k.label()).rect().min.y).collect();
+        for k in NOT_OFFERED {
+            assert!(h.query_by_label(k.label()).is_none(), "{} is not offered yet", k.label());
+        }
         let gaps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps.iter().all(|g| *g > 0.0), "the list follows the order: {tops:?}");
         let boundaries = [EXPECTED_GROUPS[0].len() - 1, EXPECTED_GROUPS[0].len() + EXPECTED_GROUPS[1].len() - 1];
@@ -485,6 +517,45 @@ mod tests {
                 assert_eq!((row.kind.as_str(), row.name.as_str()), (want.id(), want.default_name()), "{key:?} step {i}");
             }
         }
+    }
+
+    /// A track made in this window has the timebase that `track.new` gives its kind by itself: ticks for MIDI and
+    /// instrument tracks.
+    #[test]
+    fn a_kind_chosen_in_the_list_or_with_the_keys_brings_its_own_timebase() {
+        for (kind, keys) in expected_order().into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+            let mut h = harness();
+            if keys {
+                let steps = expected_order().iter().cycle().skip_while(|k| **k != TrackKind::Audio).position(|k| *k == kind).unwrap();
+                for _ in 0..steps {
+                    chord(&mut h, Modifiers { command: true, mac_cmd: true, ..Default::default() }, Key::ArrowDown);
+                }
+            } else {
+                h.get_by_value("Audio Track").click();
+                h.run_steps(2);
+                // Where the list is shorter than its rows, a click on a row that is cut off misses.
+                h.get_by_role_and_label(Role::Button, kind.label()).scroll_to_me();
+                h.run_steps(4);
+                h.get_by_role_and_label(Role::Button, kind.label()).click();
+                h.run_steps(2);
+            }
+            h.get_by_role_and_label(Role::Button, "Create").click();
+            h.run_steps(2);
+            h.state_mut().engine.execute("track.new", &json!({"kind": kind.id()})).unwrap();
+            let made: Vec<_> = h.state().engine.session().tracks.iter().map(|t| (t.kind, t.ticks_timebase)).collect();
+            assert_eq!(made[0], made[1], "{}, with the keys: {keys}", kind.label());
+        }
+    }
+
+    /// A timebase chosen for the row stays when its kind changes.
+    #[test]
+    fn a_chosen_timebase_stays_when_the_kind_changes() {
+        let mut h = harness();
+        let cmd = Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        chord(&mut h, Modifiers { alt: true, ..cmd }, Key::ArrowDown);
+        assert_eq!(tracks(&h).rows[0].timebase, "ticks", "chosen for an audio track");
+        chord(&mut h, cmd, Key::ArrowDown);
+        assert_eq!((tracks(&h).rows[0].kind.as_str(), tracks(&h).rows[0].timebase.as_str()), ("aux", "ticks"));
     }
 
     /// Every selectable label retains its column's maximum measured width.
