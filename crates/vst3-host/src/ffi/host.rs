@@ -15,13 +15,21 @@ pub(crate) struct HostContext {
     /// The latency the plugin last gave. The audio thread takes it from here instead of asking.
     pub latency: AtomicU32,
     pub restart_requested: AtomicBool,
+    /// The plugin said the parameter Program Change drives, or its step count, may have changed
+    /// (`kMidiCCAssignmentChanged`, or `kParamTitlesChanged`, which covers step counts).
+    pub program_params_changed: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
 }
 
 impl Default for HostContext {
     fn default() -> Self {
-        HostContext { latency: AtomicU32::new(0), restart_requested: AtomicBool::new(false), edits: Mutex::new(Vec::with_capacity(EDIT_CAP)) }
+        HostContext {
+            latency: AtomicU32::new(0),
+            restart_requested: AtomicBool::new(false),
+            program_params_changed: AtomicBool::new(false),
+            edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+        }
     }
 }
 
@@ -161,7 +169,11 @@ impl IComponentHandlerTrait for HostContext {
     }
     /// `kLatencyChanged` needs nothing here: every `idle` asks for the latency, since some plugins
     /// announce a new one late or never.
-    unsafe fn restartComponent(&self, _flags: sb::int32) -> sb::tresult {
+    unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
+        let programs = sv::RestartFlags_::kMidiCCAssignmentChanged as u32 | sv::RestartFlags_::kParamTitlesChanged as u32;
+        if flags as u32 & programs != 0 {
+            self.program_params_changed.store(true, Ordering::Relaxed);
+        }
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
     }

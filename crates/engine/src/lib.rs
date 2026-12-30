@@ -2018,8 +2018,9 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, tool, view, Options settings, tracks' MIDI
-    /// settings and live input flags (and, during a record pass, the inputs of the audio tracks being recorded).
+    /// Restore the previous document while retaining current edit mode, tool, view, Options and Setup
+    /// settings, tracks' MIDI settings and live input flags (and, during a record pass, the inputs of
+    /// the audio tracks being recorded).
     pub fn undo(&mut self) -> bool {
         self.part_undone_states();
         let Some(mut h) = self.undo.pop() else { return false };
@@ -2057,8 +2058,9 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode, tool, view, Options settings, tracks' MIDI
-    /// settings and live input flags (and, during a record pass, the inputs of the audio tracks being recorded).
+    /// Restore the next document while retaining current edit mode, tool, view, Options and Setup
+    /// settings, tracks' MIDI settings and live input flags (and, during a record pass, the inputs of
+    /// the audio tracks being recorded).
     pub fn redo(&mut self) -> bool {
         let Some(mut h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -2093,11 +2095,11 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
-    /// nor the MIDI Editor's view, tool, scale and the other tracks it shows, nor how Input Quantize is set.
+    /// nor the MIDI Editor's view, tool, scale, settings and the other tracks it shows, nor how Input Quantize is set.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize"];
-        let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
+        let values = [&cmd::MIDI_EDITOR_KEPT_BY_UNDO[..], &cmd::MIDI_OPTIONS_KEPT_BY_UNDO[..]].concat();
         let scale = cmd::scale_setting(&from.edit);
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
         let ed = &self.doc.edit;
@@ -2125,11 +2127,12 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands, MIDI Track Offsets and MIDI Real-Time Properties make no undo step,
-    /// so Undo and Redo keep each of these settings as it is now, unless the step itself changed it
-    /// (Create Click Track turns Click on) and it is still as the step left it: then it moves with
-    /// the step. A track's MIDI setting the step changed always moves with it, also when it was set
-    /// since. The step goes from `from` to `to`; `midi_moved` collects the MIDI settings it changed.
+    /// The `options.*` commands, the MIDI and click setup, MIDI Track Offsets and MIDI Real-Time
+    /// Properties make no undo step, so Undo and Redo keep each of these settings as it is now,
+    /// unless the step itself changed it. Then it moves with the step: a track's MIDI settings
+    /// always, the others (Create Click Track turns Click on) only while they are still as the step
+    /// left them. The step goes from `from` to `to`; `midi_moved` collects the tracks' MIDI settings
+    /// it changed.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(
@@ -2663,6 +2666,7 @@ impl Engine {
                     edit.timeline_selection = edit.selection;
                 }
                 cmd::remember_selection(self, &before);
+                cmd::hold_clip(self);
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.zoom_fit.forget_gone(&before, &self.doc);
                     self.clipboard.forget_gone_tracks(&self.doc, false);
