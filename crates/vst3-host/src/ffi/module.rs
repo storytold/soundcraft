@@ -308,6 +308,33 @@ fn register_exit_hook() {
 }
 
 impl Bundle {
+    /// Lets the plugin handle what it posted to itself, before one of its instances goes (see
+    /// [`super::window::deliver_waiting`]). A bounce can make, run and drop an instance without the
+    /// app's message loop running in between.
+    #[cfg(windows)]
+    pub fn deliver_waiting_messages(&self) {
+        if !on_main_thread() {
+            return;
+        }
+        // SAFETY: every VST3 binary exports `GetPluginFactory` with this signature; only its address is used.
+        if let Ok(f) = unsafe { self._lib.get::<GetFactory>(b"GetPluginFactory\0") } {
+            super::window::deliver_waiting(*f as *const c_void);
+        }
+    }
+
+    /// Lets the plugin handle what it posted to itself, between two blocks of an offline render (see
+    /// [`super::window::deliver_between_blocks`]): UI thread only, no-op elsewhere.
+    #[cfg(windows)]
+    pub fn deliver_messages_between_blocks(&self) {
+        if !super::window::on_main_thread() {
+            return;
+        }
+        // SAFETY: every VST3 binary exports `GetPluginFactory` with this signature; only its address is used.
+        if let Ok(f) = unsafe { self._lib.get::<GetFactory>(b"GetPluginFactory\0") } {
+            super::window::deliver_between_blocks(*f as *const c_void);
+        }
+    }
+
     /// Whether `path` is loaded (and so kept loaded for the rest of the process).
     pub fn is_loaded(path: &Path) -> bool {
         loaded().lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(p, _)| p == path)
@@ -454,6 +481,9 @@ impl Bundle {
         let component = self.create::<sv::IComponent>(cid).ok_or_else(|| err("factory cannot create the component"))?;
         // SAFETY: fresh component; the host context outlives it (owned by the returned Instance).
         if !ok(unsafe { component.initialize(host_unknown) }) {
+            // It goes without `Instance`'s drop: what it already posted must not outlive it either.
+            #[cfg(windows)]
+            self.deliver_waiting_messages();
             return Err(err("component initialize failed"));
         }
         let mut inst = Instance {
@@ -465,6 +495,7 @@ impl Bundle {
             controller_initialized: false,
             active: false,
             processing: false,
+            processed: false,
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
             in_params: ComWrapper::new(ParamChanges::new(0, 0)),
@@ -496,6 +527,8 @@ impl Bundle {
                     inst.controller = Some(c);
                     inst.controller_initialized = true;
                 } else {
+                    #[cfg(windows)]
+                    self.deliver_waiting_messages();
                     log::warn!("vst3 {name}: controller initialize failed; parameters unavailable");
                 }
             }

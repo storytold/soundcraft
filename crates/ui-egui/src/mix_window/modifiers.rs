@@ -40,6 +40,10 @@ impl Mods {
 pub(crate) const SELECTED_TRACKS: Mods = Mods::new(false, true, true);
 pub(crate) const ALL_TRACKS: Mods = Mods::new(false, true, false);
 
+/// Added to [`SELECTED_TRACKS`] or [`ALL_TRACKS`] on a hardware input, this counts the inputs up
+/// from the clicked track instead of giving every track the same one (#570).
+pub(crate) const COUNT_UP: Mods = Mods::new(true, false, false);
+
 /// Reserved: Shift-click on a used insert slot opens its plugin in a kept extra window (#2242),
 /// where a plain click opens or replaces the reusable one. No bypass gesture may take it.
 pub(crate) const OPEN_EXTRA_WINDOW: Mods = Mods::new(false, false, true);
@@ -106,8 +110,17 @@ pub(crate) static BYPASS: [BypassGesture; 4] = [
     },
 ];
 
+/// Whether the held keys make the clicked plugin inactive, or active again: Cmd+Ctrl on macOS.
+/// The other systems keep the matching key to themselves; there it is in the slot's menu.
+pub(crate) fn inactive_gesture(m: Modifiers) -> bool {
+    m.mac_cmd && m.ctrl && !m.alt && !m.shift
+}
+
 /// The bypass gesture the held keys pick, if any.
 pub(crate) fn bypass_gesture(m: Modifiers) -> Option<&'static BypassGesture> {
+    if inactive_gesture(m) {
+        return None;
+    }
     BYPASS.iter().find(|g| g.keys != OPEN_EXTRA_WINDOW && g.keys.held(m))
 }
 
@@ -129,6 +142,9 @@ mod tests {
             assert!(!g.keys.label(false).contains("Win") && !g.keys.label(false).contains("Super"));
         }
         assert!(bypass_gesture(Modifiers::NONE).is_none(), "a plain click opens the plugin, it doesn't bypass");
+        let cmd_ctrl = Modifiers { ctrl: true, mac_cmd: true, command: true, ..Modifiers::NONE };
+        assert!(inactive_gesture(cmd_ctrl) && bypass_gesture(cmd_ctrl).is_none(), "Cmd+Ctrl makes a plugin inactive");
+        assert!(!inactive_gesture(windows(BYPASS_KEY)) && !inactive_gesture(Modifiers::MAC_CMD | Modifiers::COMMAND));
         assert!(bypass_gesture(windows(OPEN_EXTRA_WINDOW)).is_none(), "Shift-click stays free for opening an extra window");
     }
 }

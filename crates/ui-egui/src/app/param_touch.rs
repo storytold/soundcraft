@@ -123,12 +123,17 @@ impl SoundApp {
     /// Ends the lanes of parameters whose plugin was taken out or replaced: the curve from before
     /// the pass plays on from `at`, and nothing the old plugin was given is written for the new one.
     pub(crate) fn drop_replaced_params(&mut self, at: soundcraft_time::Samples) {
-        let same = |(t, id): &(TrackId, String), p: &ParamTouch| slot_of(id).and_then(|s| self.plugin_in(*t, s)).is_some_and(|now| now == p.plugin);
-        let gone: Vec<(TrackId, String)> = self.touched_params.iter().filter(|(k, p)| !same(k, p)).map(|(k, _)| k.clone()).collect();
+        let gone: Vec<(TrackId, String)> = self.touched_params.keys().filter(|k| !self.rides_own_plugin(k)).cloned().collect();
         for key in gone {
             self.touched_params.remove(&key);
             self.end_lane(&key, at);
         }
+    }
+
+    /// Whether the slot of a plugin lane still has the plugin whose parameter was touched. True for any other lane.
+    pub(super) fn rides_own_plugin(&self, key: &(TrackId, String)) -> bool {
+        let Some(slot) = slot_of(&key.1) else { return true };
+        self.touched_params.get(key).is_some_and(|p| self.plugin_in(key.0, slot).is_some_and(|now| now == p.plugin))
     }
 
     /// A plugin parameter's value in the session; a built-in plugin plays its default for one it
@@ -526,7 +531,7 @@ mod tests {
             turn(&mut app, kick, -20.0, true);
             frames(&mut app, 4);
             app.run("mix.insert", json!({"track": kick.0, "slot": 3, "plugin": "compressor"})).unwrap();
-            let last = *app.write_pass.last.values().next().unwrap();
+            let last = *app.write_pass.newest.values().next().unwrap();
             app.run("automation.set_point", json!({"track": kick.0, "param": "plugin:d:threshold", "at": last, "value": -5.0})).unwrap();
             app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 3, "to_track": kick.0, "to_slot": 1})).unwrap();
             let moved = lane(&app, kick, THRESHOLD);
@@ -572,7 +577,7 @@ mod tests {
         let (t, knob, id, _, moved) = synth(&mut app, "Synth");
         let (other, ..) = synth(&mut app, "Other");
         turn_synth(&mut app, t, &knob, moved, 4);
-        let last = *app.write_pass.last.values().next().unwrap();
+        let last = *app.write_pass.newest.values().next().unwrap();
         app.run("automation.set_point", json!({"track": other.0, "param": id, "at": last, "value": moved})).unwrap();
         app.run("mix.instrument_transfer", json!({"track": other.0, "to_track": t.0})).unwrap();
         let brought = lane(&app, t, &id);
@@ -658,11 +663,26 @@ mod tests {
         turn(&mut app, kick, -20.0, true);
         frames(&mut app, 10);
         app.run("transport.locate", json!({"at": 0})).unwrap();
-        frames(&mut app, 50);
+        // Short of the first ride: Write starts afresh where it lands, so that ride is part of the curve there.
+        frames(&mut app, 30);
         app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
         let replaced = app.engine.transport.position;
         frames(&mut app, 4);
         assert_eq!((at(&app, kick, replaced - sec / 10), at(&app, kick, replaced + sec / 10)), (-20.0, OLD));
+    }
+
+    /// The session is sent to the player before the pass next writes and lets the old plugin's lane go.
+    #[test]
+    fn the_player_gets_a_moved_plugins_lane_whole() {
+        let (mut app, kick, _) = playing("latch");
+        app.run("mix.insert", json!({"track": kick.0, "slot": 3, "plugin": "compressor"})).unwrap();
+        app.run("automation.set_point", json!({"track": kick.0, "param": "plugin:d:threshold", "at": 0, "value": -5.0})).unwrap();
+        turn(&mut app, kick, -20.0, true);
+        frames(&mut app, 4);
+        app.run("mix.insert_transfer", json!({"track": kick.0, "slot": 3, "to_track": kick.0, "to_slot": 1})).unwrap();
+        let played = app.session_to_play();
+        let param = parse_auto_param(THRESHOLD).unwrap();
+        assert_eq!(played.track(kick).unwrap().lane(&param).cloned(), lane(&app, kick, THRESHOLD));
     }
 
     #[test]

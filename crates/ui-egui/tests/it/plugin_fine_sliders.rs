@@ -92,23 +92,33 @@ fn insert_param(h: &Harness<'_, SoundApp>, track: TrackId, slot: usize, p: &Para
     f64::from(ins.unwrap().params.get(p.id).copied().unwrap_or(p.default))
 }
 
+/// Shows the window of `track`'s insert `slot` alone.
+fn app_window(h: &mut Harness<'_, SoundApp>, track: TrackId, slot: usize) {
+    h.state_mut().ui.plugin_windows = vec![(track, slot)];
+    h.run_steps(4);
+}
+
 #[test]
 fn plugin_window_sliders_move_a_tenth_as_far_with_ctrl_held() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.ui.plugin_windows = vec![(kick, 0)];
     let mut h = harness(app);
-    let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 0usize)));
-    let params = slider_params("eq_7band");
-    assert_eq!((params[0].id, params[2].id), ("input_gain", "hpf_freq"));
-    for i in [0, 2] {
-        let p = params[i];
-        // Along the rail, so that a log-taper parameter compares as a linear one does.
-        let read = move |h: &Harness<'_, SoundApp>| f64::from(p.to_normalized(insert_param(h, kick, 0, p) as f32));
-        let others = |h: &Harness<'_, SoundApp>| params.iter().filter(|o| o.id != p.id).map(|o| insert_param(h, kick, 0, o)).collect::<Vec<_>>();
-        let before = others(&h);
-        assert_tenth(p.name, plain_and_fine(&mut h, rails[i], &read), 0.08..=0.12);
-        assert_eq!(others(&h), before, "dragging {} moved another parameter", p.name);
+    // EQ 7-Band shows its parameters on knobs, the compressor on sliders.
+    for (slot, plugin, ids) in [(0, "eq_7band", ["input_gain", "hpf_freq"]), (1, "compressor", ["threshold", "attack"])] {
+        app_window(&mut h, kick, slot);
+        let params = slider_params(plugin);
+        for id in ids {
+            let p = *params.iter().find(|p| p.id == id).unwrap();
+            let rail = h.get_by_role_and_label(Role::Slider, p.name).rect();
+            // Along the rail, so that a log-taper parameter compares as a linear one does.
+            let read = move |h: &Harness<'_, SoundApp>| f64::from(p.to_normalized(insert_param(h, kick, slot, p) as f32));
+            let others =
+                |h: &Harness<'_, SoundApp>| params.iter().filter(|o| o.id != p.id).map(|o| insert_param(h, kick, slot, o)).collect::<Vec<_>>();
+            let before = others(&h);
+            assert_tenth(p.name, plain_and_fine(&mut h, rail, &read), 0.08..=0.12);
+            assert_eq!(others(&h), before, "dragging {} moved another parameter", p.name);
+        }
     }
 }
 
@@ -153,12 +163,12 @@ fn toggle_ctrl_during_a_drag(h: &mut Harness<'_, SoundApp>, what: &str, rail: Re
 fn pressing_and_releasing_ctrl_during_a_drag_keeps_the_value_of_a_logarithmic_slider() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-    app.ui.plugin_windows = vec![(kick, 0)];
+    app.ui.plugin_windows = vec![(kick, 1)];
     let mut h = harness(app);
-    let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 0usize)));
-    let p = slider_params("eq_7band")[2];
-    assert_eq!(p.id, "hpf_freq");
-    let read = move |h: &Harness<'_, SoundApp>| f64::from(p.to_normalized(insert_param(h, kick, 0, p) as f32));
+    let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 1usize)));
+    let p = slider_params("compressor")[2];
+    assert_eq!(p.id, "attack");
+    let read = move |h: &Harness<'_, SoundApp>| f64::from(p.to_normalized(insert_param(h, kick, 1, p) as f32));
     let plain = drag(&mut h, rails[2], 30.0, Modifiers::NONE, &read);
     toggle_ctrl_during_a_drag(&mut h, p.name, rails[2], plain, &read);
 }

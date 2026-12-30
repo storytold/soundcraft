@@ -17,14 +17,10 @@ const KNOWN_UNREACHED: &[&str] = &[
     "edit.paste_clip_gain",
     "event.midi_note",
     "file.bounce_stems",
-    "markers.next",
-    "markers.previous",
     "mix.clear_mutes",
     "mix.insert_move",
     "mix.phase_invert",
     "mix.send_surround_pan",
-    "options.post_roll",
-    "options.pre_roll",
     "setup.reset_edit_state",
     "track.load_preset",
     "track.pin",
@@ -103,6 +99,54 @@ fn playback_engine_menu_opens_the_window_instead_of_running_the_command() {
     assert_eq!(catalog::implemented_by("Setup > Hardware...", &extra).as_deref(), Some("window.playback_engine"));
 }
 
+/// Each ruler has a menu item of its own that shows it and hides it again.
+#[test]
+fn every_ruler_can_be_shown_and_hidden_from_the_view_menu() {
+    fn leaves(nodes: &[MenuNode], out: &mut Vec<String>) {
+        for n in nodes {
+            if n.children.is_empty() && n.path.starts_with("View > Rulers > ") {
+                out.push(n.path.clone());
+            }
+            leaves(&n.children, out);
+        }
+    }
+    let mut paths = Vec::new();
+    leaves(&menus::tree(), &mut paths);
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
+    app.run("view.ruler_all", serde_json::json!({})).unwrap();
+    let mut left = app.engine.session().edit.rulers.clone();
+    for path in &paths {
+        let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap();
+        app.engine.session_mut().edit.rulers.clear();
+        menus::invoke_menu(&mut app, &id, path);
+        if let [ruler] = app.engine.session().edit.rulers.clone().as_slice() {
+            menus::invoke_menu(&mut app, &id, path);
+            if app.engine.session().edit.rulers.is_empty() {
+                left.retain(|r| r != ruler);
+            }
+        }
+    }
+    assert!(left.is_empty(), "no menu item for {left:?}");
+    // The submenu's own path switches its ruler too, for scripts that already use it.
+    for (path, expected) in [("View > Rulers > Tempo", "tempo"), ("View > Rulers > Key Signature", "key")] {
+        app.engine.session_mut().edit.rulers.clear();
+        menus::invoke_menu(&mut app, "view.ruler", path);
+        assert_eq!(app.engine.session().edit.rulers.as_slice(), [expected], "{path}");
+    }
+}
+
+#[test]
+fn get_info_opens_the_session_info_window() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
+    let path = "File > Get Info...";
+    let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap();
+    menus::invoke_menu(&mut app, &id, path);
+    assert!(app.ui.show_session_info);
+    app.ui.show_session_info = false;
+    assert!(menus::invoke_shortcut_dialog(&mut app, &id), "a key given to it does the same");
+    assert!(app.ui.show_session_info);
+}
+
 #[test]
 fn new_midi_clip_is_in_the_clip_menu() {
     let extra = menus::ui_aliases();
@@ -145,6 +189,31 @@ fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
     assert!(!menus::item_state(&app, path, id.as_deref()).0, "the selected Kick clip has no sync point yet");
     app.engine.execute("clip.identify_sync_point", &serde_json::json!({})).unwrap();
     assert!(menus::item_state(&app, path, id.as_deref()).0);
+}
+
+#[test]
+fn preferences_is_greyed_out_while_unsaved_work_is_offered() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    let dir = tempfile::tempdir().unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(dir.path().to_path_buf());
+    writer.write(app.engine.session_arc(), None, None);
+    writer.close(true);
+    writer.flush().unwrap();
+    drop(writer);
+    app.leftovers.extend(soundcraft_engine::autosave::leftovers(dir.path()));
+    assert_eq!(app.leftovers.len(), 1);
+    assert!(!preferences(&app), "Recover Unsaved Work is modal");
+}
+
+#[test]
+fn preferences_is_greyed_out_while_a_framework_dialog_is_open() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    app.framework_dialogs.open(craft_update::stack_dialogs::UpdateCheckDialog::new("0.0.0"));
+    assert!(!preferences(&app), "the update check's dialog is modal");
 }
 
 #[test]
