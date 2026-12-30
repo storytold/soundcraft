@@ -24,6 +24,7 @@ pub(crate) use choice::{command, menu};
 pub(crate) enum Window {
     Dynamics,
     Equalizer,
+    Gate,
 }
 
 impl Window {
@@ -31,6 +32,7 @@ impl Window {
     fn meter(self) -> Option<&'static Scale> {
         match self {
             Self::Dynamics => Some(&COMPRESSOR),
+            Self::Gate => Some(&GATE),
             Self::Equalizer => None,
         }
     }
@@ -39,6 +41,7 @@ impl Window {
     fn knobs(self) -> &'static [(f32, bool)] {
         match self {
             Self::Dynamics => &[(14.0, false), (20.0, false), (25.0, false), (25.0, true)],
+            Self::Gate => &[(14.0, false), (25.0, false), (25.0, true)],
             Self::Equalizer => &[(18.0, false), (20.0, false), (22.0, true), (12.0, true), (22.0, false), (12.0, false)],
         }
     }
@@ -125,6 +128,10 @@ impl Picture {
             (Art::Wear(Window::Equalizer), false, true) => art!("wear-eq-metal-light"),
             (Art::Wear(Window::Equalizer), true, false) => art!("wear-eq-hardware-dark"),
             (Art::Wear(Window::Equalizer), true, true) => art!("wear-eq-hardware-light"),
+            (Art::Wear(Window::Gate), false, false) => art!("wear-gate-metal-dark"),
+            (Art::Wear(Window::Gate), false, true) => art!("wear-gate-metal-light"),
+            (Art::Wear(Window::Gate), true, false) => art!("wear-gate-hardware-dark"),
+            (Art::Wear(Window::Gate), true, true) => art!("wear-gate-hardware-light"),
             (Art::Meter, false, false) => art!("meter-metal-dark"),
             (Art::Meter, false, true) => art!("meter-metal-light"),
             (Art::Meter, true, false) => art!("meter-hardware-dark"),
@@ -644,14 +651,16 @@ impl Skin {
             (0..=40).map(|i| axle + r * Vec2::angled(egui::lerp(a..=b, i as f32 / 40.0))).collect()
         };
         p.add(Shape::line(arc(radius, 0.0), Stroke::new(1.8, ink)));
-        p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
+        if from < full {
+            p.add(Shape::line(arc(radius + 3.0, from), Stroke::new(5.0, band)));
+        }
         for (marks, length, thick) in [(scale.short, 5.0, 1.2), (scale.long, 9.0, 2.0)] {
             for db in marks {
                 p.line_segment([at(radius, *db), at(radius + length, *db)], Stroke::new(thick, ink));
             }
         }
         for db in scale.numbers.iter().copied() {
-            let color = if db >= from { hot } else { ink };
+            let color = if from < full && db >= from { hot } else { ink };
             let words = if db == 0.0 { "0".to_owned() } else { format!("−{db}") };
             p.text(at(radius + 18.0, db) + vec2(0.0, 1.0), Align2::CENTER_CENTER, words, bold(11.0), color);
         }
@@ -702,7 +711,7 @@ struct Scale {
     /// The far end, and how the way there is shared out: the smaller the power, the more room the first dB get.
     full: f32,
     power: f32,
-    /// Where the red band starts.
+    /// Where the red band starts. At the end there is none.
     hot: f32,
     long: &'static [f32],
     short: &'static [f32],
@@ -716,6 +725,15 @@ static COMPRESSOR: Scale = Scale {
     long: &[0.0, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0],
     short: &[0.5, 1.5, 4.0, 6.0, 8.0, 9.0, 12.0, 14.0, 16.0, 18.0],
     numbers: &[0.0, 1.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0],
+};
+/// Without a red band: taking everything off is what a gate is for.
+static GATE: Scale = Scale {
+    full: 80.0,
+    power: 0.5,
+    hot: 80.0,
+    long: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
+    short: &[1.0, 2.0, 4.0, 6.0, 8.0, 15.0, 25.0, 30.0, 35.0, 50.0, 70.0],
+    numbers: &[0.0, 3.0, 10.0, 20.0, 40.0, 60.0, 80.0],
 };
 
 /// The side in pixels of a knob's picture on a display of `scale`; past the file's own size the display enlarges it.
@@ -816,6 +834,7 @@ mod tests {
                 Art::Edge,
                 Art::Wear(Window::Dynamics),
                 Art::Wear(Window::Equalizer),
+                Art::Wear(Window::Gate),
                 Art::Meter,
                 Art::Glass,
                 Art::Parts,

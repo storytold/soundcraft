@@ -1,4 +1,4 @@
-use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, TrackId, Trouble};
 use soundcraft_playback::record::Recorder;
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
@@ -1466,19 +1466,33 @@ fn release(dt: f32) -> f32 {
     10f32.powf(-26.0 * dt / 20.0)
 }
 
-/// Fold one reading of each insert into a strip's meter, falling as the strip's own does; `None` is silence.
-pub(super) fn feed_inserts(d: &mut MeterDisplay, reading: Option<&soundcraft_mix::StripMeter>, dt: f32) {
-    let fall = release(dt);
+/// The inserts of `track` with an open window that are gates, one bit per slot.
+pub(super) fn open_gates(s: &soundcraft_model::Session, windows: &[(TrackId, usize)], track: TrackId) -> u32 {
+    let is_gate = |slot: usize| {
+        let insert = s.track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+        insert.is_some_and(|i| i.plugin == "expander_gate")
+    };
+    let slots = windows.iter().filter(|(t, slot)| *t == track && is_gate(*slot)).filter_map(|(_, slot)| u32::try_from(*slot).ok());
+    slots.filter_map(|slot| 1u32.checked_shl(slot)).fold(0, |bits, bit| bits | bit)
+}
+
+/// Fold one reading of each insert into a strip's meter, falling as the strip's own does; `None` is silence. The
+/// reduction of `gates` (one bit per slot) falls ten times as fast: a gate takes off the most at rest, and a slow fall
+/// would hide that it opened for a short sound.
+pub(super) fn feed_inserts(d: &mut MeterDisplay, reading: Option<&soundcraft_mix::StripMeter>, gates: u32, dt: f32) {
+    let (fall, gate_fall) = (release(dt), release(10.0 * dt));
     // Below `least`, less than what a window shows, a value is at rest.
-    let feed = |shown: &mut f32, now: f32, least: f32| {
+    let feed = |shown: &mut f32, now: f32, least: f32, fall: f32| {
         let next = if now.is_finite() { now } else { 0.0 }.max(*shown * fall);
         *shown = if next < least { 0.0 } else { next };
     };
     for (slot, (gr, levels)) in d.insert_gr.iter_mut().zip(&mut d.insert_levels).enumerate() {
-        feed(gr, reading.and_then(|m| m.insert_gain_reduction_db.get(slot)).copied().unwrap_or(0.0), 0.05);
+        let is_gate = gates.checked_shr(u32::try_from(slot).unwrap_or(u32::MAX)).is_some_and(|bits| bits & 1 == 1);
+        let now = reading.and_then(|m| m.insert_gain_reduction_db.get(slot)).copied().unwrap_or(0.0);
+        feed(gr, now, 0.05, if is_gate { gate_fall } else { fall });
         let now = reading.and_then(|m| m.insert_levels.get(slot)).copied().unwrap_or_default();
         for (shown, now) in levels.as_flattened_mut().iter_mut().zip(now.before.into_iter().chain(now.after)) {
-            feed(shown, now, 1e-5);
+            feed(shown, now, 1e-5, fall);
         }
     }
 }

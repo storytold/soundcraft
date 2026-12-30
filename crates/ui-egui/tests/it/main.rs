@@ -118,6 +118,7 @@ mod plugin_default_reset;
 mod plugin_drag;
 mod plugin_eq_view;
 mod plugin_fine_sliders;
+mod plugin_gate_view;
 mod plugin_manager;
 mod plugin_preset_file;
 mod plugin_skin;
