@@ -531,6 +531,8 @@ impl SoundApp {
     /// placed, a lost output) is refused now, so the button never flashes for a pass that cannot
     /// start.
     fn enter_record_ready(&mut self) {
+        // A punch still in its tail keeps its plan until it is placed: placed first, as for a pass.
+        self.settle_take_tail();
         if self.refuse_while_a_take_waits() || !self.record_enabled_or_hint() || self.refuse_on_lost_output(true) {
             return;
         }
@@ -617,7 +619,7 @@ impl SoundApp {
             Some(earlier) if earlier != cause => format!("{earlier}; {cause}"),
             _ => cause.to_owned(),
         };
-        let said = crate::localized_format!("Record Ready cancelled: {cause} {then}", cause = lost, then = then);
+        let said = crate::localized_format!("Record Ready cancelled: {cause}. {then}", cause = lost.trim_end_matches('.'), then = then);
         self.record_ready_lost = Some((self.uptime, lost));
         Some(said)
     }
@@ -2589,6 +2591,63 @@ impl SoundApp {
         }
     }
 
+    /// Play or Space from stop: in Record Ready it starts the pass, otherwise playback.
+    fn play_request(&mut self) {
+        if self.record_ready() {
+            self.start_recording(None);
+        } else if !self.is_playing() {
+            self.play_from_selection();
+        }
+    }
+
+    /// Stop or Pause (`pause`), with `rest` asked for right after it. In Record Ready nothing
+    /// played: it only disarms and says so, and the selection and the view stay.
+    fn stop_request(&mut self, pause: bool, rest: &[TransportRequest]) {
+        if self.record_ready() {
+            // A preview or a held audition stops as with any Stop.
+            if let Some(p) = &self.player {
+                p.stop();
+            }
+            self.disarm_record_ready(if pause { "Record Ready off: Pause was pressed." } else { "Record Ready off: Stop was pressed." });
+        } else {
+            self.stop_before(rest);
+        }
+    }
+
+    /// Record (`r`: `Record`, `RecordInto` or the Record buttons' `RecordReady`). From stop the
+    /// buttons arm Record Ready, or disarm it again; otherwise they record as F12, Cmd+Space and
+    /// `transport.record` do: from stop at once, while playing a punch in, while recording a punch out.
+    fn record_request(&mut self, r: TransportRequest) {
+        if r == TransportRequest::RecordReady && !self.engine.transport.recording && !self.is_playing() {
+            if self.record_ready() {
+                self.disarm_record_ready("Record Ready off: Record was pressed again.");
+            } else {
+                self.enter_record_ready();
+            }
+        } else if self.engine.transport.recording {
+            // Punching out ends the take; while playing, the transport keeps
+            // running, like QuickPunch. `finish_recording` places the take (once a
+            // punch's tail is in) without touching playback.
+            if self.is_playing() {
+                // What is played from here on is kept for Retrospective Record, also
+                // what arrives while the take is being placed: the buffer is begun
+                // first (the audio engine keeps for it only what comes after the pass).
+                self.collect_retro();
+                self.restart_retro_at_playhead();
+                let midi_pass = self.end_capture();
+                self.finish_recording(midi_pass);
+            } else {
+                self.stop_play();
+            }
+        } else {
+            let asked = match r {
+                TransportRequest::RecordInto(sel) => Some(sel),
+                _ => None,
+            };
+            self.start_recording(asked);
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state. First, the MIDI take
     /// follows the tracks put in or out of record during the pass.
@@ -2647,13 +2706,7 @@ impl SoundApp {
                     self.main_meter = MeterDisplay::default();
                     self.forget_record_ready();
                 }
-                TransportRequest::Play => {
-                    if self.record_ready() {
-                        self.start_recording(None);
-                    } else if !self.is_playing() {
-                        self.play_from_selection();
-                    }
-                }
+                TransportRequest::Play => self.play_request(),
                 // Also while playing: the range's end or loop replaces the earlier one, as a restart from it does.
                 TransportRequest::PlayRange(range) => {
                     // This playback does not record: say that Record Ready is over.
@@ -2682,59 +2735,11 @@ impl SoundApp {
                 }
                 TransportRequest::Stop | TransportRequest::Pause => {
                     self.drop_record_request();
-                    if self.record_ready() {
-                        // Nothing played: this only disarms, and the selection and the view stay.
-                        let why = match r {
-                            TransportRequest::Pause => "Record Ready off: Pause was pressed.",
-                            _ => "Record Ready off: Stop was pressed.",
-                        };
-                        self.disarm_record_ready(why);
-                    } else {
-                        self.stop_before(reqs.as_slice());
-                    }
+                    self.stop_request(matches!(r, TransportRequest::Pause), reqs.as_slice());
                 }
-                TransportRequest::TogglePlay => {
-                    if self.is_playing() {
-                        self.stop_before(reqs.as_slice());
-                    } else if self.record_ready() {
-                        self.start_recording(None);
-                    } else {
-                        self.play_from_selection();
-                    }
-                }
-                // The Record buttons from stop arm or disarm Record Ready; otherwise they record as
-                // F12, Cmd+Space and `transport.record` do.
-                TransportRequest::RecordReady if !self.engine.transport.recording && !self.is_playing() => {
-                    if self.record_ready() {
-                        self.disarm_record_ready("Record Ready off: Record was pressed again.");
-                    } else {
-                        self.enter_record_ready();
-                    }
-                }
-                TransportRequest::Record | TransportRequest::RecordInto(_) | TransportRequest::RecordReady => {
-                    if self.engine.transport.recording {
-                        // Punching out ends the take; while playing, the transport keeps
-                        // running, like QuickPunch. `finish_recording` places the take (once a
-                        // punch's tail is in) without touching playback.
-                        if self.is_playing() {
-                            // What is played from here on is kept for Retrospective Record, also
-                            // what arrives while the take is being placed: the buffer is begun
-                            // first (the audio engine keeps for it only what comes after the pass).
-                            self.collect_retro();
-                            self.restart_retro_at_playhead();
-                            let midi_pass = self.end_capture();
-                            self.finish_recording(midi_pass);
-                        } else {
-                            self.stop_play();
-                        }
-                    } else {
-                        let asked = match r {
-                            TransportRequest::RecordInto(sel) => Some(sel),
-                            _ => None,
-                        };
-                        self.start_recording(asked);
-                    }
-                }
+                TransportRequest::TogglePlay if self.is_playing() => self.stop_before(reqs.as_slice()),
+                TransportRequest::TogglePlay => self.play_request(),
+                TransportRequest::Record | TransportRequest::RecordInto(_) | TransportRequest::RecordReady => self.record_request(r),
                 TransportRequest::CancelTake => {
                     self.cancel_take(reqs.as_slice());
                 }
@@ -8424,10 +8429,10 @@ mod tests {
             (edit.link_timeline_edit, edit.selection, edit.timeline_selection) = (linked, selection, timeline);
             app.run("transport.record_ready", json!({})).unwrap();
             app.handle_transport(0.0);
-            assert_eq!(app.run("transport.status", json!({})).unwrap()["record_ready"], true);
+            assert!(app.record_ready());
             app.run("edit.play_timeline", json!({})).unwrap();
             app.handle_transport(0.0);
-            assert_eq!(app.run("transport.status", json!({})).unwrap()["record_ready"], false);
+            assert!(!app.record_ready());
             assert!(app.is_playing() && !app.engine.transport.recording);
             assert_eq!(app.engine.transport.position, timeline.start);
             assert_eq!(app.play_end, Some(timeline.end));
@@ -8445,7 +8450,7 @@ mod tests {
         app.plan_recording(Vec::new(), None);
         app.run("transport.record_ready", json!({})).unwrap();
         app.handle_transport(0.0);
-        assert_eq!(app.run("transport.status", json!({})).unwrap()["record_ready"], false);
+        assert!(!app.record_ready());
         assert!(!app.is_playing() && !app.engine.transport.recording);
         assert_eq!(app.take_plan.as_ref().unwrap().start, 24_000);
         assert!(app.ui.status.contains("waiting to be placed"), "{}", app.ui.status);
@@ -8570,13 +8575,18 @@ mod tests {
         for (cmd, says) in [
             ("transport.record_ready", "Record was pressed again"),
             ("transport.stop", "Stop was pressed"),
-            ("transport.pause", "Pause was pressed"),
+            // Pause has no menu or key: it comes from the control channel as a request.
+            ("pause", "Pause was pressed"),
             ("transport.play_selection", "Play Edit"),
             ("edit.play_timeline", "Play Timeline"),
             ("transport.half_speed", "Half-Speed Playback"),
         ] {
             let mut app = in_record_ready("audio");
-            app.run(cmd, json!({})).unwrap();
+            if cmd == "pause" {
+                app.engine.transport_requests.push(TransportRequest::Pause);
+            } else {
+                app.run(cmd, json!({})).unwrap();
+            }
             app.handle_transport(1.0 / 60.0);
             assert!(!app.record_ready() && !app.engine.transport.recording);
             assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains(says), "{cmd}: {:?}", app.ui.status);

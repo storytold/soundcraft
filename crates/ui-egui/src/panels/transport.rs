@@ -496,7 +496,7 @@ mod tests {
         );
         h.run_steps(4);
         let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
-        for name in ["transport.rtz", "transport.stop", "transport.record"] {
+        for name in ["transport.rtz", "transport.stop", "transport.record_ready"] {
             let name = crate::localization::text(name);
             assert!(controls.query_by_role_and_label(Role::Button, name).is_some(), "{name} is a button of the bar");
         }

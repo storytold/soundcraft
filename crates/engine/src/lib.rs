@@ -2545,7 +2545,10 @@ impl Engine {
             // These play without recording: they end Record Ready.
             R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => (recording, false, true),
             // Destructive Record refuses to cancel, so that take goes on.
-            R::CancelTake => (recording && self.session().edit.record_mode == "destructive", ready, playing),
+            R::CancelTake => {
+                let keeps = recording && self.session().edit.record_mode == "destructive";
+                (keeps, ready, keeps)
+            }
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, ready, playing),
             _ => (recording, ready, playing),

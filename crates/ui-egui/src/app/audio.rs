@@ -446,7 +446,14 @@ impl SoundApp {
         // An armed transport is told apart: Record Ready ends with it. Not for a reset or a slow
         // clock, which SoundCraft recovers from by itself (a Play meanwhile is refused and says why).
         let gone = matches!(trouble, OutputTrouble::Gone | OutputTrouble::Stalled | OutputTrouble::Bug);
-        let said = gone.then(|| self.record_ready_cancelled(true, &cause, then)).flatten().unwrap_or(said);
+        let said = match gone.then(|| self.record_ready_cancelled(true, &cause, then)).flatten() {
+            // What the line says goes once the output runs again, as the loss's own line does.
+            Some(cancelled) => {
+                self.loss_said = Some(cancelled.clone());
+                cancelled
+            }
+            None => said,
+        };
         self.say_audio_problem(said, note_recording);
     }
 
