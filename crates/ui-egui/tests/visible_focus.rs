@@ -6,16 +6,16 @@ use egui::epaint::{Primitive, WHITE_UV};
 use egui::{Color32, Id, Key, Rect, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 static PALETTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn harness(window: MainWindow) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.window = window;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(

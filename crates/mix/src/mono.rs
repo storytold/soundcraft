@@ -1,7 +1,7 @@
 //! Listening to the mix in mono, to hear what it loses on one speaker. Bounces and captures of the mix stay as they are.
 
 use crate::downmix::{Downmix, matrix, monitored};
-use soundcraft_model::{ChannelFormat, Session};
+use orion_model::{ChannelFormat, Session};
 
 /// The flag of the session for the main output heard in mono.
 pub const MONO_OUTPUT: &str = "options.mono_output";

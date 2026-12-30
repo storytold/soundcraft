@@ -4,9 +4,9 @@
 use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::vec2;
+use orion_engine::cmd::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
+use orion_time::{MAX_POSITION, SampleRate, Samples};
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
-use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -55,7 +55,7 @@ pub struct OpsState {
     pub rtp_delay: i64,
     /// The MIDI tracks the Real-Time Properties form was last filled from, and the values it read:
     /// the form re-reads the tracks when either changes (#444).
-    pub rtp_targets: Vec<soundcraft_model::TrackId>,
+    pub rtp_targets: Vec<orion_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
     pub identify_beats: u32,
@@ -66,7 +66,7 @@ pub struct OpsState {
     /// The MIDI Track Offset being dragged and its value so far: the track gets it on release, so
     /// playback jumps once instead of at every step of the drag.
     #[serde(skip)]
-    offset_drag: Option<(soundcraft_model::TrackId, Samples)>,
+    offset_drag: Option<(orion_model::TrackId, Samples)>,
     /// A drag whose offset was dropped is still held: egui goes on dragging the field, so it is ignored until the
     /// pointer is let go.
     #[serde(skip)]
@@ -123,7 +123,7 @@ impl Default for OpsState {
 /// `s` cut to `max` chars, with an ellipsis when it was longer; cutting by chars never splits a multibyte one.
 fn clip(mut s: String, max: usize) -> String {
     let len = s.len();
-    soundcraft_model::truncate_chars(&mut s, max);
+    orion_model::truncate_chars(&mut s, max);
     if s.len() < len {
         s.push('…');
     }
@@ -372,8 +372,8 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
 /// tempo change before it, not the cursor.
 fn identify_meter(app: &SoundApp) -> (i64, u32, u32) {
     let s = app.engine.session();
-    let start = soundcraft_engine::cmd::identify_start_tick(&app.engine)
-        .unwrap_or_else(|| s.tempo.samples_to_ticks(s.edit.selection.start.max(0), s.sample_rate));
+    let start =
+        orion_engine::cmd::identify_start_tick(&app.engine).unwrap_or_else(|| s.tempo.samples_to_ticks(s.edit.selection.start.max(0), s.sample_rate));
     let m = s.tempo.meter_at_tick(start);
     (start, m.numerator, m.denominator)
 }
@@ -729,7 +729,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
 fn midi_offset_row(
     ui: &mut egui::Ui,
     app: &mut SoundApp,
-    id: soundcraft_model::TrackId,
+    id: orion_model::TrackId,
     name: &str,
     offset: Samples,
     rate: SampleRate,
@@ -815,7 +815,7 @@ pub type RtpValues = (i64, i64, f64, i64);
 /// Fills the form from the tracks it edits whenever the targets or their stored values change
 /// (selection, undo, a command), so it never shows (and a control change never writes back) stale
 /// values (#444). A slider being dragged keeps its value until it is released.
-fn sync_rtp_form(ops: &mut OpsState, s: &soundcraft_model::Session, targets: Vec<soundcraft_model::TrackId>, dragging: bool) {
+fn sync_rtp_form(ops: &mut OpsState, s: &orion_model::Session, targets: Vec<orion_model::TrackId>, dragging: bool) {
     let values = rtp_form_values(s, &targets);
     if ops.rtp_targets != targets || (ops.rtp_loaded != Some(values) && !dragging) {
         let (velocity, transpose, duration, delay) = values;
@@ -830,7 +830,7 @@ fn sync_rtp_form(ops: &mut OpsState, s: &soundcraft_model::Session, targets: Vec
 
 /// The values the form shows for `targets`: the first target's own Real-Time Properties, or the
 /// neutral defaults when nothing is selected.
-fn rtp_form_values(s: &soundcraft_model::Session, targets: &[soundcraft_model::TrackId]) -> RtpValues {
+fn rtp_form_values(s: &orion_model::Session, targets: &[orion_model::TrackId]) -> RtpValues {
     let Some(&t) = targets.first() else { return (0, 0, 100.0, 0) };
     let value = |key: &str, d: f64| s.edit.value(&format!("rtp.{}.{key}", t.0), d);
     (
@@ -873,7 +873,7 @@ mod tests {
             (sel_start, m.numerator, m.denominator)
         }
 
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let first = key(&app);
         sync_identify_meter_fields(&mut app.ops, first.0, first.1, first.2);
         app.ops.identify_meter_num = 6;
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn change_duration_asks_before_it_changes_the_notes() {
         use egui_kittest::kittest::Queryable;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", json!({"kind": "instrument"})).unwrap();
         let t = app.engine.session().tracks.last().unwrap().id;
         let notes = json!([{"pitch": 60, "start_ticks": 0, "length_ticks": 200}, {"pitch": 62, "start_ticks": 960, "length_ticks": 200}]);
@@ -913,7 +913,7 @@ mod tests {
         let clip = app.engine.session().track(t).unwrap().clips()[0].clone();
         app.run("edit.select", json!({"tracks": [t.0], "start": clip.start, "end": clip.end(), "clips": [clip.id.0]})).unwrap();
         let first_length = |app: &SoundApp| match &app.engine.session().track(t).unwrap().clips()[0].content {
-            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes[0].length,
+            orion_model::ClipContent::Midi { sequence } => sequence.notes[0].length,
             _ => panic!("a MIDI clip"),
         };
         let path = "Event > MIDI Operations > Change Duration...";
@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn change_velocity_from_the_menu_opens_the_window() {
         use egui_kittest::kittest::Queryable;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", json!({"kind": "instrument"})).unwrap();
         let t = app.engine.session().tracks.last().unwrap().id;
         app.run("event.retrospective_record", json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0, "velocity": 50}]})).unwrap();
@@ -976,7 +976,7 @@ mod tests {
         h.run_steps(2);
         h.get_by_label("Apply").click();
         h.run_steps(2);
-        let soundcraft_model::ClipContent::Midi { sequence } = &h.state().engine.session().track(t).unwrap().clips()[0].content else { panic!() };
+        let orion_model::ClipContent::Midi { sequence } = &h.state().engine.session().track(t).unwrap().clips()[0].content else { panic!() };
         assert_eq!(sequence.notes[0].velocity, 70);
     }
 
@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn scale_changes_the_selection_and_the_window_says_when_it_changes_everything() {
         use egui_kittest::kittest::Queryable;
-        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let mut h = egui_kittest::Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .build_ui_state(|ui, app: &mut SoundApp| tempo_ops(app, ui.ctx()), app);
@@ -994,7 +994,7 @@ mod tests {
         for (curve, selection, said) in [("linear", 0..0, false), ("scale", 0..0, true), ("scale", 48_000..96_000, false)] {
             let app = h.state_mut();
             app.ops = OpsState { tempo_curve: curve.into(), tempo_start: 120.0, tempo_end: 60.0, ..OpsState::default() };
-            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(selection.start, selection.end);
+            app.engine.session_mut().edit.selection = orion_time::Range::new(selection.start, selection.end);
             h.run_steps(2);
             assert_eq!(h.query_by_label(everything).is_some(), said, "{curve}, {selection:?}");
         }
@@ -1010,12 +1010,12 @@ mod tests {
     fn move_song_start_says_when_changes_went_with_the_time() {
         use egui_kittest::kittest::Queryable;
         for tempo_change in [false, true] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
             if tempo_change {
                 app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
             }
-            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(0);
+            app.engine.session_mut().edit.selection = orion_time::Range::point(0);
             app.ops.time_op = "move song start".into();
             app.ui.show_time_ops = true;
             app.ui.status = String::new();
@@ -1052,7 +1052,7 @@ mod tests {
     #[test]
     fn song_start_warning_goes_when_another_edit_follows_the_move() {
         for later_edit in [true, false] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
             app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
             app.run("event.move_song_start", json!({"to": 0})).unwrap();
@@ -1085,11 +1085,11 @@ mod tests {
     fn time_operation_menu_items_open_the_window_on_their_operation() {
         use egui_kittest::kittest::Queryable;
         for (leaf, op) in [("Move Song Start...", "move song start"), ("Insert Time...", "insert")] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             // (something for the inserted time to move)
             app.run("markers.add", json!({"name": "Verse", "start": 144_000})).unwrap();
             app.run("track.new", json!({"kind": "audio"})).unwrap();
-            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+            app.engine.session_mut().edit.selection = orion_time::Range::point(96_000);
             app.ops.time_op = "cut".into();
             let before = app.engine.undo_history();
             let path = format!("Event > Time Operations > {leaf}");
@@ -1112,10 +1112,10 @@ mod tests {
     /// With time selected, Insert Time knows how much to insert and does it at once.
     #[test]
     fn insert_time_from_the_menu_takes_the_selection() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", json!({"kind": "audio"})).unwrap();
         app.run("markers.add", json!({"name": "Verse", "start": 96_000})).unwrap();
-        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, 48_000);
+        app.engine.session_mut().edit.selection = orion_time::Range::new(0, 48_000);
         crate::menus::invoke_menu(&mut app, "event.insert_time", "Event > Time Operations > Insert Time...");
         assert!(!app.ui.show_time_ops);
         assert_eq!(app.engine.session().markers[0].start, 144_000);
@@ -1124,7 +1124,7 @@ mod tests {
     /// The form reads the target's own values when the window opens or the selection changes.
     #[test]
     fn the_rtp_form_shows_the_target_tracks_values() {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
         let t = e.session().tracks.last().unwrap().id;
         e.execute("event.midi_rtp", &json!({"track": t.0, "velocity": -12, "transpose": 7, "duration": 50.0, "delay": 480})).unwrap();
@@ -1144,8 +1144,8 @@ mod tests {
             ("Scale...", "event.tempo_scale"),
             ("Stretch...", "event.tempo_stretch"),
         ] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(96_000, 192_000);
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
+            app.engine.session_mut().edit.selection = orion_time::Range::new(96_000, 192_000);
             let before = app.engine.undo_history().len();
             let path = format!("Event > Tempo Operations > {leaf}");
             let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
@@ -1167,7 +1167,7 @@ mod tests {
     /// Undo keeps the same targets but changes their stored values: the form follows.
     #[test]
     fn the_rtp_form_follows_an_undo_on_the_same_targets() {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
         let t = e.session().tracks.last().unwrap().id;
         let mut ops = OpsState::default();

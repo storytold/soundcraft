@@ -1,9 +1,9 @@
 {
-  description = "SoundCraft: open-source digital audio workstation in Rust";
+  description = "Orion-Studio: open-source digital audio workstation in Rust";
 
   inputs = {
-    # SoundCraft needs edition 2024 and rustc ≥ 1.95, so the flake tracks unstable. Consumers can
-    # retarget it with `inputs.soundcraft.inputs.nixpkgs.follows = "nixpkgs";`, but only to a nixpkgs
+    # Orion-Studio needs edition 2024 and rustc ≥ 1.95, so the flake tracks unstable. Consumers can
+    # retarget it with `inputs.orion-studio.inputs.nixpkgs.follows = "nixpkgs";`, but only to a nixpkgs
     # whose rustc is 1.95 or newer: cargo refuses to build with an older one.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
@@ -42,26 +42,26 @@
       packages = forAllSystems (
         pkgs: _:
         let
-          soundcraft = pkgs.callPackage ./nix/package.nix packageArgs;
+          orion-studio = pkgs.callPackage ./nix/package.nix packageArgs;
         in
         {
-          inherit soundcraft;
-          default = soundcraft;
+          inherit orion-studio;
+          default = orion-studio;
         }
       );
 
-      # `nixpkgs.overlays = [ inputs.soundcraft.overlays.default ]` → `pkgs.soundcraft` everywhere.
+      # `nixpkgs.overlays = [ inputs.orion-studio.overlays.default ]` → `pkgs.orion-studio` everywhere.
       # It builds with that nixpkgs' rustc, not this flake's input, so that rustc must be 1.95 or newer.
       overlays.default = final: _prev: {
-        soundcraft = final.callPackage ./nix/package.nix packageArgs;
+        orion-studio = final.callPackage ./nix/package.nix packageArgs;
       };
 
       apps = forAllSystems (
         _: system: {
           default = {
             type = "app";
-            program = lib.getExe self.packages.${system}.soundcraft;
-            meta.description = self.packages.${system}.soundcraft.meta.description;
+            program = lib.getExe self.packages.${system}.orion-studio;
+            meta.description = self.packages.${system}.orion-studio.meta.description;
           };
         }
       );
@@ -69,12 +69,12 @@
       devShells = forAllSystems (
         pkgs: system:
         let
-          soundcraft = self.packages.${system}.soundcraft;
+          orion-studio = self.packages.${system}.orion-studio;
         in
         {
           default = pkgs.mkShell ({
             # The package's own native inputs, so `cargo build` in the shell needs no extra setup.
-            inputsFrom = [ soundcraft ];
+            inputsFrom = [ orion-studio ];
             packages = with pkgs; [
               cargo
               rustc
@@ -83,7 +83,7 @@
               rust-analyzer
             ];
             # `cargo run` dlopens the Vulkan loader, libwayland and libxkbcommon like the packaged binary.
-            LD_LIBRARY_PATH = lib.makeLibraryPath soundcraft.passthru.runtimeLibs;
+            LD_LIBRARY_PATH = lib.makeLibraryPath orion-studio.passthru.runtimeLibs;
             RUST_BACKTRACE = "1";
           });
         }
@@ -91,10 +91,10 @@
 
       checks = forAllSystems (
         pkgs: system: {
-          soundcraft = self.packages.${system}.soundcraft;
+          orion-studio = self.packages.${system}.orion-studio;
 
           # `nix fmt` formats the tree; this keeps the Nix files formatted.
-          formatting = pkgs.runCommand "soundcraft-nix-formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
+          formatting = pkgs.runCommand "orion-nix-formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
             nixfmt --check ${./flake.nix} ${./nix}
             touch $out
           '';

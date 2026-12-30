@@ -1,7 +1,7 @@
 //! Strip Silence Rectangles: the ranges Strip Silence keeps, which the Strip Silence window draws.
 use super::{CommandSpec, f32_or, f64_or, has_range, range_param, tracks_required};
-use soundcraft_model::TrackId;
-use soundcraft_time::Samples;
+use orion_model::TrackId;
+use orion_time::Samples;
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Strip Silence's tracks, range, threshold, minimum strip duration and clip start and end pads.
-pub(super) type StripSettings = (Vec<TrackId>, soundcraft_time::Range, f32, Samples, (Samples, Samples));
+pub(super) type StripSettings = (Vec<TrackId>, orion_time::Range, f32, Samples, (Samples, Samples));
 
 /// The [`StripSettings`] in Strip Silence's params, with their defaults and limits. `cmd` names the
 /// command in errors.

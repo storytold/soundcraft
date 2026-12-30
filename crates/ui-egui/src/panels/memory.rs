@@ -1,7 +1,7 @@
 use super::{SoundApp, Ui, json, mono};
 
 /// Id, number, name, location, length, kind and track of one memory location.
-type Row = (soundcraft_model::MarkerId, u32, String, String, String, String, String);
+type Row = (orion_model::MarkerId, u32, String, String, String, String, String);
 
 /// A control the keyboard moves to is scrolled into view: the list may be wider than its window.
 fn into_view(resp: &egui::Response) {
@@ -73,10 +73,10 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         // Both open the memory-location dialog; the location is added on its OK.
         if ui.button(crate::localization::text("+ Marker")).clicked() {
-            app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Marker, None, 1);
+            app.dialogs.open_new_marker(&app.engine, orion_model::MarkerKind::Marker, None, 1);
         }
         if ui.button(crate::localization::text("+ Selection")).clicked() {
-            app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Selection, None, 1);
+            app.dialogs.open_new_marker(&app.engine, orion_model::MarkerKind::Selection, None, 1);
         }
     });
     let rows: Vec<Row> = {
@@ -86,12 +86,12 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
             .iter()
             .map(|m| {
                 let kind = match m.kind {
-                    soundcraft_model::MarkerKind::Marker => "marker",
-                    soundcraft_model::MarkerKind::Selection => "selection",
-                    soundcraft_model::MarkerKind::None => "none",
+                    orion_model::MarkerKind::Marker => "marker",
+                    orion_model::MarkerKind::Selection => "selection",
+                    orion_model::MarkerKind::None => "none",
                 };
-                let len = if m.kind == soundcraft_model::MarkerKind::Selection {
-                    soundcraft_time::format_length(m.start, m.end - m.start, s.edit.main_counter, s.sample_rate, &s.tempo, s.frame_rate)
+                let len = if m.kind == orion_model::MarkerKind::Selection {
+                    orion_time::format_length(m.start, m.end - m.start, s.edit.main_counter, s.sample_rate, &s.tempo, s.frame_rate)
                 } else {
                     String::new()
                 };

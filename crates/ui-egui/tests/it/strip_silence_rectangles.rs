@@ -1,29 +1,28 @@
 use egui::accesskit::Role;
 use egui::{Shape, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::TrackId;
+use orion_time::Range;
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{Services, SoundApp, edit_window, menus};
 use serde_json::json;
-use soundcraft_model::TrackId;
-use soundcraft_time::Range;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp, edit_window, menus};
 
 /// Selects the whole Kick track and opens Edit > Strip Silence from the menu.
 fn strip_silence_dialog() -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let track = app.engine.session().track_by_name("Kick").unwrap().id;
     let end = app.engine.session().content_end();
     app.run("edit.select", json!({"tracks": [track.0], "start": 0, "end": end})).unwrap();
     menus::invoke_menu(&mut app, "edit.strip_silence", "Edit > Strip Silence");
     assert_eq!(app.dialogs.open_name(), Some("strip_silence"));
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     settle(&mut h);
     (h, track)
 }
@@ -65,7 +64,7 @@ fn strip_silence_draws_rectangles_around_what_strip_keeps() {
     let (mut h, track) = strip_silence_dialog();
     let before = clips(&h, track);
     let ctx = h.ctx.clone();
-    let shown = soundcraft_ui_egui::dialogs::strip_silence_rectangles(h.state_mut(), &ctx);
+    let shown = orion_ui_egui::dialogs::strip_silence_rectangles(h.state_mut(), &ctx);
     let ranges = preview(&mut h, track);
     assert!(!ranges.is_empty());
     assert_eq!(shown.iter().find(|(t, _)| *t == track).map(|(_, r)| r.clone()), Some(ranges.clone()));
@@ -120,7 +119,7 @@ fn closing_the_window_while_the_mix_window_shows_stops_the_scan() {
     // Every track of the Edit window asks for the rectangles. Only one does here: the next one would take in a scan that is
     // done by then.
     let ctx = h.ctx.clone();
-    soundcraft_ui_egui::dialogs::strip_silence_rectangles(h.state_mut(), &ctx);
+    orion_ui_egui::dialogs::strip_silence_rectangles(h.state_mut(), &ctx);
     assert!(h.state().dialogs.strip_scan_running(), "a scan for the new threshold started");
     h.state_mut().run("window.mix", json!({})).unwrap();
     h.run_steps(2);

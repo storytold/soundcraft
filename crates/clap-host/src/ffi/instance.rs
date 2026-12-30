@@ -188,7 +188,7 @@ pub(crate) struct Instance {
 
 // SAFETY: an `Instance` is used through `&mut self` only, so its own calls into the plugin are
 // always serialised; the main thread's calls through the `GuiLink` that would clash with processing
-// take a `Turn`. CLAP lets audio-thread functions run on any one thread at a time; SoundCraft creates
+// take a `Turn`. CLAP lets audio-thread functions run on any one thread at a time; Orion-Studio creates
 // instances on the engine/UI thread and then moves them into the mix engine (documented
 // limitation: some main-thread calls such as `activate` may then happen on the audio thread).
 unsafe impl Send for Instance {}

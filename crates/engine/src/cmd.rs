@@ -2,9 +2,9 @@
 
 use crate::{Engine, EngineError, Result};
 pub(crate) use midi::NoteSteps;
+use orion_model::{ClipId, TrackId};
+use orion_time::{Range, Samples};
 use serde_json::Value;
-use soundcraft_model::{ClipId, TrackId};
-use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
 pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
@@ -25,6 +25,7 @@ mod edit_more;
 mod event;
 pub use event::{BAR_NUMBERS, marker_target};
 pub use track_more::trim_param;
+pub mod clip_sound;
 pub mod daft_mug;
 pub(crate) mod event_more;
 mod file;
@@ -73,7 +74,6 @@ mod track_paths;
 mod track_rename;
 pub mod transcript;
 mod transport;
-pub mod unmix;
 mod video;
 pub(crate) mod view;
 mod view_more;
@@ -110,7 +110,7 @@ mod panic_probe {
         e.clipboard.length = 123;
         e.message("probe");
         e.transport_requests.push(crate::TransportRequest::Play);
-        e.last_selection = Some((soundcraft_time::Range::new(0, 10), Vec::new()));
+        e.last_selection = Some((orion_time::Range::new(0, 10), Vec::new()));
         panic!("probe")
     }
 }
@@ -265,7 +265,6 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
         v.extend(room_tone::specs());
-        v.extend(unmix::specs());
         v.extend(transcript::specs());
         v.extend(beats::specs());
         v.extend(warp::specs());
@@ -343,7 +342,7 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams(cmd.to_string(), msg.into())
 }
 
-pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
+pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &orion_model::AutoParam) -> Result<()> {
     for t in tracks {
         if let Some((plugin, id)) = e.session().track(*t).and_then(|tr| not_automatable(tr, param)) {
             return Err(bad(cmd, format!("{plugin} parameter `{id}` is not automatable")));
@@ -354,9 +353,9 @@ pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackI
 
 /// The name of the plug-in in `param`'s slot on `track` and the parameter's id, when that plug-in
 /// marks the parameter as not automatable.
-pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a soundcraft_model::AutoParam) -> Option<(&'static str, &'a str)> {
-    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return None };
-    let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
+pub(crate) fn not_automatable<'a>(track: &orion_model::Track, param: &'a orion_model::AutoParam) -> Option<(&'static str, &'a str)> {
+    let orion_model::AutoParam::Plugin { slot, param } = param else { return None };
+    let ins = orion_model::TrackPlugins::plugin_at(track, *slot)?;
     let info = clap::plugin_info(&ins.plugin)?;
     (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
 }
@@ -407,7 +406,7 @@ pub fn param_id(cmd: &str, p: &Value, key: &str) -> Result<String> {
 
 /// The `comments` in params. A longer text than a session keeps when it is opened is refused, so none is lost then.
 fn comments_param<'a>(cmd: &str, p: &'a Value) -> Result<Option<&'a str>> {
-    let max = soundcraft_model::MAX_COMMENT_CHARS;
+    let max = orion_model::MAX_COMMENT_CHARS;
     match str_param(p, "comments") {
         Some(c) if c.chars().count() > max => Err(bad(cmd, format!("`comments` must be at most {max} characters"))),
         comments => Ok(comments),
@@ -460,7 +459,18 @@ pub fn tracks_required(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>>
     if t.is_empty() { Err(bad(cmd, "no tracks: pass `track`/`tracks` or select tracks")) } else { Ok(t) }
 }
 
-pub use soundcraft_time::MAX_POSITION;
+pub use orion_time::MAX_POSITION;
+
+/// Whether a file that calls itself `format` is one of `ours` (`orion-track-preset`). Files of earlier versions of the app
+/// have another name in front of the same kind.
+pub(crate) fn same_format(format: &str, ours: &str) -> bool {
+    format.ends_with(ours.trim_start_matches(|c: char| c.is_ascii_alphanumeric()))
+}
+
+/// [`same_format`] for a preset read from its file.
+pub(crate) fn is_format(preset: &Value, ours: &str) -> bool {
+    preset.get("format").and_then(Value::as_str).is_some_and(|f| same_format(f, ours))
+}
 
 /// Position from `key`: a number of samples, or `{"seconds": x}`, or a string in the main counter format.
 /// Values are clamped to ±[`MAX_POSITION`].
@@ -475,7 +485,7 @@ fn position_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Opt
         return Ok(Some(n));
     }
     if let Some(f) = v.as_f64() {
-        return Ok(Some(soundcraft_time::to_samples(f)));
+        return Ok(Some(orion_time::to_samples(f)));
     }
     if let Some(secs) = v.get("seconds").and_then(Value::as_f64) {
         return Ok(Some(s.sample_rate.samples(secs)));
@@ -483,14 +493,14 @@ fn position_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Opt
     if let Some(text) = v.as_str() {
         // Try each format, starting with an explicit prefix like "bars:5|1|000".
         let (fmt, body) = match text.split_once(':') {
-            Some((f, b)) if soundcraft_time::TimeFormat::from_id(f).is_some() => (soundcraft_time::TimeFormat::from_id(f), b),
+            Some((f, b)) if orion_time::TimeFormat::from_id(f).is_some() => (orion_time::TimeFormat::from_id(f), b),
             _ => (None, text),
         };
-        let fmts: Vec<soundcraft_time::TimeFormat> = match fmt {
+        let fmts: Vec<orion_time::TimeFormat> = match fmt {
             Some(f) => vec![f],
             None => {
                 let mut v = vec![s.edit.main_counter];
-                v.extend(soundcraft_time::TimeFormat::ALL);
+                v.extend(orion_time::TimeFormat::ALL);
                 v
             }
         };
@@ -565,13 +575,13 @@ mod tests {
 
     #[test]
     fn the_longest_comments_that_the_commands_take_are_whole_in_the_opened_session() {
-        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS);
+        let text = "é".repeat(orion_model::MAX_COMMENT_CHARS);
         let mut e = crate::demo::demo_engine();
         e.execute("track.comments", &serde_json::json!({"track": "Kick", "comments": text})).unwrap();
         e.execute("markers.add", &serde_json::json!({"name": "Added", "at": 0, "comments": text})).unwrap();
         e.execute("markers.add", &serde_json::json!({"name": "Edited", "at": 0})).unwrap();
         e.execute("markers.edit", &serde_json::json!({"name": "Edited", "comments": text})).unwrap();
-        let opened = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        let opened = orion_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
         assert_eq!(opened.track_by_name("Kick").unwrap().comments, text);
         for name in ["Added", "Edited"] {
             assert_eq!(opened.markers.iter().find(|m| m.name == name).unwrap().comments, text, "{name}");
@@ -580,7 +590,7 @@ mod tests {
 
     #[test]
     fn comments_that_an_opened_session_would_cut_are_refused() {
-        let text = "é".repeat(soundcraft_model::MAX_COMMENT_CHARS + 1);
+        let text = "é".repeat(orion_model::MAX_COMMENT_CHARS + 1);
         let mut e = crate::demo::demo_engine();
         e.execute("markers.add", &serde_json::json!({"name": "Verse", "at": 0})).unwrap();
         let before = e.session_arc();
@@ -593,6 +603,14 @@ mod tests {
             assert!(refused.contains("`comments` must be at most 4096 characters"), "{cmd}: {refused}");
         }
         assert_eq!(e.session(), &*before);
+    }
+
+    /// Presets and clip groups of earlier versions, which have another name in front, still open.
+    #[test]
+    fn a_files_kind_is_known_whatever_app_name_stands_in_front() {
+        assert!(super::same_format("orion-track-preset", "orion-track-preset") && super::same_format("earlier-track-preset", "orion-track-preset"));
+        assert!(super::same_format("earlier.clipgroup", "orion.clipgroup"));
+        assert!(!super::same_format("orion-group-attributes", "orion-track-preset") && !super::same_format("", "orion.clipgroup"));
     }
 
     #[test]

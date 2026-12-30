@@ -6,7 +6,7 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use soundcraft_ui_egui::{Services, SoundApp};
+use orion_ui_egui::{Services, SoundApp};
 
 /// One UI frame, with queued synthetic pointer input applied first (as the control channel does).
 fn step(h: &mut Harness<'_, SoundApp>) {
@@ -35,10 +35,10 @@ fn kick_clip_count(h: &Harness<'_, SoundApp>) -> usize {
 }
 
 fn demo() -> Harness<'static, SoundApp> {
-    let engine = soundcraft_engine::demo::demo_engine();
+    let engine = orion_engine::demo::demo_engine();
     let app = SoundApp::new(engine, None, Services::default());
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .with_pixels_per_point(2.0)
         .build_ui_state(

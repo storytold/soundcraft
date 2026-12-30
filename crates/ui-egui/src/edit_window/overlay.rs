@@ -4,7 +4,7 @@ use super::layout::x_of;
 use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
 use super::scroll::{FollowFrame, follow_update};
 use super::{Color32, EditMode, Gesture, Rect, Samples, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
-use soundcraft_model::MemoryLocation;
+use orion_model::MemoryLocation;
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.

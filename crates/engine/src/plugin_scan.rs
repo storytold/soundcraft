@@ -3,9 +3,9 @@
 //! runs at a time.
 
 use crate::plugin_catalog::Format;
+use orion_clap_host as clap;
+use orion_vst3_host as vst3;
 use serde::Serialize;
-use soundcraft_clap_host as clap;
-use soundcraft_vst3_host as vst3;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 

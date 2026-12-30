@@ -2,16 +2,16 @@
 use egui::epaint::TextShape;
 use egui::{Rect, Shape, vec2};
 use egui_kittest::Harness;
+use orion_ui_egui::preferences::PreferencesPage;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::preferences::PreferencesPage;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// Draw the demo session at `scale`, after `set_up`.
 fn harness(scale: f32, set_up: impl FnOnce(&mut SoundApp)) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     set_up(&mut app);
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1920.0 / scale, 1080.0 / scale))
         .with_pixels_per_point(scale)
         .build_ui_state(

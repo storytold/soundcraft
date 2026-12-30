@@ -129,7 +129,7 @@ impl IconButtonStyle {
     }
 }
 
-/// An icon-only button painted in SoundCraft's own colours. The label is its accessible name; the caller paints the
+/// An icon-only button painted in Orion-Studio's own colours. The label is its accessible name; the caller paints the
 /// icon, attaches a tooltip and dispatches from the response. Selection is the caller's.
 struct IconButton<'a> {
     label: &'a str,
@@ -210,7 +210,7 @@ fn button_style(selected_fill: Color32, normal_icon: Color32, radius: u8) -> Ico
 
 /// Ends the undo step `key` of the value field `resp` once its drag or its typing is over. In a field that is typed
 /// in, a drag selects text and ends nothing. The step of something else, such as an automation pass, goes on.
-pub(crate) fn end_value_edit(engine: &mut soundcraft_engine::Engine, resp: &Response, key: &str) {
+pub(crate) fn end_value_edit(engine: &mut orion_engine::Engine, resp: &Response, key: &str) {
     let ended = resp.lost_focus() || (resp.drag_stopped() && !resp.has_focus());
     if ended && engine.merge_key() == Some(key) {
         engine.end_merge();
@@ -596,7 +596,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     let numbers_x = slot.center().x - FADER_CAP_H * console_skin::CAP_ASPECT * 0.5 - 2.0;
     let mut last = f32::NEG_INFINITY;
     for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0] {
-        let y = slot.max.y - slot.height() * soundcraft_model::fader_db_to_pos(mark);
+        let y = slot.max.y - slot.height() * orion_model::fader_db_to_pos(mark);
         // On both sides of the slot, as on the plate's model.
         let line = Stroke::new(1.2, ON_PLATE.gamma_multiply(0.8));
         p.hline(slot.min.x - 9.0..=slot.min.x - 5.0, y, line);
@@ -606,7 +606,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
             last = y;
         }
     }
-    let pos = soundcraft_model::fader_db_to_pos(db);
+    let pos = orion_model::fader_db_to_pos(db);
     let y = slot.max.y - slot.height() * pos;
     let cap = console_skin::fader_cap(p, pos2(slot.center().x, y), FADER_CAP_H);
     if resp.has_focus() {
@@ -622,7 +622,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
         let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
         let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
         let np = (pos - dy).clamp(0.0, 1.0);
-        return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
+        return Some(orion_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
     }
     None
 }
@@ -664,7 +664,7 @@ pub struct FineSlider<'a> {
     integer: bool,
     default: Option<f64>,
     suffix: &'a str,
-    curve: Option<&'a soundcraft_dsp::ParamInfo>,
+    curve: Option<&'a orion_dsp::ParamInfo>,
 }
 
 impl<'a> FineSlider<'a> {
@@ -713,10 +713,10 @@ impl<'a> FineSlider<'a> {
         self
     }
 
-    /// The rail follows the parameter's own travel ([`soundcraft_dsp::Taper::Curve`]) instead of a
+    /// The rail follows the parameter's own travel ([`orion_dsp::Taper::Curve`]) instead of a
     /// linear or logarithmic one, whatever [`Self::logarithmic`] says. The slider's range must be the parameter's. It never
     /// shows a value box.
-    pub fn curve(mut self, param: &'a soundcraft_dsp::ParamInfo) -> Self {
+    pub fn curve(mut self, param: &'a orion_dsp::ParamInfo) -> Self {
         self.curve = Some(param);
         self
     }
@@ -1511,7 +1511,7 @@ mod selector_visual_regressions {
             );
             harness.input_mut().max_texture_side = Some(8192);
             harness.run_steps(4);
-            let stem = format!("soundcraft-selectors-dark-{scale}x");
+            let stem = format!("orion-selectors-dark-{scale}x");
             harness.render().unwrap().save(directory.join(format!("{stem}.png"))).unwrap();
             std::fs::write(
                 directory.join(format!("{stem}.json")),
@@ -1524,8 +1524,8 @@ mod selector_visual_regressions {
         }
     }
 
-    fn mixer_app(narrow: bool, mode: soundcraft_model::AutomationMode) -> crate::SoundApp {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+    fn mixer_app(narrow: bool, mode: orion_model::AutomationMode) -> crate::SoundApp {
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
         app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap();
         app.run("track.new", serde_json::json!({"name": "Music"})).unwrap();
         let ids: Vec<_> = app.engine.session().tracks.iter().map(|track| track.id).collect();
@@ -1542,7 +1542,7 @@ mod selector_visual_regressions {
     fn actual_mixer_keeps_every_active_automation_mode_legible() {
         let _palette = crate::theme::lock_test_palette();
         for narrow in [false, true] {
-            for mode in soundcraft_model::AutomationMode::ALL {
+            for mode in orion_model::AutomationMode::ALL {
                 for scale in [1.0, 1.5, 2.0] {
                     let ctx = egui::Context::default();
                     crate::fonts::install(&ctx, true);
@@ -1553,7 +1553,7 @@ mod selector_visual_regressions {
                     assert_eq!(ctx.content_rect().size(), vec2(320.0, 640.0));
                     assert_eq!(ctx.pixels_per_point(), scale);
                     let long = format!("auto {}", mode.label());
-                    let short = if mode == soundcraft_model::AutomationMode::TouchLatch { "t/l" } else { mode.label() };
+                    let short = if mode == orion_model::AutomationMode::TouchLatch { "t/l" } else { mode.label() };
                     let texts: Vec<_> = output
                         .shapes
                         .iter()
@@ -1586,7 +1586,7 @@ mod selector_visual_regressions {
         let _palette = crate::theme::lock_test_palette();
         let Some(directory) = std::env::var_os("CRAFT_UI_VISUAL_FIXTURES").map(std::path::PathBuf::from) else { return };
         std::fs::create_dir_all(&directory).unwrap();
-        for mode in soundcraft_model::AutomationMode::ALL {
+        for mode in orion_model::AutomationMode::ALL {
             for narrow in [false, true] {
                 for scale in [1.0, 1.5, 2.0] {
                     let mut ready = false;
@@ -1605,7 +1605,7 @@ mod selector_visual_regressions {
                         );
                     harness.input_mut().max_texture_side = Some(8192);
                     harness.run_steps(4);
-                    let stem = format!("soundcraft-mixer-narrow-{narrow}-{}-{scale}x", mode.label().replace('/', "-"));
+                    let stem = format!("orion-mixer-narrow-{narrow}-{}-{scale}x", mode.label().replace('/', "-"));
                     harness.render().unwrap().save(directory.join(format!("{stem}.png"))).unwrap();
                     let strips = harness
                         .output()

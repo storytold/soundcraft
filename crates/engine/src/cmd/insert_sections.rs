@@ -1,6 +1,6 @@
 //! The five-slot sections the insert slots are shown in: in Track › Bypass Inserts.
 
-use soundcraft_model::INSERT_SLOTS;
+use orion_model::INSERT_SLOTS;
 
 /// How many insert slots a section holds.
 pub const SECTION_SLOTS: usize = 5;

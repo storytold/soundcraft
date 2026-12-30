@@ -1,14 +1,14 @@
-//! SoundCraft's VST3 plugin host.
+//! Orion-Studio's VST3 plugin host.
 //!
 //! Scans the standard VST3 folders (plus `VST3_PATH`), loads `.vst3` bundles in-process and
-//! exposes each "Audio Module Class" as a [`soundcraft_dsp::Plugin`], so the mix engine treats
+//! exposes each "Audio Module Class" as a [`orion_dsp::Plugin`], so the mix engine treats
 //! third-party plugins exactly like the built-in ones. Plugin ids are `vst3:<class id hex>` (32
 //! upper-case hex digits of the component's class id); parameter ids are VST3 `ParamID`s as
 //! decimal strings, with titles, units and plain ranges from the edit controller in
 //! [`PluginInfo::params`]. Values are plain (display) values; the host converts to and from the
 //! VST3 normalized 0..1 values. Stepped parameters become toggles or choices.
 //!
-//! Like `soundcraft-clap-host`, this is an isolated `unsafe` crate:
+//! Like `orion-clap-host`, this is an isolated `unsafe` crate:
 //! `unsafe` is denied crate-wide and allowed only in the private `ffi` module. The public API is
 //! safe, returns `Result`/`Option` and never panics. Limits of in-process hosting: a plugin that
 //! itself crashes (segfault) takes the process down with it; we cannot sandbox native code.
@@ -78,7 +78,7 @@ mod registry;
 pub use plugin::Vst3Plugin;
 pub use preset::{PRESET_HEAD, preset_dirs, preset_is_for, preset_state};
 
-use soundcraft_dsp::{Category, Plugin, PluginInfo};
+use orion_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
@@ -89,10 +89,10 @@ pub const ID_PREFIX: &str = "vst3:";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const FORMAT: &str = "VST3";
 
-/// The factory class category of audio processors (the only classes SoundCraft lists).
+/// The factory class category of audio processors (the only classes Orion-Studio lists).
 pub const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
 
-/// The 16-byte class id inside a `vst3:<32 hex digits>` SoundCraft id (`None` for other ids).
+/// The 16-byte class id inside a `vst3:<32 hex digits>` Orion-Studio id (`None` for other ids).
 pub fn parse_id(id: &str) -> Option<[u8; 16]> {
     let hex = id.strip_prefix(ID_PREFIX)?;
     if hex.len() != 32 || !hex.is_ascii() {
@@ -109,7 +109,7 @@ pub fn parse_id(id: &str) -> Option<[u8; 16]> {
 /// One plugin found by a scan.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Vst3Descriptor {
-    /// SoundCraft id: `vst3:<class_id>`.
+    /// Orion-Studio id: `vst3:<class_id>`.
     pub id: String,
     /// The component's class id as 32 upper-case hex digits.
     pub class_id: String,
@@ -529,7 +529,7 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
 }
 
 /// Creates a plugin by `vst3:<class id>`, prepared for 48 kHz stereo with 1024-frame blocks (like
-/// `soundcraft_dsp::create`), with the reason when it fails.
+/// `orion_dsp::create`), with the reason when it fails.
 pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, Vst3Error> {
     api::instantiate(id)
 }
@@ -645,7 +645,7 @@ mod tests {
     fn garbage_files_are_errors_not_crashes() {
         // The unknown ids below are looked up by a scan: of the test folders only.
         set_system_folders(false);
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-garbage-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-garbage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let arch = if cfg!(target_os = "macos") {
             "MacOS"
@@ -682,7 +682,7 @@ mod tests {
     /// glibc, not an ELF file), not just "dlopen failed".
     #[test]
     fn a_binary_that_does_not_load_says_why() {
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-reason-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-reason-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("garbage.vst3");
@@ -708,7 +708,7 @@ mod tests {
             ["/lib/x86_64-linux-gnu/libz.so.1", "/usr/lib/libz.so.1", "/lib64/libz.so.1"].iter().map(PathBuf::from).find(|p| p.exists())
         };
         let Some(lib) = lib else { return };
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-nolib-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-nolib-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         // Point a single-file ".vst3" at it via a symlink (no copying of binaries).

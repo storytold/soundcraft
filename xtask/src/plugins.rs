@@ -1,5 +1,5 @@
 //! `cargo xtask plugins [options]`: runs every installed CLAP, VST3 and AU plugin through
-//! `soundcraft-cli` and writes what happened as a table. See `docs/plugin-matrix.md`.
+//! `orion-cli` and writes what happened as a table. See `docs/plugin-matrix.md`.
 //!
 //! Each step on a plugin is a process of its own with a time limit, so a plugin that crashes, hangs
 //! or waits for an answer in a window ends its own row and nothing else. The settings, the scan and
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "usage: cargo xtask plugins [--cli <soundcraft-cli>] [--out <folder>] [--only <text>] [--timeout <seconds>]";
+pub const USAGE: &str = "usage: cargo xtask plugins [--cli <orion-cli>] [--out <folder>] [--only <text>] [--timeout <seconds>]";
 const RATE: u32 = 48_000;
 /// Two seconds of sound and one of what rings on after it.
 const FRAMES: usize = 3 * RATE as usize;
@@ -52,7 +52,7 @@ impl Options {
     }
 }
 
-/// How a `soundcraft-cli` process ended.
+/// How a `orion-cli` process ended.
 #[derive(Debug, PartialEq)]
 pub(super) enum Ended {
     /// What it printed, a line for each command, and what it warned of.
@@ -75,10 +75,10 @@ impl Runner {
         self.dir.join(name)
     }
 
-    /// `soundcraft-cli` in the run's folder, with settings of its own.
+    /// `orion-cli` in the run's folder, with settings of its own.
     pub(super) fn command(&self) -> Result<Command, String> {
         let mut c = Command::new(&self.cli);
-        c.current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file(SETTINGS)).env("SOUNDCRAFT_NO_PREFS", "0");
+        c.current_dir(&self.dir).env("ORION_CONFIG_DIR", self.file(SETTINGS)).env("ORION_NO_PREFS", "0");
         // The CLI runs in another folder: one named from here would be looked for there.
         for var in ["CLAP_PATH", "VST3_PATH"] {
             if let Some(folders) = std::env::var_os(var) {
@@ -88,7 +88,7 @@ impl Runner {
         Ok(c)
     }
 
-    /// `soundcraft-cli run`, starting from the session `from` and saving to `save`.
+    /// `orion-cli run`, starting from the session `from` and saving to `save`.
     fn run(&self, from: Option<&str>, commands: &[(&str, Value)], save: Option<&str>, timeout: Duration) -> Result<Ended, String> {
         let mut c = self.command()?;
         c.arg("run");
@@ -150,7 +150,7 @@ fn stop(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// `soundcraft-cli` exits with 0 or, having said why, 1 or 2. Anything else is a crash.
+/// `orion-cli` exits with 0 or, having said why, 1 or 2. Anything else is a crash.
 fn ended(status: ExitStatus, out: String, err: &str) -> Ended {
     // (a plugin's own messages come the same way)
     let said = err.lines().rev().filter_map(|l| l.strip_prefix("error: ")).find(|l| !l.starts_with("clap plugin: "));
@@ -202,7 +202,7 @@ impl Plugin {
         })
     }
 
-    /// What SoundCraft warned of about this plugin. The rest is about other files, which every
+    /// What Orion-Studio warned of about this plugin. The rest is about other files, which every
     /// process that looks for plugins warns of again, is a plugin's own text, or is about something
     /// that didn't keep the plugin from being used: a slow scan, a delay that didn't settle, or a
     /// scan helper that ended badly after its answer.
@@ -249,7 +249,7 @@ impl Row {
 /// The delay left of a plugin that kept reporting another one: it was rendered all the same.
 const UNSETTLED: &str = "keeps changing";
 
-/// Whether SoundCraft warned that a plugin's delay kept changing.
+/// Whether Orion-Studio warned that a plugin's delay kept changing.
 fn unsettled(warned: &str) -> bool {
     warned.starts_with("a plugin's latency kept changing")
 }
@@ -528,7 +528,7 @@ fn test_sound() -> Vec<u8> {
 fn prepare(r: &Runner) -> Result<Vec<Vec<f32>>, String> {
     let fine = |ended| match ended {
         Ended::Fine(out, _) => Ok(out),
-        bad => Err(format!("soundcraft-cli couldn't make the test session: {bad:?}")),
+        bad => Err(format!("orion-cli couldn't make the test session: {bad:?}")),
     };
     std::fs::write(r.file("sound.wav"), test_sound()).map_err(|e| e.to_string())?;
     let new = || ("session.new", json!({"sample_rate": RATE}));
@@ -559,27 +559,27 @@ fn line(p: &Plugin, row: &Row) -> String {
 const HEADER: &str =
     "| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left |\n|---|---|---|---|---|---|---|---|---|---|\n";
 
-/// `soundcraft-cli` from an optimized build, built first when none was named.
+/// `orion-cli` from an optimized build, built first when none was named.
 pub(super) fn cli(named: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(cli) = named {
         return std::path::absolute(cli).map_err(|e| e.to_string());
     }
     let out = Command::new(super::cargo_bin())
-        .args(["build", "--release", "-p", "soundcraft-cli", "--message-format=json-render-diagnostics"])
+        .args(["build", "--release", "-p", "orion-cli", "--message-format=json-render-diagnostics"])
         .current_dir(super::root())
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("soundcraft-cli couldn't be built".into());
+        return Err("orion-cli couldn't be built".into());
     }
-    built(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "cargo names no soundcraft-cli it built".into())
+    built(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "cargo names no orion-cli it built".into())
 }
 
-/// Where cargo says it put `soundcraft-cli`: its settings can name another folder or target.
+/// Where cargo says it put `orion-cli`: its settings can name another folder or target.
 fn built(messages: &str) -> Option<PathBuf> {
     messages.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|m| {
-        let ours = m["reason"] == "compiler-artifact" && m["target"]["name"] == "soundcraft-cli";
+        let ours = m["reason"] == "compiler-artifact" && m["target"]["name"] == "orion-cli";
         ours.then(|| m["executable"].as_str().map(PathBuf::from))?
     })
 }
@@ -601,7 +601,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 /// The file in a run's folder that the run keeps locked: the system lets go of it however the run ends.
 const RUNNING: &str = "running";
 /// What is in it, which tells a run's folder from somebody's own.
-const OURS: &str = "SoundCraft's plugin check made this folder and deletes it with everything in it.\n";
+const OURS: &str = "Orion-Studio's plugin check made this folder and deletes it with everything in it.\n";
 /// The folder for the run's settings, in the run's folder.
 pub(super) const SETTINGS: &str = "settings";
 
@@ -893,10 +893,10 @@ mod tests {
         assert_eq!(ended(one, String::new(), err), Ended::Error("no such plugin".into(), vec!["x".into()]));
         assert_eq!(ended(one, String::new(), "error: clap plugin: bye\n"), Ended::Crashed("exit code 0x1".into()));
         let messages = r#"{"reason":"compiler-artifact","target":{"name":"serde"},"executable":null}
-{"reason":"compiler-artifact","target":{"name":"soundcraft-cli"},"executable":null}
-{"reason":"compiler-artifact","target":{"name":"soundcraft-cli"},"executable":"/t/x/release/soundcraft-cli"}
+{"reason":"compiler-artifact","target":{"name":"orion-cli"},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"orion-cli"},"executable":"/t/x/release/orion-cli"}
 {"reason":"build-finished","success":true}"#;
-        assert_eq!(built(messages), Some("/t/x/release/soundcraft-cli".into()));
+        assert_eq!(built(messages), Some("/t/x/release/orion-cli".into()));
         assert_eq!(built("{}"), None);
     }
 

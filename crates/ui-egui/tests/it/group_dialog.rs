@@ -4,8 +4,8 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 fn press(h: &mut Harness<'_, SoundApp>, pos: Pos2, pressed: bool) {
     h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
@@ -16,20 +16,19 @@ fn press(h: &mut Harness<'_, SoundApp>, pos: Pos2, pressed: bool) {
 /// groups them all.
 #[test]
 fn dragging_down_the_group_dialogs_track_list_adds_each_track() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let tracks: Vec<(u64, String)> = app.engine.session().tracks.iter().map(|t| (t.id.0, t.name.clone())).collect();
     assert!(tracks.len() >= 4);
     app.run("edit.select", json!({"tracks": [tracks[0].0], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     let at: Vec<Pos2> = tracks[1..4].iter().map(|(_, n)| h.get_by_role_and_label(Role::CheckBox, n).rect().center()).collect();
     h.event(Event::PointerMoved(at[0]));
@@ -51,29 +50,28 @@ fn dragging_down_the_group_dialogs_track_list_adds_each_track() {
 /// pre-filled, and OK edits that group in place instead of adding a second one.
 #[test]
 fn modify_group_dialog_edits_the_existing_group() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let tracks: Vec<(u64, String)> = app.engine.session().tracks.iter().map(|t| (t.id.0, t.name.clone())).collect();
     assert!(tracks.len() >= 2);
     let g = app.run("track.group", json!({"tracks": [tracks[0].0], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
 
-    assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
+    assert!(app.dialogs.open_modify_group(&app.engine, orion_model::GroupId(g)));
     assert_eq!(app.dialogs.open_name(), Some("modify_group"));
     // Pre-filled from the group, not from the track selection.
-    let Some(soundcraft_ui_egui::dialogs::Dialog::Group { id, name, edit, mix, members, .. }) = &app.dialogs.open else {
+    let Some(orion_ui_egui::dialogs::Dialog::Group { id, name, edit, mix, members, .. }) = &app.dialogs.open else {
         panic!("Modify Group… did not open the group dialog");
     };
     assert_eq!((id.map(|i| i.0), name.as_str(), *edit, *mix), (Some(g), "Drums", true, true));
     assert_eq!(members.iter().filter(|m| m.2).map(|m| m.0).collect::<Vec<_>>(), vec![tracks[0].0]);
 
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     // Add a second track and submit.
     h.get_by_role_and_label(Role::CheckBox, &tracks[1].1).click();
@@ -90,7 +88,7 @@ fn modify_group_dialog_edits_the_existing_group() {
 }
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -115,21 +113,21 @@ fn linking(app: SoundApp) -> Harness<'static, SoundApp> {
 /// and OK passes them to `track.group`.
 #[test]
 fn group_dialog_attributes_choose_what_the_group_links() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
     let mut h = linking(app);
     h.run_steps(3);
     // Every track control has a named checkbox, and the defaults start ticked. The inserts and sends have none.
-    for a in soundcraft_engine::cmd::GROUP_ATTRIBUTES {
+    for a in orion_engine::cmd::GROUP_ATTRIBUTES {
         let name = a.slot.map_or(a.label.to_string(), |s| a.label.replace("{}", &char::from(b'A' + s as u8).to_string()));
         if a.slot.is_some() {
             assert!(h.query_by_role_and_label(Role::CheckBox, &name).is_none(), "`{name}` isn't offered");
             continue;
         }
         let on = h.get_by_role_and_label(Role::CheckBox, &name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
-        assert_eq!(on, soundcraft_engine::cmd::DEFAULT_GROUP_ATTRIBUTES.contains(&a.id), "`{name}` starts wrong");
+        assert_eq!(on, orion_engine::cmd::DEFAULT_GROUP_ATTRIBUTES.contains(&a.id), "`{name}` starts wrong");
     }
     h.get_by_role_and_label(Role::CheckBox, "Main pan").click();
     h.run_steps(2);
@@ -148,11 +146,11 @@ fn group_dialog_attributes_choose_what_the_group_links() {
 /// unless the user changes them.
 #[test]
 fn modify_group_dialog_keeps_untouched_attributes() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let first = app.engine.session().tracks[0].id.0;
     let g = app.run("track.group", json!({"tracks": [first], "attributes": ["pan"]})).unwrap()["group"].as_u64().unwrap();
     app.engine.session_mut().groups[0].attributes.push("future_control".into());
-    assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
+    assert!(app.dialogs.open_modify_group(&app.engine, orion_model::GroupId(g)));
     let mut h = harness(app);
     h.run_steps(3);
     h.get_by_role_and_label(Role::Button, "OK").click();
@@ -161,7 +159,7 @@ fn modify_group_dialog_keeps_untouched_attributes() {
 
     // Changed, the dialog sends the boxes it shows.
     let st = h.state_mut();
-    assert!(st.dialogs.open_modify_group(&st.engine, soundcraft_model::GroupId(g)));
+    assert!(st.dialogs.open_modify_group(&st.engine, orion_model::GroupId(g)));
     h.run_steps(3);
     h.get_by_role_and_label(Role::CheckBox, "Main volume").click();
     h.run_steps(2);
@@ -174,7 +172,7 @@ fn modify_group_dialog_keeps_untouched_attributes() {
 /// toggles the one with focus.
 #[test]
 fn group_dialog_attributes_are_reached_by_tab() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
@@ -210,9 +208,9 @@ fn preset_announcements(h: &Harness<'_, SoundApp>, text: &str) -> usize {
 fn group_dialog_saves_and_loads_attribute_presets() {
     const SAVE_REFUSAL: &str = "Another preset already uses this file name";
     const LOAD_FAILURE: &str = "Could not load the preset";
-    let dir = std::env::temp_dir().join(format!("soundcraft-group-attribute-presets-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-group-attribute-presets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.preset_dir = Some(dir.clone());
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
@@ -257,7 +255,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     // A preset this build can't read: the dialog says so in its live region, and the boxes stay.
     std::fs::write(
         dir.join("Group Attributes").join("newer.json"),
-        r#"{"format":"soundcraft-group-attributes","version":2,"name":"newer","attributes":["pan"]}"#,
+        r#"{"format":"orion-group-attributes","version":2,"name":"newer","attributes":["pan"]}"#,
     )
     .unwrap();
     h.get_by_role_and_label(Role::ComboBox, "Attribute preset").click();
@@ -326,9 +324,9 @@ fn group_dialog_saves_and_loads_attribute_presets() {
 /// Enter in the Preset name field saves the preset; it doesn't press the group dialog's OK.
 #[test]
 fn enter_in_the_preset_name_saves_the_preset_not_the_group() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-group-preset-enter-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-group-preset-enter-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.preset_dir = Some(dir.clone());
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
@@ -353,13 +351,13 @@ fn enter_in_the_preset_name_saves_the_preset_not_the_group() {
 #[test]
 fn group_dialog_fits_a_short_window() {
     const SIZE: egui::Vec2 = vec2(1200.0, 420.0);
-    let dir = std::env::temp_dir().join(format!("soundcraft-group-dialog-short-{}", std::process::id()));
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let dir = std::env::temp_dir().join(format!("orion-group-dialog-short-{}", std::process::id()));
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.preset_dir = Some(dir.clone());
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -407,13 +405,13 @@ fn group_dialog_fits_a_short_window() {
 #[test]
 fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
     const SIZE: egui::Vec2 = vec2(1200.0, 420.0);
-    let dir = std::env::temp_dir().join(format!("soundcraft-group-dialog-tab-{}", std::process::id()));
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let dir = std::env::temp_dir().join(format!("orion-group-dialog-tab-{}", std::process::id()));
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.preset_dir = Some(dir.clone());
     let first = app.engine.session().tracks[0].id.0;
     app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -469,11 +467,11 @@ fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
 /// A group saved with insert or send controls linked, which the dialog no longer shows, has them taken off by OK.
 #[test]
 fn modify_group_takes_off_the_insert_and_send_links_it_does_not_show() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let first = app.engine.session().tracks[0].id.0;
     let links = json!({"tracks": [first], "attributes": ["volume", "insert_a_bypass", "send_b_level"]});
     let g = app.run("track.group", links).unwrap()["group"].as_u64().unwrap();
-    assert!(app.dialogs.open_modify_group(&app.engine, soundcraft_model::GroupId(g)));
+    assert!(app.dialogs.open_modify_group(&app.engine, orion_model::GroupId(g)));
     let mut h = harness(app);
     h.run_steps(3);
     h.get_by_role_and_label(Role::Button, "OK").click();
@@ -485,7 +483,7 @@ fn modify_group_takes_off_the_insert_and_send_links_it_does_not_show() {
 #[test]
 fn a_new_group_has_a_track_of_its_own_unless_it_is_unticked() {
     for own in [true, false] {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
         menus::invoke_menu(&mut app, "track.group", "Track > Group...");
         let mut h = harness(app);

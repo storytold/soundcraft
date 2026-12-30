@@ -5,10 +5,10 @@ use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use egui::{DroppedFile, Event, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use orion_mix::pads::Pads;
+use orion_model::TrackId;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_mix::pads::Pads;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,19 +28,18 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn harness() -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"kind": "instrument", "name": "Beats", "format": "stereo"})).unwrap();
     let t = app.engine.session().track_by_name("Beats").unwrap().id;
     app.run("mix.instrument", json!({"track": t.0, "plugin": "daft_mug"})).unwrap();
     app.run("window.plugin", json!({"track": t.0, "slot": "instrument"})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1700.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1700.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(8);
     (h, t)
 }

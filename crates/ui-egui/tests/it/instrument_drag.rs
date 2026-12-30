@@ -7,13 +7,13 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::{Insert, TrackId, TrackKind};
+use orion_ui_egui::{InsertDrag, InstrumentDrag, MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{Insert, TrackId, TrackKind};
-use soundcraft_ui_egui::{InsertDrag, InstrumentDrag, MainWindow, Services, SoundApp};
 
 /// Keys and Bass are instrument tracks, Keys with a drum synth; Vox is an audio track with an insert.
 fn mix() -> Harness<'static, SoundApp> {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     for (name, kind) in [("Keys", "instrument"), ("Bass", "instrument"), ("Vox", "audio")] {
         e.execute("track.new", &json!({"count": 1, "name": name, "kind": kind})).unwrap();
     }
@@ -23,7 +23,7 @@ fn mix() -> Harness<'static, SoundApp> {
     app.ui.window = MainWindow::Mix;
     app.ui.mix_views.push("instruments".into());
     let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -169,20 +169,20 @@ fn gain_state(gain: f64) -> Vec<u8> {
 fn a_copied_instrument_wins_over_the_live_one_it_replaces() {
     crate::track_preset_state::install_clap_fixture();
     let (a, b) = (gain_state(0.5), gain_state(1.5));
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let mut ids = Vec::new();
     for (name, state) in [("Keys", &b), ("Bass", &a)] {
         e.execute("track.new", &json!({"count": 1, "name": name, "kind": "instrument"})).unwrap();
         let t = e.session().track_by_name(name).unwrap().id;
-        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        let mut ins = Insert::new("clap:org.orion-studio.test.gain");
         ins.set_state_bytes(state);
         e.session_mut().track_mut(t).unwrap().instrument = Some(ins);
         assert_eq!(e.session().track(t).unwrap().kind, TrackKind::Instrument);
         ids.push(t);
     }
     let (keys, bass) = (ids[0], ids[1]);
-    let slot = soundcraft_mix::INSTRUMENT_SLOT;
-    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let slot = orion_mix::INSTRUMENT_SLOT;
+    let player = orion_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let mut app = SoundApp::new(e, Some(player), Services::default());
     let live = |app: &SoundApp| app.player().unwrap().capture_states().into_iter().find(|s| (s.0, s.1) == (bass, slot)).map(|s| s.2);
     let stored = |app: &SoundApp, t: TrackId| app.engine.session().track(t)?.instrument.as_ref()?.state_bytes();
@@ -209,14 +209,14 @@ fn a_copied_instrument_wins_over_the_live_one_it_replaces() {
 /// history stay as they were, and the status line says why.
 #[test]
 fn a_transfer_onto_an_instrument_whose_state_cant_be_read_is_refused() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     for name in ["Keys", "Bass"] {
         e.execute("track.new", &json!({"count": 1, "name": name, "kind": "instrument"})).unwrap();
     }
     let (keys, bass) = (e.session().track_by_name("Keys").unwrap().id, e.session().track_by_name("Bass").unwrap().id);
     e.execute("mix.instrument", &json!({"track": keys.0, "plugin": "drum_synth"})).unwrap();
-    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
-    player.set_state_reader(bass, soundcraft_mix::INSTRUMENT_SLOT, Box::new(|| None::<Vec<u8>>));
+    let player = orion_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    player.set_state_reader(bass, orion_mix::INSTRUMENT_SLOT, Box::new(|| None::<Vec<u8>>));
     let mut app = SoundApp::new(e, Some(player), Services::default());
     let state = |app: &SoundApp| {
         let on = |t: TrackId| app.engine.session().track(t).and_then(|t| t.instrument.clone());
@@ -239,7 +239,7 @@ fn an_unknown_instrument_still_has_move_to() {
     let _hosts = crate::plugin_manager::scanning_hosts();
     let mut h = mix();
     let keys = h.state().engine.session().track_by_name("Keys").unwrap().id;
-    h.state_mut().engine.session_mut().track_mut(keys).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.not-installed"));
+    h.state_mut().engine.session_mut().track_mut(keys).unwrap().instrument = Some(Insert::new("clap:org.orion-studio.test.not-installed"));
     h.run_steps(2);
     h.get_by_label_contains("Instrument for Keys").click_secondary();
     h.run_steps(2);
@@ -276,7 +276,7 @@ fn a_moved_instruments_window_follows_it() {
         let s = h.state().engine.session();
         (s.track_by_name("Keys").unwrap().id, s.track_by_name("Bass").unwrap().id)
     };
-    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let slot = orion_mix::INSTRUMENT_SLOT;
     h.state_mut().show_plugin_window((keys, slot), false);
     h.run_steps(2);
     let (from, to) = (instrument_slot(&h, "Keys"), instrument_slot(&h, "Bass"));

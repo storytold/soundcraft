@@ -23,9 +23,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "All" => "Kaikki",
         "All audio clips checked" => "Kaikki audioklipit tarkistettu",
         "All audio clips have loaded media within source bounds." => "Kaikkien audioklippien media on ladattu ja lähteen rajoissa.",
-        "An open-source digital audio workstation, based on SoundCraft by the ArtCraft team." => {
-            "Avoimen lähdekoodin digitaalinen äänityöasema, joka perustuu ArtCraft-tiimin SoundCraftiin."
-        }
         "Analyses the edit selection on the selected tracks." => "Analysoi valittujen raitojen editointivalinnan.",
         "Analyze" => "Analysoi",
         "Appearance" => "Ulkoasu",

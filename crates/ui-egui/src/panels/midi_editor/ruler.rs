@@ -6,9 +6,9 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_model::ClipId;
+use orion_time::TempoMap;
 use serde_json::json;
-use soundcraft_model::ClipId;
-use soundcraft_time::TempoMap;
 
 pub(super) const RULER_H: f32 = 22.0;
 
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn the_lines_are_the_sessions_bars_and_beats_in_view() {
         let tempo = TempoMap::default();
-        let beat = soundcraft_time::TICKS_PER_QUARTER;
+        let beat = orion_time::TICKS_PER_QUARTER;
         let all = lines(&tempo, beat, beat * 9, 0.1, 9.0);
         assert_eq!(all.first(), Some(&(beat, 1, 2)));
         assert!(all.contains(&(beat * 4, 2, 1)) && all.contains(&(beat * 8, 3, 1)));

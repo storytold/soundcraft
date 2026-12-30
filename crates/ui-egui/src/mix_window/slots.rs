@@ -3,13 +3,13 @@ use super::plugin_menu::{hosts_instrument, instrument_menu, plugin_info, plugin_
 use super::{Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use crate::widgets::show_focus;
 use egui::Pos2;
-use soundcraft_model::{INSERT_SLOTS, TrackId};
+use orion_model::{INSERT_SLOTS, TrackId};
 
 /// An instrument or MIDI track's INSTRUMENT row: a click on a set instrument opens its plugin window; right-click (or click, when none is set) picks another
 /// instrument. Dropping an audio file on it loads the sampler.
 pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
-    let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
+    let (id, slot) = (track.id, orion_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
     let shown = ins.map(shown_name);
@@ -87,17 +87,17 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
 }
 
 /// `text`, a name of the plugin `info`, in the interface's language when the plugin is one of ours.
-pub(crate) fn built_in_text(info: &soundcraft_dsp::PluginInfo, text: &'static str) -> &'static str {
-    if soundcraft_mix::is_third_party(info.id) { text } else { crate::localization::text(text) }
+pub(crate) fn built_in_text(info: &orion_dsp::PluginInfo, text: &'static str) -> &'static str {
+    if orion_mix::is_third_party(info.id) { text } else { crate::localization::text(text) }
 }
 
 /// What the slot of `plugin` shows: its short name, or its id when it isn't installed here.
-pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> &str {
+pub(crate) fn shown_name(plugin: &orion_model::Insert) -> &str {
     plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| built_in_text(info, info.short_name))
 }
 
 /// The whole name of `plugin`, for a hover text: its id when it isn't installed here.
-pub(crate) fn full_name(plugin: &soundcraft_model::Insert) -> &str {
+pub(crate) fn full_name(plugin: &orion_model::Insert) -> &str {
     plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| built_in_text(info, info.name))
 }
 
@@ -364,7 +364,7 @@ fn draw_window_icon(ui: &Ui, icon: &egui::Response, color: Color32) {
 }
 
 /// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
-fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
+fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: orion_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
     crate::plugin_windows::slot_drawn(app, (id, slot), dot);
     if dot.has_focus() {
         ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, dot_focus_colour(&Tokens::current())), egui::StrokeKind::Inside);
@@ -466,7 +466,7 @@ const GESTURE_KEY: &str = "insert_bypass:";
 
 /// Whether a mouse bypass gesture or a surround panner holds the engine's undo merge. Each ends it itself; the main window's idle pointer must not, since a gesture in the separate Mix window
 /// has a pointer of its own.
-pub(crate) fn gesture_holds_merge(engine: &soundcraft_engine::Engine) -> bool {
+pub(crate) fn gesture_holds_merge(engine: &orion_engine::Engine) -> bool {
     engine.merge_key().is_some_and(|k| k.starts_with(GESTURE_KEY) || k.starts_with(super::PANNER_KEY))
 }
 

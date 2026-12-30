@@ -1,6 +1,6 @@
+use orion_engine::Engine;
+use orion_model::{ChannelFormat, TrackKind};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, TrackKind};
 
 /// Mixed rows preserve their order and share one selection and history step.
 #[test]
@@ -85,7 +85,7 @@ fn names(e: &Engine) -> Vec<&str> {
     e.session().tracks.iter().map(|t| t.name.as_str()).collect()
 }
 
-fn add(e: &mut Engine, name: &str) -> soundcraft_model::TrackId {
+fn add(e: &mut Engine, name: &str) -> orion_model::TrackId {
     let id = e.execute("track.new", &json!({"name": name})).unwrap()["tracks"][0].as_u64().unwrap();
     e.session().tracks.iter().find(|t| t.id.0 == id).unwrap().id
 }
@@ -149,7 +149,7 @@ fn selected_folder_gets_new_tracks_below_its_contents() {
     assert_eq!(names(&e), ["F", "A", "New", "B"]);
     let new = &e.session().tracks[2];
     assert_eq!(new.folder, None);
-    assert_eq!(new.mixer.output, soundcraft_model::Route::Main);
+    assert_eq!(new.mixer.output, orion_model::Route::Main);
 }
 
 /// A track selected inside a folder gets its new neighbours in the same folder, summed through its bus.

@@ -1,10 +1,10 @@
 //! Track › Commit puts a new track, which plays the sound behind the old one's inserts, in the old one's place in the mix.
 use craft_audio::AudioBuffer;
+use orion_engine::{Engine, io};
+use orion_midi::{Note, Sequence};
+use orion_model::{AutoParam, ChannelFormat, Clip, FileFormat, Insert, Session, TrackKind};
+use orion_time::{Range, SampleRate};
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, io};
-use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, FileFormat, Insert, Session, TrackKind};
-use soundcraft_time::{Range, SampleRate};
 
 const FRAMES: usize = 4_096;
 
@@ -65,7 +65,7 @@ fn far_apart(a: &Engine, b: &Engine) -> bool {
 
 fn far_apart_in_blocks(a: &Engine, b: &Engine, block: usize) -> bool {
     let mix = |e: &Engine| {
-        let mix = soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block).concat();
+        let mix = orion_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block).concat();
         assert!(mix.iter().all(|x| x.is_finite()), "a sample that is no number differs from nothing");
         mix
     };
@@ -228,7 +228,7 @@ fn the_curves_follow_a_delay_that_changes_along_the_timeline() {
 #[test]
 fn points_moved_past_the_end_of_the_timeline_stay_apart() {
     let mut e = session(ChannelFormat::Mono);
-    let end = soundcraft_time::MAX_POSITION;
+    let end = orion_time::MAX_POSITION;
     let point = |at: i64, value: f64| ("automation.set_point", json!({"track": "Vox", "param": "send_a_mute", "at": at, "value": value}));
     run(
         &mut e,
@@ -295,7 +295,7 @@ fn a_track_that_was_committed_is_not_committed_again() {
     let out = e.execute("track.commit", &json!({"tracks": [old.0]})).unwrap();
     assert_eq!(out["tracks"], json!([]));
     assert_eq!(e.session().tracks.len(), tracks);
-    assert!(!soundcraft_mix::solo_mutes(e.session(), e.session().tracks.iter().find(|t| t.name == "Band").unwrap()));
+    assert!(!orion_mix::solo_mutes(e.session(), e.session().tracks.iter().find(|t| t.name == "Band").unwrap()));
 }
 
 /// What moves the other tracks of its group moves the new track, too, and not only the old one, which is hidden.

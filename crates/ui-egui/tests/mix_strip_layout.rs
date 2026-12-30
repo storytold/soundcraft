@@ -2,8 +2,8 @@ use egui::accesskit::Role;
 use egui::{Color32, FullOutput, Shape, epaint::TextShape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{Services, SoundApp, theme::ThemeMode};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, theme::ThemeMode};
 
 const SCALE: [&str; 10] = ["12", "6", "0", "5", "10", "15", "20", "30", "40", "60"];
 
@@ -11,7 +11,7 @@ const SCALE: [&str; 10] = ["12", "6", "0", "5", "10", "15", "20", "30", "40", "6
 static PALETTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn mix(mode: ThemeMode) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.engine.session_mut().edit.selected_tracks.clear();
     // Fader caps at the bottom, clear of the scale.
     for track in &mut app.engine.session_mut().tracks {
@@ -20,7 +20,7 @@ fn mix(mode: ThemeMode) -> Harness<'static, SoundApp> {
     app.run("window.mix", json!({})).unwrap();
     app.run("ui.theme", json!({"mode": mode.id()})).unwrap();
     let mut harness =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -84,7 +84,7 @@ fn fader_scale_numbers_are_readable_and_clear_of_their_ticks() {
             // The fader's numbers are on its plate, and the meter's beside it, on the strip: none stands across the edge.
             let on_plate = faders.iter().any(|f| f.contains_rect(glyphs));
             assert!(on_plate || !faders.iter().any(|f| f.intersects(glyphs)), "{mode:?}: {:?} straddles a fader's edge", number.galley.job.text);
-            let ratio = contrast(color, if on_plate { plate } else { soundcraft_ui_egui::theme::Tokens::current().strip_bg });
+            let ratio = contrast(color, if on_plate { plate } else { orion_ui_egui::theme::Tokens::current().strip_bg });
             assert!(ratio >= 4.5, "{mode:?}: scale number {:?} contrast {ratio:.2}:1", number.galley.job.text);
             for shape in &output.shapes {
                 if let Shape::LineSegment { points: [a, b], .. } = &shape.shape {

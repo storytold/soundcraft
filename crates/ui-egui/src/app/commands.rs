@@ -1,6 +1,6 @@
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
-use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
-use soundcraft_model::Session;
+use orion_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
+use orion_model::Session;
 
 /// Whether command `id` saves or renders what the plugins are set to.
 fn stores_plugin_settings(id: &str) -> bool {
@@ -55,7 +55,7 @@ impl SoundApp {
     fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
         // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
         // edit that took its track away would otherwise lose the take, and its file.
-        let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
+        let edits = matches!(id, "edit.undo" | "edit.redo") || orion_engine::find_command(id).is_some_and(|c| c.undoable);
         if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
         }
@@ -89,7 +89,7 @@ impl SoundApp {
         if matches!(id, "midi.notes_paste" | "midi.notes_duplicate") {
             let added = v["indices"].as_array().into_iter().flatten().filter_map(Value::as_u64);
             if let Some(clip) = params["clip"].as_u64() {
-                self.midi.fingering.notes_added(self.engine.session(), soundcraft_model::ClipId(clip), added);
+                self.midi.fingering.notes_added(self.engine.session(), orion_model::ClipId(clip), added);
             }
             return;
         }
@@ -97,7 +97,7 @@ impl SoundApp {
             return;
         }
         let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64()) else { return };
-        let key = self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+        let key = self.midi.fingering.note_added(self.engine.session(), orion_model::ClipId(clip), index);
         if id == "midi.fret_write"
             && let Some(key) = key
             && let Some(string) = params["string"].as_u64().and_then(|s| usize::try_from(s).ok()).and_then(|s| s.checked_sub(1))
@@ -174,8 +174,8 @@ impl SoundApp {
     /// track it was asked for is video.
     fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
         if result["consolidated"] == 0
-            && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, "edit.consolidate", params)
-            && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
+            && let Ok(tracks) = orion_engine::cmd::tracks_required(&self.engine, "edit.consolidate", params)
+            && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == orion_model::TrackKind::Video))
         {
             self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
             self.ui.announce_status();
@@ -220,7 +220,7 @@ impl SoundApp {
 
     /// After a command that would have replaced the session (`replacing`) failed: the open session stays, and so does
     /// the take `waiting` to be placed in it.
-    fn keep_waiting_take(&mut self, replacing: bool, waiting: Option<soundcraft_engine::io::Recording>) {
+    fn keep_waiting_take(&mut self, replacing: bool, waiting: Option<orion_engine::io::Recording>) {
         if replacing {
             self.take_plan = waiting;
         }
@@ -228,12 +228,12 @@ impl SoundApp {
 
     /// Puts a command's error on the status line, where screen readers hear it, and keeps its text when a session
     /// replacement should clear it.
-    pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
-        let refused = matches!(e, soundcraft_engine::EngineError::Disabled(_, why) if why == soundcraft_engine::record_safe::REFUSAL);
+    pub(crate) fn show_command_error(&mut self, id: &str, e: &orion_engine::EngineError) {
+        let refused = matches!(e, orion_engine::EngineError::Disabled(_, why) if why == orion_engine::record_safe::REFUSAL);
         self.ui.say(if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) });
         // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
         let document_error =
-            matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
+            matches!(e, orion_engine::EngineError::BadParams(..)) && orion_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
     }
 
@@ -257,7 +257,7 @@ impl SoundApp {
         let writes =
             ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
         let edits = matches!(id, "edit.undo" | "edit.redo" | "mix.insert_state" | "transport.record")
-            || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
+            || orion_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
         (agent && edits).then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }
 
@@ -302,8 +302,8 @@ impl SoundApp {
 
     /// Stores what a track's comments box holds now, in one undo step with what was typed there before. The box takes
     /// what a comment can hold and no more, so a pasted text can lose its end there: a full box says so.
-    pub(crate) fn store_track_comments(&mut self, track: soundcraft_model::TrackId, comments: &str) {
-        let max = soundcraft_model::MAX_COMMENT_CHARS;
+    pub(crate) fn store_track_comments(&mut self, track: orion_model::TrackId, comments: &str) {
+        let max = orion_model::MAX_COMMENT_CHARS;
         if comments.chars().count() >= max {
             self.ui.say(crate::localized_format!("Comments can hold {} characters", max));
         }
@@ -456,7 +456,7 @@ impl SoundApp {
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
         let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
-        let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
+        let tool_before = (id == "midi.editor_tool").then(|| orion_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
         match self.engine.execute(id, &params) {
@@ -495,7 +495,7 @@ impl SoundApp {
                     self.document_replaced();
                     self.announce_opened(&v, take_note);
                 }
-                if tool_before.is_some_and(|t| t != soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session())) {
+                if tool_before.is_some_and(|t| t != orion_engine::cmd::MidiEditorTool::current(self.engine.session())) {
                     // A gesture belongs to the tool it began with: drop it when the tool changes,
                     // also when two changes land before the editor draws again.
                     self.midi.erasing = None;

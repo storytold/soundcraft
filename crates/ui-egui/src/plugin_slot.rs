@@ -21,8 +21,8 @@ use crate::plugin_browser::{Plugin, Target, mark, refresh, slot_letter, tint};
 use crate::plugin_manager::{category_label, chip, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
+use orion_model::TrackId;
 use serde_json::json;
-use soundcraft_model::TrackId;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -145,12 +145,12 @@ impl SlotPanel {
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {
-    egui::Id::unique("soundcraft-plugin-slot-search")
+    egui::Id::unique("orion-plugin-slot-search")
 }
 
 /// A plugin's (or a preset line's) id in the panel.
 pub fn item_id(plugin: &str, preset: Option<&str>) -> egui::Id {
-    egui::Id::unique(("soundcraft-plugin-slot-item", plugin, preset))
+    egui::Id::unique(("orion-plugin-slot-item", plugin, preset))
 }
 
 /// One group: its title and its plugins (by index into the shared list), each with the presets the search matched.
@@ -346,7 +346,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let mut categories: Vec<&str> = plugins.iter().filter(|p| !p.hidden && !p.instrument()).map(|p| p.category.as_str()).collect();
         categories.sort_unstable();
         categories.dedup();
-        let category = egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
+        let category = egui::ComboBox::from_id_salt("orion-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
             ui.visuals_mut().selection.stroke.color = t.on_selection;
             ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
             for c in categories {
@@ -443,7 +443,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     // The items the keyboard has or asks for are always laid out, wherever they are scrolled to.
     let focused = focused.map(|at| item_id(&plugins[order[at].0].id, order[at].1.as_deref()));
     let kept = |id: egui::Id| want == Some(id) || focused == Some(id);
-    egui::ScrollArea::vertical().id_salt("soundcraft-plugin-slot-list").auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+    egui::ScrollArea::vertical().id_salt("orion-plugin-slot-list").auto_shrink([false, false]).show_viewport(ui, |ui, view| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let mut cull = Cull { top: view.min.y - CULL_MARGIN, bottom: view.max.y + CULL_MARGIN, y: 0.0, skipped: 0.0 };
         for g in &groups {
@@ -536,7 +536,7 @@ const TILE_HEIGHT: f32 = 112.0;
 
 /// A group heading's id.
 fn group_id(title: &str) -> egui::Id {
-    egui::Id::unique(("soundcraft-plugin-slot-group", title))
+    egui::Id::unique(("orion-plugin-slot-group", title))
 }
 
 /// Lays out only the items in view. Everything is fixed in height and touches the next, so an item left out is a gap of
@@ -864,9 +864,9 @@ mod tests {
     #[test]
     fn a_slot_panel_insert_leaves_the_browsers_empty_slot_guard() {
         use serde_json::json;
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
-        let track = soundcraft_model::TrackId(t);
+        let track = orion_model::TrackId(t);
         app.plugin_browser.stale = true;
         crate::plugin_browser::refresh(&mut app);
         let effects: Vec<usize> = app.plugin_browser.plugins.iter().enumerate().filter(|(_, p)| !p.instrument()).map(|(i, _)| i).take(2).collect();
@@ -887,7 +887,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sc-slot-view-saved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.set_settings_dir(&dir);
         let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
         app.plugin_slot.note = crate::localization::text("This view is kept for this run only.").to_string();
@@ -906,7 +906,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("a-file"), b"").unwrap();
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         // A settings folder that can't be made: its path runs through a file.
         engine.set_settings_dir(&base.join("a-file").join("settings"));
         let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
@@ -923,9 +923,9 @@ mod tests {
     #[test]
     fn insert_waits_while_the_selections_group_is_folded() {
         use serde_json::json;
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
-        app.plugin_slot.slot = Some((soundcraft_model::TrackId(t), 0));
+        app.plugin_slot.slot = Some((orion_model::TrackId(t), 0));
         app.plugin_browser.stale = true;
         crate::plugin_browser::refresh(&mut app);
         let b = &app.plugin_browser;

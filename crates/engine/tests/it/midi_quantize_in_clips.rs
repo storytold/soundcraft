@@ -1,8 +1,8 @@
 //! Quantize in a clip that doesn't begin on a bar line, and near the ends of a clip.
 
+use orion_engine::Engine;
+use orion_model::ClipContent;
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_model::ClipContent;
 
 fn run(e: &mut Engine, id: &str, p: Value) -> Value {
     e.execute(id, &p).unwrap_or_else(|err| panic!("{id}: {err}"))
@@ -25,7 +25,7 @@ fn song(meter: (u32, u32), length: i64, starts: &[i64]) -> Engine {
 fn split_at(e: &mut Engine, tick: i64) {
     let s = e.session_mut();
     let (track, at) = (s.tracks[0].id, s.tempo.tick_to_samples(tick, s.sample_rate));
-    soundcraft_engine::edit::separate_at(s, track, at);
+    orion_engine::edit::separate_at(s, track, at);
 }
 
 fn quantize(e: &mut Engine, grid: &str) -> Value {
@@ -124,7 +124,7 @@ fn quantize_keeps_a_note_heard_that_the_track_plays_late() {
     run(&mut e, "event.midi_rtp", json!({"track": track, "delay": 130}));
     let sounds = |e: &Engine| {
         let end = e.session().tracks[0].clips()[0].end();
-        soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, end), 512).iter().flatten().any(|x| x.abs() > 1e-6)
+        orion_mix::render_range(e.session(), orion_time::Range::new(0, end), 512).iter().flatten().any(|x| x.abs() > 1e-6)
     };
     assert!(sounds(&e));
     // The line at 3720 is inside the clip, but played 130 ticks late it is past the end.

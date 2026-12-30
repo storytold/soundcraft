@@ -6,10 +6,10 @@ use super::midi_panel::finger;
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TouchPhase, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_dsp::plugins::cleanq::dsp as q;
+use orion_model::TrackId;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_dsp::plugins::cleanq::dsp as q;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
 
 const SLOT: usize = 4;
@@ -17,13 +17,13 @@ const SLOT: usize = 4;
 /// The demo session with CleanQ in a free insert slot of its first track, band 1 a bell at 1 kHz,
 /// and that slot's window open.
 fn harness() -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let track = app.engine.session().tracks[0].id;
     app.engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "cleanq"})).unwrap();
     app.engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_on": 2.0}})).unwrap();
     app.ui.plugin_windows = vec![(track, SLOT)];
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1800.0, 1200.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -42,7 +42,7 @@ fn harness() -> (Harness<'static, SoundApp>, TrackId) {
 fn params(h: &Harness<'_, SoundApp>, track: TrackId) -> BTreeMap<&'static str, f32> {
     let session = h.state().engine.session();
     let insert = session.track(track).and_then(|t| t.mixer.inserts[SLOT].clone()).unwrap();
-    let info = soundcraft_dsp::plugin_info("cleanq").unwrap();
+    let info = orion_dsp::plugin_info("cleanq").unwrap();
     info.params.iter().map(|p| (p.id, insert.params.get(p.id).copied().unwrap_or(p.default))).collect()
 }
 
@@ -701,7 +701,7 @@ fn a_held_solo_follows_its_insert_and_ends_on_release() {
 fn closing_the_window_ends_a_held_solo() {
     let (mut h, _) = harness();
     hold_band_1(&mut h);
-    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "window.close", "");
+    orion_ui_egui::menus::invoke_menu(h.state_mut(), "window.close", "");
     h.run_steps(1);
     assert!(auditioned(&h).is_empty(), "closed with the button still down");
 }

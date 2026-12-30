@@ -244,7 +244,7 @@ impl IEventListTrait for EventList {
         // SAFETY: in-pointer from the plugin (or null, handled).
         let Some(&ev) = (unsafe { e.as_ref() }) else { return sb::kInvalidArgument };
         let cap = self.cap;
-        // Output events (e.g. MIDI out) are accepted while there is room; SoundCraft ignores them.
+        // Output events (e.g. MIDI out) are accepted while there is room; Orion-Studio ignores them.
         match self.with(|v| {
             if v.len() < cap {
                 v.push(ev);

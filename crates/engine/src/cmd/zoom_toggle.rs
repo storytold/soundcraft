@@ -3,8 +3,8 @@
 //! keeps its own height in the document.
 use super::view::{MAX_SPP, MIN_SPP};
 use super::{CommandSpec, always, f64_or};
-use soundcraft_model::{TrackHeight, ZoomToggle};
-use soundcraft_time::MAX_POSITION;
+use orion_model::{TrackHeight, ZoomToggle};
+use orion_time::MAX_POSITION;
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -76,7 +76,7 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
         z.scroll = r.start;
     }
     if clear {
-        s.edit.selection = soundcraft_time::Range::point(r.start);
+        s.edit.selection = orion_time::Range::point(r.start);
     }
     Ok(json!({"on": true}))
 }
@@ -85,8 +85,8 @@ fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::TrackHeight::{Fit, Large, Medium};
     use super::*;
-    use soundcraft_model::TrackId;
-    use soundcraft_time::Samples;
+    use orion_model::TrackId;
+    use orion_time::Samples;
 
     fn engine(select: Value) -> Engine {
         let mut e = Engine::default();

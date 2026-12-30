@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn only_a_drag_still_under_way_takes_the_escape() {
         for (cancelled, closes) in [(false, false), (true, true)] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             let ctx = Context::default();
             let mut open = true;
             let mut pass = |app: &mut SoundApp, drag: bool, escape: bool| {

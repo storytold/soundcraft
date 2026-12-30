@@ -1,10 +1,10 @@
 //! Memory needed to open and mix a session of long recordings. Shared with
 //! `tests/it/big_session_memory.rs`.
 
+use orion_engine::Engine;
+use orion_mix::RangeRender;
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_mix::RangeRender;
-use soundcraft_time::Range;
 use std::path::{Path, PathBuf};
 
 const RATE: u32 = 48_000;
@@ -49,7 +49,7 @@ pub fn growth(session: &Path, seconds: i64) -> Result<u64, String> {
     }
     let after = peak().ok_or("this system doesn't report peak memory")?;
     // One loaded whole and dropped again before the next would hardly show in the peak.
-    let from_disk = |id| s.pool.get(id).and_then(|a| soundcraft_mix::streamed(a)).is_some_and(|a| a.whole_reads() == 0);
+    let from_disk = |id| s.pool.get(id).and_then(|a| orion_mix::streamed(a)).is_some_and(|a| a.whole_reads() == 0);
     if !s.sources.iter().all(|source| from_disk(source.id)) {
         return Err("a recording was loaded whole".into());
     }

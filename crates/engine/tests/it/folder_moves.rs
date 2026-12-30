@@ -1,10 +1,10 @@
 //! `track.move` moves a folder with its members and sets membership from where the track lands, so
 //! a folder's members always directly follow it (#2314).
 
+use orion_engine::Engine;
+use orion_engine::folders::{dragged_tracks, drop_index, track_block};
+use orion_model::{Route, TrackId};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_engine::folders::{dragged_tracks, drop_index, track_block};
-use soundcraft_model::{Route, TrackId};
 use std::sync::Arc;
 
 /// Folder 1 (T1, T2), T3, T4, Folder 2 (T5, T6).
@@ -55,7 +55,7 @@ fn drop_before(e: &mut Engine, track: &str, before: Option<&str>) {
 fn assert_blocks_whole(e: &Engine) {
     let s = e.session();
     for folder in s.tracks.iter().filter(|t| t.is_folder()) {
-        let inside = s.tracks.iter().filter(|t| soundcraft_engine::folders::is_inside(s, t.id, folder.id)).count();
+        let inside = s.tracks.iter().filter(|t| orion_engine::folders::is_inside(s, t.id, folder.id)).count();
         assert_eq!(track_block(s, folder.id).unwrap().len(), inside + 1, "{}'s members follow it: {:?}", folder.name, names(e));
     }
 }
@@ -487,7 +487,7 @@ fn a_drag_of_a_selected_track_still_moves_when_the_selection_names_a_missing_tra
 /// A sound that is only in the rears stays there, whether the track was in a surround folder or in none.
 #[test]
 fn a_surround_track_keeps_its_rears_in_a_new_folder() {
-    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    use orion_model::{ChannelFormat, Clip, TrackKind};
     for in_folder in [true, false] {
         let mut e = Engine::default();
         e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
@@ -496,16 +496,16 @@ fn a_surround_track_keeps_its_rears_in_a_new_folder() {
         let channels: Vec<Vec<f32>> = (0..6).map(|c| vec![if c > 3 { 0.25 } else { 0.0 }; 4800]).collect();
         let s = e.session_mut();
         let audio = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
-        let source = soundcraft_engine::io::add_source(s, "wind", audio, None, soundcraft_model::FileFormat::Wav);
+        let source = orion_engine::io::add_source(s, "wind", audio, None, orion_model::FileFormat::Wav);
         let track = s.add_track(TrackKind::Audio, ChannelFormat::Surround51, Some("Wind"));
         let clip = Clip::audio(s.new_clip_id(), "wind", source, 0, 0, 4800);
-        soundcraft_engine::edit::place_clip(s, track, clip);
+        orion_engine::edit::place_clip(s, track, clip);
         if in_folder {
             let folder = id(&e, "Effects");
             e.execute("track.move_to_folder", &json!({"tracks": ["Wind"], "folder": folder.0})).unwrap();
         }
         let levels = |e: &Engine| {
-            let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 4800), 512);
+            let out = orion_mix::render_range(e.session(), orion_time::Range::new(0, 4800), 512);
             out.iter().map(|ch| (ch[2400] * 100.0).round() / 100.0).collect::<Vec<f32>>()
         };
         let before = levels(&e);
@@ -517,7 +517,7 @@ fn a_surround_track_keeps_its_rears_in_a_new_folder() {
 /// The new folder has one format for all of its tracks: none of them may sound different for that.
 #[test]
 fn tracks_of_different_formats_sound_the_same_in_a_new_folder() {
-    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    use orion_model::{ChannelFormat, Clip, TrackKind};
     for (format, beside) in [
         (ChannelFormat::Stereo, ChannelFormat::Ambisonics(1)),
         (ChannelFormat::Surround51, ChannelFormat::Ambisonics(3)),
@@ -528,13 +528,13 @@ fn tracks_of_different_formats_sound_the_same_in_a_new_folder() {
         let s = e.session_mut();
         let channels: Vec<Vec<f32>> = (0..format.channels()).map(|c| vec![0.1 * (c + 1) as f32; 4800]).collect();
         let audio = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
-        let source = soundcraft_engine::io::add_source(s, "wind", audio, None, soundcraft_model::FileFormat::Wav);
+        let source = orion_engine::io::add_source(s, "wind", audio, None, orion_model::FileFormat::Wav);
         let track = s.add_track(TrackKind::Audio, format, Some("Wind"));
         let clip = Clip::audio(s.new_clip_id(), "wind", source, 0, 0, 4800);
-        soundcraft_engine::edit::place_clip(s, track, clip);
+        orion_engine::edit::place_clip(s, track, clip);
         s.add_track(TrackKind::Audio, beside, Some("Beside"));
         let levels = |e: &Engine| {
-            let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 4800), 512);
+            let out = orion_mix::render_range(e.session(), orion_time::Range::new(0, 4800), 512);
             out.iter().map(|ch| (ch[2400] * 100.0).round() / 100.0).collect::<Vec<f32>>()
         };
         let before = levels(&e);
@@ -546,20 +546,20 @@ fn tracks_of_different_formats_sound_the_same_in_a_new_folder() {
 /// A mono or stereo track that is panned to the rears stays there too.
 #[test]
 fn a_track_panned_to_the_rears_stays_there_in_a_new_folder() {
-    use soundcraft_model::{ChannelFormat, Clip, SurroundPan, TrackKind};
+    use orion_model::{ChannelFormat, Clip, SurroundPan, TrackKind};
     for format in [ChannelFormat::Mono, ChannelFormat::Stereo] {
         let mut e = Engine::default();
         e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
         let s = e.session_mut();
         let audio = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 4800]; format.channels()] };
-        let source = soundcraft_engine::io::add_source(s, "wind", audio, None, soundcraft_model::FileFormat::Wav);
+        let source = orion_engine::io::add_source(s, "wind", audio, None, orion_model::FileFormat::Wav);
         let track = s.add_track(TrackKind::Audio, format, Some("Wind"));
         let clip = Clip::audio(s.new_clip_id(), "wind", source, 0, 0, 4800);
-        soundcraft_engine::edit::place_clip(s, track, clip);
+        orion_engine::edit::place_clip(s, track, clip);
         s.track_mut(track).unwrap().mixer.surround = Some(SurroundPan { y: -1.0, ..Default::default() });
         s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Beside"));
         let levels = |e: &Engine| {
-            let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 4800), 512);
+            let out = orion_mix::render_range(e.session(), orion_time::Range::new(0, 4800), 512);
             out.iter().map(|ch| (ch[2400] * 100.0).round() / 100.0).collect::<Vec<f32>>()
         };
         let before = levels(&e);

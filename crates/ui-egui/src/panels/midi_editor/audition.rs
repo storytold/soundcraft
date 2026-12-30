@@ -11,9 +11,9 @@
 //! before, so at most one note is held at a time.
 
 use crate::SoundApp;
+use orion_engine::TransportRequest;
+use orion_model::TrackId;
 use serde_json::json;
-use soundcraft_engine::TransportRequest;
-use soundcraft_model::TrackId;
 
 /// How long a note played from the keyboard, or by a press and release in one frame, sounds.
 pub(super) const TAP_SECS: f64 = 0.35;
@@ -242,12 +242,12 @@ pub(crate) fn settle(app: &mut SoundApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::Services;
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
 
     /// An app with no audio device whose engine believes it has one, so notes count as sent, and
     /// two instrument tracks.
     fn app() -> (SoundApp, TrackId, TrackId) {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.engine.live_audio = true;
         let mut track = |name| {
             let t = app.engine.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some(name));
@@ -262,7 +262,7 @@ mod tests {
     /// Without one (a CI runner) the player runs a silent clock, and the frame's transport pass
     /// would turn the engine's live audio off, so later notes would not sound at all.
     fn with_player(app: &mut SoundApp) {
-        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        let mut player = orion_playback::Player::new(app.engine.session_arc());
         player.silent = false;
         app.player = Some(player);
     }
@@ -428,7 +428,7 @@ mod tests {
         with_player(&mut app);
         app.engine.live_audio = true;
         app.last_rev = app.engine.revision;
-        let all_off = soundcraft_mix::AuditionEvent::AllOff;
+        let all_off = orion_mix::AuditionEvent::AllOff;
         // The audio thread empties the queue on its own schedule: fill it right before each try.
         let fill = |app: &SoundApp| {
             let p = app.player.as_ref().expect("a player");
@@ -463,7 +463,7 @@ mod tests {
         let overflowed = (0..5).any(|_| {
             pass(&mut app, &ctx, true, |app| hold(app, a, 60));
             let p = app.player.as_ref().expect("a player");
-            while p.audition(b, soundcraft_mix::AuditionEvent::AllOff) {}
+            while p.audition(b, orion_mix::AuditionEvent::AllOff) {}
             app.run("midi.audition", json!({"track": b.0, "note": 64, "on": true})).unwrap()["reason"] == "queue_full"
         });
         assert!(overflowed, "an agent's note does not fit in the queue");
@@ -483,11 +483,11 @@ mod tests {
         let reply = app.run("midi.audition", json!({"track": a.0, "note": 60, "on": true})).unwrap();
         assert_ne!(reply["sent"], true, "not in the player's queue yet: {reply}");
         assert_eq!(reply["pending"], true, "{reply}");
-        let cuts = app.player.as_ref().map(soundcraft_playback::Player::audition_cuts);
+        let cuts = app.player.as_ref().map(orion_playback::Player::audition_cuts);
         app.handle_transport(0.0);
-        assert_ne!(app.player.as_ref().map(soundcraft_playback::Player::audition_cuts), cuts, "the Stop went out");
+        assert_ne!(app.player.as_ref().map(orion_playback::Player::audition_cuts), cuts, "the Stop went out");
         assert!(
-            app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Audition { .. })),
+            app.engine.transport_requests.iter().any(|r| matches!(r, orion_engine::TransportRequest::Audition { .. })),
             "and the note, asked for after it, still waits"
         );
         app.forward_auditions_in_frame();
@@ -509,7 +509,7 @@ mod tests {
             // At the end of the frame it goes after the session, into a queue that is full.
             app.last_rev = app.engine.revision;
             let p = app.player.as_ref().expect("a player");
-            while p.audition(a, soundcraft_mix::AuditionEvent::AllOff) {}
+            while p.audition(a, orion_mix::AuditionEvent::AllOff) {}
             app.forward_auditions_in_frame();
             app.midi.audition.sounding(a).is_none()
         });
@@ -524,8 +524,7 @@ mod tests {
         app.engine.live_audio = true;
         app.last_rev = app.engine.revision;
         let ctx = egui::Context::default();
-        let waiting =
-            |app: &SoundApp| app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Audition { .. }));
+        let waiting = |app: &SoundApp| app.engine.transport_requests.iter().any(|r| matches!(r, orion_engine::TransportRequest::Audition { .. }));
         // A Stop is asked for, then a key pressed in the same pass: the key's note waits for it.
         app.run("transport.stop", json!({})).unwrap();
         pass(&mut app, &ctx, true, |app| hold(app, a, 60));
@@ -541,7 +540,7 @@ mod tests {
             assert_eq!(app.midi.audition.sounding(a), Some(pitch));
             app.handle_transport(0.0);
             let p = app.player.as_ref().expect("a player");
-            while p.audition(a, soundcraft_mix::AuditionEvent::AllOff) {}
+            while p.audition(a, orion_mix::AuditionEvent::AllOff) {}
             app.forward_auditions_in_frame();
             app.midi.audition.sounding(a).is_none()
         });
@@ -600,7 +599,7 @@ mod tests {
         let ctx = egui::Context::default();
         pass(&mut app, &ctx, true, |app| hold(app, a, 60));
         assert_eq!(app.midi.audition.sounding(a), Some(60));
-        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        let mut player = orion_playback::Player::new(app.engine.session_arc());
         player.silent = false;
         app.set_player(Some(player));
         assert_eq!(app.midi.audition.sounding(a), None, "the old player's Stop cut the note, so its key is not lit");

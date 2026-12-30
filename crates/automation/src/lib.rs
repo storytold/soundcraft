@@ -1,4 +1,4 @@
-//! The control channel of a running SoundCraft, for tests and scripts (`soundcraft --control`, off unless it is asked for).
+//! The control channel of a running Orion-Studio, for tests and scripts (`orion-studio --control`, off unless it is asked for).
 //!
 //! - [`Backend`]: something that answers control-protocol methods (`engine.execute`, `session.inspect`, `ui.*`…). [`Remote`]
 //!   talks to a running app's `--control` port ([`Remote::control`], signed in with the run's token).
@@ -26,8 +26,8 @@ pub trait Backend {
     fn describe(&self) -> String;
 }
 
-/// Where a running app's control channel listens: what `soundcraft-cli app --port`,
-/// `soundcraft --control` and SOUNDCRAFT_CONTROL_PORT give, parsed
+/// Where a running app's control channel listens: what `orion-cli app --port`,
+/// `orion-studio --control` and ORION_CONTROL_PORT give, parsed
 /// once (`args::control_target`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlTarget {

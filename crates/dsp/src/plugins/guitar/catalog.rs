@@ -117,7 +117,7 @@ pub fn effects() -> &'static [Effect] {
     static ALL: OnceLock<Vec<Effect>> = OnceLock::new();
     ALL.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
-        let text = soundcraft_guitar::catalog();
+        let text = orion_guitar::catalog();
         #[cfg(target_arch = "wasm32")]
         let text = "[]";
         let mut all: Vec<Effect> = serde_json::from_str(text).unwrap_or_else(|e| {

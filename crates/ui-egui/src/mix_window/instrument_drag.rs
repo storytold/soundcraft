@@ -11,7 +11,7 @@
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
 use crate::{InsertDrag, InstrumentDrag};
 use egui::{Rect, Response, StrokeKind};
-use soundcraft_model::TrackKind;
+use orion_model::TrackKind;
 
 /// Starts a drag from a set instrument, marks the instrument slot under a dragged instrument (or,
 /// as refused, under a dragged insert), and moves or copies the instrument dropped on it.
@@ -84,7 +84,7 @@ fn notice_at(track: TrackId) -> egui::Id {
 pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: TrackId, copy: bool) -> Result<(), String> {
     let params = json!({"track": from.track.0, "to_track": to.0, "copy": copy});
     app.run_quietly("mix.instrument_transfer", params)?;
-    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let slot = orion_mix::INSTRUMENT_SLOT;
     let ins = app.engine.session().track(to).and_then(|t| t.instrument.clone());
     let name = ins.map(|i| super::plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())).unwrap_or_default();
     let place = app.slot_place((to, slot));
@@ -104,7 +104,7 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
 pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let from = InstrumentDrag { track: id };
     let shown = super::find::shown(app.engine.session(), &app.mix_find);
-    let targets = |s: &soundcraft_model::Session| -> Vec<(TrackId, String)> {
+    let targets = |s: &orion_model::Session| -> Vec<(TrackId, String)> {
         s.tracks
             .iter()
             .filter(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && t.id != id && (super::in_mix(s, t) || shown.contains(&t.id)))

@@ -1,7 +1,7 @@
 //! Bands held soloed for listening while a control is down (a band soloed with Alt held on its
 //! node). They are runtime state beside the session, never in it: no Undo step, no Redo cleared,
 //! nothing journaled, saved or autosaved. Playback plays them over the insert's stored `solo`
-//! ([`soundcraft_mix::BandAudition`]).
+//! ([`orion_mix::BandAudition`]).
 //!
 //! The session gives inserts no identity of their own, so an audition stays on its slot. It moves
 //! only with `mix.insert_move`, and lasts through a change only while its slot holds the same
@@ -11,8 +11,8 @@
 //! replacement there, and a released button ends it anyway.
 
 use crate::Engine;
-use soundcraft_mix::{Auditions, BandAudition, MAX_AUDITIONS};
-use soundcraft_model::{Insert, Session, TrackId};
+use orion_mix::{Auditions, BandAudition, MAX_AUDITIONS};
+use orion_model::{Insert, Session, TrackId};
 
 /// One audition and the id its start returned, so whoever started it can stop exactly it.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,7 +117,7 @@ mod tests {
     /// An engine with CleanQ in slot 0 of an audio track, and the track.
     fn engine() -> (Engine, TrackId) {
         let mut e = Engine::default();
-        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let t = e.session_mut().add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, None);
         e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq"})).unwrap();
         (e, t)
     }

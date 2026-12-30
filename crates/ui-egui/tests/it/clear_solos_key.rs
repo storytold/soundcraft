@@ -4,8 +4,8 @@ use egui::accesskit::{Role, Toggled};
 use egui::{Key, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const NAME: &str = "S, Solo: Clear All Solos";
 
@@ -19,16 +19,15 @@ fn lit(h: &Harness<'_, SoundApp>) -> Option<Toggled> {
 
 #[test]
 fn the_counters_solo_key_shows_a_solo_and_clears_every_solo_from_the_keyboard() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("mix.solo", json!({"tracks": ["Kick", "Bass"], "value": true})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     assert!(soloed(&h) > 1, "two tracks start soloed");
     assert_eq!(lit(&h), Some(Toggled::True), "the key is lit while a track is soloed");
@@ -50,14 +49,14 @@ fn the_counters_solo_key_shows_a_solo_and_clears_every_solo_from_the_keyboard() 
 /// on every platform, and a glyph no bundled font has draws as a box instead of failing the test.
 #[test]
 fn the_solo_keys_name_starts_with_its_letter_in_every_language() {
-    for language in soundcraft_ui_egui::localization::Language::ALL {
+    for language in orion_ui_egui::localization::Language::ALL {
         let name = language.text(NAME);
         assert!(name.starts_with('S'), "{language:?}: {name}");
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.ui.language = language;
         app.set_system_fonts(false);
         let mut h = Harness::builder()
-            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .with_context_setup(orion_ui_egui::framework::install_headless)
             .allow_missing_glyphs()
             .with_size(vec2(1600.0, 1000.0))
             .build_ui_state(

@@ -3,7 +3,7 @@
 
 use super::{SoundApp, TrackId, Ui, json};
 use egui::{Key, Modifiers, Popup, PopupCloseBehavior, Pos2, SetOpenCommand};
-use soundcraft_engine::cmd::{PathRef, feeds_output, path_view};
+use orion_engine::cmd::{PathRef, feeds_output, path_view};
 
 /// How the menu was opened: at the pointer by a secondary click, or under the selector by the
 /// keyboard, which gives focus back to the selector when the menu closes. Escape gives it back
@@ -187,14 +187,14 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
+    use orion_model::TrackId;
     use serde_json::json;
-    use soundcraft_model::TrackId;
 
     const ENTRIES: [&str; 4] = ["Rename…", "Select tracks using this path", "Show tracks using this path", "Show only tracks using this path"];
 
     /// Kick and Snare feed bus "Drums", the aux Verb reads it, and Vox goes to the main output.
     fn harness(window: MainWindow) -> (Harness<'static, SoundApp>, [TrackId; 4]) {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let mut new =
             |name: &str, kind: &str| TrackId(app.run("track.new", json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
         let ids = [new("Kick", "audio"), new("Snare", "audio"), new("Verb", "aux"), new("Vox", "audio")];
@@ -529,7 +529,7 @@ mod tests {
     /// selector, Select and Show only act on exactly the tracks of the path that selector shows.
     #[test]
     fn select_and_show_only_keep_paths_with_clashing_names_apart() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let new = |app: &mut SoundApp, name: &str, kind: &str| {
             TrackId(app.run("track.new", json!({"name": name, "kind": kind})).unwrap()["tracks"][0].as_u64().unwrap())
         };
@@ -656,7 +656,7 @@ mod tests {
     fn a_route_to_a_missing_bus_disables_every_entry() {
         let (mut h, [_, _, _, vox]) = harness(MainWindow::Mix);
         h.state_mut().engine.session_mut().tracks.iter_mut().find(|t| t.id == vox).unwrap().mixer.output =
-            soundcraft_model::Route::Bus(soundcraft_model::BusId(999_999));
+            orion_model::Route::Bus(orion_model::BusId(999_999));
         h.run_steps(3);
         h.get_by_role_and_label(Role::ComboBox, "Output for Vox").click_secondary();
         h.run_steps(2);

@@ -1,8 +1,8 @@
 //! Which part of the clip the window shows, and how high the waveform is.
 
 use egui::Rect;
-use soundcraft_model::Clip;
-use soundcraft_time::Samples;
+use orion_model::Clip;
+use orion_time::Samples;
 
 /// Points a sample takes at the closest.
 const CLOSEST: f64 = 40.0;
@@ -127,7 +127,7 @@ impl View {
 mod tests {
     use super::*;
     use egui::{pos2, vec2};
-    use soundcraft_model::{ClipId, SourceId};
+    use orion_model::{ClipId, SourceId};
 
     #[test]
     fn the_view_keeps_to_the_clip_and_what_is_pointed_at() {

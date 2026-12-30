@@ -56,7 +56,7 @@ fn curves(cx: &Cx, st: &mut Editor) {
             continue;
         }
         bc.key = key;
-        bc.db = soundcraft_dsp::cleanq_band_response(&all, b.slot, &freqs, cx.sr as f32);
+        bc.db = orion_dsp::cleanq_band_response(&all, b.slot, &freqs, cx.sr as f32);
     }
     st.total.clear();
     st.total.resize(steps + 1, 0.0);

@@ -4,10 +4,10 @@
 
 mod common;
 
-use soundcraft_dsp::Plugin;
+use orion_dsp::Plugin;
 use std::sync::Mutex;
 
-const GAIN: &str = "clap:org.soundcraft.test.gain";
+const GAIN: &str = "clap:org.orion-studio.test.gain";
 
 fn block(p: &mut Box<dyn Plugin>) -> Vec<Vec<f32>> {
     let mut io = vec![vec![1.0f32; 64]; 2];
@@ -45,7 +45,7 @@ fn main() {
     log::set_logger(&Logger).expect("logger");
     log::set_max_level(log::LevelFilter::Debug);
     common::fixture_dir();
-    let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
+    let mut p = orion_clap_host::create(GAIN).expect("fixture");
     plugin_text_on_the_main_thread(p.as_mut());
     p.prepare(48_000.0, 64, 2);
     let mut ed = p.editor().expect("editor handle");
@@ -55,12 +55,12 @@ fn main() {
     assert!(ed.is_open());
     ed.open().expect("opening again just raises it");
     // The fixture "edits" the gain in its GUI; the edit arrives as an output event of the next
-    // block and is reported (in SoundCraft units) by idle.
+    // block and is reported (in Orion-Studio units) by idle.
     let io = block(&mut p);
     assert!((io[0][10] - 0.25).abs() < 1e-6, "{}", io[0][10]);
     // Only the main thread drives the editor, on every platform (#901). Another thread, named or
     // not, is refused: it neither takes the edit idle reports nor closes or reopens the editor.
-    for name in [None, Some("soundcraft-ui")] {
+    for name in [None, Some("orion-ui")] {
         let mut other = p.editor().expect("editor handle");
         let thread = match name {
             Some(n) => std::thread::Builder::new().name(n.to_string()),
@@ -134,7 +134,7 @@ fn main() {
 fn a_plugin_dropped_on_another_thread_goes_on_this_one() {
     let drop_elsewhere = |open: bool| {
         LOG.lock().unwrap().clear();
-        let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
+        let mut p = orion_clap_host::create(GAIN).expect("fixture");
         p.prepare(48_000.0, 64, 2);
         block(&mut p);
         let mut ed = p.editor().expect("editor handle");
@@ -159,14 +159,14 @@ fn a_plugin_dropped_on_another_thread_goes_on_this_one() {
     };
     for open in [true, false] {
         drop_elsewhere(open);
-        std::thread::spawn(soundcraft_clap_host::release_dropped).join().expect("no panic");
+        std::thread::spawn(orion_clap_host::release_dropped).join().expect("no panic");
         assert!(!logged("destroyed on"), "only the main thread lets go of it");
-        soundcraft_clap_host::release_dropped();
+        orion_clap_host::release_dropped();
         gone_here();
     }
     // The app's exit leaves none behind.
     drop_elsewhere(true);
-    soundcraft_clap_host::shutdown();
+    orion_clap_host::shutdown();
     gone_here();
     #[cfg(windows)]
     hand_out_messages();
@@ -178,7 +178,7 @@ fn a_plugin_dropped_on_another_thread_goes_on_this_one() {
 fn a_playing_plugin_gets_the_restart_it_asks_for() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
+    let mut p = orion_clap_host::create(GAIN).expect("fixture");
     p.prepare(48_000.0, 64, 2);
     p.set_param("7", 0.5);
     let mut ed = p.editor().expect("handle");
@@ -223,7 +223,7 @@ fn a_playing_plugin_gets_the_restart_it_asks_for() {
 
 /// The plugin answers choice and value text on the main thread, and refuses text it can't parse.
 fn plugin_text_on_the_main_thread(p: &mut dyn Plugin) {
-    let info = soundcraft_clap_host::plugin_info(GAIN).expect("info");
+    let info = orion_clap_host::plugin_info(GAIN).expect("info");
     assert_eq!(info.param("3").expect("mode").choices, &["A", "B", "C"], "the main thread reads the plugin's choice text");
     assert_eq!(p.value_text("3", 1.0).as_deref(), Some("B"));
     assert_eq!(p.value_from_text("3", "b"), Some(1.0));
@@ -233,7 +233,7 @@ fn plugin_text_on_the_main_thread(p: &mut dyn Plugin) {
 
 /// Text and the live value go through the same main-thread handle as the window, before any GUI
 /// edit.
-fn editor_text_before_any_edit(ed: &mut dyn soundcraft_dsp::PluginEditor) {
+fn editor_text_before_any_edit(ed: &mut dyn orion_dsp::PluginEditor) {
     assert_eq!(ed.value_text("3", 1.0).as_deref(), Some("B"));
     assert_eq!(ed.value_from_text("3", "b"), Some(1.0));
     assert_eq!(ed.value_from_text("3", "nope"), None);
@@ -245,8 +245,8 @@ fn editor_text_before_any_edit(ed: &mut dyn soundcraft_dsp::PluginEditor) {
 /// before anyone hands out messages.
 #[cfg(windows)]
 fn a_dropped_plugin_leaves_no_message_behind() {
-    let _first = soundcraft_clap_host::create(GAIN).expect("fixture");
-    let mut copy = soundcraft_clap_host::create(GAIN).expect("fixture");
+    let _first = orion_clap_host::create(GAIN).expect("fixture");
+    let mut copy = orion_clap_host::create(GAIN).expect("fixture");
     copy.prepare(48_000.0, 64, 2);
     drop(copy);
     hand_out_messages();

@@ -91,7 +91,7 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, s
             let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = s
                 .tracks
                 .iter()
-                .filter(|t| (super::in_mix(s, t) || shown.contains(&t.id)) && soundcraft_mix::has_pan_and_sends(t.kind))
+                .filter(|t| (super::in_mix(s, t) || shown.contains(&t.id)) && orion_mix::has_pan_and_sends(t.kind))
                 .map(|t| {
                     (t.id, t.name.clone(), t.mixer.sends.iter().map(|x| x.as_ref().map(|x| super::routing::route_name(app, &x.target))).collect())
                 })

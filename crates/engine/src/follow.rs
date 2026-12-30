@@ -1,8 +1,8 @@
 //! What goes along with an edit once it is made: the copies of a MIDI clip (Options › Mirrored MIDI Editing) and the
 //! markers (Options › Markers Follow Edit). Both compare the session with what it was, whatever command changed it.
 
-use soundcraft_model::{Clip, ClipContent, EditMode, Session, TrackId};
-use soundcraft_time::Samples;
+use orion_model::{Clip, ClipContent, EditMode, Session, TrackId};
+use orion_time::Samples;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -99,8 +99,8 @@ fn markers(before: &Session, now: &mut Arc<Session>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use crate::Engine;
+    use orion_model::{ChannelFormat, Clip, ClipContent, TrackKind};
     use serde_json::{Value, json};
-    use soundcraft_model::{ChannelFormat, Clip, ClipContent, TrackKind};
 
     fn run(e: &mut Engine, id: &str, p: Value) -> Value {
         e.execute(id, &p).unwrap_or_else(|why| panic!("{id}: {why}"))

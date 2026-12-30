@@ -2,9 +2,9 @@
 
 use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
+use orion_midi::{CtrlEvent, CtrlKind};
+use orion_model::ClipContent;
 use serde_json::{Value, json};
-use soundcraft_midi::{CtrlEvent, CtrlKind};
-use soundcraft_model::ClipContent;
 
 const ID: &str = "midi.ctrl_set";
 /// The most points one drawing may make.
@@ -85,11 +85,11 @@ fn ctrl_set(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ClipId, TrackKind};
+    use orion_model::{ClipId, TrackKind};
 
     fn clip() -> (Engine, u64) {
         let mut e = Engine::default();
-        let t = e.session_mut().add_track(TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, Some("Keys"));
+        let t = e.session_mut().add_track(TrackKind::Instrument, orion_model::ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
         (e, clip)
     }

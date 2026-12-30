@@ -1,9 +1,9 @@
 //! Record Safe: nothing arms a protected track, and it says so.
 
+use orion_engine::{Engine, demo::demo_engine, record_safe};
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, demo::demo_engine, record_safe};
 
-fn track(e: &Engine, name: &str) -> soundcraft_model::TrackId {
+fn track(e: &Engine, name: &str) -> orion_model::TrackId {
     e.session().track_by_name(name).unwrap().id
 }
 

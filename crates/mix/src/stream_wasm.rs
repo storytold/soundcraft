@@ -1,4 +1,4 @@
-use soundcraft_model::SourceAudio;
+use orion_model::SourceAudio;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
@@ -77,9 +77,9 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
     Ok(audio.buffer.channels.iter().map(|c| c.iter().skip(start).take(len).copied().collect()).collect())
 }
 
-pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
+pub fn cue_streams(_: &orion_model::Session, _: &[orion_time::Samples]) {}
 
-pub fn prime_streams(_: &soundcraft_model::Session, _: soundcraft_time::Samples, _: Option<soundcraft_time::Samples>) {}
+pub fn prime_streams(_: &orion_model::Session, _: orion_time::Samples, _: Option<orion_time::Samples>) {}
 
 pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
@@ -93,27 +93,27 @@ pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usi
     false
 }
 
-pub(crate) fn hint_upcoming(_: &soundcraft_model::Session, _: &soundcraft_model::Clip) {}
+pub(crate) fn hint_upcoming(_: &orion_model::Session, _: &orion_model::Clip) {}
 
 pub(crate) fn next_render_round() {}
 
-pub fn read_failures(_: &soundcraft_model::Session) -> u64 {
+pub fn read_failures(_: &orion_model::Session) -> u64 {
     0
 }
 
-pub fn track_read_failures(_: &soundcraft_model::Session, _: soundcraft_model::TrackId, _: soundcraft_time::Range) -> u64 {
+pub fn track_read_failures(_: &orion_model::Session, _: orion_model::TrackId, _: orion_time::Range) -> u64 {
     0
 }
 
-pub fn read_failures_in(_: &soundcraft_model::Session, _: Option<soundcraft_time::Range>) -> u64 {
+pub fn read_failures_in(_: &orion_model::Session, _: Option<orion_time::Range>) -> u64 {
     0
 }
 
-pub fn read_failures_by_source(_: &soundcraft_model::Session) -> Vec<(soundcraft_model::SourceId, u64)> {
+pub fn read_failures_by_source(_: &orion_model::Session) -> Vec<(orion_model::SourceId, u64)> {
     Vec::new()
 }
 
-pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Range, _: &[(soundcraft_model::SourceId, u64)]) -> u64 {
+pub fn read_failures_since(_: &orion_model::Session, _: orion_time::Range, _: &[(orion_model::SourceId, u64)]) -> u64 {
     0
 }
 

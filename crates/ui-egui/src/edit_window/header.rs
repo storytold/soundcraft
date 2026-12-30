@@ -169,7 +169,7 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
-        let showing = soundcraft_model::parse_auto_param(&track.view).is_some();
+        let showing = orion_model::parse_auto_param(&track.view).is_some();
         ui.painter().rect_filled(ar, 1.5, shade(strip, if aresp.hovered() || showing { 0.6 } else { 0.45 }));
         let (a, b) = (ar.min + vec2(2.5, 2.5), ar.max - vec2(2.5, 2.5));
         ui.painter().line_segment([a, b], Stroke::new(1.0, ink));
@@ -319,7 +319,7 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
         }
         ui.separator();
         let select = free(app, "track.playlist_select");
-        for (i, p) in track.playlists.iter().enumerate().filter(|(_, p)| !soundcraft_engine::layers::is_layers(p)) {
+        for (i, p) in track.playlists.iter().enumerate().filter(|(_, p)| !orion_engine::layers::is_layers(p)) {
             if ui.add_enabled(select, egui::Button::selectable(i == track.active_playlist, &p.name)).clicked() {
                 let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
             }
@@ -336,8 +336,8 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let is_master = track.kind == TrackKind::Master;
     if h >= 37.0 && !is_master {
         let (records, mixes) = (track.kind.has_playlist(), true);
-        let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
-        let record_safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
+        let implied = orion_mix::solo_mutes(app.engine.session(), track);
+        let record_safe = orion_engine::record_safe::is_on(app.engine.session(), id);
         let keys = [
             (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
             (HeaderKey::Input, m.input_monitor, false, "mix.input_monitor", records),
@@ -413,7 +413,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
         let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
         header_selector_text(ui, key, shown, automation_ink(&t, mode, aresp.hovered()), true);
         egui::Popup::menu(&aresp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
+            for m in orion_model::AutomationMode::ALL {
                 if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
                     let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
                 }
@@ -472,7 +472,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
         let key = at(63.0, 57.0, 59.0, 17.0);
         let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
         let col = automation_ink(&t, mode, aresp.hovered());
-        if mode == soundcraft_model::AutomationMode::TouchLatch {
+        if mode == orion_model::AutomationMode::TouchLatch {
             // Too long for the key: the Mix window's short form, with the whole name on hover and
             // for screen readers.
             header_selector_text(ui, key, crate::localization::text("t/l"), col, true);
@@ -481,7 +481,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             header_selector_text(ui, key, shown, col, true);
         }
         egui::Popup::menu(&aresp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
+            for m in orion_model::AutomationMode::ALL {
                 if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
                     let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
                 }
@@ -555,7 +555,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
                     ui.painter().with_clip_rect(field).text(
                         pos2(field.min.x + 14.0, field.center().y),
                         Align2::LEFT_CENTER,
-                        soundcraft_engine::feature_names::display_label(alg),
+                        orion_engine::feature_names::display_label(alg),
                         bold(10.0),
                         t.text,
                     );
@@ -563,7 +563,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
                 egui::Popup::menu(&resp.on_hover_text(crate::localization::text("Elastic Audio"))).show(|ui| {
                     for alg in ["none", "polyphonic", "rhythmic", "monophonic", "varispeed", "x-form"] {
                         let current = track.elastic.as_deref().unwrap_or("none") == alg;
-                        if ui.selectable_label(current, soundcraft_engine::feature_names::display_label(alg)).clicked() {
+                        if ui.selectable_label(current, orion_engine::feature_names::display_label(alg)).clicked() {
                             let _ = app.run("track.elastic", json!({"tracks": [id.0], "algorithm": alg}));
                         }
                     }
@@ -680,8 +680,8 @@ pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color:
 }
 
 /// The colour of an automation mode's name, `hovered` while the pointer is on its selector.
-fn automation_ink(t: &Tokens, mode: soundcraft_model::AutomationMode, hovered: bool) -> Color32 {
-    use soundcraft_model::AutomationMode as Mode;
+fn automation_ink(t: &Tokens, mode: orion_model::AutomationMode, hovered: bool) -> Color32 {
+    use orion_model::AutomationMode as Mode;
     match (mode, hovered) {
         (Mode::Read, _) => t.auto_read,
         (Mode::Write, false) => t.auto_write,
@@ -838,7 +838,7 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
             ui.painter().vline(r.min.x, r.y_range(), Stroke::new(1.0, Tokens::current().border));
             let mut c = track.comments.clone();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(3.0)));
-            let edit = egui::TextEdit::multiline(&mut c).char_limit(soundcraft_model::MAX_COMMENT_CHARS);
+            let edit = egui::TextEdit::multiline(&mut c).char_limit(orion_model::MAX_COMMENT_CHARS);
             let field = crate::widgets::named_text_field(
                 child.add(edit.desired_width(r.width() - 6.0).font(regular(10.0))),
                 &crate::localized_format!("Comments for {}", track.name),
@@ -936,7 +936,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
-        let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
+        let has_pan = !m.pan.is_empty() && orion_mix::has_pan_and_sends(track.kind);
         let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
         // The readout is black in both themes, so it takes the dark palette's green.
         let ink = Tokens::DARK.counter_text;
@@ -1074,7 +1074,7 @@ fn readout_popup(resp: &egui::Response, toggle: bool) -> egui::Popup<'static> {
 
 /// What a panner returns to: centre on a mono track, hard left or right on a stereo one, as on a new track.
 fn default_pan(track: &Track, index: usize) -> f32 {
-    soundcraft_model::Mixer::new(track.format).pan.get(index).copied().unwrap_or(0.0)
+    orion_model::Mixer::new(track.format).pan.get(index).copied().unwrap_or(0.0)
 }
 
 /// Put every panner of the track (L and R on a stereo one) back to its default, as one undo step. The merge ends by itself on the next frame.

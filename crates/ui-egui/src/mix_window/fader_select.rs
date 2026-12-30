@@ -7,8 +7,8 @@ use super::find;
 use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::{Modifiers, Rect, Sense, Stroke, StrokeKind, Ui};
+use orion_model::TrackId;
 use serde_json::json;
-use soundcraft_model::TrackId;
 
 #[derive(Debug, Default)]
 pub(crate) struct FaderSelection {
@@ -80,7 +80,7 @@ pub(super) fn follow_click(app: &mut SoundApp, ui: &Ui, track: TrackId, fader: e
 
 /// A plain click on a switch of `lead`'s strip that is `on`: every strip selected with it takes the new state. False when
 /// `lead` stands alone, and nothing is done.
-pub(super) fn switch(app: &mut SoundApp, lead: TrackId, cmd: &str, on: bool, takes: impl Fn(&soundcraft_model::Track) -> bool) -> bool {
+pub(super) fn switch(app: &mut SoundApp, lead: TrackId, cmd: &str, on: bool, takes: impl Fn(&orion_model::Track) -> bool) -> bool {
     let mut tracks = along_with(app, lead);
     if tracks.is_empty() {
         return false;

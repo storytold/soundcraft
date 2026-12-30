@@ -12,7 +12,7 @@ use super::{
     Align2, AutoParam, Clip, Gesture, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Tool, Track, TrackHeight, TrackId, TrackKind, Ui,
     json, ops, pos2, regular, rgb, vec2,
 };
-use soundcraft_model::TrackPlugins;
+use orion_model::TrackPlugins;
 
 /// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
 const MOVE_PREVIEW_OPACITY: f32 = 0.6;
@@ -574,7 +574,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         _ => None,
     };
     for (i, pl) in track.playlists.iter().enumerate() {
-        if i == track.active_playlist || soundcraft_engine::layers::is_layers(pl) {
+        if i == track.active_playlist || orion_engine::layers::is_layers(pl) {
             continue;
         }
         let lane = Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + LANE_H));
@@ -663,7 +663,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
 
 /// The name of `track`'s view `v`.
 pub(super) fn view_label(track: &Track, v: &str) -> String {
-    match soundcraft_model::parse_auto_param(v) {
+    match orion_model::parse_auto_param(v) {
         Some(p) => param_label(track, &p),
         None => v.to_string(),
     }
@@ -672,21 +672,21 @@ pub(super) fn view_label(track: &Track, v: &str) -> String {
 /// What a lane automates. A plugin's knob goes by the name its window gives it (a hosted plugin's id for it is only a
 /// number), the name first as the selector cuts off a long one; its id stands in when the plugin isn't there to ask.
 pub(super) fn param_label(track: &Track, p: &AutoParam) -> String {
-    if *p == soundcraft_engine::cmd::trim_param() {
+    if *p == orion_engine::cmd::trim_param() {
         return crate::localization::text("Volume trim").to_owned();
     }
     if let AutoParam::Plugin { slot, param } = p
         && let Some(info) = track.plugin_at(*slot).and_then(|ins| crate::mix_window::plugin_info(&ins.plugin))
         && let Some(knob) = info.param(param)
     {
-        let place = if *slot == soundcraft_model::INSTRUMENT_AUTO_SLOT {
+        let place = if *slot == orion_model::INSTRUMENT_AUTO_SLOT {
             crate::localization::text("Instrument").to_string()
         } else {
             crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(*slot)))
         };
         return format!("{} · {place}", knob.name);
     }
-    soundcraft_model::auto_param_label(p)
+    orion_model::auto_param_label(p)
 }
 
 pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
@@ -700,7 +700,7 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     opts.extend(["volume", "pan"]);
     // A stereo track has a panner for each channel: `pan` is the left one's lane, `pan2` the right one's. The mix
     // doesn't pan a master fader or a VCA.
-    if track.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(track.kind) {
+    if track.mixer.pan.len() > 1 && orion_mix::has_pan_and_sends(track.kind) {
         opts.push("pan2");
     }
     opts.push("mute");
@@ -735,11 +735,11 @@ fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         return;
     }
     let s = app.engine.session_arc();
-    let from = soundcraft_mix::strip_processing_format(track, soundcraft_mix::main_channels(&s));
+    let from = orion_mix::strip_processing_format(track, orion_mix::main_channels(&s));
     for (letter, send) in ('a'..).zip(&track.mixer.sends) {
-        let Some(soundcraft_model::Route::Bus(bus)) = send.as_ref().map(|x| &x.target) else { continue };
+        let Some(orion_model::Route::Bus(bus)) = send.as_ref().map(|x| &x.target) else { continue };
         let Some(to) = s.busses.iter().find(|b| b.id == *bus).map(|b| b.format) else { continue };
-        let panned = from.channels() == 1 && to == soundcraft_model::ChannelFormat::Stereo;
+        let panned = from.channels() == 1 && to == orion_model::ChannelFormat::Stereo;
         let gated = !from.is_ambisonic() && !to.is_ambisonic();
         ui.menu_button(crate::localized_format!("Send {letter}", letter = letter.to_ascii_uppercase()), |ui| {
             for (name, what, followed) in [("Level", "level", true), ("Pan", "pan", panned), ("Mute", "mute", gated)] {
@@ -778,19 +778,14 @@ fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
 /// The track whose pan the tracks in `selection` follow.
 fn pan_guide_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     let s = app.engine.session();
-    let pans = |t: &&Track| soundcraft_mix::has_pan_and_sends(t.kind);
-    let followers: Vec<(u64, Option<u64>)> = s
-        .tracks
-        .iter()
-        .filter(pans)
-        .filter(|t| selection.contains(&t.id.0))
-        .map(|t| (t.id.0, soundcraft_mix::pan_guide(s, t).map(|g| g.id.0)))
-        .collect();
+    let pans = |t: &&Track| orion_mix::has_pan_and_sends(t.kind);
+    let followers: Vec<(u64, Option<u64>)> =
+        s.tracks.iter().filter(pans).filter(|t| selection.contains(&t.id.0)).map(|t| (t.id.0, orion_mix::pan_guide(s, t).map(|g| g.id.0))).collect();
     let guides: Vec<(u64, String)> = s
         .tracks
         .iter()
         .filter(pans)
-        .filter(|t| !selection.contains(&t.id.0) && soundcraft_mix::pan_guide(s, t).is_none())
+        .filter(|t| !selection.contains(&t.id.0) && orion_mix::pan_guide(s, t).is_none())
         .map(|t| (t.id.0, t.name.clone()))
         .collect();
     if followers.is_empty() || guides.is_empty() {
@@ -813,7 +808,7 @@ fn pan_guide_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
 /// in the Track menu, while it waits for the take being recorded, so Delete asks nothing it can't do.
 pub(crate) fn track_menu_item_enabled(app: &SoundApp, cmd: &str, selection: &[u64]) -> bool {
     !app.engine.blocked_while_recording(cmd)
-        && (cmd != "track.merge_to_stereo" || soundcraft_engine::cmd::can_merge_to_stereo(app.engine.session(), selection))
+        && (cmd != "track.merge_to_stereo" || orion_engine::cmd::can_merge_to_stereo(app.engine.session(), selection))
 }
 
 /// The outputs a headphone mix of the tracks in `selection` can go to: every output path but the main one. Not on a
@@ -837,7 +832,7 @@ fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     let menu = ui.menu_button(label, |ui| {
         egui::ScrollArea::vertical().id_salt("headphone-mix-outputs").max_height(420.0).show(ui, |ui| {
             for output in &outputs {
-                let shown = crate::mix_window::output_name(app, &soundcraft_model::Route::Hardware(output.clone()));
+                let shown = crate::mix_window::output_name(app, &orion_model::Route::Hardware(output.clone()));
                 if ui.button(shown).clicked() {
                     let _ = app.run("mix.headphone_mix", json!({"tracks": selection, "output": output}));
                     ui.close();

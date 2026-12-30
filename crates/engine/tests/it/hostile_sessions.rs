@@ -22,7 +22,7 @@ fn number_paths(v: &Value, path: String, out: &mut Vec<String>) {
 }
 
 fn demo_json() -> Value {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     serde_json::to_value(e.session()).unwrap()
 }
 
@@ -48,20 +48,20 @@ fn positions_at_the_ends_of_the_range_do_not_overflow_commands() {
         ("/tempo/first_bar".into(), &max, "event.extract_chords"),
         ("/tempo/first_bar".into(), &min, "event.extract_chords"),
     ];
-    let (demo, base) = (soundcraft_engine::demo::demo_engine(), demo_json());
+    let (demo, base) = (orion_engine::demo::demo_engine(), demo_json());
     let failed: Vec<String> = cases
         .into_iter()
         .filter_map(|(path, value, cmd)| {
             let mut v = base.clone();
             *v.pointer_mut(&path).unwrap() = value.clone();
-            let mut s = soundcraft_model::Session::from_json(&v.to_string()).unwrap();
+            let mut s = orion_model::Session::from_json(&v.to_string()).unwrap();
             s.pool = demo.session().pool.clone();
-            let mut e = soundcraft_engine::Engine::new(s);
+            let mut e = orion_engine::Engine::new(s);
             if !path.starts_with("/edit") {
                 e.execute("edit.select_all", &serde_json::json!({})).unwrap();
             }
             let r = e.execute(cmd, &serde_json::json!({}));
-            matches!(r, Err(soundcraft_engine::EngineError::Internal(..))).then(|| format!("{path} = {value}, {cmd}: {r:?}"))
+            matches!(r, Err(orion_engine::EngineError::Internal(..))).then(|| format!("{path} = {value}, {cmd}: {r:?}"))
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
@@ -71,7 +71,7 @@ fn positions_at_the_ends_of_the_range_do_not_overflow_commands() {
 /// that differ only in their place in a list (two clips' starts) count as one.
 #[test]
 fn every_number_at_the_ends_of_its_range_loads_and_renders() {
-    let (demo, base) = (soundcraft_engine::demo::demo_engine(), demo_json());
+    let (demo, base) = (orion_engine::demo::demo_engine(), demo_json());
     let mut paths = Vec::new();
     number_paths(&base, String::new(), &mut paths);
     let mut seen = std::collections::BTreeSet::new();
@@ -87,9 +87,9 @@ fn every_number_at_the_ends_of_its_range_loads_and_renders() {
             let mut v = base.clone();
             *v.pointer_mut(path).unwrap() = value.clone();
             let finite = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut s = soundcraft_model::Session::from_json(&v.to_string()).ok()?;
+                let mut s = orion_model::Session::from_json(&v.to_string()).ok()?;
                 s.pool = demo.session().pool.clone();
-                let out = soundcraft_mix::render_range(&s, soundcraft_time::Range::new(0, 1024), 512);
+                let out = orion_mix::render_range(&s, orion_time::Range::new(0, 1024), 512);
                 Some(out.iter().flatten().all(|x| x.is_finite()))
             }));
             loaded += usize::from(matches!(finite, Ok(Some(_))));
@@ -109,7 +109,7 @@ proptest! {
         Just(-1.0e18f64), Just(-1.0), Just(0.0), Just(1.0e18), Just(4.0e9), Just(-0.5), Just(1.0e-300), Just(123_456_789.0),
         Just(1.0e300), Just(-1.0e300)
     ]), 1..12)) {
-        let demo = soundcraft_engine::demo::demo_engine();
+        let demo = orion_engine::demo::demo_engine();
         let mut v = demo_json();
         let mut paths = Vec::new();
         number_paths(&v, String::new(), &mut paths);
@@ -128,18 +128,18 @@ proptest! {
             }
         }
         let text = v.to_string();
-        let parsed = soundcraft_model::Session::from_json(&text);
+        let parsed = orion_model::Session::from_json(&text);
         if let Ok(mut s) = parsed {
             // Re-attach the decoded audio as the app would after loading the files.
             s.pool = demo.session().pool.clone();
             let start = s.edit.selection.start.clamp(0, 1 << 40);
-            let r = soundcraft_time::Range::new(start, start + 2048);
-            let out = soundcraft_mix::render_range(&s, r, 512);
+            let r = orion_time::Range::new(start, start + 2048);
+            let out = orion_mix::render_range(&s, r, 512);
             prop_assert!(out.iter().all(|c| c.iter().all(|x| x.is_finite())));
-            let mut e = soundcraft_engine::Engine::new(s);
+            let mut e = orion_engine::Engine::new(s);
             for cmd in ["session.inspect", "edit.select_all", "edit.duplicate"] {
                 // `execute` catches a command's panic and returns it as `Internal`.
-                if let Err(soundcraft_engine::EngineError::Internal(id, msg)) = e.execute(cmd, &serde_json::json!({})) {
+                if let Err(orion_engine::EngineError::Internal(id, msg)) = e.execute(cmd, &serde_json::json!({})) {
                     prop_assert!(false, "{id} panicked: {msg}");
                 }
             }

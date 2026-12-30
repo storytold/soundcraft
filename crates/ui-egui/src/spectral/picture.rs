@@ -3,7 +3,7 @@
 
 use super::Sound;
 use egui::{Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions, pos2};
-use soundcraft_dsp::spectral::{View, picture};
+use orion_dsp::spectral::{View, picture};
 use std::sync::{Arc, mpsc};
 
 /// A view of one state of the sound.

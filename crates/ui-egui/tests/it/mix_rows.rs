@@ -4,8 +4,8 @@ use crate::mix_scrolling::mix;
 use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{MainWindow, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, SoundApp};
 
 fn press(h: &mut Harness<SoundApp>, pos: Pos2, pressed: bool) {
     h.event(Event::PointerMoved(pos));
@@ -124,8 +124,8 @@ fn the_master_is_always_in_view_and_the_app_makes_one() {
     h.state_mut().run("track.delete", json!({"tracks": [main]})).unwrap();
     h.run_steps(3);
     let kinds: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.kind).collect();
-    assert_eq!(kinds.iter().filter(|k| **k == soundcraft_model::TrackKind::Master).count(), 1);
-    assert_eq!(kinds.last(), Some(&soundcraft_model::TrackKind::Master));
+    assert_eq!(kinds.iter().filter(|k| **k == orion_model::TrackKind::Master).count(), 1);
+    assert_eq!(kinds.last(), Some(&orion_model::TrackKind::Master));
 }
 
 /// A right-click anywhere on a strip that isn't a control has the menu of the selected tracks.

@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn it_runs_to_its_end_and_a_key_ends_it_sooner() {
         for key in [false, true] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             start(&mut app);
             let ctx = egui::Context::default();
             crate::framework::install_headless(&ctx);
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn the_preference_leaves_it_out() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.ui.reduce_visual_effects = crate::preferences::ReduceVisualEffects::Always;
         start(&mut app);
         assert!(app.intro.is_none());

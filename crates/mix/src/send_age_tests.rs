@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_audio::AudioBuffer;
-use soundcraft_dsp::Plugin;
+use orion_dsp::Plugin;
 
 use super::send_automation::SignalAge;
 use super::strip::{ArmedInput, Block, BusBuf, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
@@ -45,7 +45,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         latency: usize,
     }
     impl Plugin for DeclaredDelay {
-        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        fn info(&self) -> &'static orion_dsp::PluginInfo {
             self.inner.info()
         }
         fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
@@ -68,21 +68,21 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         }
     }
     fn slot(latency: usize) -> PluginSlot {
-        let mut inner = soundcraft_dsp::create("gain").unwrap();
+        let mut inner = orion_dsp::create("gain").unwrap();
         inner.prepare(48_000.0, 16, 1);
         PluginSlot::test_instance("gain".into(), 1, Box::new(DeclaredDelay { inner, latency }))
     }
     let mut source = Session::default();
     source.edit.delay_compensation = false;
     let audio = source.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    let source_id = soundcraft_model::SourceId(900);
+    let source_id = orion_model::SourceId(900);
     source.pool.insert(source_id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 16]] })));
     let clip = source.new_clip_id();
     let track = source.track_mut(audio).unwrap();
     track.playlist_mut().unwrap().clips.push(Clip::audio(clip, "Declared-age reference", source_id, 0, 0, 16));
-    track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
-    track.mixer.inserts[1] = Some(soundcraft_model::Insert::new("gain"));
-    let mut pre = soundcraft_model::SendSlot::new(Route::None);
+    track.mixer.inserts[0] = Some(orion_model::Insert::new("gain"));
+    track.mixer.inserts[1] = Some(orion_model::Insert::new("gain"));
+    let mut pre = orion_model::SendSlot::new(Route::None);
     pre.pre_fader = true;
     track.mixer.sends[0] = Some(pre);
     let mut strip = Strip::new();
@@ -119,7 +119,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     let aux = source.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
     let track = source.track_mut(aux).unwrap();
     track.mixer.input = Route::Bus(bus);
-    track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
+    track.mixer.inserts[0] = Some(orion_model::Insert::new("gain"));
     let busses = HashMap::from([(
         bus,
         BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX), resting_age: SignalAge::Empty, fed: true },

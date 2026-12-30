@@ -2,7 +2,7 @@ use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, Vec2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable};
-use soundcraft_ui_egui::{Services, SoundApp};
+use orion_ui_egui::{Services, SoundApp};
 
 const WINDOW_PX: Vec2 = vec2(1600.0, 1000.0);
 
@@ -26,10 +26,10 @@ fn frame(h: &mut Harness<'_, SoundApp>, px: Pos2, pressed: Option<bool>) {
 
 #[test]
 fn interface_scale_slider_follows_the_pointer() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.extra.show_ui_customization = true;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(WINDOW_PX)
         .with_pixels_per_point(1.0)
         .build_ui_state(
@@ -61,7 +61,7 @@ fn customization_window(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut app = app;
     app.extra.show_ui_customization = true;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(WINDOW_PX)
         .with_pixels_per_point(1.0)
         .build_ui_state(
@@ -89,10 +89,10 @@ fn type_color(h: &mut Harness<'_, SoundApp>, field: &str, color: &str) {
 fn export_takes_a_color_still_being_typed() {
     let _look = one_look_at_a_time();
     use craft_theme::{ColorToken, Mode};
-    let file = std::env::temp_dir().join(format!("soundcraft-look-draft-{}.json", std::process::id()));
+    let file = std::env::temp_dir().join(format!("orion-look-draft-{}.json", std::process::id()));
     let target = file.clone();
     let services = Services { pick_save: Some(Box::new(move |_, _| Some(target.clone()))), ..Services::default() };
-    let mut h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+    let mut h = customization_window(SoundApp::new(orion_engine::demo::demo_engine(), None, services));
     type_color(&mut h, "Panels, hex color", "#203040");
     h.get_by_role_and_label(Role::Button, "Export…").click();
     h.run_steps(3);
@@ -109,10 +109,10 @@ fn export_takes_a_color_still_being_typed() {
 fn a_color_being_typed_stays_in_its_own_mode_when_the_mode_changes() {
     let _look = one_look_at_a_time();
     use craft_theme::{ColorToken, Mode};
-    let file = std::env::temp_dir().join(format!("soundcraft-look-mode-draft-{}.json", std::process::id()));
+    let file = std::env::temp_dir().join(format!("orion-look-mode-draft-{}.json", std::process::id()));
     let target = file.clone();
     let services = Services { pick_save: Some(Box::new(move |_, _| Some(target.clone()))), ..Services::default() };
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
     app.run("ui.theme", serde_json::json!({"mode": "dark"})).unwrap();
     let mut h = customization_window(app);
     type_color(&mut h, "Panels, hex color", "#203040");
@@ -133,7 +133,7 @@ fn a_color_being_typed_stays_in_its_own_mode_when_the_mode_changes() {
 #[test]
 fn a_hard_to_read_pair_is_said_next_to_the_color() {
     let _look = one_look_at_a_time();
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     for token in ["surface.panel", "text.normal"] {
         app.run("ui.theme.color", serde_json::json!({"token": token, "color": "#202020", "mode": "dark"})).unwrap();
     }
@@ -147,7 +147,7 @@ fn a_hard_to_read_pair_is_said_next_to_the_color() {
 #[test]
 fn each_reset_button_says_which_color_it_is_for() {
     let _look = one_look_at_a_time();
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     for token in ["surface.panel", "surface.raised"] {
         app.run("ui.theme.color", serde_json::json!({"token": token, "color": "#203040", "mode": "dark"})).unwrap();
     }
@@ -175,7 +175,7 @@ fn each_reset_button_says_which_color_it_is_for() {
 #[test]
 fn a_warning_wraps_inside_the_window_and_moves_nothing_sideways() {
     let _look = one_look_at_a_time();
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("window.ui_customization", serde_json::json!({"section": "edit"})).unwrap();
     let mut h = customization_window(app);
     // The field after the swatch, and the footer's last button, which stands at the window's right edge.
@@ -200,10 +200,10 @@ fn a_warning_wraps_inside_the_window_and_moves_nothing_sideways() {
 fn a_color_typed_in_the_customization_window_changes_the_look() {
     let _look = one_look_at_a_time();
     use craft_theme::{ColorToken, Mode};
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.extra.show_ui_customization = true;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(WINDOW_PX)
         .with_pixels_per_point(1.0)
         .build_ui_state(

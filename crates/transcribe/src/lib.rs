@@ -196,7 +196,7 @@ fn mono(sound: &[Vec<f32>], rate: u32) -> Vec<f32> {
     for c in sound {
         one.iter_mut().zip(c).for_each(|(o, x)| *o += x / sound.len() as f32);
     }
-    if rate == RATE { one } else { soundcraft_dsp::offline::resample(&[one], rate, RATE).pop().unwrap_or_default() }
+    if rate == RATE { one } else { orion_dsp::offline::resample(&[one], rate, RATE).pop().unwrap_or_default() }
 }
 
 /// From `at`, where the sound goes on: the network makes words up in long silences.

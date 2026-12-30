@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// Set for the copy of this test that measures: peak memory needs a process that did nothing else.
-const SESSION: &str = "SOUNDCRAFT_TEST_BIG_SESSION";
+const SESSION: &str = "ORION_TEST_BIG_SESSION";
 
 #[test]
 fn long_recordings_are_not_loaded_whole_while_opening_or_mixing() {

@@ -122,7 +122,8 @@ fn replaceable() -> bool {
         let probe = dir.join(".orion-update");
         std::fs::write(&probe, b"").is_ok() && std::fs::remove_file(&probe).is_ok()
     };
-    cfg!(windows) && named && exe.parent().is_some_and(writable)
+    // `packaging/windows/orion.ps1` says that it makes a release; a copy built with cargo has the same name on Windows.
+    cfg!(windows) && option_env!("ORION_RELEASE").is_some() && named && exe.parent().is_some_and(writable)
 }
 
 impl AppUpdate {

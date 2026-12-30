@@ -1,0 +1,37 @@
+[package]
+name = "orion-cli"
+description = "Orion-Studio command line: headless editing, conversion, bounce, app control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "orion_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "orion-cli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+orion-vst3-host.workspace = true
+orion-clap-host.workspace = true
+orion-engine.workspace = true
+orion-automation.workspace = true
+craft-atomic.workspace = true
+craft-audio.workspace = true
+orion-dsp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+clap.workspace = true
+same-file.workspace = true
+
+[dev-dependencies]
+clap_complete.workspace = true
+clap_mangen.workspace = true

@@ -1,22 +1,21 @@
 use egui::accesskit::Role;
 use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_dsp::ParamInfo;
+use orion_model::TrackId;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_dsp::ParamInfo;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -67,12 +66,12 @@ fn window_sliders(h: &Harness<'_, SoundApp>, window: Id) -> Vec<Rect> {
 }
 
 fn param(plugin: &str, id: &str) -> &'static ParamInfo {
-    soundcraft_dsp::plugin_info(plugin).unwrap().params.iter().find(|p| p.id == id).unwrap()
+    orion_dsp::plugin_info(plugin).unwrap().params.iter().find(|p| p.id == id).unwrap()
 }
 
 fn insert_param(h: &Harness<'_, SoundApp>, track: TrackId, slot: usize, p: &ParamInfo) -> f32 {
     let tr = h.state().engine.session().track(track).unwrap();
-    let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.as_ref() } else { tr.mixer.inserts[slot].as_ref() };
+    let ins = if slot == orion_mix::INSTRUMENT_SLOT { tr.instrument.as_ref() } else { tr.mixer.inserts[slot].as_ref() };
     ins.unwrap().params.get(p.id).copied().unwrap_or(p.default)
 }
 
@@ -98,7 +97,7 @@ fn undo_steps(h: &Harness<'_, SoundApp>) -> usize {
 
 /// Kick's EQ 7-Band window, with Input at 6 dB and Low Cut Slope on its last choice.
 fn kick_eq() -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let slope = param("eq_7band", "hpf_slope");
     app.run("mix.insert_param", json!({"track": kick.0, "slot": 0, "param": "input_gain", "value": 6.0})).unwrap();
@@ -135,7 +134,7 @@ fn alt_drag_leaves_a_plugin_window_slider_where_it_is() {
 
 #[test]
 fn alt_click_returns_a_plugin_window_choice_to_its_default_without_opening_the_list() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let kind = param("eq_1band", "type");
     app.run("mix.insert", json!({"track": kick.0, "slot": 4, "plugin": "eq_1band"})).unwrap();
@@ -196,12 +195,12 @@ fn alt_pressed_during_a_drag_holds_the_value_and_the_drag_goes_on_from_there() {
 
 /// Kick's compressor window, with Attack away from its default.
 fn kick_compressor_attack() -> (Harness<'static, SoundApp>, TrackId, f32) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let attack = param("compressor", "attack");
     let away = (attack.default * 2.0).min(attack.max);
     assert_ne!(away, attack.default);
-    assert!(attack.taper == soundcraft_dsp::Taper::Log, "Attack is no longer a log-taper parameter");
+    assert!(attack.taper == orion_dsp::Taper::Log, "Attack is no longer a log-taper parameter");
     app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "attack", "value": away})).unwrap();
     app.engine.end_merge();
     app.ui.plugin_windows = vec![(kick, 1)];
@@ -209,7 +208,7 @@ fn kick_compressor_attack() -> (Harness<'static, SoundApp>, TrackId, f32) {
 }
 
 fn compressor_attack_rail(h: &Harness<'_, SoundApp>, kick: TrackId) -> Rect {
-    let params = soundcraft_dsp::plugin_info("compressor").unwrap().params;
+    let params = orion_dsp::plugin_info("compressor").unwrap().params;
     let index = params.iter().filter(|p| p.choices.is_empty()).position(|p| p.id == "attack").unwrap();
     window_sliders(h, Id::unique(("plugin", kick.0, 1usize)))[index]
 }
@@ -236,19 +235,19 @@ fn alt_drag_leaves_a_log_taper_slider_where_it_is() {
 
 #[test]
 fn alt_click_returns_a_whole_number_slider_to_its_default() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     app.run("mix.instrument", json!({"track": keys.0, "plugin": "sampler"})).unwrap();
     app.run("mix.instrument_param", json!({"track": keys.0, "param": "root_note", "value": 72.0})).unwrap();
     app.engine.end_merge();
-    app.ui.plugin_windows = vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)];
+    app.ui.plugin_windows = vec![(keys, orion_mix::INSTRUMENT_SLOT)];
     let mut h = harness(app);
     let root = param("sampler", "root_note");
     assert_ne!(root.default, 72.0);
-    let rail = window_sliders(&h, Id::unique(("plugin", keys.0, soundcraft_mix::INSTRUMENT_SLOT)))[0];
+    let rail = window_sliders(&h, Id::unique(("plugin", keys.0, orion_mix::INSTRUMENT_SLOT)))[0];
     let steps = undo_steps(&h);
     alt_press(&mut h, near_left(rail), 0.0);
-    let v = insert_param(&h, keys, soundcraft_mix::INSTRUMENT_SLOT, root);
+    let v = insert_param(&h, keys, orion_mix::INSTRUMENT_SLOT, root);
     assert_eq!(v, root.default, "Alt-click did not return Root Note to its default");
     assert_eq!(v.fract(), 0.0, "Root Note is not a whole number after an Alt-click");
     assert_eq!(undo_steps(&h), steps + 1, "Alt-click is not one undo step");
@@ -256,7 +255,7 @@ fn alt_click_returns_a_whole_number_slider_to_its_default() {
 
 #[test]
 fn alt_click_returns_clip_effects_sliders_and_value_boxes_to_their_defaults() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let s = app.engine.session();
     let clip = s.track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
@@ -286,7 +285,7 @@ fn alt_click_returns_clip_effects_sliders_and_value_boxes_to_their_defaults() {
 /// one undo brings back the typed value, not the value from before the typing.
 #[test]
 fn alt_click_after_typing_in_a_clip_effects_value_box_is_its_own_undo_step() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let s = app.engine.session();
     let clip = s.track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
@@ -325,7 +324,7 @@ fn alt_click_after_typing_in_a_clip_effects_value_box_is_its_own_undo_step() {
 /// brings back the typed gain.
 #[test]
 fn alt_click_after_typing_in_the_clip_effects_gain_box_is_its_own_undo_step() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
     app.run("clip.effects_set", json!({"clips": [clip.0], "params": {"gain": 6.0}})).unwrap();
@@ -370,7 +369,7 @@ fn alt_click_after_typing_in_the_clip_effects_gain_box_is_its_own_undo_step() {
 
 /// The Clip Effects window on Kick's audio clip, and the key of the clip's Threshold in the session.
 fn kick_clip_effects() -> (Harness<'static, SoundApp>, String) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
     app.ui.show_clip_effects = true;
@@ -634,7 +633,7 @@ fn text_typed_in_the_frame_a_drag_ended_is_an_undo_step_with_what_is_typed_next(
 /// the automation written before and after the reset, and the reset, undo together.
 #[test]
 fn alt_click_on_a_clip_effects_slider_during_an_automation_pass_keeps_the_pass_one_undo_step() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let s = app.engine.session();
     let clip = s.track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
@@ -665,7 +664,7 @@ fn fallback_audiosuite_sliders_reset_with_alt_click() {
         ("time_stretch", "Length ratio", "ratio", 1.0),
         ("pitch_shift", "Semitones", "semitones", 0.0),
     ] {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.ui.audiosuite = Some(process.into());
         let mut h = harness(app);
         let read = |h: &Harness<'_, SoundApp>| -> BTreeMap<String, f32> {
@@ -690,7 +689,7 @@ fn fallback_audiosuite_sliders_reset_with_alt_click() {
 
 #[test]
 fn alt_click_returns_audiosuite_parameter_sliders_to_their_defaults() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.audiosuite = Some("compressor".into());
     let mut h = harness(app);
     let read = |h: &Harness<'_, SoundApp>| -> BTreeMap<String, f32> {
@@ -715,7 +714,7 @@ fn alt_click_returns_audiosuite_parameter_sliders_to_their_defaults() {
 
 #[test]
 fn clip_effects_gain_resets_with_alt_click_and_undo_restores_the_value() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
     app.run("clip.effects_set", json!({"clips": [clip.0], "params": {"gain": 6.0}})).unwrap();

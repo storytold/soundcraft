@@ -2,7 +2,7 @@
 use super::buttons_enabled;
 use crate::theme::{Tokens, regular, rgb};
 use egui::{Align2, Rect, Sense, pos2, vec2};
-use soundcraft_model::{Session, TrackId};
+use orion_model::{Session, TrackId};
 
 /// The list's tallest height, in points; it scrolls past that.
 const LIST_HEIGHT: f32 = 220.0;

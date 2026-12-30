@@ -2,10 +2,10 @@
 //! inserts need, the measurement of the round trip, and the bounce in real time, which the hardware needs.
 
 use crate::SoundApp;
+use orion_dsp::plugins::relay::{Ping, RoundTrip};
+use orion_engine::cmd::relay::SETUP;
+use orion_model::{Insert, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::plugins::relay::{Ping, RoundTrip};
-use soundcraft_engine::cmd::relay::SETUP;
-use soundcraft_model::{Insert, TrackId};
 use std::sync::Arc;
 
 type At = (TrackId, usize);
@@ -171,17 +171,17 @@ impl SoundApp {
         let Some(p) = self.player.as_ref().filter(|p| !p.silent && !p.lost() && !p.output_pending()) else { return };
         let (max, wide) = (usize::from(p.device_max_channels), usize::from(p.device_channels));
         // The input opens again by itself, as wide as it is needed by then.
-        let inputs = soundcraft_mix::device_inputs_needed(self.engine.session());
+        let inputs = orion_mix::device_inputs_needed(self.engine.session());
         let still = !self.engine.transport.playing && !self.engine.transport.recording && self.take_tail.is_none();
         if still && self.recorder.as_ref().is_some_and(|r| r.channels < inputs && inputs <= r.widest) {
             self.recorder = None;
         }
-        let needed = soundcraft_mix::device_outputs_needed(self.engine.session());
+        let needed = orion_mix::device_outputs_needed(self.engine.session());
         let wider = needed > wide && needed <= max && needed != self.relay.tried;
         let turn = !self.relay.input_first
             && self.recorder.is_some()
             && crate::app::one_driver_per_process(&self.ui.audio)
-            && soundcraft_mix::uses_hardware(self.engine.session());
+            && orion_mix::uses_hardware(self.engine.session());
         if !still || !(wider || turn) {
             return;
         }
@@ -193,8 +193,8 @@ impl SoundApp {
 /// A bounce in real time: the mix is recorded while it plays, then written like any other bounce.
 pub(crate) struct LiveBounce {
     params: Value,
-    range: soundcraft_time::Range,
-    capture: Arc<soundcraft_playback::record::MixCapture>,
+    range: orion_time::Range,
+    capture: Arc<orion_playback::record::MixCapture>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     frames: Arc<std::sync::atomic::AtomicUsize>,
     reader: Option<std::thread::JoinHandle<Vec<Vec<f32>>>>,
@@ -230,7 +230,7 @@ impl LiveBounce {
 
 /// Starts the bounce `params` ask for, in real time. An error says why it can't.
 pub(crate) fn start_live_bounce(app: &mut SoundApp, params: &Value) -> Result<(), String> {
-    let error = |e: soundcraft_engine::EngineError| crate::localization::error_text(&e.to_string());
+    let error = |e: orion_engine::EngineError| crate::localization::error_text(&e.to_string());
     if app.player.as_ref().is_none_or(|p| p.silent || p.lost()) || app.recorder.is_none() {
         return Err(crate::localization::text("RELAY needs the audio device to bounce: check Setup › Playback Engine").into());
     }
@@ -238,7 +238,7 @@ pub(crate) fn start_live_bounce(app: &mut SoundApp, params: &Value) -> Result<()
         return Err(crate::localization::text("With RELAY only the main mix can be bounced").into());
     }
     let s = app.engine.session();
-    let unmeasured = soundcraft_mix::hardware_inserts(s).filter(|(.., route)| route.send.is_some() && route.ret.is_some()).any(|(t, slot, ..)| {
+    let unmeasured = orion_mix::hardware_inserts(s).filter(|(.., route)| route.send.is_some() && route.ret.is_some()).any(|(t, slot, ..)| {
         let ins = s.track(t).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
         ins.is_some_and(|ins| !matches!(app.relay_state(t, slot, ins), State::Measured))
     });
@@ -250,19 +250,19 @@ pub(crate) fn start_live_bounce(app: &mut SoundApp, params: &Value) -> Result<()
     }
     // Everything else that the bounce could be refused for is found before it plays: without the hardware it is the same.
     let mut dry = app.export_engine();
-    let inserts: Vec<At> = soundcraft_mix::hardware_inserts(dry.session()).map(|(t, slot, ..)| (t, slot)).collect();
+    let inserts: Vec<At> = orion_mix::hardware_inserts(dry.session()).map(|(t, slot, ..)| (t, slot)).collect();
     for (t, slot) in inserts {
         if let Some(ins) = dry.session_mut().track_mut(t).and_then(|t| t.mixer.inserts.get_mut(slot)?.as_mut()) {
             ins.bypass = true;
         }
     }
     let range = {
-        let job = soundcraft_engine::cmd::bounce_job(&dry, params).map_err(error)?;
+        let job = orion_engine::cmd::bounce_job(&dry, params).map_err(error)?;
         job.range()
     };
     let s = app.engine.session();
-    let (channels, rate) = (soundcraft_mix::main_channels(s), s.sample_rate.hz());
-    let capture = soundcraft_playback::record::MixCapture::new(channels, rate);
+    let (channels, rate) = (orion_mix::main_channels(s), s.sample_rate.hz());
+    let capture = orion_playback::record::MixCapture::new(channels, rate);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (from, until, count) = (Arc::clone(&capture), Arc::clone(&stop), Arc::clone(&frames));
@@ -311,7 +311,7 @@ impl SoundApp {
         let Some(bounce) = &self.relay.bounce else { return };
         ctx.request_repaint();
         let complete = bounce.frames.load(std::sync::atomic::Ordering::Relaxed) >= bounce.needed();
-        let broken = !self.engine.transport.playing || self.player.as_ref().is_none_or(soundcraft_playback::Player::lost);
+        let broken = !self.engine.transport.playing || self.player.as_ref().is_none_or(orion_playback::Player::lost);
         if !complete && !broken && !bounce.cancelled {
             return;
         }
@@ -335,7 +335,7 @@ impl SoundApp {
         *engine.session_mut() = copy;
         let mut params = params;
         (params["start"], params["end"]) = (json!(range.start), json!(range.end));
-        match soundcraft_engine::cmd::bounce_job(&engine, &params) {
+        match orion_engine::cmd::bounce_job(&engine, &params) {
             Ok(job) => self.bounce = Some(job.with_background_publication()),
             Err(e) => {
                 self.ui.say(crate::localization::error_text(&e.to_string()));
@@ -349,8 +349,8 @@ impl SoundApp {
 }
 
 /// `s` with nothing but `mix`, its main mix over `range`, on one track at unity.
-fn recorded_session(s: &soundcraft_model::Session, range: soundcraft_time::Range, mix: Vec<Vec<f32>>) -> soundcraft_model::Session {
-    use soundcraft_model::{Clip, SourceAudio, SourceId, TrackKind};
+fn recorded_session(s: &orion_model::Session, range: orion_time::Range, mix: Vec<Vec<f32>>) -> orion_model::Session {
+    use orion_model::{Clip, SourceAudio, SourceId, TrackKind};
     let mut out = s.clone();
     out.tracks.clear();
     out.busses.clear();
@@ -371,18 +371,18 @@ fn recorded_session(s: &soundcraft_model::Session, range: soundcraft_time::Range
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, Session};
-    use soundcraft_time::Range;
+    use orion_model::{ChannelFormat, Session};
+    use orion_time::Range;
 
     /// The bounce of what was recorded is what was recorded, sample for sample.
     #[test]
     fn a_recorded_mix_bounces_as_it_was_heard() {
         let mut s = Session::default();
-        s.add_track(soundcraft_model::TrackKind::Audio, ChannelFormat::Mono, Some("Gone")).0.to_string();
-        let ch = soundcraft_mix::main_channels(&s);
+        s.add_track(orion_model::TrackKind::Audio, ChannelFormat::Mono, Some("Gone")).0.to_string();
+        let ch = orion_mix::main_channels(&s);
         let mix: Vec<Vec<f32>> = (0..ch).map(|c| (0..5000).map(|i| ((i * (c + 2)) as f32 * 0.013).sin() * 0.7).collect()).collect();
         let copy = recorded_session(&s, Range::new(2400, 7400), mix.clone());
-        let out = soundcraft_mix::render_range(&copy, Range::new(2400, 7400), 512);
+        let out = orion_mix::render_range(&copy, Range::new(2400, 7400), 512);
         for (c, (a, b)) in out.iter().zip(&mix).enumerate() {
             let worst = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(a.len() == b.len() && worst < 1e-6, "channel {c}: {worst}");

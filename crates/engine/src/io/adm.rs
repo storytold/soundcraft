@@ -7,9 +7,9 @@
 use super::render::{FailedPlugin, MissingAudio, missing_audio, note_failed_plugins};
 use super::{Out, preflight_bounce_destination};
 use crate::{Engine, EngineError, Result};
-use soundcraft_mix::{RangeRender, main_channels, place_in_room, strip_processing_format};
-use soundcraft_model::{AutoParam, BusId, ChannelFormat, Route, Session, Speaker, Track, TrackKind};
-use soundcraft_time::{Range, Samples};
+use orion_mix::{RangeRender, main_channels, place_in_room, strip_processing_format};
+use orion_model::{AutoParam, BusId, ChannelFormat, Route, Session, Speaker, Track, TrackKind};
+use orion_time::{Range, Samples};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -85,7 +85,7 @@ pub struct AdmExport {
     tail: Vec<u8>,
     bytes: Vec<u8>,
     ended: bool,
-    reads: Vec<(soundcraft_model::SourceId, u64)>,
+    reads: Vec<(orion_model::SourceId, u64)>,
 }
 
 const ID: &str = "file.export_adm";
@@ -100,7 +100,7 @@ impl AdmExport {
         if range.is_empty() || range.len() > s.sample_rate.samples(super::MAX_BOUNCE_SECS) {
             return Err(bad("the range is empty or longer than 4 hours"));
         }
-        if soundcraft_mix::uses_hardware(s) {
+        if orion_mix::uses_hardware(s) {
             return Err(bad("RELAY plays through outboard hardware: bypass it, or bounce the mix in real time first"));
         }
         let format = s.main_format();
@@ -120,7 +120,7 @@ impl AdmExport {
         let mut out = Out::create(path).map_err(io)?;
         out.write_all(&head(channels, hz, frames, tail.len())).map_err(io)?;
         let render = RangeRender::new(&session, None, range, 1024).with_layers(&session, &busses);
-        let reads = soundcraft_mix::read_failures_by_source(&session);
+        let reads = orion_mix::read_failures_by_source(&session);
         Ok(AdmExport {
             render,
             path: path.to_owned(),
@@ -159,7 +159,7 @@ impl AdmExport {
             for (bed, c) in self.bed.iter_mut().zip(chunk) {
                 bed.extend_from_slice(c.get(..n).unwrap_or_default());
             }
-            if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+            if orion_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
                 return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
             }
             self.write_ready()?;
@@ -277,7 +277,7 @@ fn path_of(s: &Session, t: &Track, channels: usize, c: usize, range: Range) -> V
     let reads = t.mixer.automation_mode.reads() && t.mixer.surround.is_none();
     let lanes = t.automation.iter().filter(|l| reads && matches!(l.param, AutoParam::Pan(_)));
     // Those of the track whose pan it follows move it too.
-    let guide = soundcraft_mix::pan_guide(s, t).filter(|g| g.mixer.automation_mode.reads() && g.mixer.surround.is_none());
+    let guide = orion_mix::pan_guide(s, t).filter(|g| g.mixer.automation_mode.reads() && g.mixer.surround.is_none());
     let guided = guide.into_iter().flat_map(|g| &g.automation).filter(|l| matches!(l.param, AutoParam::Pan(_)));
     let mut times: Vec<Samples> =
         lanes.chain(guided).flat_map(|l| &l.points).map(|p| p.at).filter(|at| *at > range.start && *at < range.end).collect();
@@ -523,11 +523,11 @@ mod tests {
             let t = e.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].as_u64().unwrap();
             let n = if format == "mono" { 1 } else { 2 };
             let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 96_000]; n] };
-            let id = soundcraft_model::TrackId(t);
+            let id = orion_model::TrackId(t);
             let s = e.session_mut();
-            let src = super::super::add_source(s, name, audio, None, soundcraft_model::FileFormat::Wav);
+            let src = super::super::add_source(s, name, audio, None, orion_model::FileFormat::Wav);
             let clip = s.new_clip_id();
-            crate::edit::place_clip(s, id, soundcraft_model::Clip::audio(clip, name, src, 0, 0, 96_000));
+            crate::edit::place_clip(s, id, orion_model::Clip::audio(clip, name, src, 0, 0, 96_000));
             id
         };
         track(&mut e, "Bed music", "stereo", 0.25);
@@ -538,7 +538,7 @@ mod tests {
             e.execute("automation.set_point", &json!({"track": voice.0, "param": "pan", "at": at, "value": value})).unwrap();
         }
         let s = e.session_mut();
-        s.track_mut(rain).unwrap().mixer.surround = Some(soundcraft_model::SurroundPan { x: 0.0, y: -0.5, z: 1.0, ..Default::default() });
+        s.track_mut(rain).unwrap().mixer.surround = Some(orion_model::SurroundPan { x: 0.0, y: -0.5, z: 1.0, ..Default::default() });
         e
     }
 

@@ -5,21 +5,20 @@ use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_model::Route;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::Route;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
-fn harness(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
+fn harness(engine: orion_engine::Engine) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -46,9 +45,9 @@ fn press(h: &mut Harness<SoundApp>, key: Key) {
 }
 
 /// Built-in plugins whose name holds `text`, as the search lists them.
-fn built_in(instruments: bool, text: &str) -> Vec<&'static soundcraft_dsp::PluginInfo> {
+fn built_in(instruments: bool, text: &str) -> Vec<&'static orion_dsp::PluginInfo> {
     let mut found: Vec<_> =
-        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && p.name.to_lowercase().contains(text)).collect();
+        orion_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && p.name.to_lowercase().contains(text)).collect();
     found.sort_by_key(|p| p.name.to_lowercase());
     found
 }
@@ -82,19 +81,19 @@ fn marked(name: &str, instrument: bool) -> String {
 }
 
 fn collect_rows(instruments: bool, query: &str, rows: &mut Vec<Row>) {
-    let mut built: Vec<&soundcraft_dsp::PluginInfo> =
-        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && p.name.to_lowercase().contains(query)).collect();
+    let mut built: Vec<&orion_dsp::PluginInfo> =
+        orion_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && p.name.to_lowercase().contains(query)).collect();
     built.sort_by_key(|p| p.name.to_lowercase());
     rows.extend(built.iter().map(|p| Row { id: p.id.to_string(), label: marked(p.name, instruments), instrument: instruments }));
 
     let mut hosted: Vec<(String, String, String, &str)> = Vec::new();
-    for d in soundcraft_clap_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
+    for d in orion_clap_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
         hosted.push((d.id, d.name, d.vendor, "CLAP"));
     }
-    for d in soundcraft_vst3_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
+    for d in orion_vst3_host::cached().into_iter().flatten().filter(|d| d.is_instrument == instruments) {
         hosted.push((d.id, d.name, d.vendor, "VST3"));
     }
-    for d in soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
+    for d in orion_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
         hosted.push((d.id, d.name, d.vendor, "AU"));
     }
     hosted.retain(|(_, name, vendor, _)| name.to_lowercase().contains(query) || vendor.to_lowercase().contains(query));
@@ -106,8 +105,8 @@ fn collect_rows(instruments: bool, query: &str, rows: &mut Vec<Row>) {
     }));
 }
 
-fn vox() -> soundcraft_engine::Engine {
-    let mut engine = soundcraft_engine::Engine::default();
+fn vox() -> orion_engine::Engine {
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     engine
 }
@@ -146,7 +145,7 @@ fn a_menu_opens_with_an_empty_search() {
     assert!(h.query_by_label(built_in(false, "reverb")[0].name).is_none(), "Escape closes the menu");
 
     open_quick(&mut h, "Insert B for Vox");
-    let category = format!("{:?}", soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().category);
+    let category = format!("{:?}", orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().category);
     assert!(h.query_by_label_contains(&category).is_some(), "the old search is gone, so the categories show");
     type_text(&mut h, "zzzz");
     assert!(h.query_by_label("No matches").is_some());
@@ -158,8 +157,8 @@ fn a_menu_opens_with_an_empty_search() {
 /// slot (a secondary click both times: a primary click on an empty slot opens the slot panel).
 #[test]
 fn picks_without_the_search_still_close_the_menu() {
-    let first = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
-    let other = soundcraft_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
+    let first = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let other = orion_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
     let category = format!("{:?}", first.category);
     let mut h = harness(vox());
     for (plugin, click) in [(first, egui::PointerButton::Secondary), (other, egui::PointerButton::Secondary)] {
@@ -191,7 +190,7 @@ fn picks_without_the_search_still_close_the_menu() {
 fn an_instrument_menu_searches_as_soon_as_it_opens() {
     let drums = built_in(true, "drum");
     assert!(!drums.is_empty(), "the test needs a built-in drum instrument");
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     let mut h = harness(engine);
     h.state_mut().ui.mix_views.push("instruments".into());
@@ -214,12 +213,12 @@ fn an_instrument_menu_searches_as_soon_as_it_opens() {
 #[test]
 fn an_insert_search_on_an_instrument_track_picks_one_row() {
     install_clap_fixture();
-    let query = "soundcraft tests";
+    let query = "orion-studio tests";
     let rows = search_rows(query);
-    let hosted_instrument = rows.iter().position(|r| r.id == "clap:org.soundcraft.test.synth").expect("the fixture instrument is a row");
+    let hosted_instrument = rows.iter().position(|r| r.id == "clap:org.orion-studio.test.synth").expect("the fixture instrument is a row");
     let first_effect = rows.iter().position(|r| !r.instrument).expect("the query matches fixture effects");
     assert!(hosted_instrument < first_effect, "the hosted instrument row comes before the effects");
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     let mut h = harness(engine);
     open_quick(&mut h, "Insert A for Keys");
@@ -243,13 +242,13 @@ fn an_insert_search_on_an_instrument_track_picks_one_row() {
 #[test]
 fn a_favorite_effect_leads_a_mixed_insert_search() {
     install_clap_fixture();
-    let gain = "clap:org.soundcraft.test.gain";
-    let mut engine = soundcraft_engine::Engine::default();
+    let gain = "clap:org.orion-studio.test.gain";
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     engine.execute("plugins.set_favorite", &json!({"plugin": gain, "value": true})).unwrap();
     let mut h = harness(engine);
     open_quick(&mut h, "Insert A for Keys");
-    type_text(&mut h, "soundcraft tests");
+    type_text(&mut h, "orion-studio tests");
     press(&mut h, Key::Enter);
     let track = &h.state().engine.session().tracks[0];
     assert_eq!(track.mixer.inserts[0].as_ref().map(|i| i.plugin.as_str()), Some(gain));
@@ -265,11 +264,11 @@ fn a_search_with_no_effect_matches_still_moves_the_highlight() {
     let query = "menu search isolation";
     let rows = search_rows(query);
     assert!(rows.len() >= 2, "the test needs two instrument rows");
-    for id in ["clap:org.soundcraft.test.menu_isolation_a", "clap:org.soundcraft.test.menu_isolation_b"] {
+    for id in ["clap:org.orion-studio.test.menu_isolation_a", "clap:org.orion-studio.test.menu_isolation_b"] {
         assert!(rows.iter().any(|r| r.id == id), "the controlled fixture instrument {id} is a row");
     }
     assert!(rows.iter().all(|r| r.instrument), "the query must not match any effect rows: {:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     let mut h = harness(engine);
     open_quick(&mut h, "Insert A for Keys");
@@ -470,7 +469,7 @@ fn a_hardware_input_row_is_not_taken_by_a_bus_of_the_same_name() {
 /// The MIDI input menu lists no busses, so a bus named like a device and channel does not take its rows.
 #[test]
 fn a_midi_channel_row_is_not_taken_by_a_bus_of_the_same_name() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Synth", "kind": "instrument"})).unwrap();
     engine.execute("setup.io", &json!({"action": "create_bus", "name": "MIDI:2:*"})).unwrap();
     let mut h = harness(engine);
@@ -501,7 +500,7 @@ fn in_use<'a>(h: &Harness<SoundApp>, rows: &[&'a str]) -> Vec<&'a str> {
 /// A menu in which two tracks could be given one input or output unnoticed shows which ones other tracks have (#1920).
 #[test]
 fn a_path_another_track_uses_is_bold_in_the_io_menus() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     for (name, format, input, output) in [("Vox", "mono", "In 3", "Verb"), ("Drums", "stereo", "In 5-6", "main"), ("Keys", "mono", "In 1", "Delay")] {
         let track = engine.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].clone();
         engine.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
@@ -539,7 +538,7 @@ fn a_path_another_track_uses_is_bold_in_the_io_menus() {
 /// A bus can have the name of a hardware input. They are two paths.
 #[test]
 fn a_used_input_and_a_bus_of_its_name_are_told_apart_in_the_input_menu() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     for name in ["Vox", "Drums", "Keys"] {
         engine.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap();
     }

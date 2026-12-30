@@ -6,9 +6,9 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::{ChannelFormat, Route, SendSlot, Session, TrackKind};
+use orion_ui_egui::{MainWindow, SendDrag, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Route, SendSlot, Session, TrackKind};
-use soundcraft_ui_egui::{MainWindow, SendDrag, Services, SoundApp};
 
 /// Vox sends to the Verb bus (read by the Verb aux) at -6 dB, panned left, pre-fader and muted.
 fn mix() -> Harness<'static, SoundApp> {
@@ -20,10 +20,10 @@ fn mix() -> Harness<'static, SoundApp> {
     s.track_mut(verb).unwrap().mixer.input = Route::Bus(bus);
     s.track_mut(vox).unwrap().mixer.sends[0] =
         Some(SendSlot { level_db: -6.0, pan: -0.5, pre_fader: true, mute: true, ..SendSlot::new(Route::Bus(bus)) });
-    let mut app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::new(s), None, Services::default());
     app.ui.window = MainWindow::Mix;
     let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);

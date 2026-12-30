@@ -3,20 +3,19 @@
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::sync::{Arc, Mutex};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -34,7 +33,7 @@ fn the_window_writes_the_selected_tracks_in_the_chosen_format() {
         })),
         ..Services::default()
     };
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
     app.run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
     app.run("window.export_aaf", json!({})).unwrap();
     let mut h = harness(app);
@@ -55,7 +54,7 @@ fn the_window_writes_the_selected_tracks_in_the_chosen_format() {
     let (purpose, first) = asked.lock().unwrap()[0].clone();
     assert_eq!(purpose, "file.export_aaf");
     assert_eq!(first.extension().unwrap(), "omf");
-    let mut again = soundcraft_engine::Engine::default();
+    let mut again = orion_engine::Engine::default();
     let media = dir.join("media");
     std::fs::create_dir_all(&media).unwrap();
     let found = again.execute("file.preview_aaf", &json!({"path": file, "media_dir": media})).unwrap();

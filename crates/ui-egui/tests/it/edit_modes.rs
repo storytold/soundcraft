@@ -1,10 +1,10 @@
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use egui_kittest::kittest::Queryable;
+use orion_engine::Engine;
+use orion_engine::edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
+use orion_model::{Clip, ClipId, EditMode, Source, SourceId, TrackId};
+use orion_ui_egui::{Services, SoundApp, edit_window};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_engine::edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-use soundcraft_model::{Clip, ClipId, EditMode, Source, SourceId, TrackId};
-use soundcraft_ui_egui::{Services, SoundApp, edit_window};
 
 const SEC: i64 = 48_000;
 
@@ -51,7 +51,7 @@ fn tracks(mode: &str, tool: &str, lanes: &[&[(i64, i64)]]) -> (SoundApp, egui::C
         channels: 1,
         frames: 20 * SEC as u64,
         sample_rate: 48_000,
-        format: soundcraft_model::FileFormat::Wav,
+        format: orion_model::FileFormat::Wav,
         media_identity: None,
         original_media_identity: None,
         reference: Default::default(),
@@ -71,7 +71,7 @@ fn tracks(mode: &str, tool: &str, lanes: &[&[(i64, i64)]]) -> (SoundApp, egui::C
     e.execute("view.zoom_set", &json!({"samples_per_px": 400.0})).unwrap();
     let mut app = SoundApp::new(e, None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     (app, ctx, tracks, ids)
@@ -153,7 +153,7 @@ fn spot_drags_ask_where_before_moving() {
 #[test]
 fn a_spot_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_frame() {
     let (mut app, ctx, t, ids) = app("spot", "grabber", &[(SEC, SEC)]);
-    // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
+    // A dialog in Orion-Studio's own window, which leaves the timeline behind it live.
     assert!(app.dialogs.open_clear(&app.engine, ids.clone(), vec![]));
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
@@ -173,7 +173,7 @@ fn a_spot_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_fra
 fn a_spot_dialog_that_a_click_opens_over_an_open_dialog_ignores_the_enter_of_its_first_frame() {
     for (tool, at) in [("grabber", SEC * 3 / 2), ("trim", SEC + SEC / 8)] {
         let (mut app, ctx, t, ids) = app("spot", tool, &[(SEC, SEC)]);
-        // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
+        // A dialog in Orion-Studio's own window, which leaves the timeline behind it live.
         assert!(app.dialogs.open_clear(&app.engine, ids.clone(), vec![]));
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
@@ -258,7 +258,7 @@ fn toolbar_clicks_add_snap_to_grid_lock_shuffle_and_switch_grid_modes_despite_th
     e.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
     let app = SoundApp::new(e, None, Services::default());
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {

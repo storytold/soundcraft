@@ -9,7 +9,7 @@
 # forms this language needs (Chinese has one). Other contexts disambiguate the English meaning.
 # Escapes inside columns: \n, \t, \\. Keep {name} placeholders and a trailing ….
 #
-# Original translations of SoundCraft's English source keys (menus, panels, dialogs and
+# Original translations of Orion-Studio's English source keys (menus, panels, dialogs and
 # messages), written clean-room: no proprietary translation resources were consulted or
 # extracted. Licensed MIT OR Apache-2.0, as the code. Product and technology names keep their
 # spelling. See docs/localization.md and docs/localization-zh-hans.md.
@@ -558,7 +558,6 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	About Orion-Studio	关于 Orion-Studio
 	Add	添加
 	All audio clips have loaded media within source bounds.	所有音频片段已加载的媒体都在源文件范围内。
-	An open-source digital audio workstation, based on SoundCraft by the ArtCraft team.	开源数字音频工作站，基于 ArtCraft 团队的 SoundCraft。
 Beat Analysis	Analyses the captured range on the selected tracks.	分析所选轨道上捕获的范围。
 	Analyses the edit selection on the selected tracks.	分析所选轨道上的编辑选区。
 	Analyze	分析

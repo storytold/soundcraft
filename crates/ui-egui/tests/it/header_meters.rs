@@ -3,21 +3,20 @@
 
 use egui::vec2;
 use egui_kittest::Harness;
+use orion_mix::MAX_CHANNELS;
+use orion_ui_egui::edit_window::{HEADER_W, meter_channels, meter_width, track_header_width};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_mix::MAX_CHANNELS;
-use soundcraft_ui_egui::edit_window::{HEADER_W, meter_channels, meter_width, track_header_width};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -42,7 +41,7 @@ fn meter_widths_follow_the_channel_count() {
 
 #[test]
 fn a_surround_track_widens_every_header_and_hiding_it_narrows_them_again() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     // The demo session is mono and stereo: the headers keep their usual width.
     assert_eq!(track_header_width(app.engine.session()), HEADER_W);
     app.run("track.new", json!({"count": 1, "format": "5.1", "name": "Surround"})).unwrap();
@@ -69,12 +68,12 @@ fn a_surround_track_widens_every_header_and_hiding_it_narrows_them_again() {
 
 #[test]
 fn the_master_meter_has_one_bar_per_main_output_channel() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("track.new", json!({"count": 1, "kind": "master", "name": "Main"})).unwrap();
     app.run("setup.main_format", json!({"format": "5.1"})).unwrap();
     // The master meter reads the main output, even when the master track's own format lags.
     let master = app.engine.session().track_by_name("Main").unwrap().id;
-    app.engine.session_mut().track_mut(master).unwrap().format = soundcraft_model::ChannelFormat::Stereo;
+    app.engine.session_mut().track_mut(master).unwrap().format = orion_model::ChannelFormat::Stereo;
     let s = app.engine.session();
     assert_eq!(meter_channels(s, s.track(master).unwrap()), 6);
 }

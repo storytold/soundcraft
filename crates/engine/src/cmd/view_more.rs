@@ -205,7 +205,7 @@ mod tests {
         assert!(!e.session().edit.flag("view.clip.rating"));
         e.execute("view.edit_io", &json!({"value": true})).unwrap();
         let text = e.session().to_json().unwrap();
-        let back = soundcraft_model::Session::from_json(&text).unwrap();
+        let back = orion_model::Session::from_json(&text).unwrap();
         assert!(back.edit.flag("edit_view.io"));
         assert!(!e.can_undo(), "view toggles are not undo steps");
     }

@@ -5,10 +5,10 @@ use crate::theme::{Tokens, bold, mono, regular};
 use crate::widgets::{acts_on_release, icon_button, key, key_fill, key_unfocused, show_focus};
 use crate::{SoundApp, icons};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::edit::{MAGNET, SHUFFLE_LOCK, SNAP_TO_GRID};
+use orion_model::{EditMode, EditState, Session, Tool};
+use orion_time::{FeetFramesValue, GridScale, GridValue, NoteValue, TimeFormat, TimecodeValue, format_length};
 use serde_json::json;
-use soundcraft_engine::edit::{MAGNET, SHUFFLE_LOCK, SNAP_TO_GRID};
-use soundcraft_model::{EditMode, EditState, Session, Tool};
-use soundcraft_time::{FeetFramesValue, GridScale, GridValue, NoteValue, TimeFormat, TimecodeValue, format_length};
 
 pub const HEIGHT: f32 = 78.0;
 
@@ -965,7 +965,7 @@ mod tests {
 
     /// Builds a compact Grid/Nudge toolbar test harness.
     fn harness() -> Harness<'static, SoundApp> {
-        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let mut harness = Harness::builder().with_size(vec2(700.0, 700.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 let edit = &app.engine.session().edit;

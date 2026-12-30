@@ -1,11 +1,11 @@
-//! SoundCraft's CLAP plugin host.
+//! Orion-Studio's CLAP plugin host.
 //!
 //! Scans the standard CLAP folders (plus `CLAP_PATH`), loads `.clap` binaries in-process and
-//! exposes each plugin as a [`soundcraft_dsp::Plugin`], so the mix engine treats third-party
+//! exposes each plugin as a [`orion_dsp::Plugin`], so the mix engine treats third-party
 //! plugins exactly like the built-in ones. Plugin ids are `clap:<CLAP plugin id>`; parameter ids
 //! are the CLAP param ids as decimal strings, with their human names in [`PluginInfo::params`].
 //!
-//! This is SoundCraft's single isolated `unsafe` crate: `unsafe` is
+//! This is Orion-Studio's single isolated `unsafe` crate: `unsafe` is
 //! denied crate-wide and allowed only in the private `ffi` module. The public API is safe, returns
 //! `Result`/`Option` and never panics. Limits of in-process hosting: a plugin that itself crashes
 //! (segfault) takes the process down with it; we cannot sandbox native code.
@@ -21,11 +21,11 @@
 //! [`Plugin::load_state`] as an opaque blob. Plugin editors (`clap.gui`) open as the plugin's own
 //! floating window ([`Plugin::open_editor`], or [`Plugin::editor`] for a handle usable on the main
 //! thread while the instance processes on the audio thread). Plugins that offer only an embedded
-//! editor get a host window of SoundCraft's on Windows and on X11 (Linux, BSDs; resized on
+//! editor get a host window of Orion-Studio's on Windows and on X11 (Linux, BSDs; resized on
 //! `request_resize`, closed by its title bar; on Windows, when the plugin `can_resize` the window
 //! gets a sizing border, and user resizes are shaped by `adjust_size` and applied with
 //! `set_size`, the window going back to the last size when the plugin refuses one); on macOS
-//! they are not hosted yet, and SoundCraft's
+//! they are not hosted yet, and Orion-Studio's
 //! generic parameter editor still works for them. On X11 the host also offers
 //! `clap.timer-support` and `clap.posix-fd-support`, serviced by the editor's `idle`, since X11
 //! editors have no event loop of their own.
@@ -51,7 +51,7 @@ mod registry;
 #[cfg(not(target_arch = "wasm32"))]
 pub use plugin::ClapPlugin;
 
-use soundcraft_dsp::{Category, Plugin, PluginInfo};
+use orion_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
@@ -62,7 +62,7 @@ pub const ID_PREFIX: &str = "clap:";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const FORMAT: &str = "CLAP";
 
-/// The CLAP plugin id inside a `clap:<id>` SoundCraft id (`None` for other ids or an empty id).
+/// The CLAP plugin id inside a `clap:<id>` Orion-Studio id (`None` for other ids or an empty id).
 pub fn parse_id(id: &str) -> Option<&str> {
     id.strip_prefix(ID_PREFIX).filter(|s| !s.is_empty() && !s.contains('\0'))
 }
@@ -70,7 +70,7 @@ pub fn parse_id(id: &str) -> Option<&str> {
 /// One plugin found by a scan.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClapDescriptor {
-    /// SoundCraft id: `clap:<plugin_id>`.
+    /// Orion-Studio id: `clap:<plugin_id>`.
     pub id: String,
     /// The CLAP plugin id (reverse-DNS, e.g. `com.vendor.reverb`).
     pub plugin_id: String,
@@ -439,7 +439,7 @@ pub fn load_bundle(path: &Path) -> Result<Vec<ClapDescriptor>, ClapError> {
 }
 
 /// Creates a plugin by `clap:<id>`, prepared for 48 kHz stereo with 1024-frame blocks (like
-/// `soundcraft_dsp::create`), with the reason when it fails.
+/// `orion_dsp::create`), with the reason when it fails.
 pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, ClapError> {
     api::instantiate(id)
 }
@@ -557,7 +557,7 @@ mod tests {
     fn garbage_files_are_errors_not_crashes() {
         // The unknown ids below are looked up by a scan: of the test folders only.
         set_system_folders(false);
-        let d = fresh_private_dir("soundcraft-clap-garbage");
+        let d = fresh_private_dir("orion-clap-garbage");
         std::fs::create_dir_all(d.join("Bundle.clap/Contents/MacOS")).unwrap();
         std::fs::write(d.join("garbage.clap"), b"\x7fELF this is not a plugin \x00\x01\x02").unwrap();
         std::fs::write(d.join("empty.clap"), b"").unwrap();
@@ -577,7 +577,7 @@ mod tests {
     /// glibc, not an ELF file), not just "dlopen failed".
     #[test]
     fn a_binary_that_does_not_load_says_why() {
-        let d = fresh_private_dir("soundcraft-clap-reason");
+        let d = fresh_private_dir("orion-clap-reason");
         let f = d.join("garbage.clap");
         std::fs::write(&f, b"\x7fELF this is not a plugin \x00\x01\x02").unwrap();
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();

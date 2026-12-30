@@ -2,8 +2,8 @@
 //! picked there, say): its state is compared now and then while the window is open. Another change
 //! would be autosaved within a second; this one the plugin keeps to itself.
 use super::SoundApp;
-use soundcraft_model::{Insert, TrackId};
-use soundcraft_playback::PluginStates;
+use orion_model::{Insert, TrackId};
+use orion_playback::PluginStates;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::time::Duration;
@@ -205,26 +205,26 @@ impl SoundApp {
     }
 }
 
-fn insert(s: &soundcraft_model::Session, (track, slot): (TrackId, usize)) -> Option<&Insert> {
+fn insert(s: &orion_model::Session, (track, slot): (TrackId, usize)) -> Option<&Insert> {
     let t = s.track(track)?;
-    if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }
+    if slot == orion_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }
 }
 
 /// The state the session holds for the plugin (hashed).
-fn held(s: &soundcraft_model::Session, key: (TrackId, usize)) -> Option<u64> {
+fn held(s: &orion_model::Session, key: (TrackId, usize)) -> Option<u64> {
     insert(s, key).and_then(Insert::state_bytes).map(|s| hashed(&s))
 }
 
 /// The parameters the session holds for the plugin.
-fn given(s: &soundcraft_model::Session, key: (TrackId, usize)) -> BTreeMap<String, f32> {
+fn given(s: &orion_model::Session, key: (TrackId, usize)) -> BTreeMap<String, f32> {
     insert(s, key).map(|i| i.params.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default()
 }
 
 /// Whether automation moves the plugin's parameters while the session plays.
-fn driven(s: &soundcraft_model::Session, (track, slot): (TrackId, usize)) -> bool {
-    let lane = if slot == soundcraft_mix::INSTRUMENT_SLOT { Some(soundcraft_model::INSTRUMENT_AUTO_SLOT) } else { u8::try_from(slot).ok() };
-    let of_plugin = |l: &soundcraft_model::AutomationLane| {
-        !l.points.is_empty() && matches!(l.param, soundcraft_model::AutoParam::Plugin { slot, .. } if Some(slot) == lane)
+fn driven(s: &orion_model::Session, (track, slot): (TrackId, usize)) -> bool {
+    let lane = if slot == orion_mix::INSTRUMENT_SLOT { Some(orion_model::INSTRUMENT_AUTO_SLOT) } else { u8::try_from(slot).ok() };
+    let of_plugin = |l: &orion_model::AutomationLane| {
+        !l.points.is_empty() && matches!(l.param, orion_model::AutoParam::Plugin { slot, .. } if Some(slot) == lane)
     };
     s.track(track).is_some_and(|t| t.mixer.automation_mode.reads() && t.automation.iter().any(of_plugin))
 }

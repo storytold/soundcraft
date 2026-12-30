@@ -4,9 +4,9 @@ use crate::SoundApp;
 use crate::dialogs::Dialog;
 use crate::localization::{error_text, text};
 use crate::theme::Tokens;
+use orion_engine::Engine;
+use orion_model::TrackId;
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_model::TrackId;
 
 #[derive(Debug, Clone)]
 pub struct BatchRename {
@@ -305,7 +305,7 @@ pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: 
 mod tests {
     use super::*;
     use crate::Services;
-    use soundcraft_model::{ChannelFormat, Session, TrackKind};
+    use orion_model::{ChannelFormat, Session, TrackKind};
 
     fn app() -> SoundApp {
         let mut s = Session::default();
@@ -497,7 +497,7 @@ mod tests {
     fn batch_rename_session_lifecycle_clears_only_on_successful_replacement() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let dir = std::env::temp_dir().join(format!("soundcraft-batch-rename-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!("orion-batch-rename-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let path = dir.join("session.scraft");
         let mut app = app();
         app.run("session.save_as", json!({"path":path,"replace":true})).unwrap();
@@ -570,7 +570,7 @@ mod tests {
         let clip = app.run("midi.new_clip", json!({"track":"Keys"})).unwrap()["clip"].as_u64().unwrap();
         app.run("midi.note_add", json!({"clip":clip,"pitch":60,"start_ticks":0})).unwrap();
         // Note indices belong to the active clip; switching clips now clears stale selection.
-        app.midi.clip = Some(soundcraft_model::ClipId(clip));
+        app.midi.clip = Some(orion_model::ClipId(clip));
         app.midi.selected = vec![0];
         assert!(app.dialogs.open_for_command(&app.engine, "track.batch_rename"));
         let before = app.engine.session_arc();

@@ -2,9 +2,9 @@
 //!
 //! A key is an id, a whole number written as text, or a name. Ids win, so a script that
 //! already passes ids keeps its meaning when some other parameter is named like that id.
-//! The session always stores [`soundcraft_dsp::ParamInfo::id`], never the name.
+//! The session always stores [`orion_dsp::ParamInfo::id`], never the name.
 
-use soundcraft_dsp::{ParamInfo, PluginInfo};
+use orion_dsp::{ParamInfo, PluginInfo};
 use std::fmt;
 
 /// Reject longer keys before scanning a plugin's parameter list.
@@ -81,7 +81,7 @@ pub fn resolve_param<'a>(info: &'a PluginInfo, key: &str) -> Result<&'a ParamInf
 
 /// [`resolve_param`] for an automation lane.
 ///
-/// [`soundcraft_model::AutoParam::parse`] ASCII-lowercases the whole lane string, so the
+/// [`orion_model::AutoParam::parse`] ASCII-lowercases the whole lane string, so the
 /// key arrives folded. Ids are matched case-insensitively as well, still before names, and
 /// the caller stores the original [`ParamInfo::id`].
 pub fn resolve_automation_param<'a>(info: &'a PluginInfo, key: &str) -> Result<&'a ParamInfo, ResolveError> {
@@ -244,7 +244,7 @@ fn suggestions(info: &PluginInfo, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{ResolveError, normalize_key, resolve_automation_param, resolve_param, resolve_unique_params};
-    use soundcraft_dsp::{Category, ParamInfo, PluginInfo, Taper, Unit};
+    use orion_dsp::{Category, ParamInfo, PluginInfo, Taper, Unit};
 
     const fn param(id: &'static str, name: &'static str) -> ParamInfo {
         ParamInfo { id, name, min: 0.0, max: 1.0, default: 0.0, unit: Unit::None, taper: Taper::Linear, choices: &[], automatable: true }

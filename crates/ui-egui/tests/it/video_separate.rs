@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportBuilder, ViewportId, ViewportInfo, pos2, vec2};
+use orion_ui_egui::{Services, SoundApp, UiState, video_window};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, UiState, video_window};
 
 thread_local! {
     /// What the OS says of the Video window, and the keys pressed in it.
@@ -27,7 +27,7 @@ thread_local! {
 const SCALE: f32 = 1.5;
 
 fn video_id() -> ViewportId {
-    ViewportId::from_hash_of("soundcraft.video")
+    ViewportId::from_hash_of("orion-studio.video")
 }
 
 fn windows() -> egui::ViewportIdMap<ViewportInfo> {
@@ -99,9 +99,9 @@ pub(crate) fn native_windows(ctx: &egui::Context) {
 
 fn native() -> (egui::Context, SoundApp) {
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     native_windows(&ctx);
-    (ctx, SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()))
+    (ctx, SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default()))
 }
 
 #[test]
@@ -259,8 +259,8 @@ fn a_video_window_on_a_monitor_that_is_gone_comes_back_beside_the_main_window() 
 fn a_backend_without_os_windows_keeps_the_picture_in_the_main_window_and_says_so() {
     let run = |video: bool| {
         let ctx = egui::Context::default();
-        soundcraft_ui_egui::framework::install_headless(&ctx);
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        orion_ui_egui::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         if video {
             // Before the first frame nothing is known of the backend (and a settings file may say the same).
             app.run("window.video_separate", json!({"value": true})).unwrap();

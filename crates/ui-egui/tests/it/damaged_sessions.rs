@@ -1,8 +1,8 @@
 //! A session file with damaged view values (zoom, scroll, selection, grid) opens and draws.
 
 use egui::{Pos2, RawInput, Rect, vec2};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// JSON pointers to every number in `v`.
 fn numbers(v: &Value, path: String, out: &mut Vec<String>) {
@@ -25,7 +25,7 @@ fn draw(ctx: &egui::Context, app: &mut SoundApp) {
 
 #[test]
 fn damaged_view_values_draw() {
-    let demo = soundcraft_engine::demo::demo_engine();
+    let demo = orion_engine::demo::demo_engine();
     let mut good = serde_json::to_value(demo.session()).unwrap();
     good["edit"]["grid_lines"] = json!(true);
     let mut paths = Vec::new();
@@ -53,14 +53,14 @@ fn damaged_view_values_draw() {
         let mut v = good.clone();
         *v.pointer_mut(path).unwrap() = value.clone();
         // A value its field can't hold makes the file unreadable, which is an error, not a crash.
-        let Ok(mut s) = soundcraft_model::Session::from_json(&v.to_string()) else { continue };
+        let Ok(mut s) = orion_model::Session::from_json(&v.to_string()) else { continue };
         s.pool = demo.session().pool.clone();
         opened += 1;
         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // A context of its own: a panic while drawing leaves one unusable for the next case.
             let ctx = egui::Context::default();
-            soundcraft_ui_egui::framework::install_headless(&ctx);
-            let mut app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
+            orion_ui_egui::framework::install_headless(&ctx);
+            let mut app = SoundApp::new(orion_engine::Engine::new(s), None, Services::default());
             draw(&ctx, &mut app);
             draw(&ctx, &mut app);
         }));

@@ -6,9 +6,9 @@ use super::{Cx, View, pad_command, pads, pages, wave};
 use crate::SoundApp;
 use crate::panels::midi_editor::audition;
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_dsp::plugins::daft_mug::PADS;
+use orion_dsp::plugins::daft_mug::tools::{MutateValues, Mutation, Slicing, variants as make_variants};
 use serde_json::json;
-use soundcraft_dsp::plugins::daft_mug::PADS;
-use soundcraft_dsp::plugins::daft_mug::tools::{MutateValues, Mutation, Slicing, variants as make_variants};
 use std::sync::Arc;
 
 /// How the sample is to be cut, and where that is.
@@ -58,7 +58,7 @@ impl Slices {
             if self.even { Slicing::Even(self.parts) } else { Slicing::Hits { sensitivity: self.sensitivity, min_ms: self.min_ms, snap: self.snap } };
         let l = audio.channel(0).unwrap_or_default();
         let r = audio.channel(1).unwrap_or(l);
-        let starts = soundcraft_dsp::plugins::daft_mug::tools::slices(l, r, f64::from(audio.buffer.sample_rate), how, PADS - first);
+        let starts = orion_dsp::plugins::daft_mug::tools::slices(l, r, f64::from(audio.buffer.sample_rate), how, PADS - first);
         let frames = audio.frames().max(1) as f32;
         self.found = Some((sample, key, starts.into_iter().map(|s| s as f32 / frames).collect()));
         self.by_hand = false;
@@ -197,7 +197,7 @@ fn draw_slices(app: &mut SoundApp, ui: &Ui, cx: &Cx<'_>, view: &mut View, r: Rec
     style::glass(&p, r, 14.0, INK, 0.0, 0.7);
     let hovered = resp.hover_pos().and_then(|h| view.slices.at(place(h)));
     let first = view.slices.first(cx);
-    let own = soundcraft_mix::pads::Pads::default();
+    let own = orion_mix::pads::Pads::default();
     let part = |s: &[f32], i: usize| Rect::from_x_y_ranges(x(s[i])..=x(s.get(i + 1).copied().unwrap_or(1.0)), r.top() + 6.0..=r.bottom() - 6.0);
     for i in 0..view.slices.starts().len() {
         let lit = hovered.is_some_and(|(h, _)| h == i);
@@ -334,7 +334,7 @@ pub(super) fn variants(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut 
     if v.how != before {
         (v.picked, v.playing) = (0, None);
     }
-    let base = soundcraft_engine::cmd::daft_mug::mutate_values(cx.ins, cx.pad);
+    let base = orion_engine::cmd::daft_mug::mutate_values(cx.ins, cx.pad);
     let mut all = make_variants(&base, &v.how, PADS, v.seed);
     all.truncate(v.count);
     let grid = Rect::from_min_max(r.min + vec2(0.0, 130.0), r.max - vec2(0.0, 92.0));

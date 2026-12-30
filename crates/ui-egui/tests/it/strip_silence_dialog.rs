@@ -4,29 +4,28 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::TrackId;
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 /// Selects the whole Kick track and opens Edit > Strip Silence from the menu.
 fn strip_silence_dialog() -> (Harness<'static, SoundApp>, TrackId, Vec<(i64, i64)>) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let track = app.engine.session().track_by_name("Kick").unwrap().id;
     let end = app.engine.session().content_end();
     app.run("edit.select", json!({"tracks": [track.0], "start": 0, "end": end})).unwrap();
     let before = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
     menus::invoke_menu(&mut app, "edit.strip_silence", "Edit > Strip Silence");
     assert_eq!(app.dialogs.open_name(), Some("strip_silence"));
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     (h, track, before)
 }
@@ -41,7 +40,7 @@ fn covered(clips: &[(i64, i64)]) -> i64 {
 
 /// Strip on the same selection, run as a command, for comparison.
 fn stripped(track: TrackId) -> Vec<(i64, i64)> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let end = app.engine.session().content_end();
     app.run("edit.select", json!({"tracks": [track.0], "start": 0, "end": end})).unwrap();
     app.run("edit.strip_silence", json!({})).unwrap();

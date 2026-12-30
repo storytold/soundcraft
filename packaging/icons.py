@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIR = ROOT / "assets/app-icon"
-NAME = "ai.storyteller.soundcraft"
+NAME = "io.github.declic29.orion-studio"
 TOP, BOTTOM = (0x1C, 0x2C, 0x48), (0x0B, 0x12, 0x20)
 # How wide the filter that thickens the lines is, for each small size.
 THICKER = {16: 9, 20: 7, 24: 7, 32: 5, 40: 3, 48: 3}
@@ -64,10 +64,10 @@ def icon(size, margin=0.0):
 
 
 def main():
-    icon(1024).save(DIR / "soundcraft-1024.png", optimize=True)
+    icon(1024).save(DIR / "orion-1024.png", optimize=True)
     # Apple's grid: an 824/1024 body.
-    icon(512, 100 / 1024).save(DIR / "soundcraft-macos-512.png", optimize=True)
-    icon(1024, 100 / 1024).save(DIR / "soundcraft.icns")
+    icon(512, 100 / 1024).save(DIR / "orion-macos-512.png", optimize=True)
+    icon(1024, 100 / 1024).save(DIR / "orion-studio.icns")
     for size in (16, 24, 32, 48, 64, 128, 256, 512):
         icon(size).save(DIR / f"hicolor/{size}x{size}/apps/{NAME}.png", optimize=True)
     png = io.BytesIO()
@@ -81,7 +81,7 @@ def main():
         for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
             parts.append(f"{tmp}/{size}.png")
             icon(size).save(parts[-1], optimize=True)
-        subprocess.run(["cargo", "run", "-q", "-p", "xtask", "--", "ico", str(DIR / "soundcraft.ico"), *parts], cwd=ROOT, check=True)
+        subprocess.run(["cargo", "run", "-q", "-p", "xtask", "--", "ico", str(DIR / "orion-studio.ico"), *parts], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

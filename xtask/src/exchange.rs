@@ -1,5 +1,5 @@
 //! `cargo xtask exchange <song.aaf|song.omf> [options]`: imports a song from another program (or one of
-//! ours) through `soundcraft-cli`, saves and reopens it, and writes what came in as a page to compare
+//! ours) through `orion-cli`, saves and reopens it, and writes what came in as a page to compare
 //! with the other program. See `docs/exchange-tries/README.md`.
 
 use super::plugins::{Ended, Runner, answer, cli, far_apart, read_wav, remove_run, remove_stopped_runs, work_folder};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const USAGE: &str =
-    "usage: cargo xtask exchange <song.aaf|song.omf> [--media <folder>] [--from <session.scraft>] [--cli <soundcraft-cli>] [--out <page.md>]";
+    "usage: cargo xtask exchange <song.aaf|song.omf> [--media <folder>] [--from <session.scraft>] [--cli <orion-cli>] [--out <page.md>]";
 /// How far apart two renders may be, sample by sample, and still count as the same: about -100 dB.
 const SAME: f32 = 1e-5;
 
@@ -17,7 +17,7 @@ struct Options {
     song: PathBuf,
     /// Where its audio files are: the song's own folder when not given.
     media: Option<PathBuf>,
-    /// The SoundCraft session it was exported from.
+    /// The Orion-Studio session it was exported from.
     from: Option<PathBuf>,
     cli: Option<PathBuf>,
     out: PathBuf,
@@ -48,7 +48,7 @@ impl Options {
     }
 }
 
-/// Runs engine commands in a `soundcraft-cli` of their own, on the session `from` if there is one, and
+/// Runs engine commands in a `orion-cli` of their own, on the session `from` if there is one, and
 /// returns what it printed. They go through a file: a long song's plan is too long for a command line.
 fn script(r: &Runner, from: Option<&Path>, commands: &[(&str, Value)]) -> Result<String, String> {
     let file = r.file("commands.txt");
@@ -62,8 +62,8 @@ fn script(r: &Runner, from: Option<&Path>, commands: &[(&str, Value)]) -> Result
     match r.wait(c, r.timeout)? {
         Ended::Fine(out, _) => Ok(out),
         Ended::Error(why, _) => Err(why),
-        Ended::Crashed(how) => Err(format!("soundcraft-cli crashed: {how}")),
-        Ended::TimedOut => Err("soundcraft-cli took more than an hour".into()),
+        Ended::Crashed(how) => Err(format!("orion-cli crashed: {how}")),
+        Ended::TimedOut => Err("orion-cli took more than an hour".into()),
     }
 }
 

@@ -1,21 +1,21 @@
 //! Dragging the blocks on a closed folder's lane in the Edit window (#3102).
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, accesskit::Role, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_engine::cmd::folder_block::{Block, blocks};
+use orion_model::{Session, TrackId};
+use orion_time::Samples;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::cmd::folder_block::{Block, blocks};
-use soundcraft_model::{Session, TrackId};
-use soundcraft_time::Samples;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The demo session with Kick, Snare and Hats in a closed folder, "Drums".
 fn edit(tool: &str) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("track.move_to_new_folder", json!({"tracks": ["Kick", "Snare", "Hats"], "name": "Drums"})).unwrap();
     app.run("track.folder_toggle", json!({"track": "Drums", "open": false})).unwrap();
     app.run("window.edit", json!({})).unwrap();
     app.run("edit.mode", json!({"mode": "slip"})).unwrap();
     app.run("edit.tool", json!({"tool": tool})).unwrap();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1300.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1300.0, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -81,7 +81,7 @@ fn dragging_a_block_moves_every_clip_in_it_and_one_undo_puts_them_back() {
         let s = h.state().engine.session();
         let outside = |v: &[(u64, Samples, Samples)]| {
             v.iter()
-                .filter(|c| s.find_clip(soundcraft_model::ClipId(c.0)).is_some_and(|(t, _)| s.track(t).is_some_and(|t| t.folder.is_none())))
+                .filter(|c| s.find_clip(orion_model::ClipId(c.0)).is_some_and(|(t, _)| s.track(t).is_some_and(|t| t.folder.is_none())))
                 .copied()
                 .collect::<Vec<_>>()
         };

@@ -48,7 +48,7 @@ fn label(action: &Start) -> String {
 
 /// Shows the hint at the top of `room`, centred across it, when the session has no tracks but a Master, and runs the action taken.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
-    if app.engine.session().tracks.iter().any(|t| t.kind != soundcraft_model::TrackKind::Master) {
+    if app.engine.session().tracks.iter().any(|t| t.kind != orion_model::TrackKind::Master) {
         return;
     }
     // A pane below its minimum size scrolls a larger body (`docking::minimum_body`): keep to what shows.

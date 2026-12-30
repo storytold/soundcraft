@@ -1,6 +1,6 @@
 //! The rendered mix on its way to the device, and reading it at the device's rate.
 use super::BLOCK;
-use soundcraft_dsp::offline::LiveKernel;
+use orion_dsp::offline::LiveKernel;
 
 const REACH: usize = LiveKernel::MAX_REACH;
 

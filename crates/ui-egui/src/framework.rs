@@ -1,12 +1,12 @@
-//! The craft-ui runtime, hosted from SoundCraft's own eframe `App` (craft-libs docs/craft-framework.md, section 2.2).
+//! The craft-ui runtime, hosted from Orion-Studio's own eframe `App` (craft-libs docs/craft-framework.md, section 2.2).
 //! The desktop app calls [`install`] once, [`SoundApp::before_input`] in `raw_input_hook`, [`SoundApp::close_path`]
 //! last in `logic`, and [`before_ui`] first in `ui`; the browser build and tests install with [`install_headless`].
-//! [`SoundApp::run_framework_dialogs`] runs the framework dialogs after SoundCraft's own UI.
+//! [`SoundApp::run_framework_dialogs`] runs the framework dialogs after Orion-Studio's own UI.
 //!
-//! The runtime takes Escape, Tab and the clipboard events for the whole window unless one of SoundCraft's own
+//! The runtime takes Escape, Tab and the clipboard events for the whole window unless one of Orion-Studio's own
 //! egui widgets has the keyboard. The window's Escape is read with [`escape_pressed`]; the session view is declared
 //! to the runtime with [`host_canvas`], which keeps the edit chords and the clipboard events in egui's input for
-//! SoundCraft's shortcuts, and Tab while the focused view has work for it. A focused view leaves the keyboard to the
+//! Orion-Studio's shortcuts, and Tab while the focused view has work for it. A focused view leaves the keyboard to the
 //! shortcuts ([`widget_has_keyboard`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,7 +37,7 @@ pub use craft_ui::shell::embed::before_ui;
 /// The scripts of the interface languages, for the font stack.
 static SCRIPTS: I18nScripts = I18nScripts;
 
-/// The runtime's first font stack: egui's bundled faces and no installed system fonts. SoundCraft's own definitions
+/// The runtime's first font stack: egui's bundled faces and no installed system fonts. Orion-Studio's own definitions
 /// ([`crate::fonts::install`]) replace it on the first frame, before anything is drawn.
 fn ui_fonts() -> UiFonts<'static> {
     UiFonts::new(&SCRIPTS).system_fonts(SystemFonts::Off)
@@ -108,7 +108,7 @@ pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dy
 }
 
 /// Installs the runtime on the desktop window's context, once, before the first pass. `forced_x11` when the app
-/// opens its window through XWayland. SoundCraft keeps the system's title bar on every platform.
+/// opens its window through XWayland. Orion-Studio keeps the system's title bar on every platform.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install(ctx: &egui::Context, forced_x11: bool) -> Result<(), String> {
     use craft_host::target::Backend;
@@ -131,11 +131,11 @@ pub fn install_headless(ctx: &egui::Context) {
     }
 }
 
-/// Who SoundCraft is to the framework's dialogs (the update dialogs show its name and icon), with the words of its
+/// Who Orion-Studio is to the framework's dialogs (the update dialogs show its name and icon), with the words of its
 /// components in the interface's language where there is a catalog for them.
 pub(crate) fn host(language: Language) -> Arc<Host> {
-    let builder = Host::builder(AppInfo { id: "soundcraft", name: "Orion-Studio", version: env!("CARGO_PKG_VERSION") })
-        .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png"));
+    let builder = Host::builder(AppInfo { id: "orion-studio", name: "Orion-Studio", version: env!("CARGO_PKG_VERSION") })
+        .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/io.github.declic29.orion-studio.png"));
     let Some(catalog) = language.framework_catalog() else { return Arc::new(builder.build()) };
     let (words, problems) = I18n::from_owned([(language.id().to_owned(), String::new(), catalog.to_owned())], &[language.id()]);
     for problem in problems {
@@ -145,8 +145,8 @@ pub(crate) fn host(language: Language) -> Arc<Host> {
     Arc::new(builder.i18n(Arc::new(words)).lang(lang).build())
 }
 
-/// The runtime's default keys SoundCraft's own shortcuts use: F6 and Shift+F6 move between panes by default, and F6
-/// is the Trim tool in SoundCraft; Cmd+Q (Ctrl+Q) is the runtime's Quit, and SoundCraft quits through its own
+/// The runtime's default keys Orion-Studio's own shortcuts use: F6 and Shift+F6 move between panes by default, and F6
+/// is the Trim tool in Orion-Studio; Cmd+Q (Ctrl+Q) is the runtime's Quit, and Orion-Studio quits through its own
 /// `app.quit`, which keeps its recording and recovery rules. Overrides are keyed by command id, which the command set
 /// gives.
 fn app_overrides() -> Overrides {
@@ -191,7 +191,7 @@ impl SoundApp {
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
         let mac = ctx.os().is_mac();
         // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
-        // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting. Follow System
+        // frame's, so a switch would reach craft-ui's chrome one frame after Orion-Studio's own painting. Follow System
         // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
         // holds the last frame's.
         // Read once for the whole frame: the desktop's setting (when the input reports no theme) may change between two
@@ -205,9 +205,9 @@ impl SoundApp {
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));
     }
 
-    /// The root values of this frame. SoundCraft registers its commands with the runtime only for the command palette
-    /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
-    /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
+    /// The root values of this frame. Orion-Studio registers its commands with the runtime only for the command palette
+    /// (keys stay Orion-Studio's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one Orion-Studio applied last
+    /// (`extra_windows`), so the runtime's zoom and Orion-Studio's agree.
     fn frame_input(&mut self, _output: FrameOutput, mac: bool, light: bool) -> FrameInput {
         if self.framework_language != self.ui.language {
             self.framework_language = self.ui.language;
@@ -216,8 +216,8 @@ impl SoundApp {
             (self.plugin_manager.stale, self.plugin_browser.stale) = (true, true);
         }
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
-        // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
-        // take SoundCraft's own theme, so they draw with its colours in both modes.
+        // Orion-Studio zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
+        // take Orion-Studio's own theme, so they draw with its colours in both modes.
         let root = RootEnv::new()
             .library_theme(crate::theme::shared_theme())
             .mode(mode)
@@ -230,7 +230,7 @@ impl SoundApp {
         FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host))
     }
 
-    /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
+    /// The framework's part of `App::logic`, after Orion-Studio's own: the root window's close path. A close the app
     /// asked for itself goes through. One during a pass is refused, and the take goes on. Otherwise unsaved changes hold
     /// the window open while Save Changes asks, and its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
@@ -251,7 +251,7 @@ impl SoundApp {
         });
     }
 
-    /// The framework dialogs open on [`SoundApp::framework_dialogs`], once per pass after SoundCraft's own UI.
+    /// The framework dialogs open on [`SoundApp::framework_dialogs`], once per pass after Orion-Studio's own UI.
     pub(crate) fn run_framework_dialogs(&mut self, ui: &mut egui::Ui) {
         self.framework_dialogs.run(ui);
         crate::dialogs::setup_forms::release_turned_down(self, ui.ctx());
@@ -262,18 +262,18 @@ impl SoundApp {
 }
 
 /// The edit-mode keys (Alt+1 to Alt+4, Pro Tools' Shuffle, Slip, Spot and Grid) the session view claims, so Alt-code
-/// entry leaves them to SoundCraft's shortcuts.
+/// entry leaves them to Orion-Studio's shortcuts.
 const EDIT_MODE_KEYS: [Chord; 4] =
     [Chord::new(Mods::ALT, Key::Num1), Chord::new(Mods::ALT, Key::Num2), Chord::new(Mods::ALT, Key::Num3), Chord::new(Mods::ALT, Key::Num4)];
 
 /// The widget of the session view: the Edit window's tracks and timeline (`edit`) or the Mix window's strips.
 pub fn session_view_id(edit: bool) -> egui::Id {
-    egui::Id::unique(("soundcraft-session-view", edit))
+    egui::Id::unique(("orion-session-view", edit))
 }
 
 /// Declares the session view `id`, drawn in this pass, as the window's document canvas. With nothing focused it is
 /// the window's key target: the edit chords, the clipboard events and the edit-mode keys stay in egui's input for
-/// SoundCraft's shortcuts, as do the arrows, Enter and the page keys. Tab and Shift+Tab stop at the view; with
+/// Orion-Studio's shortcuts, as do the arrows, Enter and the page keys. Tab and Shift+Tab stop at the view; with
 /// `keeps_tab` and `keeps_shift_tab` the focused view keeps each in egui's input, else it moves on from it. The Shift of
 /// the press itself counts, also when it changed in the same frame.
 pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id, (keeps_tab, keeps_shift_tab): (bool, bool)) {
@@ -288,13 +288,13 @@ pub(crate) fn focus_session_view(ctx: &egui::Context, id: egui::Id) {
     craft_ui::runtime::focus::request(ctx, FocusTarget::Id(id));
 }
 
-/// Whether a widget other than the session view has the keyboard. A focused session view leaves it to SoundCraft's
+/// Whether a widget other than the session view has the keyboard. A focused session view leaves it to Orion-Studio's
 /// shortcuts, as with nothing focused.
 pub(crate) fn widget_has_keyboard(ctx: &egui::Context) -> bool {
     ctx.memory(|memory| memory.focused()).is_some_and(|focused| ![true, false].map(session_view_id).contains(&focused))
 }
 
-/// Whether a modal dialog, SoundCraft's, egui's or the framework's, or an egui menu or popup is up. A framework menu
+/// Whether a modal dialog, Orion-Studio's, egui's or the framework's, or an egui menu or popup is up. A framework menu
 /// holds the focus in its own layer.
 pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || app.dialogs.open.is_some() || dialog_open(app, ctx)
@@ -311,7 +311,7 @@ pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
     ctx.memory(|memory| memory.top_modal_layer()).is_some() || overlay::any_open(ctx, OpenFilter::Modal)
 }
 
-/// Whether SoundCraft waits for an answer in a dialog that holds back everything behind it. Menus, popups and the
+/// Whether Orion-Studio waits for an answer in a dialog that holds back everything behind it. Menus, popups and the
 /// tool windows that leave the rest usable are none. A bounce counts from its start, a pass before its progress shows.
 pub(crate) fn question_open(app: &SoundApp, ctx: &egui::Context) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
@@ -322,7 +322,7 @@ pub(crate) fn question_open(app: &SoundApp, ctx: &egui::Context) -> bool {
         || overlay::any_open(ctx, OpenFilter::Modal)
 }
 
-/// Whether Escape was pressed in this pass: from egui while one of SoundCraft's own widgets or popups has the
+/// Whether Escape was pressed in this pass: from egui while one of Orion-Studio's own widgets or popups has the
 /// keyboard, otherwise the window's cancel, which the runtime routes to no component. Leaves it for later readers.
 pub(crate) fn escape_pressed(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.key_pressed(egui::Key::Escape)) || window_cancel_pending(ctx)

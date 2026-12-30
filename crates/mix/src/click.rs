@@ -1,6 +1,6 @@
 use super::db_to_gain;
-use soundcraft_model::Session;
-use soundcraft_time::Samples;
+use orion_model::Session;
+use orion_time::Samples;
 
 /// Blip length in seconds.
 const LEN_S: f64 = 0.03;
@@ -52,7 +52,7 @@ pub fn render(s: &Session, pos: Samples, frames: usize, main: &mut [Vec<f32>]) {
 fn configured_interval(s: &Session) -> Option<i64> {
     let denominator = s.edit.values.get("click.note_value").copied().filter(|value| super::CLICK_NOTE_DENOMINATORS.contains(value));
     denominator.map(|denominator| {
-        let base = (soundcraft_time::TICKS_PER_QUARTER as f64 * 4.0 / denominator).round() as i64;
+        let base = (orion_time::TICKS_PER_QUARTER as f64 * 4.0 / denominator).round() as i64;
         let ticks = if s.edit.flag("click.dotted") { base.saturating_mul(3) / 2 } else { base };
         ticks.max(1)
     })
@@ -92,5 +92,5 @@ fn blip(main: &mut [Vec<f32>], rel: i64, frames: usize, hz: f64, amp: f32, rate:
 
 /// Click pitch for a MIDI note setting (clamped to the MIDI range).
 fn note_hz(note: f64) -> f64 {
-    soundcraft_dsp::midi_to_hz(note.clamp(0.0, 127.0))
+    orion_dsp::midi_to_hz(note.clamp(0.0, 127.0))
 }

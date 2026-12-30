@@ -4,17 +4,17 @@ use egui::accesskit::Role;
 use egui::{Event, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
-fn harness(engine: soundcraft_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
+fn harness(engine: orion_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
     harness_sized(engine, window, vec2(1600.0, 1400.0))
 }
 
-fn harness_sized(engine: soundcraft_engine::Engine, window: MainWindow, size: egui::Vec2) -> Harness<'static, SoundApp> {
+fn harness_sized(engine: orion_engine::Engine, window: MainWindow, size: egui::Vec2) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = window;
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(size).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -25,8 +25,8 @@ fn harness_sized(engine: soundcraft_engine::Engine, window: MainWindow, size: eg
     h
 }
 
-fn engine_with(tracks: &[(&str, &str)]) -> soundcraft_engine::Engine {
-    let mut e = soundcraft_engine::Engine::default();
+fn engine_with(tracks: &[(&str, &str)]) -> orion_engine::Engine {
+    let mut e = orion_engine::Engine::default();
     for (name, kind) in tracks {
         e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
     }
@@ -64,7 +64,7 @@ fn drag(h: &mut Harness<'_, SoundApp>, from: Pos2, to: Pos2) {
 /// Opens the Plugin Browser and types `name` into its search, so the plugin's line is in view.
 fn browse(h: &mut Harness<'_, SoundApp>, name: &str) {
     h.state_mut().run("window.plugin_browser", json!({})).unwrap();
-    h.state_mut().plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    h.state_mut().plugin_browser.side = orion_ui_egui::plugin_browser::Side::All;
     h.run_steps(3);
     h.event(Event::Text(name.to_string()));
     h.run_steps(3);
@@ -77,8 +77,8 @@ fn browser_list(h: &Harness<'_, SoundApp>) -> egui::Rect {
     egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, lines as f32))
 }
 
-fn built_in(instrument: bool) -> &'static soundcraft_dsp::PluginInfo {
-    soundcraft_dsp::plugins().iter().copied().find(|p| p.is_instrument == instrument).unwrap()
+fn built_in(instrument: bool) -> &'static orion_dsp::PluginInfo {
+    orion_dsp::plugins().iter().copied().find(|p| p.is_instrument == instrument).unwrap()
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn a_plugin_dropped_on_insert_c_goes_into_insert_c() {
 fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
     let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
-    let effects: Vec<_> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
+    let effects: Vec<_> = orion_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
     let (old, new) = (effects[0], effects[1]);
     h.state_mut().engine.execute("mix.insert", &json!({"track": 1, "slot": 2, "plugin": old.id})).unwrap();
     h.run_steps(2);
@@ -130,7 +130,7 @@ fn a_plugin_given_to_the_slot_that_holds_it_keeps_its_settings() {
             let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Insert C for Voice"));
             drag(&mut h, from, to);
         } else {
-            h.state_mut().plugin_browser.open_for(soundcraft_ui_egui::plugin_browser::Target::Insert(track, 2));
+            h.state_mut().plugin_browser.open_for(orion_ui_egui::plugin_browser::Target::Insert(track, 2));
             h.run_steps(3);
             for key in [egui::Key::ArrowDown, egui::Key::Enter] {
                 h.key_press(key);
@@ -174,7 +174,7 @@ fn an_instrument_given_again_to_its_track_keeps_its_settings() {
                 drag(&mut h, from, slot);
             } else {
                 if way == "browser opened for its slot" {
-                    h.state_mut().plugin_browser.open_for(soundcraft_ui_egui::plugin_browser::Target::Instrument(track));
+                    h.state_mut().plugin_browser.open_for(orion_ui_egui::plugin_browser::Target::Instrument(track));
                     h.run_steps(3);
                 }
                 for key in [egui::Key::ArrowDown, egui::Key::Enter] {
@@ -225,7 +225,7 @@ fn an_instrument_dropped_on_an_instrument_slot_becomes_the_instrument() {
     let mut h = harness(engine_with(&[("Keys", "instrument")]), MainWindow::Mix);
     h.state_mut().run("view.mix_section", json!({"section": "instruments"})).unwrap();
     h.run_steps(2);
-    let p = soundcraft_dsp::plugins().iter().copied().rfind(|p| p.is_instrument).unwrap();
+    let p = orion_dsp::plugins().iter().copied().rfind(|p| p.is_instrument).unwrap();
     browse(&mut h, p.name);
     // A filled instrument slot is named by its plugin first: "<plugin>, Instrument for Keys".
     let slot = "Instrument for Keys";
@@ -278,7 +278,7 @@ fn insert_menu(h: &mut Harness<'_, SoundApp>) -> Vec<String> {
 #[test]
 fn the_insert_menu_lists_favorites_first_and_leaves_hidden_plugins_out() {
     let mut e = engine_with(&[("Voice", "audio")]);
-    let effects: Vec<&soundcraft_dsp::PluginInfo> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
+    let effects: Vec<&orion_dsp::PluginInfo> = orion_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
     let (fav, hid) = (effects[effects.len() - 1], effects[0]);
     e.execute("plugins.set_favorite", &json!({"plugin": fav.id, "value": true})).unwrap();
     e.execute("plugins.set_hidden", &json!({"plugin": hid.id, "value": true})).unwrap();
@@ -300,7 +300,7 @@ fn the_insert_menu_lists_favorites_first_and_leaves_hidden_plugins_out() {
 #[test]
 fn with_many_favorites_the_insert_menu_still_reaches_its_categories() {
     let mut e = engine_with(&[("Voice", "audio")]);
-    let effects: Vec<&soundcraft_dsp::PluginInfo> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
+    let effects: Vec<&orion_dsp::PluginInfo> = orion_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
     for p in &effects {
         e.execute("plugins.set_favorite", &json!({"plugin": p.id, "value": true})).unwrap();
     }
@@ -320,7 +320,7 @@ fn with_many_favorites_the_insert_menu_still_reaches_its_categories() {
 #[test]
 fn the_menu_search_still_finds_a_hidden_plugin_and_says_it_is_hidden() {
     let mut e = engine_with(&[("Voice", "audio")]);
-    let hid = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument).unwrap();
+    let hid = orion_dsp::plugins().iter().copied().find(|p| !p.is_instrument).unwrap();
     e.execute("plugins.set_hidden", &json!({"plugin": hid.id, "value": true})).unwrap();
     let mut h = harness(e, MainWindow::Mix);
     insert_menu(&mut h);
@@ -337,8 +337,7 @@ fn the_menu_search_still_finds_a_hidden_plugin_and_says_it_is_hidden() {
 #[test]
 fn a_favorite_leads_the_menu_search_results() {
     let mut e = engine_with(&[("Voice", "audio")]);
-    let mut reverbs: Vec<_> =
-        soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).collect();
+    let mut reverbs: Vec<_> = orion_dsp::plugins().iter().copied().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).collect();
     reverbs.sort_by_key(|p| p.name.to_lowercase());
     assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
     let last = reverbs[reverbs.len() - 1];
@@ -376,7 +375,7 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     let dir = std::env::temp_dir().join(format!("sc-plugin-drag-hidden-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("plugins.json"), br#"{"hidden": ["clap:org.soundcraft.test.gain"]}"#).unwrap();
+    std::fs::write(dir.join("plugins.json"), br#"{"hidden": ["clap:org.orion-studio.test.gain"]}"#).unwrap();
     let mut e = engine_with(&[("Voice", "audio")]);
     e.set_settings_dir(&dir);
     let mut h = harness(e, MainWindow::Mix);
@@ -387,13 +386,13 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     crate::track_preset_state::install_clap_fixture();
     {
         let _hosts = crate::plugin_manager::scanning_hosts();
-        let before = soundcraft_clap_host::published_version();
-        assert!(soundcraft_clap_host::add_search_dir(crate::common::fixture_dir()) > 0, "the fixture's plugins are found");
-        assert_ne!(soundcraft_clap_host::published_version(), before, "the scan after the menu opened published its list");
+        let before = orion_clap_host::published_version();
+        assert!(orion_clap_host::add_search_dir(crate::common::fixture_dir()) > 0, "the fixture's plugins are found");
+        assert_ne!(orion_clap_host::published_version(), before, "the scan after the menu opened published its list");
     }
     h.get_by_label("CLAP").click();
     h.run_steps(3);
-    h.get_by_label("SoundCraft tests").click();
+    h.get_by_label("Orion-Studio tests").click();
     h.run_steps(3);
     let names: Vec<String> = h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
     assert!(names.iter().any(|l| l == "Fixture Synth" || l.starts_with("Fixture Wide")), "the scan's plugins are listed: {names:?}");
@@ -412,8 +411,7 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
 /// Enter picks the plugin that was highlighted, not whichever took its place.
 #[test]
 fn the_search_highlight_stays_on_its_plugin_when_the_matches_reorder() {
-    let mut reverbs: Vec<_> =
-        soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).collect();
+    let mut reverbs: Vec<_> = orion_dsp::plugins().iter().copied().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).collect();
     reverbs.sort_by_key(|p| p.name.to_lowercase());
     assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
@@ -435,7 +433,7 @@ fn the_search_highlight_stays_on_its_plugin_when_the_matches_reorder() {
 #[test]
 fn a_format_switched_off_leaves_the_quick_menu_until_switched_on() {
     crate::track_preset_state::install_clap_fixture();
-    let gain = "clap:org.soundcraft.test.gain";
+    let gain = "clap:org.orion-studio.test.gain";
     let mut e = engine_with(&[("Voice", "audio")]);
     e.execute("plugins.set_favorite", &json!({"plugin": gain, "value": true})).unwrap();
     e.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
@@ -471,7 +469,7 @@ fn shift_f10_on_a_focused_slot_opens_its_quick_menu() {
 #[test]
 fn a_plugin_dragged_from_the_docked_panel_onto_a_lane_goes_on_that_track() {
     let _hosts = crate::plugin_manager::stable_hosts();
-    for view in [soundcraft_ui_egui::plugin_slot::View::List, soundcraft_ui_egui::plugin_slot::View::Grid] {
+    for view in [orion_ui_egui::plugin_slot::View::List, orion_ui_egui::plugin_slot::View::Grid] {
         let mut h = harness(engine_with(&[("Voice", "audio"), ("Guitar", "audio")]), MainWindow::Edit);
         h.state_mut().run("edit.select", json!({"tracks": ["Voice"]})).unwrap();
         h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();

@@ -9,14 +9,14 @@ use egui::epaint::Shape;
 use egui::{Color32, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::theme::Tokens;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::theme::Tokens;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const MODES: [&str; 3] = ["write", "touch", "latch"];
 
 fn window(command: &str, light: bool) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("ui.theme", json!({"mode": if light { "light" } else { "dark" }})).unwrap();
     for mode in MODES {
         app.run("track.new", json!({"name": mode})).unwrap();
@@ -25,7 +25,7 @@ fn window(command: &str, light: bool) -> Harness<'static, SoundApp> {
     app.run("track.new", json!({"name": "Main", "kind": "master"})).unwrap();
     app.run("mix.automation_mode", json!({"track": "Main", "mode": "write"})).unwrap();
     app.run(command, json!({"value": true})).unwrap();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);

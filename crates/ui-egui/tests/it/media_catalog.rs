@@ -7,9 +7,9 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_engine::Engine;
+use orion_ui_egui::{Services, SoundApp, UiState, dialogs::Dialog, preferences::PreferencesPage};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs::Dialog, preferences::PreferencesPage};
 use std::path::{Path, PathBuf};
 
 struct Scratch(PathBuf);
@@ -41,14 +41,13 @@ impl Drop for Scratch {
 
 fn harness(services: Services) -> Harness<'static, SoundApp> {
     let app = SoundApp::new(Engine::default(), None, services);
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
@@ -104,7 +103,7 @@ fn media_folders_chosen_in_preferences_apply_on_ok_and_not_on_cancel() {
     let saved = serde_json::to_value(&h.state().ui).unwrap();
     assert_eq!(serde_json::from_value::<UiState>(saved).unwrap().media_catalog, h.state().engine.media_catalog);
     let layout = serde_json::to_value(UiState::default()).unwrap();
-    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    orion_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
     assert!(h.state().ui.media_catalog.enabled);
 
     h.state_mut().ui.preferences_page = PreferencesPage::Operation;
@@ -176,7 +175,7 @@ fn recording_waits_for_the_drive_its_media_folder_was_on() {
         h.key_press(egui::Key::Space);
         h.run_steps(3);
     }
-    assert_eq!(soundcraft_engine::io::record_folder(&h.state().engine).unwrap(), Some(dir.media()));
+    assert_eq!(orion_engine::io::record_folder(&h.state().engine).unwrap(), Some(dir.media()));
 }
 
 /// The engine learns where a drive is while Preferences is open, then the drive goes away before the
@@ -208,7 +207,7 @@ fn a_folder_removed_and_added_again_forgets_a_drive_learned_while_preferences_wa
         press(&mut h, label);
     }
     assert!(h.state().engine.media_catalog.mounts.get(&dir.media()) != Some(&dir.media()), "the old drive is forgotten");
-    assert_eq!(soundcraft_engine::io::record_folder(&h.state().engine).unwrap(), Some(dir.media()));
+    assert_eq!(orion_engine::io::record_folder(&h.state().engine).unwrap(), Some(dir.media()));
 }
 
 /// A drive the engine learns through `ui.set` is saved with the other preferences right away.
@@ -270,7 +269,7 @@ fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
     h.state_mut().run("session.open", json!({"path": session})).unwrap();
     settle(&mut h, "second search", online);
     // A warm on-disk index and a confined, in-memory index both defer verification.
-    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    use orion_engine::file_access::{AutomationRoots, confine};
     let roots = AutomationRoots::new(&[&dir.0], &[]).unwrap().unwrap();
     for scope in [None, Some(&roots)] {
         confine(scope, || h.state_mut().run("session.open", json!({"path": session}))).unwrap();
@@ -464,7 +463,7 @@ fn switching_documents_cancels_a_queued_media_folder_copy() {
     let path = dir.take("original.wav");
     let mut h = harness(Services::default());
     configure(&mut h, &dir.media());
-    soundcraft_ui_egui::import::start(h.state_mut(), json!({"path":path,"media_folder":dir.media()}));
+    orion_ui_egui::import::start(h.state_mut(), json!({"path":path,"media_folder":dir.media()}));
     h.state_mut().run("session.new", json!({})).unwrap();
     settle(&mut h, "cancelled copy", |app| !app.imports.busy());
     assert!(h.state().engine.session().sources.is_empty());
@@ -473,15 +472,15 @@ fn switching_documents_cancels_a_queued_media_folder_copy() {
 
 #[test]
 fn queued_links_keep_their_scope_and_document() {
-    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    use orion_engine::file_access::{AutomationRoots, confine};
     let dir = Scratch::new("queued");
     let path = dir.take("take.wav");
     let mut h = harness(Services::default());
     let params = json!({"path":path,"link":true});
-    confine(Some(&AutomationRoots::none()), || soundcraft_ui_egui::import::start(h.state_mut(), params.clone()));
+    confine(Some(&AutomationRoots::none()), || orion_ui_egui::import::start(h.state_mut(), params.clone()));
     settle(&mut h, "denied link", |app| !app.imports.busy());
     assert!(h.state().engine.session().sources.is_empty());
-    soundcraft_ui_egui::import::start(h.state_mut(), params);
+    orion_ui_egui::import::start(h.state_mut(), params);
     h.run_steps(1);
     h.state_mut().run("session.new", json!({})).unwrap();
     settle(&mut h, "new session", |app| !app.imports.busy());
@@ -499,7 +498,7 @@ fn linked_media_reports_a_background_read_failure() {
     h.state_mut().run("file.import_audio", json!({"path": take, "link": true})).unwrap();
     let broken = Arc::new(AtomicBool::new(false));
     let fail = broken.clone();
-    let audio = soundcraft_mix::open_streamed_mono(
+    let audio = orion_mix::open_streamed_mono(
         &take,
         48_000,
         4800,
@@ -509,13 +508,13 @@ fn linked_media_reports_a_background_read_failure() {
         None,
     )
     .unwrap();
-    let stream = soundcraft_mix::streamed(&audio).unwrap();
+    let stream = orion_mix::streamed(&audio).unwrap();
     let session = h.state_mut().engine.session_mut();
     let src = &session.sources[0];
     let label = format!("{}: playback read failed", src.name);
     session.pool.insert(src.id, audio);
     broken.store(true, Ordering::Relaxed);
-    soundcraft_mix::cue_streams(session, &[0]);
+    orion_mix::cue_streams(session, &[0]);
     settle(&mut h, "failed read", |_| stream.playback_error());
     h.get_by_label("Linked Media").click();
     h.run_steps(10);

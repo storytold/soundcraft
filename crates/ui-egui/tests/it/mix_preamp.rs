@@ -3,19 +3,19 @@
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_engine::cmd::preamp::of;
+use orion_model::PREAMP_SLOT;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::cmd::preamp::of;
-use soundcraft_model::PREAMP_SLOT;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(window: MainWindow) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for (name, kind) in [("Kick", "audio"), ("Keys", "instrument"), ("Notes", "midi"), ("Voice", "audio")] {
         app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
     }
     app.ui.window = window;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1500.0, 1000.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -59,7 +59,7 @@ fn every_track_with_a_sound_has_a_switch_and_no_value_in_db() {
     assert_eq!(all(&h)[1], Some(false));
     click(&mut h, "Preamp of Kick", Modifiers::ALT);
     assert_eq!(all(&h), [Some(true), Some(true), None, Some(true)]);
-    let id = soundcraft_ui_egui::menus::command_for_path("Options > Activate HEAT", &soundcraft_ui_egui::menus::ui_aliases()).unwrap();
+    let id = orion_ui_egui::menus::command_for_path("Options > Activate HEAT", &orion_ui_egui::menus::ui_aliases()).unwrap();
     h.state_mut().run(&id, json!({})).unwrap();
     assert_eq!(all(&h), [Some(false), Some(false), None, Some(false)]);
 }

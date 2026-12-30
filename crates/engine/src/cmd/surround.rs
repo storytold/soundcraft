@@ -2,8 +2,8 @@
 use super::{CommandSpec, always, bad, bool_or, f32_or, has_selection, str_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
+use orion_model::{ChannelFormat, Mixer, OutputPath, Route, SEND_SLOTS, Session, SurroundPan, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, Mixer, OutputPath, Route, SEND_SLOTS, Session, SurroundPan, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -143,22 +143,22 @@ fn lfe_lowpass(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "mix.lfe_lowpass";
     if let Some(v) = p.get("hz") {
         let hz = v.as_f64().filter(|hz| hz.is_finite()).ok_or_else(|| bad(id, "`hz` must be a number"))?;
-        let (low, high) = soundcraft_mix::LFE_LOWPASS_RANGE;
+        let (low, high) = orion_mix::LFE_LOWPASS_RANGE;
         if hz != 0.0 && !(f64::from(low)..=f64::from(high)).contains(&hz) {
             return Err(bad(id, format!("`hz` must be 0 (off) or from {low} to {high}")));
         }
         // Set to what it is already, nothing changes: no step to undo, and Redo stays.
-        if e.session().edit.values.get(soundcraft_mix::LFE_LOWPASS_KEY).copied().unwrap_or(0.0) == hz {
+        if e.session().edit.values.get(orion_mix::LFE_LOWPASS_KEY).copied().unwrap_or(0.0) == hz {
             return Ok(json!({"hz": hz}));
         }
         let values = &mut e.session_mut().edit.values;
         if hz == 0.0 {
-            values.remove(soundcraft_mix::LFE_LOWPASS_KEY);
+            values.remove(orion_mix::LFE_LOWPASS_KEY);
         } else {
-            values.insert(soundcraft_mix::LFE_LOWPASS_KEY.to_string(), hz);
+            values.insert(orion_mix::LFE_LOWPASS_KEY.to_string(), hz);
         }
     }
-    Ok(json!({"hz": soundcraft_mix::lfe_lowpass_hz(e.session())}))
+    Ok(json!({"hz": orion_mix::lfe_lowpass_hz(e.session())}))
 }
 
 fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -178,7 +178,7 @@ fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{Clip, SourceAudio, SourceId};
+    use orion_model::{Clip, SourceAudio, SourceId};
     use std::sync::Arc;
 
     #[test]
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(e.session().main_format(), ChannelFormat::Surround51);
         assert_eq!(e.session().outputs[0].name, "Out 1-6");
         assert!(e.session().tracks.iter().filter(|t| t.kind == TrackKind::Master).all(|t| t.format == ChannelFormat::Surround51));
-        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 4800), 512);
+        let out = orion_mix::render_range(e.session(), orion_time::Range::new(0, 4800), 512);
         assert_eq!(out.len(), 6);
         assert!(e.execute("setup.main_format", &json!({"format": "mono"})).is_err());
         assert!(e.execute("setup.main_format", &json!({"format": "nope"})).is_err());
@@ -278,16 +278,16 @@ mod lfe_lowpass_tests {
         let mut e = Engine::default();
         assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 0.0}));
         assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
-        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 120.0);
+        assert_eq!(orion_mix::lfe_lowpass_hz(e.session()), 120.0);
         for bad in [json!({"hz": 5}), json!({"hz": 2000}), json!({"hz": "low"})] {
             assert!(e.execute("mix.lfe_lowpass", &bad).is_err(), "{bad}");
         }
         assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 120.0}), "a refused value changes nothing");
         e.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 0.0);
+        assert_eq!(orion_mix::lfe_lowpass_hz(e.session()), 0.0);
         e.execute("mix.lfe_lowpass", &json!({"hz": 80})).unwrap();
         assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}));
-        assert!(!e.session().edit.values.contains_key(soundcraft_mix::LFE_LOWPASS_KEY), "off leaves nothing in the session file");
+        assert!(!e.session().edit.values.contains_key(orion_mix::LFE_LOWPASS_KEY), "off leaves nothing in the session file");
     }
 
     /// Set to what it is already, the low-pass changes nothing: no step is added, and what was
@@ -299,7 +299,7 @@ mod lfe_lowpass_tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}), "off already");
         e.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(soundcraft_mix::lfe_lowpass_hz(e.session()), 120.0, "Redo was kept");
+        assert_eq!(orion_mix::lfe_lowpass_hz(e.session()), 120.0, "Redo was kept");
         let steps = e.undo_history().len();
         assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
         assert_eq!(e.undo_history().len(), steps, "and no step was added");

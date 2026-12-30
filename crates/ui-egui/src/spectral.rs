@@ -9,10 +9,10 @@ pub(crate) mod window;
 
 use crate::SoundApp;
 use crate::localization::text;
+use orion_dsp::spectral::{self, Fill, LOWEST, Piece, Selection, Shape, Spot};
+use orion_engine::cmd::spectral::{SpectralClip, sounds_as_before, source_sound};
+use orion_model::{Clip, ClipId};
 use serde_json::{Value, json};
-use soundcraft_dsp::spectral::{self, Fill, LOWEST, Piece, Selection, Shape, Spot};
-use soundcraft_engine::cmd::spectral::{SpectralClip, sounds_as_before, source_sound};
-use soundcraft_model::{Clip, ClipId};
 use std::sync::{Arc, mpsc};
 
 type Sound = Arc<Vec<Vec<f32>>>;
@@ -252,7 +252,7 @@ impl Document {
         selection.inverted = edit == Edit::Keep;
         let work = move || match edit {
             Edit::Repair(fill) => Found { piece: spectral::repair(&sound, rate, &selection, fill), gain: 1.0, layer: false },
-            Edit::Gain(db) => Found { piece: spectral::part(&sound, rate, &selection), gain: soundcraft_dsp::db_to_gain(db) - 1.0, layer: false },
+            Edit::Gain(db) => Found { piece: spectral::part(&sound, rate, &selection), gain: orion_dsp::db_to_gain(db) - 1.0, layer: false },
             Edit::Erase | Edit::Keep | Edit::Layer => {
                 Found { piece: spectral::part(&sound, rate, &selection), gain: -1.0, layer: edit == Edit::Layer }
             }
@@ -475,7 +475,7 @@ impl SoundApp {
         p.set_preview(1.0, looped);
         p.preview(0.0, move |_| {
             let channels = sound().channels;
-            let format = soundcraft_model::ChannelFormat::for_channels(channels.len());
+            let format = orion_model::ChannelFormat::for_channels(channels.len());
             let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
             let file = craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: rate, channels }, &options).map_err(|e| e.to_string())?;
             let decoder = craft_audio::Decoder::open(file, None, &Default::default()).map_err(|e| e.to_string())?;

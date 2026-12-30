@@ -1,15 +1,15 @@
 use super::gain_line::SLIDE;
 use super::layout::{sample_at, x_of};
 use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
-use soundcraft_model::TrackPlugins;
+use orion_model::TrackPlugins;
 
 /// What the lane's line and breakpoints are: its view's, or the volume's trim while View › Automation › Trim Playlist is on.
 pub(super) fn viewed(s: &Session, track: &Track) -> Option<AutoParam> {
-    soundcraft_model::parse_auto_param(&track.view).map(|p| or_trim(s, p))
+    orion_model::parse_auto_param(&track.view).map(|p| or_trim(s, p))
 }
 
 fn or_trim(s: &Session, p: AutoParam) -> AutoParam {
-    if p == AutoParam::Volume && s.edit.flag("view.automation.trim_playlist") { soundcraft_engine::cmd::trim_param() } else { p }
+    if p == AutoParam::Volume && s.edit.flag("view.automation.trim_playlist") { orion_engine::cmd::trim_param() } else { p }
 }
 
 fn is_trim(p: &AutoParam) -> bool {
@@ -38,7 +38,7 @@ const COMPOSITE_COLOR: Color32 = Color32::from_rgb(110, 220, 255);
 
 /// The volume with its trim, as it is played.
 fn composite(painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
-    let trim = soundcraft_engine::cmd::trim_param();
+    let trim = orion_engine::cmd::trim_param();
     let at = |p: &AutoParam, at: Samples| {
         let set = set_value(track, p);
         track.lane(p).filter(|l| !l.points.is_empty()).map_or(set, |l| l.value_at(at, set))
@@ -193,9 +193,9 @@ pub(super) fn automation_id(p: &AutoParam) -> String {
     }
 }
 
-/// A slot as `soundcraft_model::parse_auto_param` reads it: a letter for 0..=25, the number beyond that.
+/// A slot as `orion_model::parse_auto_param` reads it: a letter for 0..=25, the number beyond that.
 fn slot_id(i: u8) -> String {
-    if i == soundcraft_model::INSTRUMENT_AUTO_SLOT {
+    if i == orion_model::INSTRUMENT_AUTO_SLOT {
         return "instrument".into();
     }
     if i < 26 { char::from(b'a' + i).to_string() } else { i.to_string() }
@@ -209,13 +209,13 @@ mod tests {
     #[test]
     fn an_empty_instrument_lane_runs_at_the_stored_value_or_the_default() {
         let mut s = Session::default();
-        let t = s.add_track(TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
-        let lane = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+        let t = s.add_track(TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
+        let lane = orion_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
         let track = s.track_mut(t).unwrap();
         track.instrument = None;
         assert!(set_value(track, &lane).abs() < f32::EPSILON, "no instrument");
-        track.instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
-        let default = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap().default;
+        track.instrument = Some(orion_model::Insert::new("subtractive_synth"));
+        let default = orion_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap().default;
         assert!(default > 0.0);
         assert!((set_value(track, &lane) - default).abs() < f32::EPSILON);
         track.instrument.as_mut().unwrap().params.insert("cutoff".into(), 800.0);

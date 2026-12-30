@@ -2,7 +2,7 @@
 # one plug-in more than its inserts, its preamp (`Mixer::sanitize`).
 [package]
 name = "craft-scraft-format"
-description = "SoundCraft's versioned native session document model and JSON schema"
+description = "Orion-Studio's versioned native session document model and JSON schema"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"

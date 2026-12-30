@@ -2,8 +2,8 @@
 //! no playlist menu lists, and comes back where the clip on top moves away, is trimmed or is cleared.
 
 use crate::edit::{TimeCtx, join, locked, split_clip, uncovered};
-use soundcraft_model::{Clip, ClipId, EditMode, Playlist, Session, Track, TrackId};
-use soundcraft_time::{Range, Samples};
+use orion_model::{Clip, ClipId, EditMode, Playlist, Session, Track, TrackId};
+use orion_time::{Range, Samples};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -226,8 +226,8 @@ fn forget(s: &mut Session, track: TrackId, at: usize) {
 mod tests {
     use super::*;
     use crate::Engine;
+    use orion_model::{ChannelFormat, ClipContent, TrackKind};
     use serde_json::json;
-    use soundcraft_model::{ChannelFormat, ClipContent, TrackKind};
 
     const LEN: Samples = 30_000;
 
@@ -240,15 +240,15 @@ mod tests {
         let mut e = Engine::default();
         let s = e.session_mut();
         let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; LEN as usize * 2]] };
-        let source = crate::io::add_source(s, "Long", audio, None, soundcraft_model::FileFormat::Wav);
+        let source = crate::io::add_source(s, "Long", audio, None, orion_model::FileFormat::Wav);
         let t = s.add_track(kind, ChannelFormat::Mono, None);
         let (long, short) = (s.new_clip_id(), s.new_clip_id());
         let make = |id, name: &str, start, len, pitch| {
             if kind == TrackKind::Audio {
                 return Clip::audio(id, name, source, 0, start, len);
             }
-            let mut notes = soundcraft_midi::Sequence::default();
-            notes.notes.extend((0..4).map(|n| soundcraft_midi::Note {
+            let mut notes = orion_midi::Sequence::default();
+            notes.notes.extend((0..4).map(|n| orion_midi::Note {
                 pitch,
                 velocity: 90,
                 start: n * 250,

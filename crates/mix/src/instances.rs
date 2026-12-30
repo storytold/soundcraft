@@ -1,6 +1,6 @@
 use super::strip::strip_channels;
 use super::{Plugin, SampleSource, Session, TrackId, main_channels};
-use soundcraft_model::{Insert, SourceId};
+use orion_model::{Insert, SourceId};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -31,24 +31,22 @@ pub const INSTRUMENT_SLOT: usize = usize::MAX;
 
 /// Hosted third-party plugin ids (CLAP or VST3): created off the audio thread in realtime use.
 pub fn is_third_party(id: &str) -> bool {
-    id.starts_with(soundcraft_clap_host::ID_PREFIX)
-        || id.starts_with(soundcraft_vst3_host::ID_PREFIX)
-        || id.starts_with(soundcraft_au_host::ID_PREFIX)
+    id.starts_with(orion_clap_host::ID_PREFIX) || id.starts_with(orion_vst3_host::ID_PREFIX) || id.starts_with(orion_au_host::ID_PREFIX)
 }
 
 /// Whether a hosted plugin can parse parameter text on this thread. CLAP and VST3 parsers are
 /// main-thread only; Audio Units and built-in processors parse anywhere.
 pub fn param_text_on_this_thread(id: &str) -> bool {
-    if id.starts_with(soundcraft_clap_host::ID_PREFIX) {
-        soundcraft_clap_host::param_text_on_this_thread()
-    } else if id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
-        soundcraft_vst3_host::param_text_on_this_thread()
+    if id.starts_with(orion_clap_host::ID_PREFIX) {
+        orion_clap_host::param_text_on_this_thread()
+    } else if id.starts_with(orion_vst3_host::ID_PREFIX) {
+        orion_vst3_host::param_text_on_this_thread()
     } else {
         true
     }
 }
 
-const GUITAR: &str = soundcraft_dsp::plugins::guitar::ID;
+const GUITAR: &str = orion_dsp::plugins::guitar::ID;
 
 /// Has the guitar rigs that play be the ones in `s`, the session's now: their pedals and amplifiers are in the insert's state, and
 /// change without another instance. For the control thread.
@@ -56,7 +54,7 @@ pub fn follow_rigs(s: &Session) {
     for t in &s.tracks {
         for (slot, ins) in t.mixer.inserts.iter().enumerate() {
             if let Some(ins) = ins.as_ref().filter(|i| i.plugin == GUITAR)
-                && let Some(live) = soundcraft_dsp::plugins::guitar::live(t.id.0, slot)
+                && let Some(live) = orion_dsp::plugins::guitar::live(t.id.0, slot)
             {
                 live.follow(ins.state_bytes().as_deref());
             }
@@ -69,8 +67,7 @@ pub fn follow_rigs(s: &Session) {
 /// when it is given one (far longer than an audio block), and frees all of that when it goes; or the
 /// preamp, whose circuit takes as long to build, and the guitar rig, whose amplifiers do.
 pub fn made_outside(ins: &Insert) -> bool {
-    is_third_party(&ins.plugin)
-        || [soundcraft_dsp::plugins::convolution::INFO.id, soundcraft_dsp::plugins::valvra::ID, GUITAR].contains(&ins.plugin.as_str())
+    is_third_party(&ins.plugin) || [orion_dsp::plugins::convolution::INFO.id, orion_dsp::plugins::valvra::ID, GUITAR].contains(&ins.plugin.as_str())
 }
 
 /// A plugin instance a session needs that is made off the audio thread in realtime use: which
@@ -83,7 +80,7 @@ pub struct InstanceSpec {
     pub id: String,
     /// Channel count the instance is prepared for.
     pub ch: usize,
-    /// Decoded [`Insert::state`](soundcraft_model::Insert::state).
+    /// Decoded [`Insert::state`](orion_model::Insert::state).
     pub state: Option<Vec<u8>>,
     /// The source a built-in insert plays as its impulse response, when its audio is there.
     pub impulse: Option<SourceId>,
@@ -102,7 +99,7 @@ pub struct PreparedInstance {
 
 /// The channel count the instance in `slot` of `t` (an insert index or [`INSTRUMENT_SLOT`]) is made for. An instrument
 /// has a stereo output on a mono track too.
-pub fn instance_channels(t: &soundcraft_model::Track, main_ch: usize, slot: usize) -> usize {
+pub fn instance_channels(t: &orion_model::Track, main_ch: usize, slot: usize) -> usize {
     let ch = strip_channels(t, main_ch);
     if slot == INSTRUMENT_SLOT { ch.max(2) } else { ch }
 }
@@ -174,7 +171,7 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
         return Some(NewInstance { plugin, refused_state: false });
     }
     let mut made = create_instance_for(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch, false, spec.keyed)?;
-    if spec.id == soundcraft_dsp::plugins::valvra::ID
+    if spec.id == orion_dsp::plugins::valvra::ID
         && let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref())
     {
         // It is made ready for its settings, not for the defaults and then for them.
@@ -221,11 +218,11 @@ pub(crate) fn create_ara_instance(
     id: &str,
     state: Option<&[u8]>,
     s: &Session,
-    t: &soundcraft_model::Track,
+    t: &orion_model::Track,
     slot: usize,
     setup: InstanceSetup,
 ) -> Option<Box<dyn Plugin>> {
-    if !crate::takes_ara(t, slot) || !id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+    if !crate::takes_ara(t, slot) || !id.starts_with(orion_vst3_host::ID_PREFIX) {
         return None;
     }
     #[cfg(test)]
@@ -236,18 +233,17 @@ pub(crate) fn create_ara_instance(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn hosted_ara_instance(_: &str, _: Option<&[u8]>, _: &Session, _: &soundcraft_model::Track, _: InstanceSetup) -> Option<Box<dyn Plugin>> {
+fn hosted_ara_instance(_: &str, _: Option<&[u8]>, _: &Session, _: &orion_model::Track, _: InstanceSetup) -> Option<Box<dyn Plugin>> {
     None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn hosted_ara_instance(id: &str, state: Option<&[u8]>, s: &Session, t: &soundcraft_model::Track, setup: InstanceSetup) -> Option<Box<dyn Plugin>> {
-    if !soundcraft_vst3_host::speaks_ara(id) {
+fn hosted_ara_instance(id: &str, state: Option<&[u8]>, s: &Session, t: &orion_model::Track, setup: InstanceSetup) -> Option<Box<dyn Plugin>> {
+    if !orion_vst3_host::speaks_ara(id) {
         return None;
     }
-    let setup =
-        soundcraft_vst3_host::AraSetup { sample_rate: setup.sample_rate, max_block: setup.max_block, channels: setup.ch, offline: setup.offline };
-    match soundcraft_vst3_host::create_ara(id, &crate::ara_track(s, t), state, setup) {
+    let setup = orion_vst3_host::AraSetup { sample_rate: setup.sample_rate, max_block: setup.max_block, channels: setup.ch, offline: setup.offline };
+    match orion_vst3_host::create_ara(id, &crate::ara_track(s, t), state, setup) {
         Ok(p) => p.map(|p| Box::new(p) as Box<dyn Plugin>),
         Err(e) => {
             log::warn!("{e}; using it as an ordinary insert");
@@ -283,10 +279,10 @@ pub(crate) fn create_instance_for(
 /// Whether two saved states of the hosted plugin `id` hold the same settings. A VST3 plugin's state also has a part for
 /// what its editor shows, which is not compared.
 pub fn same_settings(id: &str, a: &[u8], b: &[u8]) -> bool {
-    if !id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+    if !id.starts_with(orion_vst3_host::ID_PREFIX) {
         return a == b;
     }
-    soundcraft_vst3_host::component_state(a) == soundcraft_vst3_host::component_state(b)
+    orion_vst3_host::component_state(a) == orion_vst3_host::component_state(b)
 }
 
 /// How often a strip's plugins were taken out of the signal path for putting out NaN or infinity.
@@ -320,8 +316,5 @@ pub(crate) fn create_plugin(id: &str) -> Option<Box<dyn Plugin>> {
             return None;
         }
     }
-    soundcraft_dsp::create(id)
-        .or_else(|| soundcraft_clap_host::create(id))
-        .or_else(|| soundcraft_vst3_host::create(id))
-        .or_else(|| soundcraft_au_host::create(id))
+    orion_dsp::create(id).or_else(|| orion_clap_host::create(id)).or_else(|| orion_vst3_host::create(id)).or_else(|| orion_au_host::create(id))
 }

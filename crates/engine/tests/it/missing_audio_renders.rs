@@ -2,10 +2,10 @@
 //! into the clip's audio: the clip would stay silent after the file is back.
 
 use craft_audio::AudioBuffer;
+use orion_engine::{Engine, io};
+use orion_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackId, TrackKind};
+use orion_time::Range;
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackId, TrackKind};
-use soundcraft_time::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -17,7 +17,7 @@ fn with_missing_audio(dir: &Path) -> (Engine, u64, ClipId) {
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
     let source = io::add_source(s, "Take", buf, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Take", source, 0, 0, 48_000));
+    orion_engine::edit::place_clip(s, track, Clip::audio(id, "Take", source, 0, 0, 48_000));
     let path = dir.join("Song.scraft");
     io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     std::fs::remove_file(dir.join("Audio Files/Take.wav")).unwrap();
@@ -73,7 +73,7 @@ fn strip_silence_still_works_beside_a_locked_clip_whose_file_is_missing() {
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![[vec![0.25; 24_000], vec![0.0; 24_000]].concat()] };
     let source = io::add_source(s, "Riff", buf, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, TrackId(track), Clip::audio(id, "Riff", source, 0, 48_000, 48_000));
+    orion_engine::edit::place_clip(s, TrackId(track), Clip::audio(id, "Riff", source, 0, 48_000, 48_000));
     let params = json!({"tracks": [track], "start": 0, "end": 96_000, "pad_before_ms": 0, "pad_after_ms": 0});
     e.execute("edit.strip_silence", &params).unwrap();
     let left: Vec<_> = e.session().track(TrackId(track)).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
@@ -90,7 +90,7 @@ fn the_strip_silence_preview_still_shows_the_clips_that_can_be_read() {
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
     let source = io::add_source(s, "Riff", buf, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Riff", source, 0, 0, 48_000));
+    orion_engine::edit::place_clip(s, track, Clip::audio(id, "Riff", source, 0, 0, 48_000));
     let range = Range::new(0, 48_000);
     let shown = |t| io::strip_silence_ranges(e.session(), t, range, -40.0, 100, (0, 0), &AtomicBool::new(false)).unwrap();
     assert_eq!((shown(track), shown(TrackId(gone))), (vec![range], vec![]));
@@ -115,7 +115,7 @@ fn commit_refuses_a_missing_sample_only_where_it_is_heard() {
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
     let source = io::add_source(s, "Riff", buf, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Riff", source, 0, 0, 4_800));
+    orion_engine::edit::place_clip(s, track, Clip::audio(id, "Riff", source, 0, 0, 4_800));
     e.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": "ir_reverb"})).unwrap();
     for bypass in [false, true] {
         let reverb = e.session_mut().track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap();

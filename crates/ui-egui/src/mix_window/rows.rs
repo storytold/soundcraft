@@ -18,7 +18,7 @@ const EDGE: f32 = 4.0;
 
 /// How many insert slots a track has, and how many sends.
 pub(super) const SLOTS: usize = 10;
-const _: () = assert!(soundcraft_model::INSERT_SLOTS == SLOTS && soundcraft_model::SEND_SLOTS == SLOTS);
+const _: () = assert!(orion_model::INSERT_SLOTS == SLOTS && orion_model::SEND_SLOTS == SLOTS);
 
 /// The sections with a number of rows of their own, and how many they have.
 const SECTIONS: [(&str, usize); 3] = [("inserts", SLOTS), ("sends", SLOTS), ("io", 3)];

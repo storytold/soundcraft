@@ -4,28 +4,27 @@
 use egui::{Key, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_model::TrackId;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
-fn harness(engine: soundcraft_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
+fn harness(engine: orion_engine::Engine, window: MainWindow) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = window;
     app.run("track.height", json!({"tracks": ["Vox"], "height": "medium"})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
 
-fn vox() -> soundcraft_engine::Engine {
-    let mut engine = soundcraft_engine::Engine::default();
+fn vox() -> orion_engine::Engine {
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     engine
 }
@@ -35,9 +34,9 @@ fn vox_id(h: &Harness<SoundApp>) -> TrackId {
 }
 
 /// Two built-in effects from one category, and the category's menu label.
-fn two_effects() -> (String, &'static soundcraft_dsp::PluginInfo, &'static soundcraft_dsp::PluginInfo) {
-    let first = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
-    let other = soundcraft_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
+fn two_effects() -> (String, &'static orion_dsp::PluginInfo, &'static orion_dsp::PluginInfo) {
+    let first = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let other = orion_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
     (format!("{:?}", first.category), first, other)
 }
 
@@ -137,7 +136,7 @@ fn replacing_a_filled_insert_opens_the_new_plugin() {
 }
 
 /// #1979: a filled insert with `first` in slot A, its first parameter moved off its default.
-fn filled_with_a_tweak(first: &soundcraft_dsp::PluginInfo) -> (soundcraft_engine::Engine, String, f32) {
+fn filled_with_a_tweak(first: &orion_dsp::PluginInfo) -> (orion_engine::Engine, String, f32) {
     let mut engine = vox();
     let track = engine.session().tracks[0].id;
     engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": first.id})).unwrap();
@@ -305,8 +304,8 @@ fn the_hosted_format_submenus_open_on_hover() {
         h.get_by_label(format).hover();
         h.run_steps(3);
         let vendors = match format {
-            "CLAP" => effect_vendors(soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
-            _ => effect_vendors(soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
+            "CLAP" => effect_vendors(orion_clap_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
+            _ => effect_vendors(orion_vst3_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
         };
         let scan = format!("Scan {format}");
         let shown = h.query_by_label(&scan).is_some()

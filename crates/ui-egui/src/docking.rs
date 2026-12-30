@@ -93,7 +93,7 @@ fn tabs(panel: Panel) -> Node<Panel> {
 
 /// The id the Edit or Mix dock area is drawn under.
 pub fn area_id(window: crate::MainWindow) -> egui::Id {
-    egui::Id::unique(("soundcraft-docking", window == crate::MainWindow::Edit))
+    egui::Id::unique(("orion-docking", window == crate::MainWindow::Edit))
 }
 
 /// A dock on `side` with one column holding `panel`.
@@ -222,7 +222,7 @@ fn canvas_placement(node: &Node<Panel>) -> Option<Result<(), &'static str>> {
     }
 }
 
-/// Check a workspace against craft-behavior's rules and SoundCraft's own: saved settings cannot
+/// Check a workspace against craft-behavior's rules and Orion-Studio's own: saved settings cannot
 /// float, hide, collapse or share the protected document view.
 pub fn validate(workspace: &Workspace) -> Result<(), String> {
     workspace.validate().map_err(|error| error.to_string())?;
@@ -496,7 +496,7 @@ impl DockOperation {
 }
 
 /// Run a docking command. A hidden panel that is opened or activated comes back with
-/// [`set_visible`], so it gets SoundCraft's default place when it has no recorded one.
+/// [`set_visible`], so it gets Orion-Studio's default place when it has no recorded one.
 fn run(workspace: &mut Workspace, command: &DockCommand) -> Result<(), String> {
     let action = match command {
         DockCommand::Operation(DockOperation::Open { panel } | DockOperation::Activate { panel }) if !workspace.layout().contains(panel) => {
@@ -821,7 +821,7 @@ struct DockSpecs {
 impl PanelSpecs<Panel> for DockSpecs {
     fn spec(&self, panel: &Panel) -> PanelSpec {
         let label = Panel::ALL.iter().position(|p| p == panel).and_then(|index| self.labels.get(index)).cloned().unwrap_or_default();
-        // Every panel is SoundCraft's own egui code: the dock runs it with the window's style.
+        // Every panel is Orion-Studio's own egui code: the dock runs it with the window's style.
         let spec = PanelSpec::new(label).limits(panel_limits(panel)).host_body();
         if *panel == Panel::Canvas { spec.canvas() } else { spec }
     }
@@ -919,7 +919,7 @@ impl DockPanels<Panel> for Panels<'_> {
             }
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
-                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
+                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("orion-midi-body"), ui.max_rect()));
                 let least = crate::midi_editor::least_size(app.engine.session());
                 minimum_body(ui, least, |ui| crate::midi_editor::docked(app, ui));
             }
@@ -984,7 +984,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     // The MIDI body's rect stands for a piano roll on screen (the arrow keys go to it), so only a
     // frame that draws the panel records one: open behind another tab, the old rect is gone.
     if edit {
-        ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
+        ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("orion-midi-body")));
     }
     refresh_specs(app);
     let fitted = fit_floating(&workspace, ui.available_rect_before_wrap());
@@ -1068,7 +1068,7 @@ mod tests {
     /// adds no second copy, and neither does turning the separate window on after it was opened in Mix.
     #[test]
     fn the_slot_panel_lives_in_one_layout_at_a_time() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.ui.window = crate::MainWindow::Mix;
         app.ui.show_plugin_slot = true;
         let mut mix = app.ui.mix_docking.clone();
@@ -1089,7 +1089,7 @@ mod tests {
     /// With one main window, the panel follows to the layout on screen instead of staying in the hidden one.
     #[test]
     fn the_slot_panel_moves_to_the_layout_on_screen() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.ui.window = crate::MainWindow::Mix;
         app.ui.show_plugin_slot = true;
         sync_both(&mut app);

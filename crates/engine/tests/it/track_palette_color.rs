@@ -1,8 +1,8 @@
+use orion_engine::Engine;
+use orion_model::{ChannelFormat, PALETTE_LEN, Session, TRACK_COLORS, TrackKind, palette_index_color};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, PALETTE_LEN, Session, TRACK_COLORS, TrackKind, palette_index_color};
 
-fn keys() -> (Engine, soundcraft_model::TrackId) {
+fn keys() -> (Engine, orion_model::TrackId) {
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Keys"));
     (Engine::new(session), track)

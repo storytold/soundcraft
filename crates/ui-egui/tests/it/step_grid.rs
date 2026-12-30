@@ -6,9 +6,9 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_engine::cmd::MidiEditorView;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_engine::cmd::MidiEditorView;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 const KICK: &str = "Bass Drum 1 (C1)";
 const SNARE: &str = "Acoustic Snare (D1)";
@@ -23,7 +23,7 @@ fn harness_with(length: i64, open: bool) -> Harness<'static, SoundApp> {
 }
 
 fn harness_sized(length: i64, open: bool, width: f32) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let r = app.engine.execute("track.new", &json!({"kind": "instrument", "name": "Drums", "instrument": "drum_synth"})).unwrap();
     let track = r["tracks"][0].as_u64().unwrap();
     let clip = app.engine.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": length})).unwrap()["clip"].as_u64().unwrap();
@@ -31,7 +31,7 @@ fn harness_sized(length: i64, open: bool, width: f32) -> Harness<'static, SoundA
     if open {
         app.run("window.step_grid", json!({"value": true})).unwrap();
     }
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -52,9 +52,9 @@ fn focused_label(h: &Harness<'_, SoundApp>) -> Option<String> {
 }
 
 fn notes(h: &Harness<'_, SoundApp>) -> Vec<(u64, i64)> {
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     match h.state().engine.session().find_clip(clip).map(|(_, c)| &c.content) {
-        Some(soundcraft_model::ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (u64::from(n.pitch), n.start)).collect(),
+        Some(orion_model::ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (u64::from(n.pitch), n.start)).collect(),
         _ => Vec::new(),
     }
 }
@@ -317,7 +317,7 @@ fn a_row_that_vanishes_on_another_page_leaves_a_cell_to_focus() {
     press(&mut h, Key::Space);
     assert!(h.query_by_label("Steps 17–32 of 48").is_some());
     // High Tom (D2) is not in the default kit: clicking its step turns it on and then off again, and its row goes.
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 50, "step": 19, "on": true})).unwrap();
     h.run_steps(3);
     fn cell<'a>(h: &'a Harness<'_, SoundApp>) -> Option<egui_kittest::Node<'a>> {
@@ -349,7 +349,7 @@ fn switching_to_a_shorter_clip_leaves_a_cell_to_focus() {
     press(&mut h, Key::Space);
     press(&mut h, Key::Space);
     assert_eq!(focused_label(&h), Some(format!("{KICK}, step 33")), "the last page hands focus to the cell");
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     h.state_mut().engine.execute("edit.trim_clip", &json!({"clip": clip.0, "end": 192_000})).unwrap();
     h.run_steps(4);
     assert!(h.query_by_label("Steps 17–32 of 32").is_some(), "the page follows the clip");
@@ -382,7 +382,7 @@ fn with_no_clip_the_step_view_shows_no_grid_and_keeps_the_view() {
 #[test]
 fn opened_without_a_clip_the_grid_takes_no_focus_when_a_clip_is_selected_later() {
     let mut h = harness_sized(96_000, false, 1600.0);
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     h.state_mut().run("edit.select", json!({"clips": [], "tracks": []})).unwrap();
     h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
     h.run_steps(3);
@@ -397,7 +397,7 @@ fn opened_without_a_clip_the_grid_takes_no_focus_when_a_clip_is_selected_later()
 #[test]
 fn a_step_edit_keeps_the_piano_roll_selection_on_its_note() {
     let mut h = harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     for step in [0, 4] {
         h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 36, "step": step, "on": true})).unwrap();
     }
@@ -414,7 +414,7 @@ fn a_step_edit_keeps_the_piano_roll_selection_on_its_note() {
 #[test]
 fn a_step_edit_from_a_command_keeps_the_piano_roll_selection_on_its_note() {
     let mut h = harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 36, "step": 4, "on": true})).unwrap();
     h.state_mut().midi.clip = Some(clip);
     h.state_mut().midi.selected = vec![0];
@@ -426,7 +426,7 @@ fn a_step_edit_from_a_command_keeps_the_piano_roll_selection_on_its_note() {
 #[test]
 fn many_rows_scroll_and_the_focused_row_stays_in_view() {
     let mut h = harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     for pitch in 50..80 {
         h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": pitch, "step": 0, "on": true})).unwrap();
     }
@@ -442,7 +442,7 @@ fn many_rows_scroll_and_the_focused_row_stays_in_view() {
 /// Steps 1, 5 and 9 of the bass drum row on, at velocity 100.
 fn lane_harness() -> Harness<'static, SoundApp> {
     let mut h = harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     for step in [0, 4, 8] {
         h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 36, "step": step, "on": true})).unwrap();
     }
@@ -459,9 +459,9 @@ fn bar_value(h: &Harness<'_, SoundApp>, step: u32) -> Option<f64> {
 }
 
 fn velocities(h: &Harness<'_, SoundApp>) -> Vec<(i64, u8)> {
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     match h.state().engine.session().find_clip(clip).map(|(_, c)| &c.content) {
-        Some(soundcraft_model::ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (n.start, n.velocity)).collect(),
+        Some(orion_model::ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| (n.start, n.velocity)).collect(),
         _ => Vec::new(),
     }
 }
@@ -536,7 +536,7 @@ fn a_jump_across_columns_fills_the_on_steps_in_between_as_one_undo_step() {
 #[test]
 fn drawing_across_sixteen_on_steps_is_one_undo_step() {
     let mut h = harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     for step in 0..16 {
         h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 36, "step": step, "on": true})).unwrap();
     }
@@ -556,7 +556,7 @@ fn drawing_across_sixteen_on_steps_is_one_undo_step() {
 #[test]
 fn the_lane_follows_the_page_and_edits_a_step_beyond_the_first_sixteen() {
     let mut h = harness_with(288_000, true);
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 36, "step": 19, "on": true})).unwrap();
     h.run_steps(3);
     assert_eq!(h.query_all_by_role(Role::Meter).count(), 0, "page 1 has no bar for a step on page 2");
@@ -606,7 +606,7 @@ fn a_second_press_right_after_the_first_is_its_own_undo_step() {
 #[test]
 fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
     let mut h = lane_harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     // Two notes at the same place: the lane changes the louder one, and below the other's velocity it keeps its place.
     let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": 110});
     h.state_mut().engine.execute("midi.note_add", &p).unwrap();
@@ -631,7 +631,7 @@ fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
 #[test]
 fn two_downward_drags_past_the_other_note_stay_on_one_note() {
     let mut h = lane_harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": 110});
     h.state_mut().engine.execute("midi.note_add", &p).unwrap();
     h.run_steps(2);
@@ -656,7 +656,7 @@ fn two_downward_drags_past_the_other_note_stay_on_one_note() {
 #[test]
 fn a_held_drag_does_not_change_another_note_once_its_own_has_moved() {
     let mut h = lane_harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     for velocity in [110, 120] {
         let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": velocity});
         h.state_mut().engine.execute("midi.note_add", &p).unwrap();
@@ -676,7 +676,7 @@ fn a_held_drag_does_not_change_another_note_once_its_own_has_moved() {
 #[test]
 fn a_held_drag_ends_when_the_clip_moves_and_other_notes_fall_in_its_columns() {
     let mut h = lane_harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     // Off the grid: the first lies in step 5 and the second in step 6, until the clip starts a little late.
     for start in [1000, 1320] {
         h.state_mut().engine.execute("midi.note_add", &json!({"clip": clip.0, "pitch": 36, "start_ticks": start, "length_ticks": 120})).unwrap();
@@ -789,7 +789,7 @@ fn a_press_that_changes_nothing_adds_no_undo_step() {
 fn in_a_narrow_editor_end_and_home_scroll_the_focused_step_into_view() {
     let mut h = harness_sized(96_000, true, NARROW);
     let focused_x = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Cell).find(|n| n.is_focused()).expect("a cell has focus").rect().x_range();
-    let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI Editor is drawn");
+    let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("orion-midi-body"))).expect("the MIDI Editor is drawn");
     let start = focused_x(&h);
     assert!(h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 16")).rect().max.x > body.max.x, "the grid is wider than the editor");
     press(&mut h, Key::End);
@@ -840,7 +840,7 @@ fn the_playing_step_is_exposed_to_screen_readers() {
     let mut h = harness();
     let at = {
         let s = h.state().engine.session();
-        s.tempo.tick_to_samples(3 * soundcraft_time::TICKS_PER_QUARTER / 4, s.sample_rate)
+        s.tempo.tick_to_samples(3 * orion_time::TICKS_PER_QUARTER / 4, s.sample_rate)
     };
     h.state_mut().engine.transport.playing = true;
     h.state_mut().engine.transport.position = at;
@@ -853,7 +853,7 @@ fn the_playing_step_is_exposed_to_screen_readers() {
 /// Starts the clip `ticks` after the first bar line, with a drum on in each of the first six steps.
 fn harness_off_the_beat(ticks: i64) -> Harness<'static, SoundApp> {
     let mut h = harness();
-    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
     let e = &mut h.state_mut().engine;
     let at = e.session().tempo.tick_to_samples(ticks, e.session().sample_rate);
     e.session_mut().find_clip_mut(clip).unwrap().start = at;
@@ -871,14 +871,14 @@ fn cell(h: &Harness<'_, SoundApp>, step: u32) -> egui::Rect {
 #[test]
 fn the_beats_of_the_song_are_set_apart_in_a_clip_that_starts_between_them() {
     // The clip starts on the third sixteenth of a beat: the next beat is its third step.
-    let h = harness_off_the_beat(soundcraft_time::TICKS_PER_QUARTER / 2);
+    let h = harness_off_the_beat(orion_time::TICKS_PER_QUARTER / 2);
     let gap = |step: u32| cell(&h, step + 1).min.x - cell(&h, step).max.x;
     assert!(gap(2) > gap(1) && gap(6) > gap(5) && gap(2) > gap(4), "the wider gaps are where the beats begin");
 }
 
 #[test]
 fn a_first_step_that_starts_before_the_clip_says_so_and_the_lane_edits_its_note() {
-    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    let h16 = orion_time::TICKS_PER_QUARTER / 4;
     // A third of a step late, so the first step starts before the clip.
     let mut h = harness_off_the_beat(h16 / 3);
     let described =
@@ -903,7 +903,7 @@ fn a_first_step_that_starts_before_the_clip_says_so_and_the_lane_edits_its_note(
 
 #[test]
 fn the_playing_step_follows_the_beat_in_a_clip_that_starts_off_it() {
-    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    let h16 = orion_time::TICKS_PER_QUARTER / 4;
     let mut h = harness_off_the_beat(h16 / 3);
     for (tick, playing) in [(h16 / 2, 1), (h16 + 4, 2), (2 * h16 - 4, 2), (4 * h16 + 4, 5)] {
         let s = h.state().engine.session();
@@ -923,7 +923,7 @@ fn the_playing_step_follows_the_beat_in_a_clip_that_starts_off_it() {
 
 #[test]
 fn the_last_step_stays_marked_until_the_clip_ends() {
-    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    let h16 = orion_time::TICKS_PER_QUARTER / 4;
     let mut h = harness_off_the_beat(h16 / 3);
     // The clip ends a third of a step after its last step does; a note there belongs to that step.
     let s = h.state().engine.session();
@@ -938,11 +938,11 @@ fn the_last_step_stays_marked_until_the_clip_ends() {
 /// A hit on each step made before the steps followed the beat: they lie one step apart from the clip's start.
 #[test]
 fn the_lane_and_a_click_change_the_hit_that_the_step_shows() {
-    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    let h16 = orion_time::TICKS_PER_QUARTER / 4;
     // A little more than half a step late, so the first step starts after the clip.
     for ticks in [h16 / 3, h16 * 5 / 8] {
         let mut h = harness();
-        let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+        let clip = orion_ui_egui::midi_editor::target_clip(h.state()).unwrap();
         let e = &mut h.state_mut().engine;
         let at = e.session().tempo.tick_to_samples(ticks, e.session().sample_rate);
         e.session_mut().find_clip_mut(clip).unwrap().start = at;

@@ -90,7 +90,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.end_row();
                     ui.label(crate::localization::text("Length"));
                     let length =
-                        soundcraft_time::format_length(e.selection.start, e.selection.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
+                        orion_time::format_length(e.selection.start, e.selection.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
                     ui.label(egui::RichText::new(length).font(mono(11.0)));
                     ui.end_row();
                 });
@@ -151,7 +151,7 @@ pub(crate) fn synchronization(app: &mut SoundApp, ui: &mut egui::Ui) {
         let to = app.clock_destination();
         let shown = to.clone().unwrap_or_else(|| text("Choose an output").into());
         let combo = egui::ComboBox::from_id_salt("beat_clock_output").width(190.0).selected_text(shown).show_ui(ui, |ui| {
-            let ports = soundcraft_playback::sync::output_ports().unwrap_or_default();
+            let ports = orion_playback::sync::output_ports().unwrap_or_default();
             if ports.is_empty() {
                 ui.label(text("No MIDI output"));
             }
@@ -200,13 +200,13 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
-    use soundcraft_engine::TransportRequest;
-    use soundcraft_model::Session;
-    use soundcraft_time::{Range, SampleRate, TICKS_PER_QUARTER, TimeFormat};
+    use orion_engine::TransportRequest;
+    use orion_model::Session;
+    use orion_time::{Range, SampleRate, TICKS_PER_QUARTER, TimeFormat};
 
     // Draw the real controls without draining their requests into an audio device.
     fn play_controls(floating: bool) -> Harness<'static, SoundApp> {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.ui.show_transport = floating;
         app.engine.session_mut().edit.loop_playback = false;
         let mut h = Harness::builder()
@@ -340,7 +340,7 @@ mod tests {
         session.edit.pre_post_roll = false;
         session.edit.flags.insert("view.transport.expanded".into());
 
-        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::new(session), None, Services::default());
         app.ui.show_transport = true;
         let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1200.0, 850.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -389,7 +389,7 @@ mod tests {
     /// and keyboard: Enter on a focused option runs its command, as a click does.
     #[test]
     fn transport_rows_are_named_toolbars_whose_buttons_work_from_the_keyboard() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.ui.show_transport = true;
         app.engine.session_mut().edit.flags.insert("view.transport.expanded".into());
         let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1200.0, 850.0)).build_ui_state(

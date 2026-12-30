@@ -231,7 +231,7 @@ impl SoundApp {
         }
         let mut claimed = false;
         // Pads take every file dropped on them: the first on the pad under the pointer, the others on the next ones.
-        let mut for_pads: Option<(soundcraft_model::TrackId, usize, Vec<String>)> = None;
+        let mut for_pads: Option<(orion_model::TrackId, usize, Vec<String>)> = None;
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
@@ -289,7 +289,7 @@ impl SoundApp {
 
     /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one
     /// undo step; a refusal goes to the status line.
-    fn drop_response(&mut self, track: soundcraft_model::TrackId, slot: usize, path: &std::path::Path) {
+    fn drop_response(&mut self, track: orion_model::TrackId, slot: usize, path: &std::path::Path) {
         match crate::dialogs::unicode(path) {
             Ok(path) => {
                 let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));

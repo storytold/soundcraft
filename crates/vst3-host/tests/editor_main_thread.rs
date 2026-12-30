@@ -3,24 +3,24 @@
 //! main thread changes without one: the view probe and the parameter round trip through the
 //! controller. On macOS one real window opens briefly to check that a hidden editor (as AppKit
 //! hides it while the app is inactive) stays open and a closed one doesn't; set
-//! `SOUNDCRAFT_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
+//! `ORION_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
 //! is otherwise exercised manually (see `installed_plugins_smoke`).
 
 mod common;
 
 fn main() {
-    soundcraft_vst3_host::register_ui_thread();
+    orion_vst3_host::register_ui_thread();
     // nextest lists custom-harness tests with `--list`; each binary here is one test.
     if std::env::args().any(|a| a == "--list") {
         println!("editor_main_thread: test");
         return;
     }
     let dir = common::fixture_dir();
-    let gain = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
+    let gain = orion_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
     choice_labels_off_the_main_thread_are_replaced(&gain);
-    let mut p = soundcraft_vst3_host::instantiate_plugin(&gain).expect("instantiate");
+    let mut p = orion_vst3_host::instantiate_plugin(&gain).expect("instantiate");
     the_view_is_probed_and_resizes_within_its_constraints(&mut p);
-    let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
+    let mut ed = orion_dsp::Plugin::editor(&mut p).expect("editor handle");
     assert!(!ed.is_open());
     assert_eq!(ed.idle().len(), 1, "the fixture's setup edit");
     // Session → editor: the controller follows (seen through the component handler round trip
@@ -37,22 +37,22 @@ fn main() {
     assert!(ed.idle().is_empty(), "reported once");
     ed.set_param("7", 1.5);
     // #599: an identity-mapped (JUCE-style) parameter shows the plugin's own text, verbatim, with
-    // its units appended once; correctly mapped parameters and choices keep SoundCraft's format.
+    // its units appended once; correctly mapped parameters and choices keep Orion-Studio's format.
     assert_eq!(ed.value_text("13", 0.375).as_deref(), Some("\u{2212}6.0 dB"));
     assert_eq!(ed.value_text("13", 1.0).as_deref(), Some("24.0 dB"));
     assert_eq!(ed.value_text("14", 0.25).as_deref(), Some("3.0 dB"), "units already in the text");
     assert_eq!(ed.value_text("7", 1.5), None);
     assert_eq!(ed.value_text("3", 1.0), None);
     assert_eq!(ed.value_text("nope", 0.5), None);
-    assert!((soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "-6.0 dB").unwrap_or(-1.0) - 0.375).abs() < 1e-6);
-    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "bad"), None);
+    assert!((orion_dsp::Plugin::value_from_text(&mut p, "13", "-6.0 dB").unwrap_or(-1.0) - 0.375).abs() < 1e-6);
+    assert_eq!(orion_dsp::Plugin::value_from_text(&mut p, "13", "bad"), None);
     // The fixture's text for "Level" has no unit, and its parser does not strip "dB". The host
     // appends the unit on the way out and takes that one suffix back off on the way in.
-    let shown = soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375).expect("level text");
+    let shown = orion_dsp::Plugin::value_text(&mut p, "13", 0.375).expect("level text");
     assert_eq!(shown, "\u{2212}6.0 dB");
-    let back = soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &shown).expect("round trip");
+    let back = orion_dsp::Plugin::value_from_text(&mut p, "13", &shown).expect("round trip");
     assert!((back - 0.375).abs() < 1e-6, "{shown} -> {back}");
-    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
+    assert_eq!(orion_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
     assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
     // The editor handle parses every mapping (not only the identity display) and reads the live
     // value, on the main thread, through the same controller. It strips one appended unit too.
@@ -84,10 +84,10 @@ fn a_plugin_that_goes_leaves_no_message_behind(gain: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
     for (mode, starts, posted) in [(1, true, 3), (3, true, 3), (2, false, 1)] {
         common::set_fixture_messages(mode);
-        let p = soundcraft_vst3_host::instantiate_plugin(gain);
+        let p = orion_vst3_host::instantiate_plugin(gain);
         assert_eq!(p.is_ok(), starts, "mode {mode}");
         if let Ok(mut p) = p {
-            soundcraft_dsp::Plugin::prepare(&mut p, 48_000.0, 64, 2);
+            orion_dsp::Plugin::prepare(&mut p, 48_000.0, 64, 2);
         }
         common::set_fixture_messages(0);
         // SAFETY: all zeros is a valid `MSG`, and `msg` is writable. Only this thread's messages are taken.
@@ -102,24 +102,24 @@ fn a_plugin_that_goes_leaves_no_message_behind(gain: &str) {
         assert_eq!(late, 0, "mode {mode}: messages for an object that is gone");
     }
     // One that failed to start is not tried again until its file is read again.
-    let file = soundcraft_vst3_host::cached().into_iter().flatten().find(|d| d.id == gain).expect("fixture").path;
-    soundcraft_vst3_host::rescan_file(&file).expect("read again");
+    let file = orion_vst3_host::cached().into_iter().flatten().find(|d| d.id == gain).expect("fixture").path;
+    orion_vst3_host::rescan_file(&file).expect("read again");
 }
 
 /// Another thread lets go of a playing plugin (the audio device's thread, of its callback). Its
 /// handles find it gone at once, but it waits for the UI thread to stop and terminate it.
 fn a_plugin_dropped_on_another_thread_goes_on_this_one(gain: &str) {
-    use soundcraft_dsp::Plugin as _;
+    use orion_dsp::Plugin as _;
     let end = |calls: Vec<String>| calls.iter().any(|c| c == "setActive(false)");
     for at_exit in [false, true] {
-        let mut p = soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate");
+        let mut p = orion_vst3_host::instantiate_plugin(gain).expect("instantiate");
         p.prepare(48_000.0, 64, 2);
         p.process(&mut [vec![0.5; 64], vec![0.5; 64]], 64);
         let mut ed = p.editor().expect("editor handle");
         common::take_fixture_calls();
         let there = std::thread::spawn(move || {
             drop(p);
-            soundcraft_vst3_host::release_dropped();
+            orion_vst3_host::release_dropped();
             common::take_fixture_calls()
         });
         let there = there.join().expect("no panic");
@@ -128,16 +128,16 @@ fn a_plugin_dropped_on_another_thread_goes_on_this_one(gain: &str) {
         assert!(ed.open().is_err(), "the plugin is gone");
         assert!(!end(common::take_fixture_calls()), "it waits for the UI thread to come by");
         if at_exit {
-            soundcraft_vst3_host::shutdown();
+            orion_vst3_host::shutdown();
         } else {
-            soundcraft_vst3_host::release_dropped();
+            orion_vst3_host::release_dropped();
         }
         assert!(end(common::take_fixture_calls()), "stopped here, at exit: {at_exit}");
     }
 }
 
 /// The view's size is probed without a window, and a resize is negotiated with the view.
-fn the_view_is_probed_and_resizes_within_its_constraints(p: &mut soundcraft_vst3_host::Vst3Plugin) {
+fn the_view_is_probed_and_resizes_within_its_constraints(p: &mut orion_vst3_host::Vst3Plugin) {
     // Editor windows are hosted on macOS, Windows and X11 (Linux, BSDs); elsewhere the probe reports "unsupported".
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(p.editor_size(), Ok((320, 240)));
@@ -153,7 +153,7 @@ fn the_view_is_probed_and_resizes_within_its_constraints(p: &mut soundcraft_vst3
 /// its choice labels are step numbers, and that info must not stay cached. The main thread, and
 /// every thread after it, gets the plugin's own labels.
 fn choice_labels_off_the_main_thread_are_replaced(gain: &str) {
-    let mode_labels = || soundcraft_vst3_host::plugin_info(gain).expect("info").param("3").expect("mode").choices.to_vec();
+    let mode_labels = || orion_vst3_host::plugin_info(gain).expect("info").param("3").expect("mode").choices.to_vec();
     let off_main = std::thread::scope(|s| s.spawn(mode_labels).join().expect("off-main lookup"));
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(off_main, ["0", "1", "2"], "off the main thread the labels cannot be read");
@@ -166,10 +166,10 @@ fn choice_labels_off_the_main_thread_are_replaced(gain: &str) {
 /// Hiding the window (AppKit does when the app deactivates) keeps the editor; the user closing it
 /// frees it.
 #[cfg(target_os = "macos")]
-fn hidden_is_not_closed(ed: &mut dyn soundcraft_dsp::PluginEditor) {
+fn hidden_is_not_closed(ed: &mut dyn orion_dsp::PluginEditor) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSScreen};
-    if std::env::var_os("SOUNDCRAFT_SKIP_GUI_TESTS").is_some_and(|v| !v.is_empty() && v != "0") {
+    if std::env::var_os("ORION_SKIP_GUI_TESTS").is_some_and(|v| !v.is_empty() && v != "0") {
         return;
     }
     let mtm = MainThreadMarker::new().expect("main thread");

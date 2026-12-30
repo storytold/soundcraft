@@ -16,8 +16,8 @@ use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
     db_to_gain,
 };
-use soundcraft_dsp::ParamAdmission;
-use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
+use orion_dsp::ParamAdmission;
+use orion_model::{AutomationLane, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -200,8 +200,8 @@ impl PluginSlot {
     /// when it was bypassed. A compressor or gate keeps its gain. A hosted one can only be reset as a
     /// whole, which would let it come back wide open, and many aren't filed under Dynamics. So of the
     /// hosted ones only those that say they hold sound are reset.
-    pub(crate) fn plays(&mut self, ins: &soundcraft_model::Insert) -> bool {
-        use soundcraft_dsp::Category::{Delay, Modulation, Reverb};
+    pub(crate) fn plays(&mut self, ins: &orion_model::Insert) -> bool {
+        use orion_dsp::Category::{Delay, Modulation, Reverb};
         let plays = ins.active && !ins.bypass && !self.failed;
         let back = std::mem::replace(&mut self.skipped, !plays) && plays;
         if back && (!is_third_party(&self.id) || matches!(self.plugin.info().category, Delay | Reverb | Modulation)) {
@@ -211,7 +211,7 @@ impl PluginSlot {
     }
 
     /// The part of the audio device that the plugin plays through, if it does.
-    pub(crate) fn hardware(&mut self) -> Option<&mut soundcraft_dsp::plugins::relay::HardwareIo> {
+    pub(crate) fn hardware(&mut self) -> Option<&mut orion_dsp::plugins::relay::HardwareIo> {
         if self.hardware { self.plugin.hardware() } else { None }
     }
 
@@ -672,7 +672,7 @@ impl SlotCtx<'_> {
     }
 
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.
-    pub(crate) fn make(&mut self, s: &Session, track: &Track, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
+    pub(crate) fn make(&mut self, s: &Session, track: &Track, idx: usize, ins: &orion_model::Insert, ch: usize) -> Option<PluginSlot> {
         let t = track.id;
         let third = is_third_party(&ins.plugin);
         let keyed = crate::key::heard_source(s, track, ins).is_some();
@@ -696,7 +696,7 @@ impl SlotCtx<'_> {
             return Some(slot);
         } else {
             self.offered.made_here();
-            let state = if third || ins.plugin == soundcraft_dsp::plugins::guitar::ID { ins.state_bytes() } else { None };
+            let state = if third || ins.plugin == orion_dsp::plugins::guitar::ID { ins.state_bytes() } else { None };
             let setup = InstanceSetup { sample_rate: self.sr, max_block: self.mb, ch, offline: self.offline };
             match create_ara_instance(&ins.plugin, state.as_deref(), s, track, idx, setup) {
                 Some(p) => Some(p),
@@ -729,7 +729,7 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
     /// The loop that playback goes round, or would.
-    pub(crate) cycle: Option<soundcraft_time::Range>,
+    pub(crate) cycle: Option<orion_time::Range>,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
     /// What ghosts play into the busses, for the auxes that are ghosts too.
@@ -874,8 +874,8 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block, tra
 }
 
 /// What the ARA plugin in `slot` made of `clip` in this block, if it renders it.
-fn edited_sound<'a>(slot: Option<&'a mut Option<PluginSlot>>, clip: &soundcraft_model::Clip) -> Option<&'a [Vec<f32>]> {
-    let ara: &'a dyn soundcraft_dsp::ara::AraRenderer = slot?.as_mut()?.plugin.ara()?;
+fn edited_sound<'a>(slot: Option<&'a mut Option<PluginSlot>>, clip: &orion_model::Clip) -> Option<&'a [Vec<f32>]> {
+    let ara: &'a dyn orion_dsp::ara::AraRenderer = slot?.as_mut()?.plugin.ara()?;
     ara.lane(clip.id.0).map(|l| ara.output(l))
 }
 
@@ -1110,16 +1110,16 @@ pub(crate) fn settle_inserts(s: &Session, t: &Track, strip: &mut Strip, pos: Sam
 }
 
 /// The plug-ins of `t` in the order the sound goes through them, each with its slot: the preamp, then the inserts.
-fn in_order(t: &Track) -> impl Iterator<Item = (usize, &Option<soundcraft_model::Insert>)> {
+fn in_order(t: &Track) -> impl Iterator<Item = (usize, &Option<orion_model::Insert>)> {
     let all = || t.mixer.inserts.iter().enumerate();
-    all().skip(soundcraft_model::PREAMP_SLOT).chain(all().take(soundcraft_model::PREAMP_SLOT))
+    all().skip(orion_model::PREAMP_SLOT).chain(all().take(orion_model::PREAMP_SLOT))
 }
 
 /// Whether the session moves a knob of insert `i` of `t`: a lane drives one, or the insert
 /// stores another value than the plugin came back with.
-fn moves_knobs(t: &Track, ins: &soundcraft_model::Insert, i: usize, slot: &PluginSlot) -> bool {
+fn moves_knobs(t: &Track, ins: &orion_model::Insert, i: usize, slot: &PluginSlot) -> bool {
     let driven =
-        |l: &soundcraft_model::AutomationLane| !l.points.is_empty() && matches!(l.param, AutoParam::Plugin { slot, .. } if usize::from(slot) == i);
+        |l: &orion_model::AutomationLane| !l.points.is_empty() && matches!(l.param, AutoParam::Plugin { slot, .. } if usize::from(slot) == i);
     // A value takes a rounding trip through the plugin's own range.
     let moved = |(id, value): (&String, &f32)| slot.plugin.param(id).is_some_and(|now| (now - value).abs() > 1e-4 * value.abs().max(1.0));
     (t.mixer.automation_mode.reads() && t.automation.iter().any(driven)) || ins.params.iter().any(moved)
@@ -1398,12 +1398,12 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
     strip.latency = latency.min(MAX_LATENCY);
 }
 
-pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
+pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &orion_model::Insert, t: &Track, i: usize, pos: Samples) {
     apply_params_at(slot, ins, t, i, pos, pos);
 }
 
 /// Sets the parameters for `pos`, inside a block that starts at `block`.
-pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, block: Samples, pos: Samples) {
+pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &orion_model::Insert, t: &Track, i: usize, block: Samples, pos: Samples) {
     // Automation lanes address insert slots by index and the instrument (`INSTRUMENT_SLOT`) by
     // `INSTRUMENT_AUTO_SLOT`, so the instrument never picks up slot A's lanes.
     // Out-of-range inserts still apply stored values, but release all holds and skip audition.
@@ -1626,10 +1626,10 @@ fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: S
 /// one lacks goes back to the plugin's default (its real baseline). A third-party plugin keeps such
 /// a value, as before: its baseline is its saved state, which is too costly to reload on the audio
 /// thread for one key. The cache only grows its allocation when the map does.
-fn prepare_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) {
+fn prepare_values(slot: &mut PluginSlot, ins: &orion_model::Insert) {
     let same = slot.applied.len() == ins.params.len() && ins.params.keys().zip(&slot.applied).all(|(k, (n, _))| name_key(k) == *n);
     if !same {
-        let defaults: &[soundcraft_dsp::ParamInfo] = if crate::is_third_party(&slot.id) { &[] } else { slot.plugin.info().params };
+        let defaults: &[orion_dsp::ParamInfo] = if crate::is_third_party(&slot.id) { &[] } else { slot.plugin.info().params };
         for pi in defaults {
             if !ins.params.contains_key(pi.id) && slot.applied.iter().any(|(n, _)| *n == name_key(pi.id)) {
                 slot.plugin.set_param(pi.id, pi.default);
@@ -1645,12 +1645,7 @@ fn prepare_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) {
 }
 
 /// Send changed stored targets in this part of the map, stopping at the first refusal.
-fn apply_values(
-    slot: &mut PluginSlot,
-    ins: &soundcraft_model::Insert,
-    range: std::ops::Range<usize>,
-    mut value: impl FnMut(&str, f32) -> f32,
-) -> bool {
+fn apply_values(slot: &mut PluginSlot, ins: &orion_model::Insert, range: std::ops::Range<usize>, mut value: impl FnMut(&str, f32) -> f32) -> bool {
     if range.is_empty() {
         return true;
     }
@@ -1680,7 +1675,7 @@ fn apply_values(
 #[cfg(test)]
 mod apply_params_tests {
     use super::*;
-    use soundcraft_model::{AutomationLane, Insert};
+    use orion_model::{AutomationLane, Insert};
     use std::sync::Mutex;
 
     /// A built-in gain that logs every parameter set.
@@ -1693,7 +1688,7 @@ mod apply_params_tests {
     }
 
     impl Plugin for Recorder {
-        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        fn info(&self) -> &'static orion_dsp::PluginInfo {
             self.inner.info()
         }
         fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
@@ -1741,7 +1736,7 @@ mod apply_params_tests {
     fn recorder_of_with_admission(id: &str, first: Option<ParamAdmission>) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin =
-            Box::new(Recorder { inner: soundcraft_dsp::create(id).unwrap(), sets: Arc::clone(&sets), first, retry_remaining: 0, block_budget: None });
+            Box::new(Recorder { inner: orion_dsp::create(id).unwrap(), sets: Arc::clone(&sets), first, retry_remaining: 0, block_budget: None });
         (PluginSlot::new(id.into(), 2, plugin), sets)
     }
 
@@ -1807,7 +1802,7 @@ mod apply_params_tests {
         }
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder {
-            inner: soundcraft_dsp::create("gain").unwrap(),
+            inner: orion_dsp::create("gain").unwrap(),
             sets: Arc::clone(&sets),
             first: None,
             retry_remaining: 3,
@@ -1851,7 +1846,7 @@ mod apply_params_tests {
     }
 
     impl Plugin for QueueGain {
-        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        fn info(&self) -> &'static orion_dsp::PluginInfo {
             self.gain.info()
         }
         fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
@@ -1879,7 +1874,7 @@ mod apply_params_tests {
         let track = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
         let track = session.track_mut(track).unwrap();
         let full = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let plugin = QueueGain { gain: soundcraft_dsp::create("gain").unwrap(), full: Arc::clone(&full) };
+        let plugin = QueueGain { gain: orion_dsp::create("gain").unwrap(), full: Arc::clone(&full) };
         let mut slot = PluginSlot::new("gain".into(), 2, Box::new(plugin));
         let insert = Insert::new("gain");
         blocks
@@ -1960,7 +1955,7 @@ mod apply_params_tests {
         tr.automation = vec![lane(0, crate::AUDITION_PARAM, Some(4.0))];
         let ins = Insert::new("cleanq");
         // The real plugin: the lane compares what it sent with the value the plugin reports.
-        let mut slot = PluginSlot::new("cleanq".into(), 2, soundcraft_dsp::create("cleanq").unwrap());
+        let mut slot = PluginSlot::new("cleanq".into(), 2, orion_dsp::create("cleanq").unwrap());
         // Several blocks each: the lane must not take the band back while the audition holds it.
         let mut play = |audition: Option<f32>, tr: &Track| {
             slot.audition = audition;
@@ -2075,7 +2070,7 @@ mod apply_params_tests {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let budget = Arc::new(AtomicUsize::new(768));
         let recorder = Recorder {
-            inner: soundcraft_dsp::create("gain").unwrap(),
+            inner: orion_dsp::create("gain").unwrap(),
             sets: Arc::clone(&sets),
             first: None,
             retry_remaining: 0,
@@ -2114,7 +2109,7 @@ mod apply_params_tests {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let budget = Arc::new(AtomicUsize::new(0));
         let recorder = Recorder {
-            inner: soundcraft_dsp::create("cleanq").unwrap(),
+            inner: orion_dsp::create("cleanq").unwrap(),
             sets: Arc::clone(&sets),
             first: None,
             retry_remaining: 0,

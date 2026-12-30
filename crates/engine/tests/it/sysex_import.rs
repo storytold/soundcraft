@@ -1,6 +1,6 @@
-use soundcraft_engine::{Engine, edit, io};
-use soundcraft_model::ClipContent;
-use soundcraft_time::Range;
+use orion_engine::{Engine, edit, io};
+use orion_model::ClipContent;
+use orion_time::Range;
 
 fn fixture() -> Vec<u8> {
     let body = [0, 0xF0, 8, 0x43, 0x10, 0x4C, 0, 0, 0x7E, 0, 0xF7, 0x83, 0x60, 0xF7, 1, 0xF8, 0x83, 0x60, 0xF0, 2, 0x43, 0xF7, 0, 0xFF, 0x2F, 0];
@@ -14,8 +14,8 @@ fn smf_track(body: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn exported(engine: &Engine) -> Vec<soundcraft_midi::SysExEvent> {
-    soundcraft_midi::read_smf(&io::export_midi(engine, None).unwrap()).unwrap().tracks.into_iter().flat_map(|t| t.sequence.sysex).collect()
+fn exported(engine: &Engine) -> Vec<orion_midi::SysExEvent> {
+    orion_midi::read_smf(&io::export_midi(engine, None).unwrap()).unwrap().tracks.into_iter().flat_map(|t| t.sequence.sysex).collect()
 }
 
 #[test]
@@ -35,7 +35,7 @@ fn sysex_only_track_is_imported_at_the_requested_offset_and_exported() {
 
 #[test]
 fn import_command_reports_retention_and_the_remaining_playback_limit() {
-    let path = std::env::temp_dir().join(format!("soundcraft-sysex-command-{}.mid", std::process::id()));
+    let path = std::env::temp_dir().join(format!("orion-sysex-command-{}.mid", std::process::id()));
     std::fs::write(&path, fixture()).unwrap();
     let mut e = Engine::default();
     let result = e.execute("file.import_midi", &serde_json::json!({"path":path})).unwrap();
@@ -50,8 +50,8 @@ const LARGE_SYSEX_HEADER: [u8; 6] = [0, 0xF0, 0x88, 0x80, 0x80, 1];
 #[test]
 fn truncated_sysex_is_salvaged_without_hitting_the_size_limit() {
     let bytes = smf_track(&LARGE_SYSEX_HEADER);
-    assert!(matches!(soundcraft_midi::read_smf(&bytes), Err(soundcraft_midi::MidiError::Truncated(_))));
-    let read = soundcraft_midi::read_smf_lenient(&bytes).unwrap();
+    assert!(matches!(orion_midi::read_smf(&bytes), Err(orion_midi::MidiError::Truncated(_))));
+    let read = orion_midi::read_smf_lenient(&bytes).unwrap();
     assert!(!read.warnings.is_empty());
     assert!(!read.over_limit);
     let mut e = Engine::default();
@@ -60,15 +60,15 @@ fn truncated_sysex_is_salvaged_without_hitting_the_size_limit() {
 
 #[test]
 fn oversized_sysex_is_refused_without_changing_the_session() {
-    let limit = soundcraft_midi::MAX_SYSEX_BYTES;
+    let limit = orion_midi::MAX_SYSEX_BYTES;
     let mut body = LARGE_SYSEX_HEADER.to_vec();
     body.resize(body.len() + limit, 0);
     body.push(0xF7);
     body.extend_from_slice(&[0, 0xFF, 0x2F, 0]);
     let bytes = smf_track(&body);
-    let expected = soundcraft_midi::MidiError::SysExTooLarge(limit);
-    assert_eq!(soundcraft_midi::read_smf(&bytes).unwrap_err(), expected);
-    assert!(soundcraft_midi::read_smf_lenient(&bytes).unwrap().over_limit);
+    let expected = orion_midi::MidiError::SysExTooLarge(limit);
+    assert_eq!(orion_midi::read_smf(&bytes).unwrap_err(), expected);
+    assert!(orion_midi::read_smf_lenient(&bytes).unwrap().over_limit);
     let mut e = Engine::default();
     let before = serde_json::to_value(e.session()).unwrap();
     let error = io::import_midi_bytes(&mut e, &bytes, 0, true).unwrap_err();
@@ -81,7 +81,7 @@ fn sysex_survives_a_real_session_save_reopen_and_midi_export() {
     let mut e = Engine::default();
     io::import_midi_bytes(&mut e, &fixture(), 0, false).unwrap();
     let before = exported(&e);
-    let path = std::env::temp_dir().join(format!("soundcraft-sysex-roundtrip-{}.scraft", std::process::id()));
+    let path = std::env::temp_dir().join(format!("orion-sysex-roundtrip-{}.scraft", std::process::id()));
     io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     let mut reopened = Engine::default();
     assert!(io::open_session(&mut reopened, &path).unwrap().is_empty());
@@ -122,9 +122,9 @@ fn trimming_drops_packets_before_the_new_start_and_reanchors_the_rest() {
 
 #[test]
 fn partial_copy_merge_exports_only_the_selected_midi_events() {
+    use orion_midi::{CtrlEvent, CtrlKind, Note, Sequence, SysExEvent};
+    use orion_model::{ChannelFormat, Clip, TrackKind};
     use serde_json::json;
-    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence, SysExEvent};
-    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
 
     let mut e = Engine::default();
     let s = e.session_mut();
@@ -145,7 +145,7 @@ fn partial_copy_merge_exports_only_the_selected_midi_events() {
     let result = e.execute("edit.paste_merge_midi", &json!({"tracks":[host.0], "at":24_000})).unwrap();
     assert_eq!(result["merged"], 1);
 
-    let smf = soundcraft_midi::read_smf(&io::export_midi(&e, Some(&[host])).unwrap()).unwrap();
+    let smf = orion_midi::read_smf(&io::export_midi(&e, Some(&[host])).unwrap()).unwrap();
     let exported = &smf.tracks.iter().find(|t| !t.sequence.notes.is_empty()).unwrap().sequence;
     let ClipContent::Midi { sequence: merged } = &e.session().find_clip(host_id).unwrap().1.content else { panic!("expected MIDI") };
     // Host-relative ticks and the decoded SMF both retain inclusive start and exclusive end.
@@ -169,7 +169,7 @@ fn partial_copy_merge_exports_only_the_selected_midi_events() {
     let empty = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
     let result = e.execute("edit.paste_merge_midi", &json!({"tracks":[empty.0], "at":24_000})).unwrap();
     assert_eq!(result["placed"], 1);
-    let smf = soundcraft_midi::read_smf(&io::export_midi(&e, Some(&[empty])).unwrap()).unwrap();
+    let smf = orion_midi::read_smf(&io::export_midi(&e, Some(&[empty])).unwrap()).unwrap();
     let seq = &smf.tracks.iter().find(|t| !t.sequence.notes.is_empty()).unwrap().sequence;
     assert_eq!(seq.notes.iter().map(|n| (n.start, n.length)).collect::<Vec<_>>(), [(1920, 180), (2040, 120)]);
     assert_eq!(seq.ctrls.iter().map(|c| c.tick).collect::<Vec<_>>(), [1920, 2040]);
@@ -186,7 +186,7 @@ fn partial_copy_merge_exports_only_the_selected_midi_events() {
     for (track, action) in [(blank, "placed"), (short, "merged")] {
         let result = e.execute("edit.paste_merge_midi", &json!({"tracks":[track.0], "at":24_000})).unwrap();
         assert_eq!(result[action], 1);
-        let smf = soundcraft_midi::read_smf(&io::export_midi(&e, Some(&[track])).unwrap()).unwrap();
+        let smf = orion_midi::read_smf(&io::export_midi(&e, Some(&[track])).unwrap()).unwrap();
         let seq = &smf.tracks.iter().find(|t| !t.sequence.notes.is_empty()).unwrap().sequence;
         assert_eq!(seq.notes.iter().map(|n| (n.start, n.length)).collect::<Vec<_>>(), [(480, 180), (600, 120)]);
         assert_eq!(seq.ctrls.iter().map(|c| c.tick).collect::<Vec<_>>(), [480, 600]);
@@ -210,15 +210,15 @@ fn recovered_track_over_the_sysex_budget_reports_the_payload_limit() {
     bytes[9] = 1; // SMF format 1
     bytes[11] = 2;
     let mut body = LARGE_SYSEX_HEADER.to_vec();
-    body.resize(body.len() + soundcraft_midi::MAX_SYSEX_BYTES + 1, 0);
+    body.resize(body.len() + orion_midi::MAX_SYSEX_BYTES + 1, 0);
     bytes.extend_from_slice(b"MTrk");
     bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
     bytes.extend_from_slice(&body);
-    assert!(matches!(soundcraft_midi::read_smf(&bytes), Err(soundcraft_midi::MidiError::Truncated(_))));
-    assert!(soundcraft_midi::read_smf_lenient(&bytes).unwrap().over_limit);
+    assert!(matches!(orion_midi::read_smf(&bytes), Err(orion_midi::MidiError::Truncated(_))));
+    assert!(orion_midi::read_smf_lenient(&bytes).unwrap().over_limit);
     let mut e = Engine::default();
     let before = serde_json::to_value(e.session()).unwrap();
     let error = io::import_midi_bytes(&mut e, &bytes, 0, true).unwrap_err().to_string();
-    assert!(error.contains("SysEx") && error.contains(&soundcraft_midi::MAX_SYSEX_BYTES.to_string()), "{error}");
+    assert!(error.contains("SysEx") && error.contains(&orion_midi::MAX_SYSEX_BYTES.to_string()), "{error}");
     assert_eq!(serde_json::to_value(e.session()).unwrap(), before);
 }

@@ -3,18 +3,18 @@ use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const CLIPS: &str = "Clip List Keyboard Focus (type a name to select its clip)";
 const GROUPS: &str = "Groups Keyboard Focus (type a group's letter to turn it on or off)";
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.engine.session_mut().groups.clear();
     app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -110,8 +110,8 @@ fn typing_a_name_selects_its_clip_and_brings_its_row_into_view() {
     assert!(painted(&h), "its row is scrolled into view");
 }
 
-fn model_kind() -> soundcraft_model::TrackKind {
-    soundcraft_model::TrackKind::Audio
+fn model_kind() -> orion_model::TrackKind {
+    orion_model::TrackKind::Audio
 }
 
 /// With no control focused, a letter that is also a shortcut (T zooms) is still the list's.
@@ -152,7 +152,7 @@ fn a_letter_right_after_a_change_of_window_leaves_the_hidden_list_alone() {
         h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
     }
     h.run_steps(2);
-    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(h.state().ui.window, orion_ui_egui::MainWindow::Mix);
     assert_eq!(selected(&h), Vec::<String>::new());
 }
 
@@ -167,7 +167,7 @@ fn a_group_letter_right_after_a_change_of_window_reaches_the_group() {
         h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
     }
     h.run_steps(2);
-    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(h.state().ui.window, orion_ui_egui::MainWindow::Mix);
     assert_eq!(drums(&h), !before);
 }
 
@@ -178,7 +178,7 @@ fn key(key: Key, modifiers: Modifiers) -> egui::Event {
 #[test]
 fn a_group_letter_right_after_a_change_of_window_leaves_groups_behind_a_tab_alone() {
     let mut h = harness();
-    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Mix;
+    h.state_mut().ui.window = orion_ui_egui::MainWindow::Mix;
     h.state_mut().ui.show_memory_locations = true;
     h.run_steps(3);
     for step in
@@ -188,14 +188,14 @@ fn a_group_letter_right_after_a_change_of_window_leaves_groups_behind_a_tab_alon
         h.run_steps(2);
     }
     assert!(h.query_by_role_and_label(Role::Button, GROUPS).is_none(), "Mix has Groups behind another tab");
-    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Edit;
+    h.state_mut().ui.window = orion_ui_egui::MainWindow::Edit;
     h.run_steps(3);
     h.state_mut().run("options.keyboard_focus", json!({"focus": "groups"})).unwrap();
     h.run_steps(2);
     let before = drums(&h);
     h.input_mut().events.extend([key(Key::Equals, Modifiers::COMMAND), key(Key::A, Modifiers::NONE)]);
     h.run_steps(2);
-    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(h.state().ui.window, orion_ui_egui::MainWindow::Mix);
     assert_eq!(drums(&h), before);
 }
 
@@ -232,10 +232,10 @@ fn a_letter_right_after_a_click_in_find_is_not_the_lists() {
 #[test]
 fn a_group_letter_right_after_a_change_of_window_reaches_groups_opened_again_in_the_other() {
     let mut h = harness();
-    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Mix;
+    h.state_mut().ui.window = orion_ui_egui::MainWindow::Mix;
     h.state_mut().ui.show_tracks_list = false;
     h.run_steps(3);
-    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Edit;
+    h.state_mut().ui.window = orion_ui_egui::MainWindow::Edit;
     h.run_steps(3);
     h.state_mut().ui.show_tracks_list = true;
     h.run_steps(3);
@@ -244,7 +244,7 @@ fn a_group_letter_right_after_a_change_of_window_reaches_groups_opened_again_in_
     let before = drums(&h);
     h.input_mut().events.extend([key(Key::Equals, Modifiers::COMMAND), key(Key::A, Modifiers::NONE)]);
     h.run_steps(2);
-    assert_eq!(h.state().ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert_eq!(h.state().ui.window, orion_ui_egui::MainWindow::Mix);
     assert_eq!(drums(&h), !before);
 }
 
@@ -319,7 +319,7 @@ fn a_chord_right_after_enter_for_a_focused_control_is_not_the_sessions() {
         let chord = key(Key::Equals, Modifiers::COMMAND);
         h.input_mut().events.extend(if enter { vec![key(Key::Enter, Modifiers::NONE), chord] } else { vec![chord] });
         h.run_steps(2);
-        let window = if enter { soundcraft_ui_egui::MainWindow::Edit } else { soundcraft_ui_egui::MainWindow::Mix };
+        let window = if enter { orion_ui_egui::MainWindow::Edit } else { orion_ui_egui::MainWindow::Mix };
         assert_eq!(h.state().ui.window, window, "after Enter: {enter}");
     }
 }
@@ -352,7 +352,7 @@ fn shift_with_a_letter_stays_with_the_shortcuts() {
 #[test]
 fn a_group_letter_reaches_the_list_in_a_collapsed_columns_flyout() {
     use craft_behavior::dock::{Action, Permissions};
-    use soundcraft_ui_egui::docking::Panel;
+    use orion_ui_egui::docking::Panel;
     let mut h = harness();
     h.state_mut().ui.docking.apply(Action::set_iconic(Panel::Tracks, true), false, |_| Permissions::default()).unwrap();
     h.run_steps(4);

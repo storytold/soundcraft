@@ -1,7 +1,7 @@
-use soundcraft_ltc::{Decoder, Direction, Encoder, is_supported};
-use soundcraft_time::{FrameRate, SampleRate, Timecode};
+use orion_ltc::{Decoder, Direction, Encoder, is_supported};
+use orion_time::{FrameRate, SampleRate, Timecode};
 
-fn round_trip(rate: FrameRate, seconds: f64) -> Vec<soundcraft_ltc::Frame> {
+fn round_trip(rate: FrameRate, seconds: f64) -> Vec<orion_ltc::Frame> {
     let sr = SampleRate::HZ_48000;
     let mut encoder = Encoder::new(sr, rate, -20.0).unwrap();
     encoder.start(Timecode::parse("01:00:00:00").unwrap()).unwrap();
@@ -15,7 +15,7 @@ fn round_trip(rate: FrameRate, seconds: f64) -> Vec<soundcraft_ltc::Frame> {
 
 #[test]
 fn round_trips_every_supported_rate() {
-    for rate in soundcraft_ltc::SUPPORTED_RATES {
+    for rate in orion_ltc::SUPPORTED_RATES {
         assert!(is_supported(rate));
         let frames = round_trip(rate, 1.0);
         assert!(frames.len() >= 20, "{rate:?}: {}", frames.len());

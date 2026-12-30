@@ -3,8 +3,8 @@
 
 use crate::SoundApp;
 use crate::localization::text;
+use orion_model::{ClipId, TrackId};
 use serde_json::{Value, json};
-use soundcraft_model::{ClipId, TrackId};
 
 /// The plugin being tried on the clips.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,7 +34,7 @@ impl SoundApp {
         self.stop_trying();
         let inserts = self.engine.session().track(track).map(|t| t.mixer.inserts.iter().map(Option::is_some).collect::<Vec<_>>());
         let inserts = inserts.unwrap_or_default();
-        let Some(slot) = inserts.iter().take(soundcraft_model::INSERT_SLOTS).position(|used| !used) else {
+        let Some(slot) = inserts.iter().take(orion_model::INSERT_SLOTS).position(|used| !used) else {
             return Err(text("All the inserts of this track are in use: free one first").to_string());
         };
         self.run("mix.insert", json!({"track": track.0, "slot": slot, "plugin": plugin}))?;
@@ -160,7 +160,7 @@ mod tests {
     use crate::Services;
 
     fn with_clip() -> (SoundApp, u64, u64) {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let track = app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
         let v = app.run("audiosuite.process", json!({"process": "signal_generator", "tracks": [track], "start": 0, "end": 24_000})).unwrap();
         let clip = v["clips"][0].as_u64().unwrap();

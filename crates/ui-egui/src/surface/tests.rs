@@ -2,7 +2,7 @@ use super::*;
 use crate::Services;
 
 fn app(units: usize) -> SoundApp {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.surfaces.units = (0..units).map(|i| Unit { input: format!("In {i}"), output: format!("X-Touch {i}"), extender: i > 0 }).collect();
     step(&mut app, &egui::Context::default());
     app
@@ -18,7 +18,7 @@ fn tap(app: &mut SoundApp, note: u8) {
     does(app, 0, &[0x90, note, 0]);
 }
 
-fn track(app: &SoundApp, strip: u8) -> soundcraft_model::Track {
+fn track(app: &SoundApp, strip: u8) -> orion_model::Track {
     app.engine.session().track(strip_track(app, 0, strip).unwrap()).unwrap().clone()
 }
 
@@ -42,11 +42,9 @@ fn faders_knobs_and_keys_work_the_mixer() {
     does(&mut app, 0, &mcu::fader(1, 1.0));
     assert!((track(&app, 1).mixer.volume_db + 20.0).abs() < 0.05);
 
-    for (first, on) in [
-        (key::MUTE, (|t| t.mixer.mute) as fn(&soundcraft_model::Track) -> bool),
-        (key::SOLO, |t| t.mixer.solo),
-        (key::RECORD_ARM, |t| t.mixer.record_arm),
-    ] {
+    for (first, on) in
+        [(key::MUTE, (|t| t.mixer.mute) as fn(&orion_model::Track) -> bool), (key::SOLO, |t| t.mixer.solo), (key::RECORD_ARM, |t| t.mixer.record_arm)]
+    {
         let before = on(&track(&app, 0));
         tap(&mut app, first);
         assert_ne!(on(&track(&app, 0)), before, "{first}");
@@ -219,7 +217,7 @@ fn a_ride_writes_automation_while_the_finger_is_on_the_fader() {
     let mut app = app(1);
     let id = track(&app, 0).id;
     app.run("mix.automation_mode", json!({"tracks": [id.0], "mode": "touch"})).unwrap();
-    let points = |app: &SoundApp| track(app, 0).lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len());
+    let points = |app: &SoundApp| track(app, 0).lane(&orion_model::AutoParam::Volume).map_or(0, |l| l.points.len());
     app.run("transport.play", json!({})).unwrap();
     app.handle_transport(0.1);
     let before = points(&app);
@@ -231,7 +229,7 @@ fn a_ride_writes_automation_while_the_finger_is_on_the_fader() {
         app.handle_transport(0.1);
         app.write_automation();
     }
-    let lane = track(&app, 0).lane(&soundcraft_model::AutoParam::Volume).unwrap().clone();
+    let lane = track(&app, 0).lane(&orion_model::AutoParam::Volume).unwrap().clone();
     let ridden = lane.points.iter().filter(|p| (-17.0..=-1.0).contains(&p.value)).count();
     assert!(ridden >= 5, "{:?}", lane.points);
 }

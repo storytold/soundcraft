@@ -3,9 +3,9 @@
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_model::TrackKind;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::TrackKind;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const ALT: Modifiers = Modifiers { alt: true, ..Modifiers::NONE };
 const SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::NONE };
@@ -39,7 +39,7 @@ fn harness(xor: bool) -> Harness<'static, SoundApp> {
 }
 
 fn harness_in(xor: bool, mix: bool) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     if mix {
         app.run("window.mix", json!({})).unwrap();
     }
@@ -49,15 +49,14 @@ fn harness_in(xor: bool, mix: bool) -> Harness<'static, SoundApp> {
 }
 
 fn harness_with(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     for _ in 0..6 {
         step(&mut h);
     }
@@ -65,7 +64,7 @@ fn harness_with(app: SoundApp) -> Harness<'static, SoundApp> {
 }
 
 /// Names of the tracks whose `pick` is on, master left out.
-fn on(h: &Harness<'_, SoundApp>, pick: fn(&soundcraft_model::Track) -> bool) -> Vec<String> {
+fn on(h: &Harness<'_, SoundApp>, pick: fn(&orion_model::Track) -> bool) -> Vec<String> {
     h.state().engine.session().tracks.iter().filter(|t| t.kind != TrackKind::Master && pick(t)).map(|t| t.name.clone()).collect()
 }
 
@@ -141,8 +140,8 @@ const ALT_SHIFT: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers::NO
 fn alt_and_alt_shift_clicks_on_record_and_input_set_all_or_selected_tracks() {
     for mix in [false, true] {
         for (button, pick) in [
-            ("Record enable", (|t: &soundcraft_model::Track| t.mixer.record_arm) as fn(&soundcraft_model::Track) -> bool),
-            ("Input monitoring", |t: &soundcraft_model::Track| t.mixer.input_monitor),
+            ("Record enable", (|t: &orion_model::Track| t.mixer.record_arm) as fn(&orion_model::Track) -> bool),
+            ("Input monitoring", |t: &orion_model::Track| t.mixer.input_monitor),
         ] {
             let mut h = harness_in(false, mix);
             let at = |track: &str| format!("{button} for {track}");
@@ -173,7 +172,7 @@ fn alt_shift_click_keeps_to_the_selected_tracks_of_a_mix_group() {
             .unwrap();
         h.state_mut().run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
         click(&mut h, &format!("{button} for Kick"), ALT_SHIFT);
-        let pick: fn(&soundcraft_model::Track) -> bool = if button == "Record enable" { |t| t.mixer.record_arm } else { |t| t.mixer.input_monitor };
+        let pick: fn(&orion_model::Track) -> bool = if button == "Record enable" { |t| t.mixer.record_arm } else { |t| t.mixer.input_monitor };
         assert_eq!(on(&h, pick), ["Kick", "Snare"], "{button}: Bass, grouped but not selected, stays off");
     }
 }
@@ -181,10 +180,10 @@ fn alt_shift_click_keeps_to_the_selected_tracks_of_a_mix_group() {
 #[test]
 fn alt_and_alt_shift_clicks_leave_video_tracks_alone() {
     for (button, pick) in [
-        ("Record enable", (|t: &soundcraft_model::Track| t.mixer.record_arm) as fn(&soundcraft_model::Track) -> bool),
-        ("Input monitoring", |t: &soundcraft_model::Track| t.mixer.input_monitor),
+        ("Record enable", (|t: &orion_model::Track| t.mixer.record_arm) as fn(&orion_model::Track) -> bool),
+        ("Input monitoring", |t: &orion_model::Track| t.mixer.input_monitor),
     ] {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         for (kind, name) in [("video", "Movie"), ("midi", "Keys"), ("instrument", "Synth")] {
             app.run("track.new", json!({"kind": kind, "name": name})).unwrap();
         }
@@ -219,7 +218,7 @@ const CMD_ALT_SHIFT: Modifiers = Modifiers { shift: true, ..CMD_ALT };
 /// Names of the tracks in Record Safe.
 fn record_safe(h: &Harness<'_, SoundApp>) -> Vec<String> {
     let s = h.state().engine.session();
-    s.tracks.iter().filter(|t| soundcraft_engine::record_safe::is_on(s, t.id)).map(|t| t.name.clone()).collect()
+    s.tracks.iter().filter(|t| orion_engine::record_safe::is_on(s, t.id)).map(|t| t.name.clone()).collect()
 }
 
 #[test]

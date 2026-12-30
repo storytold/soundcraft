@@ -1,4 +1,4 @@
-use soundcraft_model::{Fade, FadeShape};
+use orion_model::{Fade, FadeShape};
 
 use super::{Bound, Clip, ClipContent, Plugin, Range, Samples, Session, db_to_gain};
 
@@ -149,7 +149,7 @@ impl ClipFx {
         }
     }
     fn make(&self, id: &str) -> Option<Box<dyn Plugin>> {
-        soundcraft_dsp::create(id).map(|mut p| {
+        orion_dsp::create(id).map(|mut p| {
             p.prepare(self.sr, 16_384, self.ch.max(1));
             p
         })
@@ -197,7 +197,7 @@ impl ClipFx {
                     c.set_param(p, v);
                 }
             } else if k == "gain" {
-                self.gain_db = if v.is_nan() { 0.0 } else { v.clamp(soundcraft_dsp::MIN_DB, crate::CLIP_FX_MAX_GAIN_DB) };
+                self.gain_db = if v.is_nan() { 0.0 } else { v.clamp(orion_dsp::MIN_DB, crate::CLIP_FX_MAX_GAIN_DB) };
             }
         }
         changed
@@ -363,7 +363,7 @@ fn gain_from(clip: &Clip, points: &[(Samples, f32)], rel: Samples) -> f32 {
     let fade_out =
         if clip.fade_out.len > 0 && from_end <= clip.fade_out.len { clip.fade_out.gain(from_end as f32 / clip.fade_out.len as f32) } else { 1.0 };
     // `Clip::gain_at` goes no higher than 48 dB. Not `min`: that makes 48 dB of a NaN, which is silence.
-    db_to_gain((clip.gain_db + env).clamp(soundcraft_dsp::MIN_DB, 48.0)) * fade_in * fade_out
+    db_to_gain((clip.gain_db + env).clamp(orion_dsp::MIN_DB, 48.0)) * fade_in * fade_out
 }
 
 struct Span<'a> {

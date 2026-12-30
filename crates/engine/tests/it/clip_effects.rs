@@ -1,10 +1,10 @@
 //! The Clip Effects of a clip go with every piece and every copy of it.
 
 use craft_audio::AudioBuffer;
+use orion_engine::{Engine, edit, io};
+use orion_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, TrackId, TrackKind};
+use orion_time::Range;
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, edit, io};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, TrackId, TrackKind};
-use soundcraft_time::Range;
 use std::collections::BTreeSet;
 
 /// A stereo track with one clip, 48,000 samples long and silent from 20,000 to 30,000, whose Clip Effects have `gain`.
@@ -128,9 +128,9 @@ fn separating_a_clip_does_not_change_its_level() {
     let (mut e, track, clip) = voice(-6.0, false);
     e.execute("clip.effects_set", &json!({"clips": [clip], "params": {"eq.low_gain": 0.0}})).unwrap();
     let range = Range::new(0, 48_000);
-    let before = soundcraft_mix::render_clips(e.session(), track, range);
+    let before = orion_mix::render_clips(e.session(), track, range);
     e.execute("edit.separate", &json!({"tracks": [track], "at": 10_000})).unwrap();
-    assert_eq!(soundcraft_mix::render_clips(e.session(), track, range), before);
+    assert_eq!(orion_mix::render_clips(e.session(), track, range), before);
 }
 
 /// What a clip's id means can change after the copy: the clip gets other settings, or another session with a clip of

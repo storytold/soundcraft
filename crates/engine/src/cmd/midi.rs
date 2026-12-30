@@ -2,10 +2,10 @@
 use super::{CommandSpec, always, bad, bool_or, clip_id, has_tracks, i64_or, range_param, str_param, track_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
+use orion_midi::{Note, Sequence};
+use orion_model::{Clip, ClipContent, ClipId, Session, TrackId};
+use orion_time::TICKS_PER_QUARTER;
 use serde_json::{Value, json};
-use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
-use soundcraft_time::TICKS_PER_QUARTER;
 use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -220,7 +220,7 @@ const TOOL_KEY: &str = "midi.editor_tool";
 const NAMES_KEY: &str = "midi.editor_note_names";
 
 /// Whether the MIDI Editor's notes show their names, which they do until they are turned off.
-pub fn midi_editor_note_names(s: &soundcraft_model::Session) -> bool {
+pub fn midi_editor_note_names(s: &orion_model::Session) -> bool {
     s.edit.values.get(NAMES_KEY).is_none_or(|v| *v > 0.5)
 }
 
@@ -374,7 +374,7 @@ pub fn fret_pitch(string: u8, fret: u8) -> Option<u8> {
 
 /// A pitch's name in scientific pitch notation, the one guitarists use: middle C (60) is C4, so a
 /// guitar's open strings read E2 A2 D3 G3 B3 E4. The piano roll keeps the app's own naming, where
-/// middle C is C3 ([`soundcraft_midi::note_name`]).
+/// middle C is C3 ([`orion_midi::note_name`]).
 pub fn scientific_note_name(pitch: u8) -> String {
     const CLASSES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
     let class = CLASSES.get(usize::from(pitch % 12)).copied().unwrap_or("?");
@@ -385,8 +385,8 @@ pub fn scientific_note_name(pitch: u8) -> String {
 /// non-musical grid). A bar grid follows the meter there, so a bar in 3/4 is three quarter notes.
 fn grid_ticks(s: &Session, at: i64) -> i64 {
     match s.edit.grid {
-        soundcraft_time::GridValue::Note { value, dotted, triplet } => {
-            let mut g = if value == soundcraft_time::NoteValue::Bar { s.tempo.meter_at_tick(at).ticks_per_bar() } else { value.ticks() };
+        orion_time::GridValue::Note { value, dotted, triplet } => {
+            let mut g = if value == orion_time::NoteValue::Bar { s.tempo.meter_at_tick(at).ticks_per_bar() } else { value.ticks() };
             if dotted {
                 g = g * 3 / 2;
             }
@@ -463,7 +463,7 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
         let playing = plays_on(e);
         let s = e.session_mut();
         let next = s.tempo.tick_to_samples(base.saturating_add(start).saturating_add(length), sr);
-        s.edit.selection = soundcraft_time::Range::point(next);
+        s.edit.selection = orion_time::Range::point(next);
         if !playing {
             s.edit.playhead = next;
             e.transport_requests.push(crate::TransportRequest::Locate(next));
@@ -553,9 +553,9 @@ fn new_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut r = range_param(e, "midi.new_clip", p)?;
     if r.is_empty() {
         let s = e.session();
-        let bar = soundcraft_time::GridValue::Note { value: soundcraft_time::NoteValue::Bar, dotted: false, triplet: false };
+        let bar = orion_time::GridValue::Note { value: orion_time::NoteValue::Bar, dotted: false, triplet: false };
         let start = bar.line_at_or_before(r.start, s.sample_rate, &s.tempo, s.frame_rate);
-        r = soundcraft_time::Range::new(start, bar.next_line(start, s.sample_rate, &s.tempo, s.frame_rate));
+        r = orion_time::Range::new(start, bar.next_line(start, s.sample_rate, &s.tempo, s.frame_rate));
     }
     let s = e.session_mut();
     let id = s.new_clip_id();
@@ -740,8 +740,8 @@ impl NoteSteps {
     }
 }
 
-fn has_pressure(ctrls: &[soundcraft_midi::CtrlEvent]) -> bool {
-    ctrls.iter().any(|c| matches!(c.kind, soundcraft_midi::CtrlKind::PolyPressure(_)))
+fn has_pressure(ctrls: &[orion_midi::CtrlEvent]) -> bool {
+    ctrls.iter().any(|c| matches!(c.kind, orion_midi::CtrlKind::PolyPressure(_)))
 }
 
 /// Finds the notes of a key that sound at a tick.
@@ -787,7 +787,7 @@ impl NotesByKey {
     /// The note an aftertouch event on `key` was played on: the last one that began by then and had not ended, or for a
     /// value of 0 where one note ends and the next begins, the one that ends. With it, whether the event is the release
     /// at that note's end.
-    fn played_on(&self, c: &soundcraft_midi::CtrlEvent, key: u8) -> Option<(&KeyNote, bool)> {
+    fn played_on(&self, c: &orion_midi::CtrlEvent, key: u8) -> Option<(&KeyNote, bool)> {
         let ending = || self.sounding(c.channel, key, c.tick).find(|n| n.note.end() == c.tick && n.note.start < c.tick);
         let release = if c.value == 0 { ending() } else { None };
         release.map(|n| (n, true)).or_else(|| self.sounding(c.channel, key, c.tick).next().map(|n| (n, false)))
@@ -795,13 +795,13 @@ impl NotesByKey {
 
     /// The note each of `ctrls` was played on, as [`Self::played_on`] says. Aftertouch after a note's end, with no other
     /// note there, belongs to the note of the event before it on its key: a keyboard may send the closing 0 a little late.
-    fn owners(&self, ctrls: &[soundcraft_midi::CtrlEvent]) -> Vec<Option<(&KeyNote, bool)>> {
+    fn owners(&self, ctrls: &[orion_midi::CtrlEvent]) -> Vec<Option<(&KeyNote, bool)>> {
         let mut last: std::collections::HashMap<(u8, u8), &KeyNote> = std::collections::HashMap::new();
         let mut owners: Vec<_> = ctrls.iter().map(|_| None).collect();
         let mut order: Vec<_> = ctrls.iter().zip(owners.iter_mut()).collect();
         order.sort_by_key(|(c, _)| c.tick);
         for (c, owner) in order {
-            let soundcraft_midi::CtrlKind::PolyPressure(key) = c.kind else { continue };
+            let orion_midi::CtrlKind::PolyPressure(key) = c.kind else { continue };
             let before = last.remove(&(c.channel, key));
             *owner = self.played_on(c, key).or_else(|| before.map(|n| (n, c.value == 0)));
             if let Some((n, _)) = *owner {
@@ -833,9 +833,9 @@ struct Place {
 /// more event behind, so it goes on until none is added. The events of one note go to another key with their release or
 /// not at all: a key would be left pressed.
 /// `are` holds the notes as they are now.
-fn settle_pressure(ctrls: &mut [soundcraft_midi::CtrlEvent], mut places: Vec<Option<Place>>, are: &NotesByKey) {
-    use soundcraft_midi::CtrlKind;
-    let key_of = |c: &soundcraft_midi::CtrlEvent| match c.kind {
+fn settle_pressure(ctrls: &mut [orion_midi::CtrlEvent], mut places: Vec<Option<Place>>, are: &NotesByKey) {
+    use orion_midi::CtrlKind;
+    let key_of = |c: &orion_midi::CtrlEvent| match c.kind {
         CtrlKind::PolyPressure(key) => Some(key),
         _ => None,
     };
@@ -887,14 +887,14 @@ fn settle_pressure(ctrls: &mut [soundcraft_midi::CtrlEvent], mut places: Vec<Opt
 /// Keeps the events of each note that moves in time on its key in order: where one stays, no pressure goes past a
 /// release that stays, and no release past an event that stays. A release where several notes end is each one's, so
 /// what it holds back for one can hold back another's: it goes on until none is added.
-fn keep_pressure_order(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>], were: &NotesByKey, before: &[Note], after: &[Note]) {
+fn keep_pressure_order(ctrls: &[orion_midi::CtrlEvent], places: &mut [Option<Place>], were: &NotesByKey, before: &[Note], after: &[Note]) {
     let mut of_notes: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, (c, place)) in ctrls.iter().zip(places.iter()).enumerate() {
         let owner = place.as_ref().and_then(|p| p.owner);
         if let Some(owner) = owner {
             of_notes.entry(owner).or_default().push(i);
         }
-        if let (0, soundcraft_midi::CtrlKind::PolyPressure(key)) = (c.value, c.kind) {
+        if let (0, orion_midi::CtrlKind::PolyPressure(key)) = (c.value, c.kind) {
             let ends = were.sounding(c.channel, key, c.tick).filter(|n| Some(n.index) != owner && n.note.end() == c.tick && n.note.start < c.tick);
             ends.for_each(|n| of_notes.entry(n.index).or_default().push(i));
         }
@@ -905,7 +905,7 @@ fn keep_pressure_order(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Optio
 }
 
 /// One round of [`keep_pressure_order`] over the `events` of a note that was `old` and is `new`. Returns whether it held one back.
-fn hold_back(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>], events: &[usize], old: &Note, new: &Note) -> bool {
+fn hold_back(ctrls: &[orion_midi::CtrlEvent], places: &mut [Option<Place>], events: &[usize], old: &Note, new: &Note) -> bool {
     if (old.channel, old.pitch) != (new.channel, new.pitch) {
         return false;
     }
@@ -947,15 +947,15 @@ fn hold_back(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>],
 /// it would go to, whatever that note's channel: aftertouch is per key, so it could no longer be told from that note's.
 /// It also stays where another event left behind on that key was played over the same note ([`settle_pressure`]), and
 /// where it would go past the release that ends it, or a release past the pressure it ends ([`keep_pressure_order`]).
-pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note], trims_start: bool) {
-    use soundcraft_midi::CtrlKind;
+pub(super) fn pressure_follows(ctrls: &mut [orion_midi::CtrlEvent], before: &[Note], after: &[Note], trims_start: bool) {
+    use orion_midi::CtrlKind;
     let change = |i: usize| before.get(i).zip(after.get(i));
     let moved = |i: usize| change(i).is_some_and(|(old, new)| (old.start, old.channel, old.pitch) != (new.start, new.channel, new.pitch));
     if !has_pressure(ctrls) || !(0..before.len()).any(moved) {
         return;
     }
     let (were, are) = (NotesByKey::new(before), NotesByKey::new(after));
-    let place = |c: &soundcraft_midi::CtrlEvent, key: u8, owner: Option<(&KeyNote, bool)>| -> Option<Place> {
+    let place = |c: &orion_midi::CtrlEvent, key: u8, owner: Option<(&KeyNote, bool)>| -> Option<Place> {
         let at = c.tick;
         let (owner, release) = owner.filter(|(n, _)| moved(n.index))?;
         let (old, new) = change(owner.index)?;
@@ -1002,8 +1002,8 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
 /// they were and `after` as they are, in the same order. Every event goes with its key, except where the notes
 /// clamped at the top or bottom key have put a note from another key: it stays where it is then, as in
 /// [`pressure_follows`].
-pub(super) fn pressure_transposes(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note], semitones: i64) {
-    use soundcraft_midi::CtrlKind;
+pub(super) fn pressure_transposes(ctrls: &mut [orion_midi::CtrlEvent], before: &[Note], after: &[Note], semitones: i64) {
+    use orion_midi::CtrlKind;
     if !has_pressure(ctrls) {
         return;
     }
@@ -1149,9 +1149,9 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
                 if end > end_of(last) {
                     last.length = i64::try_from(end - i128::from(last.start)).map_err(|_| bad(CMD, "the joined note would be too long"))?;
                     // Muted or not as the earliest one is.
-                    let muted = soundcraft_midi::is_muted(last);
+                    let muted = orion_midi::is_muted(last);
                     last.release_velocity = n.release_velocity;
-                    soundcraft_midi::set_muted(last, muted);
+                    orion_midi::set_muted(last, muted);
                 }
             }
             _ => joined.push((i, n)),
@@ -1301,7 +1301,7 @@ pub(super) fn sort_notes_by<K: Ord>(seq: &mut Sequence, key: impl Fn(&Note) -> K
 mod tests {
     use super::*;
     use crate::TransportRequest;
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
 
     #[test]
     fn editor_tool_switches_and_refuses_unknown_tools() {
@@ -1455,12 +1455,12 @@ mod tests {
     #[test]
     fn a_bar_grid_writes_a_bar_of_the_meter() {
         let mut e = Engine::default();
-        e.session_mut().tempo = soundcraft_time::TempoMap::new(120.0, 3, 4).unwrap();
-        e.session_mut().edit.grid = soundcraft_time::GridValue::Note { value: soundcraft_time::NoteValue::Bar, dotted: false, triplet: false };
+        e.session_mut().tempo = orion_time::TempoMap::new(120.0, 3, 4).unwrap();
+        e.session_mut().edit.grid = orion_time::GridValue::Note { value: orion_time::NoteValue::Bar, dotted: false, triplet: false };
         let clip = guitar_clip(&mut e);
         let end = e.session().find_clip(ClipId(clip)).map(|(_, c)| c.end()).unwrap();
         let wrote = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
-        assert!(wrote["length_ticks"].as_i64() < Some(soundcraft_time::NoteValue::Whole.ticks()), "a 3/4 bar is shorter than a whole note: {wrote}");
+        assert!(wrote["length_ticks"].as_i64() < Some(orion_time::NoteValue::Whole.ticks()), "a 3/4 bar is shorter than a whole note: {wrote}");
         assert_eq!(wrote["next"].as_i64(), Some(end), "the insertion point moves on to the next bar line");
     }
 
@@ -1486,7 +1486,7 @@ mod tests {
     fn an_audition_goes_to_an_unarmed_track_and_its_release_follows() {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
-        e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        e.session_mut().track_mut(t).unwrap().instrument = Some(orion_model::Insert::new("subtractive_synth"));
         assert!(!e.session().track(t).unwrap().mixer.record_arm);
         // No audio output (the CLI, headless MCP): the reply says so, and nothing is queued.
         let r = e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": true})).unwrap();
@@ -1519,7 +1519,7 @@ mod tests {
     fn a_hostile_audition_is_refused_and_queues_nothing() {
         let mut e = Engine { live_audio: true, ..Default::default() };
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
-        e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        e.session_mut().track_mut(t).unwrap().instrument = Some(orion_model::Insert::new("subtractive_synth"));
         let audio = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
         for p in [
             json!({"track": 999_999, "note": 60, "on": true}),
@@ -1778,7 +1778,7 @@ mod tests {
         for (pitch, start) in [(60, 0), (64, 0), (60, 960)] {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 480})).unwrap();
         }
-        let pressure = |tick, key| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: soundcraft_midi::CtrlKind::PolyPressure(key), value: 90 };
+        let pressure = |tick, key| orion_midi::CtrlEvent { tick, channel: 0, kind: orion_midi::CtrlKind::PolyPressure(key), value: 90 };
         seq_mut(&mut e, ClipId(clip), "test").unwrap().ctrls =
             vec![pressure(100, 60), pressure(100, 64), pressure(480, 60), pressure(700, 72), pressure(1000, 60)];
         (e, clip)
@@ -1786,8 +1786,8 @@ mod tests {
 
     fn aftertouch(e: &mut Engine, clip: u64) -> Vec<(i64, u8)> {
         let seq = seq_mut(e, ClipId(clip), "test").unwrap();
-        let key = |c: &soundcraft_midi::CtrlEvent| match c.kind {
-            soundcraft_midi::CtrlKind::PolyPressure(key) => Some((c.tick, key)),
+        let key = |c: &orion_midi::CtrlEvent| match c.kind {
+            orion_midi::CtrlKind::PolyPressure(key) => Some((c.tick, key)),
             _ => None,
         };
         let mut out: Vec<_> = seq.ctrls.iter().filter_map(key).collect();
@@ -1824,7 +1824,7 @@ mod tests {
         e.execute("midi.notes_set", &json!({"clip": clip, "indices": [0], "channel": 3})).unwrap();
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         let on_3: Vec<_> = seq.ctrls.iter().filter(|c| c.channel == 3).map(|c| (c.tick, c.kind)).collect();
-        let key = soundcraft_midi::CtrlKind::PolyPressure(62);
+        let key = orion_midi::CtrlKind::PolyPressure(62);
         assert_eq!(on_3, [(100, key), (480, key)], "only the changed note's own");
     }
 
@@ -1893,7 +1893,7 @@ mod tests {
         let (mut e, clip) = aftertouch_clip();
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": 1})).unwrap();
         // Aftertouch added after a step is not lost by the next one.
-        let added = soundcraft_midi::CtrlEvent { tick: 200, channel: 0, kind: soundcraft_midi::CtrlKind::PolyPressure(61), value: 50 };
+        let added = orion_midi::CtrlEvent { tick: 200, channel: 0, kind: orion_midi::CtrlKind::PolyPressure(61), value: 50 };
         seq_mut(&mut e, ClipId(clip), "test").unwrap().ctrls.push(added);
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": 1})).unwrap();
         assert!(aftertouch(&mut e, clip).contains(&(200, 62)));
@@ -1911,7 +1911,7 @@ mod tests {
             n.start += if n.pitch == 60 { 50 } else { 20 };
         }
         for c in &mut seq.ctrls {
-            c.tick += if c.kind == soundcraft_midi::CtrlKind::PolyPressure(60) { 50 } else { 20 };
+            c.tick += if c.kind == orion_midi::CtrlKind::PolyPressure(60) { 50 } else { 20 };
         }
         let played = aftertouch(&mut e, clip);
         e.execute("event.quantize", &json!({"clip": clip, "grid": "1/4"})).unwrap();
@@ -1929,7 +1929,7 @@ mod tests {
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         let note = |start, length| Note { start, length, ..seq.notes[0] };
         seq.notes = vec![note(460, 490), note(970, 400)];
-        let event = |tick, value| soundcraft_midi::CtrlEvent { tick, value, ..seq.ctrls[0] };
+        let event = |tick, value| orion_midi::CtrlEvent { tick, value, ..seq.ctrls[0] };
         seq.ctrls = vec![event(935, 80), event(950, 0)];
         e.execute("event.quantize", &json!({"clip": clip, "grid": "1/8"})).unwrap();
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
@@ -1944,7 +1944,7 @@ mod tests {
         let (mut e, clip) = aftertouch_clip();
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         seq.notes = vec![Note { start: 440, length: 440, ..seq.notes[0] }];
-        let event = |tick, value| soundcraft_midi::CtrlEvent { tick, value, ..seq.ctrls[0] };
+        let event = |tick, value| orion_midi::CtrlEvent { tick, value, ..seq.ctrls[0] };
         seq.ctrls = vec![event(600, 40), event(865, 80), event(900, 0)];
         e.execute("event.quantize", &json!({"clip": clip, "grid": "1/8"})).unwrap();
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
@@ -1955,7 +1955,7 @@ mod tests {
     /// Aftertouch where two notes of a key sound together and Quantize moves them differently stays: it can't be told whose it is.
     #[test]
     fn quantize_leaves_the_aftertouch_two_notes_share() {
-        let press = |tick, value| soundcraft_midi::CtrlEvent { tick, kind: soundcraft_midi::CtrlKind::PolyPressure(60), value, channel: 0 };
+        let press = |tick, value| orion_midi::CtrlEvent { tick, kind: orion_midi::CtrlKind::PolyPressure(60), value, channel: 0 };
         let note = |start, length| Note { start, length, pitch: 60, velocity: 100, release_velocity: 0, channel: 0 };
         let ticks = |starts: [i64; 2], notes: &[Note], ctrls: &[(i64, u8)]| {
             let mut ctrls: Vec<_> = ctrls.iter().map(|&(tick, value)| press(tick, i32::from(value))).collect();
@@ -1981,7 +1981,7 @@ mod tests {
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         let note = |start, pitch| Note { start, pitch, ..seq.notes[0] };
         seq.notes = vec![note(0, 60), note(300, 62)];
-        let event = |tick, value| soundcraft_midi::CtrlEvent { tick, value, kind: soundcraft_midi::CtrlKind::PolyPressure(60), ..seq.ctrls[0] };
+        let event = |tick, value| orion_midi::CtrlEvent { tick, value, kind: orion_midi::CtrlKind::PolyPressure(60), ..seq.ctrls[0] };
         seq.ctrls = vec![event(100, 80), event(400, 0)];
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": 2})).unwrap();
         let after = aftertouch(&mut e, clip);
@@ -1996,7 +1996,7 @@ mod tests {
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         seq.notes[1].start = 300;
         seq.ctrls.truncate(1);
-        seq.ctrls.push(soundcraft_midi::CtrlEvent { tick: 400, value: 0, ..seq.ctrls[0] });
+        seq.ctrls.push(orion_midi::CtrlEvent { tick: 400, value: 0, ..seq.ctrls[0] });
         e.execute("event.transpose", &json!({"clips": [clip], "semitones": 1})).unwrap();
         let after = aftertouch(&mut e, clip);
         assert_eq!(after[0].1, after[1].1, "one key: {after:?}");
@@ -2008,7 +2008,7 @@ mod tests {
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         let note = |pitch, start| Note { pitch, start, length: 480, channel: 0, velocity: 100, release_velocity: 64 };
         seq.notes = vec![note(first, 0), note(second, 480)];
-        let pressure = |tick, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: soundcraft_midi::CtrlKind::PolyPressure(first), value };
+        let pressure = |tick, value| orion_midi::CtrlEvent { tick, channel: 0, kind: orion_midi::CtrlKind::PolyPressure(first), value };
         seq.ctrls = vec![pressure(100, 90), pressure(480, 0)];
         (e, clip)
     }
@@ -2033,7 +2033,7 @@ mod tests {
         let (mut e, clip) = aftertouch_clip();
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         let note = |pitch| Note { pitch, start: 0, length: 480, channel: 0, velocity: 100, release_velocity: 64 };
-        let pressure = |key| soundcraft_midi::CtrlEvent { tick: 100, channel: 0, kind: soundcraft_midi::CtrlKind::PolyPressure(key), value: 90 };
+        let pressure = |key| orion_midi::CtrlEvent { tick: 100, channel: 0, kind: orion_midi::CtrlKind::PolyPressure(key), value: 90 };
         seq.notes = vec![note(120), note(121)];
         seq.ctrls = vec![pressure(120), pressure(121)];
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "semitones": 1})).unwrap();
@@ -2055,8 +2055,7 @@ mod tests {
         let (mut e, clip) = aftertouch_clip();
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         let note = |(pitch, channel)| Note { pitch, start: 0, length: 480, channel, velocity: 100, release_velocity: 64 };
-        let pressure =
-            |(key, channel)| soundcraft_midi::CtrlEvent { tick: 100, channel, kind: soundcraft_midi::CtrlKind::PolyPressure(key), value: 90 };
+        let pressure = |(key, channel)| orion_midi::CtrlEvent { tick: 100, channel, kind: orion_midi::CtrlKind::PolyPressure(key), value: 90 };
         seq.notes = keys.iter().copied().map(note).collect();
         seq.ctrls = keys.iter().copied().map(pressure).collect();
         (e, clip)
@@ -2110,7 +2109,7 @@ mod tests {
         seq.notes[0].length = 1920;
         seq.notes[1].start = 960;
         seq.ctrls[1].tick = 1000;
-        seq.ctrls.push(soundcraft_midi::CtrlEvent { tick: 1000, ..seq.ctrls[0] });
+        seq.ctrls.push(orion_midi::CtrlEvent { tick: 1000, ..seq.ctrls[0] });
         let before = aftertouch(&mut e, clip);
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": 4})).unwrap();
         assert_eq!(aftertouch(&mut e, clip), [(100, 64), (1000, 60), (1000, 64)]);
@@ -2133,7 +2132,7 @@ mod tests {
         for (pressed, released) in [(200, 480), (200, 580)] {
             for command in ["midi.notes_move", "midi.notes_set"] {
                 let (mut e, clip) = clip_with(&[(60, 0, 480), (60, 100, 480)]);
-                let press = |tick, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: soundcraft_midi::CtrlKind::PolyPressure(60), value };
+                let press = |tick, value| orion_midi::CtrlEvent { tick, channel: 0, kind: orion_midi::CtrlKind::PolyPressure(60), value };
                 seq_mut(&mut e, ClipId(clip), "test").unwrap().ctrls = vec![press(pressed, 80), press(released, 0)];
                 e.execute(command, &json!({"clip": clip, "indices": [1], "semitones": 2, "pitch": 62})).unwrap();
                 let keys = aftertouch(&mut e, clip);

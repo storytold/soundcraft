@@ -1,9 +1,9 @@
 use craft_audio::AudioBuffer;
 use egui::{Color32, Pos2, RawInput, Rect, Shape, vec2};
+use orion_model::{ChannelFormat, Clip, ClipId, Session, SourceAudio, SourceId, TrackKind};
+use orion_time::SampleRate;
+use orion_ui_egui::{Services, SoundApp, waveform};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Clip, ClipId, Session, SourceAudio, SourceId, TrackKind};
-use soundcraft_time::SampleRate;
-use soundcraft_ui_egui::{Services, SoundApp, waveform};
 
 const WAVE: Color32 = Color32::from_rgb(12, 12, 14);
 
@@ -81,13 +81,13 @@ fn waveforms(ctx: &egui::Context, app: &mut SoundApp, name: &str, below: f32) ->
 
 #[test]
 fn blocks_hide_waveforms_and_playlist_lanes_show_them() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.engine.execute("track.playlist_duplicate", &json!({"track": "Bass"})).unwrap();
     app.engine.execute("track.view", &json!({"tracks": ["Bass"], "view": "playlists"})).unwrap();
     app.engine.execute("track.view", &json!({"tracks": ["Snare"], "view": "blocks"})).unwrap();
     let main = app.engine.session().track_by_name("Bass").unwrap().height.points();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     assert!(waveforms(&ctx, &mut app, "Kick", 0.0) > 0);
     assert_eq!(waveforms(&ctx, &mut app, "Snare", 0.0), 0);
     assert!(waveforms(&ctx, &mut app, "Bass", main) > 0, "the alternate playlist's lane");
@@ -95,12 +95,12 @@ fn blocks_hide_waveforms_and_playlist_lanes_show_them() {
 
 #[test]
 fn overlapped_crossfades_show_the_outgoing_clip_too() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.engine.execute("edit.fades_create", &json!({"tracks": ["Bass"], "start": {"seconds": 18.2}, "end": {"seconds": 18.7}})).unwrap();
     app.engine.execute("view.zoom_set", &json!({"samples_per_px": 64})).unwrap();
     app.engine.execute("view.scroll", &json!({"to": {"seconds": 18.0}})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     let plain = waveforms(&ctx, &mut app, "Bass", 0.0);
     app.engine.execute("view.waveform_overlapped_crossfades", &json!({"value": true})).unwrap();
     assert_eq!(waveforms(&ctx, &mut app, "Bass", 0.0), plain + 1);
@@ -218,7 +218,7 @@ fn a_take_played_from_disk_draws_like_one_in_memory_when_zoomed_in() {
     let path = dir.path().join("take.wav");
     let frames = 400_000;
     let memory = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: write_wav(&path, frames) });
-    let disk = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
+    let disk = orion_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
     let clip = Clip::audio(ClipId(1), "c", SourceId(1), 0, 0, frames as i64);
     let ctx = egui::Context::default();
     // Around the ends of the parts at frames 32768 and 131072, and the end of the file.
@@ -245,7 +245,7 @@ fn a_take_played_from_disk_keeps_its_shape_at_middle_zooms() {
     let path = dir.path().join("take.wav");
     let frames = 400_000;
     let memory = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: write_wav(&path, frames) });
-    let disk = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
+    let disk = orion_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
     let clip = Clip::audio(ClipId(1), "c", SourceId(1), 0, 0, frames as i64);
     let ctx = egui::Context::default();
     let view = (100.0, 120_000, None);
@@ -273,16 +273,16 @@ fn a_stretched_clip_draws_what_it_plays() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("take.wav");
     let audio = AudioBuffer { sample_rate: 48_000, channels: write_wav(&path, 400_000) };
-    let disk = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
+    let disk = orion_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
     let ctx = egui::Context::default();
     let (start, length) = (7_000, 180_000);
     for stretch in [0.6, 4.0 / 3.0, 3.0] {
         let mut s = Session::new("t", SampleRate::HZ_48000);
         let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("A"));
-        let source = soundcraft_engine::io::add_source(&mut s, "take", audio.clone(), None, soundcraft_model::FileFormat::Wav);
+        let source = orion_engine::io::add_source(&mut s, "take", audio.clone(), None, orion_model::FileFormat::Wav);
         let clip = Clip { stretch, ..Clip::audio(ClipId(90), "c", source, 41_000, start, length) };
         s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip.clone());
-        let heard = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: soundcraft_mix::render_clips(&s, track, clip.range()) });
+        let heard = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: orion_mix::render_clips(&s, track, clip.range()) });
         let played = Clip::audio(ClipId(91), "c", source, 0, start, length);
         for (zoom, flag) in [(0.25, None), (1.5, None), (8.0, None), (8.0, Some("waveform.power")), (40.0, Some("waveform.rectified"))] {
             for scroll in [start, 90_000, 170_000] {

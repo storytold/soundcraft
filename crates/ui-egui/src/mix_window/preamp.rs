@@ -7,10 +7,10 @@ use crate::localization::text;
 use crate::theme::{Tokens, regular};
 use crate::widgets::{icon_button, inset, show_focus};
 use egui::{Rect, Sense, Ui, pos2, vec2};
+use orion_dsp::plugins::valvra::MODES;
+use orion_engine::cmd::preamp::{is_on, of, takes_one};
+use orion_model::{PREAMP_SLOT, Track, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::plugins::valvra::MODES;
-use soundcraft_engine::cmd::preamp::{is_on, of, takes_one};
-use soundcraft_model::{PREAMP_SLOT, Track, TrackId};
 
 /// Which tracks a click on `id`'s switch reaches with these keys held.
 fn reached(app: &SoundApp, id: TrackId, keys: egui::Modifiers) -> Vec<TrackId> {

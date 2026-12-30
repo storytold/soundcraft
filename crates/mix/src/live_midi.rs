@@ -72,8 +72,8 @@
 //! ([`LiveNotes::audition_rendered`]). Record-enabled and monitored tracks are watched the same
 //! way: whether a device keeps them rendering is not known here.
 
-use soundcraft_dsp::Plugin;
-use soundcraft_model::{MidiInput, Track, TrackId};
+use orion_dsp::Plugin;
+use orion_model::{MidiInput, Track, TrackId};
 use std::sync::OnceLock;
 
 /// Most input ports one engine tells apart; later ones still reach tracks that listen to all.
@@ -166,7 +166,7 @@ pub const AUDITION_QUIET_SECS: f64 = 0.25;
 pub const NO_MIDI_THRU: &str = "options.no_midi_thru";
 
 /// Whether a track plays live MIDI input: record-enabled or input-monitored, with MIDI Thru on.
-pub fn midi_thru(s: &soundcraft_model::Session, t: &Track) -> bool {
+pub fn midi_thru(s: &orion_model::Session, t: &Track) -> bool {
     !t.inactive && (t.mixer.record_arm || t.mixer.input_monitor) && !s.edit.flag(NO_MIDI_THRU)
 }
 
@@ -178,17 +178,17 @@ pub fn midi_thru(s: &soundcraft_model::Session, t: &Track) -> bool {
 /// pass with no punch range): never the take it replaces.
 pub const MONITOR_ARMED_INPUT: &str = "options.monitor_record_enabled_input";
 
-/// The [`EditState`](soundcraft_model::EditState) flag, which the app sets in the session it plays, that keeps armed audio
+/// The [`EditState`](orion_model::EditState) flag, which the app sets in the session it plays, that keeps armed audio
 /// tracks silent while the transport is stopped, whatever their input switch says (Preferences).
 pub const MUTE_ARMED_STOPPED: &str = "play.mute_armed_stopped";
 
 /// Whether `t` is kept silent because it is armed and nothing plays.
-pub(crate) fn armed_and_stopped(s: &soundcraft_model::Session, t: &soundcraft_model::Track, stopped: bool) -> bool {
+pub(crate) fn armed_and_stopped(s: &orion_model::Session, t: &orion_model::Track, stopped: bool) -> bool {
     stopped && t.mixer.record_arm && s.edit.flag(MUTE_ARMED_STOPPED)
 }
 
 /// Whether record-enabled audio tracks hear their input without the input-monitor switch.
-pub fn monitors_armed_input(s: &soundcraft_model::Session) -> bool {
+pub fn monitors_armed_input(s: &orion_model::Session) -> bool {
     s.edit.flag(MONITOR_ARMED_INPUT)
 }
 
@@ -198,9 +198,9 @@ pub fn midi_port_bit(port: u8) -> u64 {
     1u64 << u32::from(port).min(63)
 }
 
-/// The [`EditState`](soundcraft_model::EditState) value that says on which channel a track's notes and controllers go
+/// The [`EditState`](orion_model::EditState) value that says on which channel a track's notes and controllers go
 /// to its instrument: absent or 0 as they are, 1 to 16 all on that one, [`MPE_CHANNEL`] as they are, for MPE.
-pub fn midi_channel_key(t: soundcraft_model::TrackId) -> String {
+pub fn midi_channel_key(t: orion_model::TrackId) -> String {
     format!("midi.channel.{}", t.0)
 }
 
@@ -216,7 +216,7 @@ pub(crate) enum ChannelRoute {
 
 impl ChannelRoute {
     /// The route of `t` to `inst`, which is told about MPE.
-    pub(crate) fn of(s: &soundcraft_model::Session, t: &Track, inst: &mut dyn Plugin) -> ChannelRoute {
+    pub(crate) fn of(s: &orion_model::Session, t: &Track, inst: &mut dyn Plugin) -> ChannelRoute {
         let set = if s.edit.values.is_empty() {
             0.0
         } else {
@@ -1047,7 +1047,7 @@ impl LiveNotes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_dsp::PluginInfo;
+    use orion_dsp::PluginInfo;
 
     /// An instrument that writes down the notes it is sent, `(on, pitch)`, and the other messages.
     #[derive(Default)]
@@ -1055,7 +1055,7 @@ mod tests {
 
     impl Plugin for Log {
         fn info(&self) -> &'static PluginInfo {
-            soundcraft_dsp::create("gain").unwrap().info()
+            orion_dsp::create("gain").unwrap().info()
         }
         fn prepare(&mut self, _: f32, _: usize, _: usize) {}
         fn reset(&mut self) {}
@@ -1085,8 +1085,8 @@ mod tests {
     /// Plays `events` on a track that listens to everything and returns what the instrument got.
     /// Plays `events` on a track that listens to everything and returns what the instrument got.
     fn play(live: &mut LiveNotes, events: &[LiveMidi]) -> Vec<(bool, u8)> {
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         let mut log = Log::default();
         live.play(s.track(id).unwrap(), &mut log, events, None, 512);
         log.0
@@ -1170,10 +1170,10 @@ mod tests {
     fn changing_the_track_input_releases_the_owners_it_no_longer_takes() {
         let ports = MidiPorts::default();
         let (keys, pad) = (ports.assign("Keys"), ports.assign("Pad"));
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         let mut live = LiveNotes::default();
-        let mut step = |s: &soundcraft_model::Session, events: &[LiveMidi]| {
+        let mut step = |s: &orion_model::Session, events: &[LiveMidi]| {
             let mut log = Log::default();
             live.reconcile(s.track(id).unwrap(), 0, Some(&ports), &mut log);
             live.play(s.track(id).unwrap(), &mut log, events, Some(&ports), 512);
@@ -1229,8 +1229,8 @@ mod tests {
     fn a_live_release_does_not_end_a_note_before_the_clips_held_back_note_off() {
         let at = |offset, status| LiveMidi { offset, ..ev(0, status, 60, 100) };
         let s = {
-            let mut s = soundcraft_model::Session::default();
-            s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+            let mut s = orion_model::Session::default();
+            s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
             s
         };
         let t = &s.tracks[0];
@@ -1407,10 +1407,10 @@ mod tests {
     fn an_input_change_releases_the_shared_place_when_it_drops_any_owner_in_it() {
         let ports = MidiPorts::default();
         let (keys, pad, wind) = (ports.assign("Keys"), ports.assign("Pad"), ports.assign("Wind"));
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         let mut live = LiveNotes::default();
-        let mut step = |s: &soundcraft_model::Session, events: &[LiveMidi]| {
+        let mut step = |s: &orion_model::Session, events: &[LiveMidi]| {
             let mut log = Log::default();
             live.reconcile(s.track(id).unwrap(), 0, Some(&ports), &mut log);
             live.play(s.track(id).unwrap(), &mut log, events, Some(&ports), 512);
@@ -1437,8 +1437,8 @@ mod tests {
     fn controllers_of_a_source_that_went_away_are_forgotten_and_the_others_kept() {
         let ports = MidiPorts::default();
         let (keys, pad) = (ports.assign("Keys"), ports.assign("Pad"));
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         let mut live = LiveNotes::default();
         let mut log = Log::default();
         // Keys bends and moves the mod wheel; Pad then takes the mod wheel over and sets the volume.
@@ -1476,8 +1476,8 @@ mod tests {
     fn more_controller_values_than_the_table_holds_forget_the_oldest() {
         let mut live = LiveNotes::default();
         let mut log = Log::default();
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         // One more controller than fits (64, the sustain pedal, is not one of them: the host
         // handles it), then one of them again: it is kept once.
         let mut events: Vec<LiveMidi> = (0..=MAX_LIVE_CTRLS + 1).map(|n| ev(0, 0xB0, n as u8, 1)).collect();
@@ -1495,8 +1495,8 @@ mod tests {
     fn a_source_whose_controller_value_was_forgotten_still_has_the_controllers_reset_when_it_goes() {
         let ports = MidiPorts::default();
         let (keys, pad) = (ports.assign("Keys"), ports.assign("Pad"));
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         // Keys bends the pitch; Pad then sets enough controllers to push that value out.
         let filled = |live: &mut LiveNotes| {
             let mut events = vec![ev(keys, 0xE0, 0, 0x7F)];
@@ -1552,7 +1552,7 @@ mod tests {
 
     impl Plugin for Parts {
         fn info(&self) -> &'static PluginInfo {
-            soundcraft_dsp::create("gain").unwrap().info()
+            orion_dsp::create("gain").unwrap().info()
         }
         fn prepare(&mut self, _: f32, _: usize, _: usize) {}
         fn reset(&mut self) {}
@@ -1580,8 +1580,8 @@ mod tests {
     /// One pitch on two channels is two notes; the setting of the track puts them on one channel, where they are one.
     #[test]
     fn channels_reach_an_instrument_that_keeps_them_apart() {
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         let keys = [ev(0, 0x91, 60, 100), ev(0, 0x95, 60, 100), ev(0, 0xE5, 0, 80), ev(0, 0x81, 60, 0), ev(0, 0x85, 60, 0)];
         let mut run = |setting: Option<f64>| {
             if let Some(v) = setting {
@@ -1603,8 +1603,8 @@ mod tests {
     /// The volume a device set on its channel goes back to the default there, and only there.
     #[test]
     fn a_default_is_restored_on_the_channel_it_was_changed_on() {
-        let mut s = soundcraft_model::Session::default();
-        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut s = orion_model::Session::default();
+        let id = s.add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, None);
         let (mut live, mut inst) = (LiveNotes::default(), Parts::default());
         live.set_route(ChannelRoute::Each);
         live.play(s.track(id).unwrap(), &mut inst, &[ev(0, 0xB4, 7, 20), ev(1, 0xB6, 7, 30)], None, 512);

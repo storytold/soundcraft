@@ -1,8 +1,8 @@
 //! Delete Unused Playlists: the playlists no track plays, over all tracks, each with a box to choose it.
 use super::{Dialog, Dialogs, buttons_enabled};
+use orion_engine::Engine;
+use orion_model::{ClipId, Playlist, Session, Track, TrackId};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_model::{ClipId, Playlist, Session, Track, TrackId};
 
 /// The list's tallest height, in points; it scrolls past that.
 const LIST_HEIGHT: f32 = 260.0;
@@ -40,7 +40,7 @@ impl Dialogs {
 
 /// The playlists no track plays, each with its track and its index there.
 fn unused(s: &Session) -> impl Iterator<Item = (&Track, usize, &Playlist)> {
-    let listed = |t: &Track, i: usize, p: &Playlist| i != t.active_playlist && !soundcraft_engine::layers::is_layers(p);
+    let listed = |t: &Track, i: usize, p: &Playlist| i != t.active_playlist && !orion_engine::layers::is_layers(p);
     s.tracks.iter().flat_map(move |t| t.playlists.iter().enumerate().filter(move |(i, p)| listed(t, *i, p)).map(move |(i, p)| (t, i, p)))
 }
 

@@ -1,5 +1,5 @@
 //! Third-party VST3 plugins: discovery (`engine.vst3_plugins`). Hosting itself lives in
-//! `soundcraft-vst3-host`; id lookup for the mixer commands is shared with CLAP in
+//! `orion-vst3-host`; id lookup for the mixer commands is shared with CLAP in
 //! `cmd::clap::plugin_info`.
 use super::{CommandSpec, always};
 
@@ -18,9 +18,9 @@ pub fn specs() -> Vec<CommandSpec> {
         |e, p| {
             let list = if p.get("rescan").and_then(Value::as_bool).unwrap_or(false) {
                 super::plugins::not_while_scanning(e, "engine.vst3_plugins", &[Format::Vst3])?;
-                soundcraft_vst3_host::rescan()
+                orion_vst3_host::rescan()
             } else {
-                soundcraft_vst3_host::scan()
+                orion_vst3_host::scan()
             };
             Ok(json!(list))
         }

@@ -1,19 +1,19 @@
 use egui::vec2;
 use egui_kittest::Harness;
+use orion_ui_egui::preferences::PreferencesPage;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_ui_egui::preferences::PreferencesPage;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 /// The demo session with an audio clip selected, which some windows are about.
 fn demo_app() -> SoundApp {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app
 }
 
 fn harness() -> Harness<'static, SoundApp> {
-    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);

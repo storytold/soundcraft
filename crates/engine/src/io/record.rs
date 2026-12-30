@@ -164,7 +164,7 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
     if rate == session_rate {
         return import;
     }
-    let converted = import.min(soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES as u64);
+    let converted = import.min(orion_dsp::offline::MAX_OFFLINE_SAMPLES as u64);
     converted.saturating_mul(u64::from(rate)).checked_div(u64::from(session_rate)).map_or(import, |n| n.min(import))
 }
 
@@ -173,7 +173,7 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 /// engine's messages). A take whose file couldn't be read ends at that file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PlacedRecording {
-    pub clips: Vec<soundcraft_model::ClipId>,
+    pub clips: Vec<orion_model::ClipId>,
     pub load_errors: Vec<String>,
     /// The first file of each take that held audio and would have kept some without the record
     /// offset, but kept none with it: the offset moved it before the record start, outside the
@@ -211,7 +211,7 @@ pub(crate) fn place_recording_reporting(
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
     placed: &[PathBuf],
-) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
+) -> (Vec<orion_model::ClipId>, Vec<Unread>) {
     let placed = add_recording_in(e, plan, takes, placed);
     (placed.clips, placed.unread)
 }
@@ -317,14 +317,14 @@ fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)]) -> Vec<Unrea
 /// that can't be read ends its take there: where the files after it go depends on its length. With
 /// `pass` (loop recording), a take becomes one clip per complete pass plus a final partial pass
 /// past its midpoint (at most 1000), each pass after the first on a new playlist.
-pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
+pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<orion_model::ClipId> {
     let plan = Recording { start, pass, punch: None, punches: None, placement_offset: 0, record_offset: 0, rate: 0, takes: Vec::new() };
     add_recording_in(e, &plan, takes, &[]).clips
 }
 
 /// What [`add_recording_in`] placed and left.
 struct Placed {
-    clips: Vec<soundcraft_model::ClipId>,
+    clips: Vec<orion_model::ClipId>,
     /// The files of the takes nothing was placed from because the pre-roll, a punch or a loop kept
     /// none of them, whose files could all be read, and that would have kept none without the
     /// record offset either.
@@ -511,7 +511,7 @@ fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError>
     let (_, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     let resampled = buf.sample_rate != hz && buf.sample_rate > 0;
     if resampled {
-        buf.channels = soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, hz);
+        buf.channels = orion_dsp::offline::resample(&buf.channels, buf.sample_rate, hz);
         buf.sample_rate = hz;
     }
     Ok((buf, resampled))
@@ -590,7 +590,7 @@ fn injected_publish_refusal() -> Result<(), EngineError> {
 /// A take file loaded ([`load_take`]), at the session's rate `hz`.
 fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, EngineError> {
     let (audio, resampled) = load_take(path, hz, stream)?;
-    let len = i64::try_from(soundcraft_mix::source_frames(&audio)).unwrap_or(0);
+    let len = i64::try_from(orion_mix::source_frames(&audio)).unwrap_or(0);
     Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: Some(audio), name: take_name(path), link: None, placed: false })
 }
 
@@ -600,7 +600,7 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
     let info = probe_file(path)?;
     let resampled = info.sample_rate != hz && info.sample_rate > 0;
     let frames = usize::try_from(info.frames).unwrap_or(usize::MAX);
-    let len = if resampled { soundcraft_dsp::offline::resampled_len(frames, info.sample_rate, hz) } else { frames };
+    let len = if resampled { orion_dsp::offline::resampled_len(frames, info.sample_rate, hz) } else { frames };
     let len = i64::try_from(len).unwrap_or(i64::MAX);
     Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: None, name: take_name(path), link: None, placed: false })
 }
@@ -615,7 +615,7 @@ fn place_take(
     files: Vec<TakeFile>,
     plan: &Recording,
     stream: bool,
-) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<(PathBuf, String)>) {
+) -> (Vec<orion_model::ClipId>, Vec<PathBuf>, Vec<(PathBuf, String)>) {
     let mut problems = Vec::new();
     // A track deleted while it recorded gets nothing: none of its files is placed from.
     if s.track(tid).is_none() {
@@ -659,7 +659,7 @@ fn place_take(
             }
         };
         // (its clips stay within what it holds, should the header have said more)
-        let frames = i64::try_from(soundcraft_mix::source_frames(&audio)).unwrap_or(0);
+        let frames = i64::try_from(orion_mix::source_frames(&audio)).unwrap_or(0);
         let span = Range::new(span.start, span.start.saturating_add(frames.min(span.len())));
         let name = file.name;
         // (where the file's first sample belongs, moved like its clips: a clip cut from it counts on from there)
@@ -686,7 +686,7 @@ fn place_take(
             && plan.pass.is_some()
             && let Some(t) = s.track_mut(tid)
         {
-            t.playlists.push(soundcraft_model::Playlist::new(crate::cmd::more_util::new_playlist_name(t)));
+            t.playlists.push(orion_model::Playlist::new(crate::cmd::more_util::new_playlist_name(t)));
             let last = t.playlists.len() - 1;
             crate::cmd::more_util::activate_playlist(s, tid, last);
         }
@@ -847,7 +847,7 @@ mod record_tests {
         // Passes of 400 from 1_000, capture 500 samples late: pass 0 holds nothing, pass 1 is the
         // take's first 300 samples and pass 2 the rest.
         assert_eq!(kept_spans(1_000, -500, 700, Some(400), None), [(1, Range::new(0, 300), 1_100), (2, Range::new(300, 700), 1_000)]);
-        let dir = std::env::temp_dir().join(format!("soundcraft-late-loop-take-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-late-loop-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let take = dir.join("Audio Files/Vox_01.wav");
         write_take(&take, 700);
@@ -886,7 +886,7 @@ mod record_tests {
     /// A take file already gone is not a failure; one that can't be looked at is reported, not taken for gone.
     #[test]
     fn deleting_takes_ignores_only_what_is_gone() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-delete-takes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-delete-takes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let e = Engine::default();
         let (kept, gone) = (dir.join("kept.wav"), dir.join("gone.wav"));
@@ -931,7 +931,7 @@ mod record_tests {
 
     #[test]
     fn armed_tracks_get_new_take_files_used_in_place() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-takes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-takes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 2");
@@ -957,7 +957,7 @@ mod record_tests {
 
     #[test]
     fn a_loop_take_becomes_one_clip_per_pass_and_autosaves_in_place() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-loop-take-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-loop-take-{}", std::process::id()));
         let path = dir.join("Audio Files/Vox_01.wav");
         write_take(&path, 1_050);
         let mut e = Engine::default();
@@ -975,7 +975,7 @@ mod record_tests {
 
     #[test]
     fn toggle_recent_playlist_shows_the_pass_before_the_last_of_a_loop_take() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-loop-toggle-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-loop-toggle-{}", std::process::id()));
         let path = dir.join("Audio Files/Vox_01.wav");
         write_take(&path, 1_050);
         let mut e = Engine::default();
@@ -988,7 +988,7 @@ mod record_tests {
 
     #[test]
     fn punching_in_keeps_the_material_around_the_punch_range() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-punch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-punch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1017,7 +1017,7 @@ mod record_tests {
     /// before it, over the take that is already there.
     #[test]
     fn an_undo_during_a_pass_keeps_the_take_off_the_previous_playlist() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-undo-playlist-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-undo-playlist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1072,7 +1072,7 @@ mod record_tests {
 
     #[test]
     fn a_punch_that_misses_the_take_leaves_the_session_alone() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-punch-miss-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-punch-miss-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1110,7 +1110,7 @@ mod record_tests {
     /// keeps its file as the source of its clip, and a file the session already uses stays.
     #[test]
     fn finishing_a_pass_removes_only_the_take_files_it_keeps_nothing_from() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-pre-roll-stop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-pre-roll-stop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1150,7 +1150,7 @@ mod record_tests {
     /// interrupted session finds a take from its first file on.
     #[test]
     fn a_kept_take_keeps_its_pre_roll_only_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-part-kept-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-part-kept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1178,7 +1178,7 @@ mod record_tests {
     /// is not reported, and neither is one the measured timing alone moved there.
     #[test]
     fn a_take_the_offset_moves_before_the_record_start_is_told_apart() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-before-start-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-before-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1225,7 +1225,7 @@ mod record_tests {
     /// or without the offset, still leaves no file.
     #[test]
     fn a_punch_the_offset_moves_past_its_range_keeps_its_file() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-punch-offset-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-punch-offset-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1282,7 +1282,7 @@ mod record_tests {
     /// reported.
     #[test]
     fn a_loop_the_offset_moves_past_its_passes_keeps_its_file() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-loop-offset-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-loop-offset-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1359,7 +1359,7 @@ mod record_tests {
     /// handing out a name already in use.
     #[test]
     fn take_names_in_use_are_skipped_and_running_out_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-names-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         armed(&mut e, "Vox", "mono", "In 1");
@@ -1380,7 +1380,7 @@ mod record_tests {
     /// A track whose name is longer than a file name can be on Linux records there, and its take can go on in more files.
     #[test]
     fn a_track_with_a_long_name_gets_take_files_that_can_be_made() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-long-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-long-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         armed(&mut e, &"か".repeat(100), "mono", "In 1");
@@ -1395,7 +1395,7 @@ mod record_tests {
     /// Two armed tracks whose names sanitize alike get different take files in one plan.
     #[test]
     fn tracks_whose_names_sanitize_alike_get_their_own_take_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-alike-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-alike-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         armed(&mut e, "Vox?", "mono", "In 1");
@@ -1410,7 +1410,7 @@ mod record_tests {
     /// system: two tracks "Vox" and "vox" get take files that differ in more than case.
     #[test]
     fn tracks_whose_names_differ_only_in_case_get_their_own_take_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-case-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-case-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         armed(&mut e, "Vox", "mono", "In 1");
@@ -1424,7 +1424,7 @@ mod record_tests {
     /// A source spelled another way (`sub/../`) still names the take file it uses, which stays.
     #[test]
     fn a_take_file_a_source_names_by_another_spelling_stays() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-alias-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1457,7 +1457,7 @@ mod record_tests {
     /// Takes of a track deleted while it recorded are placed nowhere, so they are removed too.
     #[test]
     fn the_takes_of_a_track_deleted_while_recording_are_removed() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-track-gone-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-track-gone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1482,7 +1482,7 @@ mod record_tests {
     /// A take file a source named before a step that dropped it stays: Undo brings the source back.
     #[test]
     fn a_take_file_an_undo_step_still_names_stays() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-undo-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-undo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1518,7 +1518,7 @@ mod record_tests {
     /// the Undo history; a pre-roll take that nothing names is still removed.
     #[test]
     fn a_take_file_the_saved_session_names_stays() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-saved-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-saved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
@@ -1565,8 +1565,8 @@ mod record_tests {
     /// the session's: the take file it names stays.
     #[test]
     fn a_take_file_an_import_names_from_the_working_folder_stays() {
-        let session = std::env::temp_dir().join(format!("soundcraft-take-cwd-session-{}", std::process::id()));
-        let rel = PathBuf::from(format!("soundcraft-take-cwd-{}", std::process::id()));
+        let session = std::env::temp_dir().join(format!("orion-take-cwd-session-{}", std::process::id()));
+        let rel = PathBuf::from(format!("orion-take-cwd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&session);
         let _ = std::fs::remove_dir_all(&rel);
         let mut e = Engine::default();
@@ -1612,7 +1612,7 @@ mod record_tests {
     /// punch keeps the part of each file inside it, and a file it keeps nothing of isn't added.
     #[test]
     fn a_take_in_several_files_lands_end_to_end() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-files-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = dir.join("Audio Files/Vox_01.wav");
         let files = [first.clone(), take_part(&first, 2), take_part(&first, 3)];
@@ -1651,7 +1651,7 @@ mod record_tests {
     /// input at another rate than the session's, and for a take the placement or record offset moves.
     #[test]
     fn a_take_is_stamped_with_where_it_was_recorded() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-stamp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-stamp-{}", std::process::id()));
         let selection = Some(Range::new(96_300, 97_300));
         for (rate, pass, punch, placement_offset, record_offset) in [
             (48_000, None, None, 0, 0),
@@ -1676,7 +1676,7 @@ mod record_tests {
             let plan = Recording { punches: None, start: 96_000, pass, punch, placement_offset, record_offset, rate, takes: Vec::new() };
             place_recording(&mut e, &plan, files.iter().map(|f| (vox, f.clone())).collect());
             let s = e.session();
-            assert_eq!(s.format_position(0, soundcraft_time::TimeFormat::Timecode), "01:00:00:00");
+            assert_eq!(s.format_position(0, orion_time::TimeFormat::Timecode), "01:00:00:00");
             let clips = &s.track(vox).unwrap().playlists[0].clips;
             assert_eq!(clips.len(), 2, "one from each file");
             for c in clips {
@@ -1691,7 +1691,7 @@ mod record_tests {
     /// becomes two clips butted on its playlist.
     #[test]
     fn loop_passes_run_on_across_a_takes_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-loop-take-files-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-loop-take-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = dir.join("Audio Files/Vox_01.wav");
         let files = [first.clone(), take_part(&first, 2), take_part(&first, 3)];
@@ -1740,7 +1740,7 @@ mod record_tests {
     /// punch: three files of different lengths and contents in order.
     #[test]
     fn each_clip_of_a_take_plays_its_own_file() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-audio-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-audio-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = dir.join("Audio Files/Vox_01.wav");
         let files = [first.clone(), take_part(&first, 2), take_part(&first, 3)];
@@ -1777,7 +1777,7 @@ mod record_tests {
     /// they go depends on its length. So with a punch, where only the files' lengths are read first.
     #[test]
     fn a_take_ends_at_a_file_that_cant_be_read() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-unreadable-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-unreadable-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = dir.join("Audio Files/Vox_01.wav");
         let files = [first.clone(), take_part(&first, 2), take_part(&first, 3)];
@@ -1809,7 +1809,7 @@ mod record_tests {
     /// playlist.
     #[test]
     fn a_pass_runs_on_across_three_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-three-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-three-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = dir.join("Audio Files/Vox_01.wav");
         let files = [first.clone(), take_part(&first, 2), take_part(&first, 3), take_part(&first, 4)];
@@ -1851,7 +1851,7 @@ mod record_tests {
 
     #[test]
     fn a_punch_decodes_only_the_files_it_keeps() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-lazy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-lazy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = dir.join("Audio Files/Vox_01.wav");
         let files = [first.clone(), take_part(&first, 2), take_part(&first, 3)];
@@ -1880,9 +1880,9 @@ mod record_tests {
     }
 
     /// The source of the last take placed, and whether it plays from its file.
-    fn last_take(e: &Engine) -> (soundcraft_model::Source, bool) {
+    fn last_take(e: &Engine) -> (orion_model::Source, bool) {
         let src = e.session().sources.last().unwrap().clone();
-        let streamed = soundcraft_mix::streamed(e.session().pool.get(src.id).unwrap()).is_some();
+        let streamed = orion_mix::streamed(e.session().pool.get(src.id).unwrap()).is_some();
         (src, streamed)
     }
 
@@ -1890,7 +1890,7 @@ mod record_tests {
     /// as the same take decoded into memory; a shorter one is decoded, as before.
     #[test]
     fn a_long_take_plays_from_its_file_and_sounds_as_decoded() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-stream-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-stream-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Audio Files/Vox_01.wav");
         write_take(&path, 20_000);
@@ -1908,9 +1908,9 @@ mod record_tests {
         let (src, streamed) = last_take(&e);
         assert!(streamed, "a long take plays from its file");
         assert!(!src.unsaved && src.frames == 20_000, "{src:?}");
-        let heard = soundcraft_mix::render_range(e.session(), range, 1_024);
+        let heard = orion_mix::render_range(e.session(), range, 1_024);
         assert!(heard[0].iter().any(|v| v.abs() > 0.1), "the take sounds");
-        assert_eq!(heard, soundcraft_mix::render_range(decoded.session(), range, 1_024));
+        assert_eq!(heard, orion_mix::render_range(decoded.session(), range, 1_024));
 
         e.execute("edit.undo", &json!({})).unwrap();
         let plan = Recording {
@@ -1934,7 +1934,7 @@ mod record_tests {
     /// (its file is read once laid out); captured late, it is placed whole, later.
     #[test]
     fn a_long_take_moved_by_its_placement_offset_plays_from_its_file() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-stream-moved-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-stream-moved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Audio Files/Vox_01.wav");
         write_take(&path, 20_000);
@@ -1968,7 +1968,7 @@ mod record_tests {
     /// inserts leave it 142 late. The take streams from its file either way.
     #[test]
     fn a_take_without_device_timing_is_moved_by_the_delay_compensation() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-untimed-pdc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-untimed-pdc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Audio Files/Vox_01.wav");
         let (frames, heard_at) = (20_000usize, 4_142usize);
@@ -2005,7 +2005,7 @@ mod record_tests {
     /// streams.
     #[test]
     fn a_take_placed_while_playing_is_decoded() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-playing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-playing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Audio Files/Vox_01.wav");
         write_take(&path, 20_000);
@@ -2037,7 +2037,7 @@ mod record_tests {
     /// to another folder: both open again to the same audio.
     #[test]
     fn a_streamed_take_opens_again_after_a_save() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-reopen-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _threshold = super::super::session::StreamThreshold::set(1 << 12);
         let mut e = Engine::default();
@@ -2049,7 +2049,7 @@ mod record_tests {
         add_recording(&mut e, 1_000, vec![(vox, path)], None);
         assert!(last_take(&e).1);
         let range = Range::new(0, 25_000);
-        let heard = soundcraft_mix::render_range(e.session(), range, 1_024);
+        let heard = orion_mix::render_range(e.session(), range, 1_024);
         assert_eq!(save_session(&mut e, &session).unwrap(), 0, "the take is saved where it was recorded");
         let copy = dir.join("Copy/Song.scraft").to_string_lossy().into_owned();
         super::super::session::save_session_copy(&e, &copy).unwrap();
@@ -2058,7 +2058,7 @@ mod record_tests {
             assert_eq!(super::super::session::open_session(&mut back, saved).unwrap(), Vec::<String>::new());
             let (src, streamed) = last_take(&back);
             assert!(streamed && src.frames == 20_000, "{saved}: {src:?}");
-            assert_eq!(soundcraft_mix::render_range(back.session(), range, 1_024), heard, "{saved}");
+            assert_eq!(orion_mix::render_range(back.session(), range, 1_024), heard, "{saved}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2066,7 +2066,7 @@ mod record_tests {
     /// A take recorded at another rate than the session's is converted into memory, however long.
     #[test]
     fn a_take_at_another_rate_is_still_converted() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-rate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-rate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Audio Files/Vox_01.wav");
         let frames = 20_000;
@@ -2088,7 +2088,7 @@ mod record_tests {
     /// rate, and at another rate also no more than a conversion keeps per channel.
     #[test]
     fn a_take_file_holds_what_the_session_can_read_back() {
-        let (import, converted) = (MAX_IMPORT_SAMPLES as u64, soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES as u64);
+        let (import, converted) = (MAX_IMPORT_SAMPLES as u64, orion_dsp::offline::MAX_OFFLINE_SAMPLES as u64);
         assert_eq!(take_file_samples(48_000, 48_000), import);
         assert_eq!(take_file_samples(96_000, 48_000), converted * 2);
         assert_eq!(take_file_samples(44_100, 48_000), converted * 44_100 / 48_000);
@@ -2112,7 +2112,7 @@ mod record_tests {
         // Stopped before the middle of the first pass: the take is discarded, so nothing goes on
         // the track or into the Clip List, and there is nothing to undo. Once the recording is
         // finished, its file is removed, as a pass stopped in the pre-roll leaves none.
-        let dir = std::env::temp_dir().join(format!("soundcraft-short-loop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-short-loop-{}", std::process::id()));
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         let undo_before = e.undo_label().map(str::to_string);
@@ -2146,7 +2146,7 @@ mod record_tests {
     fn a_loop_take_whose_file_cannot_be_read_reports_it_beside_no_clips() {
         // Past the middle of the first pass, but the take's file is missing: placement says the
         // file failed, so the caller does not report an early stop.
-        let dir = std::env::temp_dir().join(format!("soundcraft-unreadable-loop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-unreadable-loop-{}", std::process::id()));
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         let undo_before = e.undo_label().map(str::to_string);

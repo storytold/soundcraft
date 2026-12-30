@@ -1,6 +1,6 @@
 //! What the host tells an ARA plugin (Audio Random Access: a plugin that reads a track's clips as a whole, ahead of
 //! playback, instead of the sound passing through it), and how the mix gets the sound back. Plain data: the protocol
-//! itself is in `soundcraft-vst3-host`.
+//! itself is in `orion-vst3-host`.
 
 use std::sync::Arc;
 

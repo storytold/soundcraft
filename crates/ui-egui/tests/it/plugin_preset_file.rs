@@ -12,15 +12,15 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 /// The VST3 fixture's class, and a preset file for it.
 fn preset_file(dir: &std::path::Path) -> (String, std::path::PathBuf) {
     let class = {
         let _hosts = crate::plugin_manager::scanning_hosts();
         fixture::fixture_dir();
-        soundcraft_vst3_host::scan().into_iter().find(|d| d.name == "Fixture Gain").unwrap().class_id
+        orion_vst3_host::scan().into_iter().find(|d| d.name == "Fixture Gain").unwrap().class_id
     };
     let file = dir.join("Quiet.vstpreset");
     std::fs::write(&file, preset::vst3_preset(&class, 0.125)).unwrap();
@@ -31,21 +31,20 @@ fn preset_file(dir: &std::path::Path) -> (String, std::path::PathBuf) {
 fn the_presets_menu_loads_a_preset_file_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let (class, file) = preset_file(dir.path());
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": format!("vst3:{class}")})).unwrap();
     let services =
         Services { pick_open: Some(Box::new(move |_, extensions| (extensions == ["vstpreset"]).then(|| file.clone()))), ..Services::default() };
     let mut app = SoundApp::new(engine, None, services);
     app.ui.window = MainWindow::Mix;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h.get_by_label("Window of Insert A for Vox").click();
     h.run_steps(4);
@@ -64,7 +63,7 @@ fn the_presets_menu_loads_a_preset_file_and_says_so() {
 /// A plugin's own editor, faked: open or not.
 struct Editor(Arc<AtomicBool>);
 
-impl soundcraft_dsp::PluginEditor for Editor {
+impl orion_dsp::PluginEditor for Editor {
     fn open(&mut self) -> Result<(), String> {
         self.0.store(true, Relaxed);
         Ok(())
@@ -85,7 +84,7 @@ impl soundcraft_dsp::PluginEditor for Editor {
 fn editors_after_a_load(open: [bool; 2], window: bool, refused: bool, then: impl FnOnce(&mut SoundApp)) -> [bool; 2] {
     let dir = tempfile::tempdir().unwrap();
     let (class, file) = preset_file(dir.path());
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox", "count": 2})).unwrap();
     let ids = [0, 1].map(|i| engine.session().tracks[i].id);
     for id in ids {
@@ -98,7 +97,7 @@ fn editors_after_a_load(open: [bool; 2], window: bool, refused: bool, then: impl
         // No sound output. The computer's own can answer late: a new player, without the fake editors, then takes
         // this one's place.
         let (_, answered) = std::sync::mpsc::channel();
-        let player = soundcraft_playback::Player::waiting_for_output(Arc::clone(&session), answered);
+        let player = orion_playback::Player::waiting_for_output(Arc::clone(&session), answered);
         player.update_session(session, gens);
         let flags = open.map(|o| Arc::new(AtomicBool::new(o)));
         for (id, flag) in ids.iter().zip(&flags) {
@@ -119,7 +118,7 @@ fn editors_after_a_load(open: [bool; 2], window: bool, refused: bool, then: impl
     // The instances made for the preset, with fake editors in place of their own.
     let flags = give_player(&mut app, [false; 2]);
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
     flags.map(|f| f.load(Relaxed))
 }
@@ -154,20 +153,19 @@ fn an_editor_stays_closed_when_its_slot_no_longer_has_the_preset() {
 #[test]
 fn a_preset_can_be_named_with_the_mouse() {
     let dir = tempfile::tempdir().unwrap();
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": "trim"})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
     app.preset_dir = Some(dir.path().to_path_buf());
     app.ui.window = MainWindow::Mix;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h.get_by_label("Window of Insert A for Vox").click();
     h.run_steps(4);
@@ -194,7 +192,7 @@ fn a_preset_can_be_named_with_the_mouse() {
 
 /// Selects a clip in the Edit window, with Trim in the first insert, and presets kept in `dir`.
 fn app_with_a_selected_clip(dir: &std::path::Path) -> SoundApp {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.preset_dir = Some(dir.to_path_buf());
     app.run("mix.insert", json!({"track": "Kick", "slot": 0, "plugin": "trim"})).unwrap();
     app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 48_000 * 600})).unwrap();
@@ -259,7 +257,7 @@ fn the_browsers_preset_names_start_over_and_take_enter() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_with_a_selected_clip(dir.path());
     app.run("window.plugin_browser", json!({})).unwrap();
-    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    app.plugin_browser.side = orion_ui_egui::plugin_browser::Side::All;
     let mut h = crate::plugin_browser::harness(app);
     let clips = kick_clips(&h);
     h.event(egui::Event::Text("trim".into()));
@@ -326,7 +324,7 @@ fn a_name_can_be_typed_at_once_in_a_menu_opened_with_enter() {
             app.ui.plugin_windows.push((track, 0));
         } else {
             app.run("window.plugin_browser", json!({})).unwrap();
-            app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+            app.plugin_browser.side = orion_ui_egui::plugin_browser::Side::All;
         }
         let mut h = crate::plugin_browser::harness(app);
         if button == "Save current" {
@@ -367,7 +365,7 @@ fn a_refused_name_keeps_the_browsers_menu_open() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_with_a_selected_clip(dir.path());
     app.run("window.plugin_browser", json!({})).unwrap();
-    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    app.plugin_browser.side = orion_ui_egui::plugin_browser::Side::All;
     let mut h = crate::plugin_browser::harness(app);
     let clips = kick_clips(&h);
     h.event(egui::Event::Text("trim".into()));
@@ -451,7 +449,7 @@ fn an_open_name_menu_has_the_keys_and_wants_a_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_with_a_selected_clip(dir.path());
     app.run("window.plugin_browser", json!({})).unwrap();
-    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    app.plugin_browser.side = orion_ui_egui::plugin_browser::Side::All;
     let mut h = crate::plugin_browser::harness(app);
     let clips = kick_clips(&h);
     h.event(egui::Event::Text("trim".into()));

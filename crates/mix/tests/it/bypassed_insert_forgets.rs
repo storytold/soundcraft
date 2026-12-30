@@ -2,8 +2,8 @@
 //! the sound it held when it was bypassed.
 
 use craft_audio::AudioBuffer;
-use soundcraft_mix::MixEngine;
-use soundcraft_model::{ChannelFormat, Clip, Insert, Session, SourceAudio, SourceId, TrackId, TrackKind};
+use orion_mix::MixEngine;
+use orion_model::{ChannelFormat, Clip, Insert, Session, SourceAudio, SourceId, TrackId, TrackKind};
 use std::sync::Arc;
 
 const BLOCK: usize = 512;
@@ -83,24 +83,24 @@ fn a_compressor_or_gate_switched_back_on_keeps_the_gain_it_held() {
 }
 
 /// A plugin as a host sees one: it can only be reset as a whole.
-struct Hosted(Box<dyn soundcraft_dsp::Plugin>, &'static soundcraft_dsp::PluginInfo);
+struct Hosted(Box<dyn orion_dsp::Plugin>, &'static orion_dsp::PluginInfo);
 
 /// An engine with the built-in `plugin` on `track`, hosted and filed under `category`.
-fn hosting(track: TrackId, id: &str, plugin: &str, params: &[(&str, f32)], category: soundcraft_dsp::Category) -> MixEngine {
-    let mut plugin = soundcraft_dsp::create(plugin).unwrap();
+fn hosting(track: TrackId, id: &str, plugin: &str, params: &[(&str, f32)], category: orion_dsp::Category) -> MixEngine {
+    let mut plugin = orion_dsp::create(plugin).unwrap();
     for (id, v) in params {
         plugin.set_param(id, *v);
     }
     plugin.prepare(48_000.0, BLOCK, 2);
-    let info = Box::leak(Box::new(soundcraft_dsp::PluginInfo { category, ..plugin.info().clone() }));
+    let info = Box::leak(Box::new(orion_dsp::PluginInfo { category, ..plugin.info().clone() }));
     let mut engine = MixEngine::new(48_000.0, BLOCK);
     engine.set_external_instances(true);
-    engine.adopt(vec![soundcraft_mix::PreparedInstance { track, slot: 0, id: id.into(), ch: 2, plugin: Box::new(Hosted(plugin, info)) }]);
+    engine.adopt(vec![orion_mix::PreparedInstance { track, slot: 0, id: id.into(), ch: 2, plugin: Box::new(Hosted(plugin, info)) }]);
     engine
 }
 
-impl soundcraft_dsp::Plugin for Hosted {
-    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+impl orion_dsp::Plugin for Hosted {
+    fn info(&self) -> &'static orion_dsp::PluginInfo {
         self.1
     }
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
@@ -122,7 +122,7 @@ impl soundcraft_dsp::Plugin for Hosted {
 
 #[test]
 fn a_hosted_compressor_switched_back_on_does_not_jump_out() {
-    use soundcraft_dsp::Category::{Dynamics, Eq, Other};
+    use orion_dsp::Category::{Dynamics, Eq, Other};
     let params = [("threshold", -40.0), ("ratio", 10.0), ("attack", 100.0), ("makeup", 12.0)];
     // One with an EQ in it is filed under EQ, and one without a tag under Other.
     for category in [Dynamics, Eq, Other] {
@@ -142,7 +142,7 @@ fn a_hosted_compressor_switched_back_on_does_not_jump_out() {
 
 #[test]
 fn a_hosted_delay_or_reverb_switched_back_on_starts_from_silence() {
-    use soundcraft_dsp::Category::{Delay, Reverb};
+    use orion_dsp::Category::{Delay, Reverb};
     for (plugin, category) in [("mod_delay", Delay), ("room_reverb", Reverb)] {
         let id = "clap:test.effect";
         let (mut s, track) = session(id, false, SOUND);

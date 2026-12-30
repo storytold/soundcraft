@@ -23,7 +23,7 @@ impl Default for AafExport {
 /// The path offered first: named after the session, beside it.
 fn proposed(app: &SoundApp, omf: bool) -> PathBuf {
     let folder = app.engine.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(PathBuf::from);
-    let name = soundcraft_engine::io::sanitize_name(&app.engine.session().name);
+    let name = orion_engine::io::sanitize_name(&app.engine.session().name);
     folder.unwrap_or_else(|| PathBuf::from(crate::dialogs::default_dir())).join(format!("{name}.{}", if omf { "omf" } else { "aaf" }))
 }
 
@@ -37,13 +37,13 @@ fn start(app: &mut SoundApp, picked: PathBuf, ctx: &egui::Context) {
     let params = json!({"path": path, "tracks": tracks, "audio": if app.aaf_export.files { "files" } else { "embedded" },
         "handles": app.aaf_export.handles, "replace": replace});
     let mut copy = app.export_engine();
-    let roots = soundcraft_engine::file_access::current();
+    let roots = orion_engine::file_access::current();
     let (tx, rx) = mpsc::channel();
     app.aaf_export.busy = Some(rx);
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let run = || copy.execute("file.export_aaf", &params).map_err(|e| e.to_string());
-        let _ = tx.send(soundcraft_engine::file_access::confine(roots.as_ref(), run));
+        let _ = tx.send(orion_engine::file_access::confine(roots.as_ref(), run));
         ctx.request_repaint();
     });
 }
@@ -82,7 +82,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = true;
     let mut go = false;
     let s = app.engine.session();
-    let audio = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio && s.edit.selected_tracks.contains(&t.id)).count();
+    let audio = s.tracks.iter().filter(|t| t.kind == orion_model::TrackKind::Audio && s.edit.selected_tracks.contains(&t.id)).count();
     let shown = crate::window_style::window(text("Export AAF/OMF"))
         .id(egui::Id::unique("Export AAF/OMF"))
         .default_pos(ctx.content_rect().center() - egui::vec2(190.0, 140.0))

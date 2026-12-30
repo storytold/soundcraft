@@ -9,11 +9,11 @@ use super::{
 
 use super::more_util::{store_value, track_key, values_with_prefix};
 use crate::{Engine, Result, cmd};
+use orion_midi::Note;
+use orion_midi::ops::QuantizeOptions;
+use orion_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
+use orion_time::{MAX_POSITION, MeterEvent, Range, Samples, TICKS_PER_QUARTER};
 use serde_json::{Value, json};
-use soundcraft_midi::Note;
-use soundcraft_midi::ops::QuantizeOptions;
-use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
-use soundcraft_time::{MAX_POSITION, MeterEvent, Range, Samples, TICKS_PER_QUARTER};
 
 /// Most tempo events one curve may write.
 const MAX_TEMPO_EVENTS: i64 = 10_000;
@@ -207,7 +207,7 @@ fn move_song_start(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // Going back takes this much time away at the start of the timeline. A clip in it has nowhere to go.
     let removed = (-delta).max(0);
-    let on_ticks = |tr: &soundcraft_model::Track| tr.ticks_timebase;
+    let on_ticks = |tr: &orion_model::Track| tr.ticks_timebase;
     let clips = s.tracks.iter().filter(|t| on_ticks(t)).flat_map(|t| t.playlists.iter().map(move |pl| (t, pl)));
     let first = clips.flat_map(|(t, pl)| pl.clips.iter().map(move |c| (c.start, t, pl))).min_by_key(|(start, ..)| *start);
     if let Some((_, track, pl)) = first.filter(|(start, ..)| removed > 0 && *start < removed) {
@@ -398,7 +398,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
     for (t, cid) in clips {
         let Some(c) = s.find_clip(cid).map(|(_, c)| c.clone()) else { continue };
         let ClipContent::Midi { sequence } = &c.content else { continue };
-        let (hit, rest) = soundcraft_midi::ops::split_notes(&sequence.notes, from, to);
+        let (hit, rest) = orion_midi::ops::split_notes(&sequence.notes, from, to);
         matched += hit.len();
         if !split || hit.is_empty() {
             continue;
@@ -422,7 +422,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         // Note-split copies only the matching notes, not controllers or SysEx: packets stay on the
         // source clip. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip
         // start.)
-        nc.content = ClipContent::Midi { sequence: soundcraft_midi::Sequence { notes: hit, ctrls: Vec::new(), sysex: Vec::new() } };
+        nc.content = ClipContent::Midi { sequence: orion_midi::Sequence { notes: hit, ctrls: Vec::new(), sysex: Vec::new() } };
         crate::edit::place_clip(s, nt, nc);
     }
     Ok(json!({"matched": matched, "split": split, "tracks": new_tracks.values().collect::<Vec<_>>()}))
@@ -512,7 +512,7 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
         None => {
             let cid = s.new_clip_id();
             let name = s.track(t).map(|x| x.name.clone()).unwrap_or_default();
-            crate::edit::place_clip(s, t, Clip::midi(cid, name, at, (clip_end - at).max(1), soundcraft_midi::Sequence::default()));
+            crate::edit::place_clip(s, t, Clip::midi(cid, name, at, (clip_end - at).max(1), orion_midi::Sequence::default()));
             cid
         }
     };
@@ -594,13 +594,13 @@ fn midi_channel(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_param(e, id, p)?;
     let set = match p.get("channel") {
         Some(Value::String(s)) if s == "each" => 0,
-        Some(Value::String(s)) if s == "mpe" => soundcraft_mix::MPE_CHANNEL,
+        Some(Value::String(s)) if s == "mpe" => orion_mix::MPE_CHANNEL,
         Some(v) if v.as_u64().is_some_and(|n| (1..=16).contains(&n)) => v.as_u64().unwrap_or(0) as u8,
         _ => return Err(bad(id, "`channel` must be \"each\", 1..16 or \"mpe\"")),
     };
     let s = e.session_mut();
     for t in &tracks {
-        let key = soundcraft_mix::midi_channel_key(*t);
+        let key = orion_mix::midi_channel_key(*t);
         if set == 0 {
             s.edit.values.remove(&key);
         } else {
@@ -965,7 +965,7 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
     let first = raw.iter().map(|x| x.0).min().unwrap_or(0);
     // Start the clip on the bar line so the quantize grid lines up with the music.
     let clip_tick = s.tempo.bar_start_tick(s.tempo.bar_beat_at_tick(first).bar).min(first).max(0);
-    let mut seq = soundcraft_midi::Sequence::default();
+    let mut seq = orion_midi::Sequence::default();
     for (tk, mut n) in raw {
         n.start = tk - clip_tick;
         seq.notes.push(n);
@@ -974,7 +974,7 @@ fn retro_record(e: &mut Engine, p: &Value) -> Result<Value> {
     let performance = seq.clone();
     let quantized = s.edit.flag("midi.input_quantize");
     if quantized {
-        soundcraft_midi::ops::quantize(&mut seq.notes, &quantize_opts(s));
+        orion_midi::ops::quantize(&mut seq.notes, &quantize_opts(s));
         seq.sort();
     }
     // Long enough for the notes where they are now, and where Restore Performance puts them back to.
@@ -1084,7 +1084,7 @@ mod tests {
             let note = json!({"start_ticks": played, "length_ticks": 10});
             let r = e.execute("event.retrospective_record", &json!({"track": t.0, "notes": [note]})).unwrap();
             let exported = |e: &Engine| {
-                let file = soundcraft_midi::read_smf(&crate::io::export_midi(e, None).unwrap()).unwrap();
+                let file = orion_midi::read_smf(&crate::io::export_midi(e, None).unwrap()).unwrap();
                 file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| (n.start, n.length)).collect::<Vec<_>>()
             };
             assert_eq!(exported(&e), [(quantized, 10)]);
@@ -1146,7 +1146,7 @@ mod tests {
         let mut ranges: Vec<(i64, i64)> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
         ranges.sort();
         assert_eq!(ranges, vec![(0, sr), (sr, 2 * sr)]);
-        let c = e.session().find_clip(soundcraft_model::ClipId(second)).map(|(_, c)| c.clone()).unwrap();
+        let c = e.session().find_clip(orion_model::ClipId(second)).map(|(_, c)| c.clone()).unwrap();
         match &c.content {
             ClipContent::Midi { sequence } => assert_eq!(sequence.notes.iter().map(|n| n.start).collect::<Vec<_>>(), vec![0]),
             _ => panic!(),
@@ -1175,7 +1175,7 @@ mod tests {
         let mut e = Engine::default();
         e.execute("event.tempo_stretch", &json!({"start": 0, "end": 96_000, "factor": 2.0})).unwrap();
         assert_eq!(e.session().tempo.tempo_at_tick(0), 60.0);
-        assert_eq!(e.session().tempo.tick_to_samples(3840, soundcraft_time::SampleRate::HZ_48000), 192_000);
+        assert_eq!(e.session().tempo.tick_to_samples(3840, orion_time::SampleRate::HZ_48000), 192_000);
     }
 
     #[test]
@@ -1359,7 +1359,7 @@ mod tests {
             )
             .unwrap();
         let cid = r["clip"].as_u64().unwrap();
-        let packet = soundcraft_midi::SysExEvent { tick: 0, status: 0xF0, data: vec![0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7] };
+        let packet = orion_midi::SysExEvent { tick: 0, status: 0xF0, data: vec![0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7] };
         if let Some(c) = e.session_mut().find_clip_mut(ClipId(cid))
             && let ClipContent::Midi { sequence } = &mut c.content
         {
@@ -1403,7 +1403,7 @@ mod tests {
         let mut e = crate::demo::demo_engine();
         let keys = e.session().track_by_name("Keys").unwrap().id;
         let far = 1i64 << 39;
-        if let Some(p) = e.session_mut().track_mut(keys).and_then(soundcraft_model::Track::playlist_mut) {
+        if let Some(p) = e.session_mut().track_mut(keys).and_then(orion_model::Track::playlist_mut) {
             p.clips.iter_mut().for_each(|c| c.start += far);
         }
         let r = e.execute("event.extract_chords", &json!({"tracks": [keys.0], "start": 0, "end": far + 48_000 * 600})).unwrap();
@@ -1557,18 +1557,18 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
         let t = e.session().tracks.last().unwrap().id;
-        let of = |e: &Engine, t: TrackId| e.session().edit.value(&soundcraft_mix::midi_channel_key(t), 0.0);
-        for (set, stored) in [(json!(3), 3.0), (json!("mpe"), f64::from(soundcraft_mix::MPE_CHANNEL))] {
+        let of = |e: &Engine, t: TrackId| e.session().edit.value(&orion_mix::midi_channel_key(t), 0.0);
+        for (set, stored) in [(json!(3), 3.0), (json!("mpe"), f64::from(orion_mix::MPE_CHANNEL))] {
             e.execute("event.midi_channel", &json!({"track": t.0, "channel": set})).unwrap();
             assert_eq!(of(&e, t), stored);
         }
         e.execute("track.duplicate", &json!({"tracks": [t.0]})).unwrap();
         let copy = e.session().tracks.iter().find(|x| x.id != t && x.kind.is_midi()).unwrap().id;
-        assert_eq!(of(&e, copy), f64::from(soundcraft_mix::MPE_CHANNEL));
+        assert_eq!(of(&e, copy), f64::from(orion_mix::MPE_CHANNEL));
         e.execute("event.midi_channel", &json!({"track": t.0, "channel": "each"})).unwrap();
-        assert!(!e.session().edit.values.contains_key(&soundcraft_mix::midi_channel_key(t)));
+        assert!(!e.session().edit.values.contains_key(&orion_mix::midi_channel_key(t)));
         assert!(e.undo());
-        assert_eq!(of(&e, t), f64::from(soundcraft_mix::MPE_CHANNEL));
+        assert_eq!(of(&e, t), f64::from(orion_mix::MPE_CHANNEL));
         for wrong in [json!(0), json!(17), json!("all"), json!(null)] {
             assert!(e.execute("event.midi_channel", &json!({"track": t.0, "channel": wrong})).is_err());
         }

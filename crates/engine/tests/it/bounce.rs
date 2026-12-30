@@ -2,26 +2,26 @@
 
 use craft_audio::{BitDepth, EncodeOptions};
 
-use soundcraft_engine::io::{Bounce, bounce_stems};
-use soundcraft_model::FileFormat;
-use soundcraft_time::Range;
+use orion_engine::io::{Bounce, bounce_stems};
+use orion_model::FileFormat;
+use orion_time::Range;
 use std::path::PathBuf;
 
 #[test]
 fn float_bounce_preserves_headroom_and_reports_the_written_levels() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let frames = sr as usize + 17;
     let samples: Vec<f32> = (0..frames).map(|i| 1.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
     let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
     let s = e.session_mut();
     // A new track has no inserts, so no limiter can mask encoder clipping.
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Headroom"));
-    let source = soundcraft_engine::io::add_source(s, "headroom", audio, None, FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "headroom", source, 0, 0, frames as i64);
-    soundcraft_engine::edit::place_clip(s, track, clip);
-    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, frames as i64), 1024);
-    assert!(soundcraft_dsp::offline::peak(&mix) > 1.0);
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Headroom"));
+    let source = orion_engine::io::add_source(s, "headroom", audio, None, FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "headroom", source, 0, 0, frames as i64);
+    orion_engine::edit::place_clip(s, track, clip);
+    let mix = orion_mix::render_range(e.session(), Range::new(0, frames as i64), 1024);
+    assert!(orion_dsp::offline::peak(&mix) > 1.0);
     let dir = scratch("bounce-float-headroom");
     for extension in ["wav", "aiff"] {
         for normalize in [false, true] {
@@ -39,19 +39,17 @@ fn float_bounce_preserves_headroom_and_reports_the_written_levels() {
             let (_, file) = craft_audio::decode(&bytes, None).unwrap();
             let mut expected = mix.clone();
             if normalize {
-                soundcraft_dsp::offline::normalize(&mut expected, -0.1, false);
+                orion_dsp::offline::normalize(&mut expected, -0.1, false);
                 assert!(file.peak() < 1.0);
             } else {
                 assert!(file.peak() > 1.0, "{extension}: headroom was clipped");
             }
             assert_eq!(file.channels, expected, "{extension}, normalize={normalize}");
-            let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sr as f32, file.channels.len());
+            let mut meter = orion_dsp::meter::LoudnessMeter::new(sr as f32, file.channels.len());
             meter.process(&file.channels, file.frames());
-            for (key, value) in [
-                ("peak_db", soundcraft_dsp::offline::peak_db(&file.channels)),
-                ("lufs", meter.integrated_lufs()),
-                ("true_peak_db", meter.true_peak_db()),
-            ] {
+            for (key, value) in
+                [("peak_db", orion_dsp::offline::peak_db(&file.channels)), ("lufs", meter.integrated_lufs()), ("true_peak_db", meter.true_peak_db())]
+            {
                 assert_eq!(result[key].as_f64(), Some(f64::from(value)), "{extension}, normalize={normalize}, {key}");
             }
         }
@@ -60,7 +58,7 @@ fn float_bounce_preserves_headroom_and_reports_the_written_levels() {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -80,27 +78,27 @@ fn bounce_entries(dir: &std::path::Path) -> usize {
 
 #[test]
 fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let frames = sr as usize;
     let samples: Vec<f32> = (0..frames).map(|i| 1.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
     let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
     let s = e.session_mut();
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Hot"));
-    let source = soundcraft_engine::io::add_source(s, "hot", audio, None, FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "hot", source, 0, 0, frames as i64);
-    soundcraft_engine::edit::place_clip(s, track, clip);
-    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, frames as i64), 1024);
-    assert!(soundcraft_dsp::offline::peak(&mix) > 1.0);
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Hot"));
+    let source = orion_engine::io::add_source(s, "hot", audio, None, FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "hot", source, 0, 0, frames as i64);
+    orion_engine::edit::place_clip(s, track, clip);
+    let mix = orion_mix::render_range(e.session(), Range::new(0, frames as i64), 1024);
+    assert!(orion_dsp::offline::peak(&mix) > 1.0);
     let dir = scratch("bounce-int-clipped");
     let path = dir.join("Mix.wav");
     let r = e.execute("file.bounce_mix", &serde_json::json!({"path": path, "bit_depth": 16, "dither": false, "start": 0, "end": frames})).unwrap();
     let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
     assert!(file.peak() <= 1.0);
-    let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sr as f32, file.channels.len());
+    let mut meter = orion_dsp::meter::LoudnessMeter::new(sr as f32, file.channels.len());
     meter.process(&file.channels, file.frames());
     for (key, value, tolerance) in [
-        ("peak_db", soundcraft_dsp::offline::peak_db(&file.channels), 0.01),
+        ("peak_db", orion_dsp::offline::peak_db(&file.channels), 0.01),
         ("lufs", meter.integrated_lufs(), 0.05),
         ("true_peak_db", meter.true_peak_db(), 0.05),
     ] {
@@ -113,7 +111,7 @@ fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
 
 #[test]
 fn bounces_write_exactly_the_mix_and_report_its_levels() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-exact");
     let r = Range::new(s.sample_rate.samples(10.0) + 7, s.sample_rate.samples(13.0));
@@ -121,8 +119,8 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
     let verb = s.bus_by_name("Verb").unwrap().id;
     for bus in [None, Some(verb)] {
         let mut mix = match bus {
-            Some(b) => soundcraft_mix::render_bus(s, b, r, 1024),
-            None => soundcraft_mix::render_range(s, r, 1024),
+            Some(b) => orion_mix::render_bus(s, b, r, 1024),
+            None => orion_mix::render_range(s, r, 1024),
         };
         assert!(mix.iter().flatten().any(|v| v.abs() > 1e-3), "{bus:?}");
         for normalize in [false, true] {
@@ -138,14 +136,14 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
             let last = progress[progress.len() - 1];
             assert!(progress.len() > 100 && progress.is_sorted() && progress[0] < 0.01 && last > 0.99 && last <= 1.0, "{progress:?}");
             if normalize {
-                soundcraft_dsp::offline::normalize(&mut mix, -0.1, false);
+                orion_dsp::offline::normalize(&mut mix, -0.1, false);
             }
             let bytes = std::fs::read(&path).unwrap();
             let (_, file) = craft_audio::decode(&bytes, None).unwrap();
             assert_eq!(file.channels, mix, "{bus:?} normalize: {normalize}");
-            let mut lm = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, mix.len());
+            let mut lm = orion_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, mix.len());
             lm.process(&mix, mix[0].len());
-            let levels = (soundcraft_dsp::offline::peak_db(&mix), lm.integrated_lufs(), lm.true_peak_db());
+            let levels = (orion_dsp::offline::peak_db(&mix), lm.integrated_lufs(), lm.true_peak_db());
             assert_eq!((done.bytes, (done.peak_db, done.lufs, done.true_peak_db)), (bytes.len() as u64, levels));
         }
     }
@@ -155,7 +153,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
 
 #[test]
 fn a_bounce_too_big_for_its_format_fails_and_keeps_the_old_file() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-too-big");
     let path = dir.join("Mix.aif");
@@ -174,7 +172,7 @@ fn a_bounce_too_big_for_its_format_fails_and_keeps_the_old_file() {
 /// TimeReference, samples since midnight), as other DAWs write it, so post tools can place it.
 #[test]
 fn wav_bounces_carry_their_timecode_position_as_a_bwf_time_reference() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let sr = u64::from(e.session().sample_rate.hz());
     // The session starts at 01:00:00:00; the bounce at 2 s into it.
     e.session_mut().timecode_start = (3600 * sr) as i64;
@@ -204,7 +202,7 @@ fn wav_bounces_carry_their_timecode_position_as_a_bwf_time_reference() {
 
 #[test]
 fn stems_can_be_exported_again_to_the_same_folder() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-stems-refresh");
     let args = serde_json::json!({"dir": dir, "start": 0, "end": 1024});
     let first = e.execute("file.bounce_stems", &args).unwrap();
@@ -221,12 +219,12 @@ fn stems_can_be_exported_again_to_the_same_folder() {
 #[cfg(unix)]
 #[test]
 fn bounce_mix_preserves_original_media_named_by_a_saved_file_url() {
-    use soundcraft_engine::io::{add_source, open_session};
+    use orion_engine::io::{add_source, open_session};
 
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path();
     let media = dir.join("Source Take.wav");
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let args = |path: &std::path::Path| serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": true});
     e.execute("file.bounce_mix", &args(&media)).unwrap();
     let original = std::fs::read(&media).unwrap();
@@ -236,7 +234,7 @@ fn bounce_mix_preserves_original_media_named_by_a_saved_file_url() {
     let stored = format!("file://{}/Source%20Take.wav", dir.display());
     add_source(e.session_mut(), "Source Take", audio, Some(&stored), FileFormat::Wav);
     std::fs::write(&document, e.session().to_json().unwrap()).unwrap();
-    let mut opened = soundcraft_engine::Engine::default();
+    let mut opened = orion_engine::Engine::default();
     assert!(open_session(&mut opened, &document).unwrap().is_empty());
     let error = opened.execute("file.bounce_mix", &args(&media)).unwrap_err();
     assert!(error.to_string().contains("destination not used by session media"), "{error}");
@@ -248,14 +246,14 @@ fn bounce_mix_preserves_original_media_named_by_a_saved_file_url() {
 fn bounce_mix_preserves_a_relinked_source_at_its_current_location() {
     let folder = tempfile::tempdir().unwrap();
     let media = folder.path().join("Relinked.wav");
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let args = serde_json::json!({"path": media, "start": 0, "end": 1024, "replace": true});
     e.execute("file.bounce_mix", &args).unwrap();
     let original = std::fs::read(&media).unwrap();
     let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
     let session = e.session_mut();
     session.folder = Some(folder.path().to_path_buf());
-    soundcraft_engine::io::add_source(session, "Take", audio, Some("Original.wav"), FileFormat::Wav);
+    orion_engine::io::add_source(session, "Take", audio, Some("Original.wav"), FileFormat::Wav);
     let source = session.sources.last_mut().unwrap();
     source.reference.external = true;
     source.reference.location = Some(Ok(media.clone()));
@@ -270,7 +268,7 @@ fn bounce_mix_preserves_a_relinked_source_at_its_current_location() {
 fn a_bounced_mix_has_the_normal_file_creation_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-output-mode");
     let control = dir.join("normal-file");
     let mix = dir.join("mix.wav");
@@ -287,24 +285,24 @@ fn a_bounced_mix_has_the_normal_file_creation_permissions() {
 /// another track sends to a return it shares: a silent track's stem stays silent.
 #[test]
 fn a_silent_tracks_stem_stays_silent_when_another_track_sends_pre_fader_to_a_shared_return() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let frames = sr as usize / 4;
     let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
     let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
     let s = e.session_mut();
-    let drums = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Drums"));
-    let vocal = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vocal"));
-    let source = soundcraft_engine::io::add_source(s, "drums", audio, None, FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "drums", source, 0, 0, frames as i64);
-    soundcraft_engine::edit::place_clip(s, drums, clip);
-    let verb = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
-    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    let drums = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Drums"));
+    let vocal = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Vocal"));
+    let source = orion_engine::io::add_source(s, "drums", audio, None, FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "drums", source, 0, 0, frames as i64);
+    orion_engine::edit::place_clip(s, drums, clip);
+    let verb = s.add_bus("Verb", orion_model::ChannelFormat::Stereo);
+    let ret = s.add_track(orion_model::TrackKind::Aux, orion_model::ChannelFormat::Stereo, Some("Verb"));
     let ret = s.track_mut(ret).unwrap();
-    ret.mixer.input = soundcraft_model::Route::Bus(verb);
-    ret.mixer.output = soundcraft_model::Route::Main;
+    ret.mixer.input = orion_model::Route::Bus(verb);
+    ret.mixer.output = orion_model::Route::Main;
     for id in [drums, vocal] {
-        let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(verb));
+        let mut send = orion_model::SendSlot::new(orion_model::Route::Bus(verb));
         send.level_db = 0.0;
         send.pre_fader = true;
         s.track_mut(id).unwrap().mixer.sends[0] = Some(send);
@@ -325,26 +323,26 @@ fn a_silent_tracks_stem_stays_silent_when_another_track_sends_pre_fader_to_a_sha
 /// the others, in a folder or not.
 #[test]
 fn a_solo_safe_track_stays_out_of_the_other_stems() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let frames = sr as usize / 4;
     let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
     let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
     let s = e.session_mut();
-    let folder = s.add_track(soundcraft_model::TrackKind::Folder, soundcraft_model::ChannelFormat::Stereo, Some("Group"));
-    let group = s.add_bus("Group", soundcraft_model::ChannelFormat::Stereo);
-    s.track_mut(folder).unwrap().mixer.input = soundcraft_model::Route::Bus(group);
-    s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Quiet"));
-    let source = soundcraft_engine::io::add_source(s, "tone", audio, None, FileFormat::Wav);
+    let folder = s.add_track(orion_model::TrackKind::Folder, orion_model::ChannelFormat::Stereo, Some("Group"));
+    let group = s.add_bus("Group", orion_model::ChannelFormat::Stereo);
+    s.track_mut(folder).unwrap().mixer.input = orion_model::Route::Bus(group);
+    s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Quiet"));
+    let source = orion_engine::io::add_source(s, "tone", audio, None, FileFormat::Wav);
     for name in ["Loose", "Grouped"] {
-        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
-        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
-        soundcraft_engine::edit::place_clip(s, id, clip);
+        let id = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some(name));
+        let clip = orion_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        orion_engine::edit::place_clip(s, id, clip);
         let t = s.track_mut(id).unwrap();
         t.mixer.solo_safe = true;
         if name == "Grouped" {
             t.folder = Some(folder);
-            t.mixer.output = soundcraft_model::Route::Bus(group);
+            t.mixer.output = orion_model::Route::Bus(group);
         }
     }
     let dir = scratch("bounce-stems-solo-safe");
@@ -363,27 +361,27 @@ fn a_solo_safe_track_stays_out_of_the_other_stems() {
 /// is solo-muted in every stem that does not feed it, so it must not put its signal into them.
 #[test]
 fn a_stem_does_not_pick_up_the_pre_fader_send_of_a_solo_muted_aux() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let frames = sr as usize / 4;
     let samples: Vec<f32> = (0..frames).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
     let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
     let s = e.session_mut();
-    let drums = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Drums"));
-    let vocal = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vocal"));
-    let source = soundcraft_engine::io::add_source(s, "drums", audio, None, FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "drums", source, 0, 0, frames as i64);
-    soundcraft_engine::edit::place_clip(s, drums, clip);
-    let verb = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
-    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    let drums = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Drums"));
+    let vocal = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Vocal"));
+    let source = orion_engine::io::add_source(s, "drums", audio, None, FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "drums", source, 0, 0, frames as i64);
+    orion_engine::edit::place_clip(s, drums, clip);
+    let verb = s.add_bus("Verb", orion_model::ChannelFormat::Stereo);
+    let ret = s.add_track(orion_model::TrackKind::Aux, orion_model::ChannelFormat::Stereo, Some("Verb"));
     let ret = s.track_mut(ret).unwrap();
-    ret.mixer.input = soundcraft_model::Route::Bus(verb);
-    ret.mixer.output = soundcraft_model::Route::Main;
-    let tone = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Tone"));
+    ret.mixer.input = orion_model::Route::Bus(verb);
+    ret.mixer.output = orion_model::Route::Main;
+    let tone = s.add_track(orion_model::TrackKind::Aux, orion_model::ChannelFormat::Stereo, Some("Tone"));
     let tone = s.track_mut(tone).unwrap();
-    tone.mixer.inserts[0] = Some(soundcraft_model::Insert::new("signal_generator"));
-    tone.mixer.output = soundcraft_model::Route::None;
-    let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(verb));
+    tone.mixer.inserts[0] = Some(orion_model::Insert::new("signal_generator"));
+    tone.mixer.output = orion_model::Route::None;
+    let mut send = orion_model::SendSlot::new(orion_model::Route::Bus(verb));
     send.level_db = 0.0;
     send.pre_fader = true;
     tone.mixer.sends[0] = Some(send.clone());
@@ -404,16 +402,16 @@ fn a_stem_does_not_pick_up_the_pre_fader_send_of_a_solo_muted_aux() {
 }
 
 /// A session with a track for each of `names`, every one louder than the one before.
-fn louder_and_louder(names: &[&str]) -> soundcraft_engine::Engine {
-    let mut e = soundcraft_engine::Engine::default();
+fn louder_and_louder(names: &[&str]) -> orion_engine::Engine {
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let s = e.session_mut();
     for (i, &name) in names.iter().enumerate() {
         let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![vec![0.1 * (i + 1) as f32; 480]; 2] };
-        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
-        let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
-        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 480);
-        soundcraft_engine::edit::place_clip(s, track, clip);
+        let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some(name));
+        let source = orion_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
+        let clip = orion_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 480);
+        orion_engine::edit::place_clip(s, track, clip);
     }
     e
 }
@@ -483,7 +481,7 @@ fn songs_with_long_names_alike_at_the_start_keep_their_own_stems() {
 
 #[test]
 fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-cancel");
     let path = dir.join("Mix.wav");
     std::fs::write(&path, b"old").unwrap();
@@ -499,19 +497,19 @@ fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
 #[cfg(any(unix, windows))]
 #[test]
 fn an_existing_mix_is_refused_before_render_staging() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Mix.wav");
     std::fs::write(&path, b"old mix").unwrap();
     let params = serde_json::json!({"path": path, "start": 0, "end": 1024});
-    assert!(soundcraft_engine::cmd::bounce_job(&e, &params).is_err());
+    assert!(orion_engine::cmd::bounce_job(&e, &params).is_err());
     assert_eq!(bounce_entries(dir.path()), 1);
     assert_eq!(std::fs::read(&path).unwrap(), b"old mix");
 }
 
 #[test]
 fn bounce_preserves_a_file_published_by_another_job() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-publish");
     let path = dir.join("Mix.wav");
     let job = || Bounce::new(e.session_arc(), &path, Range::new(0, 1024), &EncodeOptions::default(), None, false, false).unwrap();
@@ -528,7 +526,7 @@ fn bounce_preserves_a_file_published_by_another_job() {
 
 #[test]
 fn a_cancelled_second_bounce_does_not_disturb_the_first_to_the_same_path() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-overlap");
     let (reference_dir, target_dir) = (dir.join("reference"), dir.join("target"));
@@ -556,7 +554,7 @@ fn a_cancelled_second_bounce_does_not_disturb_the_first_to_the_same_path() {
 
 #[test]
 fn bounce_leaves_a_session_media_destination_reserved() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-reserved");
     let path = dir.join("Original.wav");
     let session = e.session_mut();
@@ -571,7 +569,7 @@ fn bounce_leaves_a_session_media_destination_reserved() {
 
 #[test]
 fn bounce_reserves_missing_media_case_variants() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-reserved-case");
     let session = e.session_mut();
     session.folder = Some(dir.clone());
@@ -590,7 +588,7 @@ const PINNED: [[u32; 3]; 2] = [[0xc195_6706, 0xc093_0031, 0xc093_0031], [0xc162_
 
 #[test]
 fn demo_bounce_levels_are_pinned() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-demo-pinned");
     let mut got = Vec::new();
     for (name, extra) in [("Mix.wav", serde_json::json!({})), ("Norm.wav", serde_json::json!({"normalize": true, "bit_depth": 16}))] {
@@ -611,16 +609,16 @@ fn demo_bounce_levels_are_pinned() {
 }
 
 /// An engine whose session is one stereo track playing `samples` from 0.
-fn engine_with(samples: Vec<f32>) -> soundcraft_engine::Engine {
-    let mut e = soundcraft_engine::Engine::default();
+fn engine_with(samples: Vec<f32>) -> orion_engine::Engine {
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let frames = samples.len();
     let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
     let s = e.session_mut();
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Source"));
-    let source = soundcraft_engine::io::add_source(s, "source", audio, None, FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "source", source, 0, 0, frames as i64);
-    soundcraft_engine::edit::place_clip(s, track, clip);
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Source"));
+    let source = orion_engine::io::add_source(s, "source", audio, None, FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "source", source, 0, 0, frames as i64);
+    orion_engine::edit::place_clip(s, track, clip);
     e
 }
 
@@ -628,7 +626,7 @@ fn sine(amp: f32, secs: f32) -> Vec<f32> {
     (0..(48_000.0 * secs) as usize).map(|i| amp * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin()).collect()
 }
 
-fn bounce_to(e: &mut soundcraft_engine::Engine, path: &std::path::Path, extra: serde_json::Value) -> serde_json::Value {
+fn bounce_to(e: &mut orion_engine::Engine, path: &std::path::Path, extra: serde_json::Value) -> serde_json::Value {
     let mut p = serde_json::json!({"path": path, "bit_depth": "32f", "dither": false});
     if let (Some(o), Some(x)) = (p.as_object_mut(), extra.as_object()) {
         o.extend(x.clone());
@@ -681,7 +679,7 @@ fn unmeasurable_loudness_is_written_at_unity_with_a_warning() {
         assert!(r["warning"].as_str().unwrap().contains("too short"), "{name}: {r}");
         assert_eq!(r["gain_db"].as_f64(), Some(0.0), "{name}: {r}");
         let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
-        let mix = soundcraft_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
+        let mix = orion_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
         assert_eq!(file.channels, mix, "{name}: unity gain");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -705,7 +703,7 @@ fn a_short_loud_clip_is_lowered_to_the_true_peak_ceiling() {
     // The file holds what was measured: it decodes to the mix lowered by that gain.
     let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
     let gain = 10f32.powf(r["gain_db"].as_f64().unwrap() as f32 / 20.0);
-    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
+    let mix = orion_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
     for (f, m) in file.channels.iter().flatten().zip(mix.iter().flatten()) {
         assert!((f - m * gain).abs() < 1e-6, "{f} vs {}", m * gain);
     }
@@ -727,7 +725,7 @@ fn loudness_too_quiet_to_measure_is_written_at_unity_and_says_so() {
     assert!(warning.contains("too quiet") && warning.contains("-70 LUFS gate"), "{r}");
     assert_eq!(r["gain_db"].as_f64(), Some(0.0), "{r}");
     let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
-    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
+    let mix = orion_mix::render_range(e.session(), Range::new(0, samples.len() as i64), 1024);
     assert_eq!(file.channels, mix, "unity gain");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -770,7 +768,7 @@ fn a_ceiling_that_takes_every_block_under_the_gate_says_so() {
 #[test]
 fn a_7_1_lfe_only_passage_is_not_raised() {
     let dir = scratch("bounce-lufs-lfe");
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     e.execute("setup.main_format", &serde_json::json!({"format": "7.1"})).unwrap();
     let sr = e.session().sample_rate.hz();
     // 7.1 is L R C LFE Lrs Rrs Lss Rss: a 60 Hz tone on the LFE only, about -30 dBFS.
@@ -779,10 +777,10 @@ fn a_7_1_lfe_only_passage_is_not_raised() {
     channels[3] = (0..frames).map(|i| 0.03 * (std::f32::consts::TAU * 60.0 * i as f32 / 48_000.0).sin()).collect();
     let audio = craft_audio::AudioBuffer { sample_rate: sr, channels };
     let s = e.session_mut();
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Surround71, Some("LFE"));
-    let source = soundcraft_engine::io::add_source(s, "lfe", audio, None, FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "lfe", source, 0, 0, frames as i64);
-    soundcraft_engine::edit::place_clip(s, track, clip);
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Surround71, Some("LFE"));
+    let source = orion_engine::io::add_source(s, "lfe", audio, None, FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "lfe", source, 0, 0, frames as i64);
+    orion_engine::edit::place_clip(s, track, clip);
     let path = dir.join("Mix.wav");
     let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -16.0}));
     let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
@@ -811,9 +809,9 @@ fn a_loudness_target_is_reached_with_the_sound_in_any_speakers() {
         ("mono track", "stereo", "mono", &[0], &[1.0, 1.0]),
     ];
     for (name, main, format, sounding, weights) in cases {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         e.execute("setup.main_format", &serde_json::json!({"format": main})).unwrap();
-        let fmt = soundcraft_model::ChannelFormat::from_id(format).unwrap();
+        let fmt = orion_model::ChannelFormat::from_id(format).unwrap();
         let tone = sine(0.05, 3.0);
         let frames = tone.len();
         let mut channels = vec![vec![0.0f32; frames]; fmt.channels()];
@@ -822,15 +820,15 @@ fn a_loudness_target_is_reached_with_the_sound_in_any_speakers() {
         }
         let s = e.session_mut();
         let audio = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
-        let track = s.add_track(soundcraft_model::TrackKind::Audio, fmt, Some(name));
-        let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
-        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
-        soundcraft_engine::edit::place_clip(s, track, clip);
+        let track = s.add_track(orion_model::TrackKind::Audio, fmt, Some(name));
+        let source = orion_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
+        let clip = orion_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        orion_engine::edit::place_clip(s, track, clip);
         let path = dir.join(format!("{name}.wav"));
         let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -20.0}));
         let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
         assert_eq!(file.channels.len(), weights.len(), "{name}: {r}");
-        let mut m = soundcraft_dsp::meter::LoudnessMeter::new(48_000.0, weights.len());
+        let mut m = orion_dsp::meter::LoudnessMeter::new(48_000.0, weights.len());
         for (c, w) in weights.iter().enumerate() {
             m.set_channel_weight(c, *w);
         }
@@ -855,7 +853,7 @@ fn a_bounce_ending_on_a_transient_keeps_its_true_peak_under_the_ceiling() {
     let r = bounce_to(&mut e, &path, serde_json::json!({"target_lufs": -10.0, "true_peak_ceiling_db": -1.0}));
     let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
     assert_eq!(file.channels[0].len(), samples.len(), "the range ends on the transient: {r}");
-    let mut m = soundcraft_dsp::meter::LoudnessMeter::new(48_000.0, file.channels.len());
+    let mut m = orion_dsp::meter::LoudnessMeter::new(48_000.0, file.channels.len());
     m.process(&file.channels, samples.len());
     m.process(&vec![vec![0.0; 32]; file.channels.len()], 32);
     let written = f64::from(m.true_peak_db());
@@ -891,7 +889,7 @@ fn loudness_options_are_checked() {
 /// the bounce of that range reports, whatever the device's block size.
 #[test]
 fn loudness_measured_while_playing_matches_the_bounce_report() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-live-loudness");
     let r = Range::new(s.sample_rate.samples(10.0), s.sample_rate.samples(16.0));
@@ -904,9 +902,9 @@ fn loudness_measured_while_playing_matches_the_bounce_report() {
     };
     assert!(done.lufs > -60.0 && done.true_peak_db > -60.0, "the range is not silent: {} LUFS, {} dBTP", done.lufs, done.true_peak_db);
     for block in [64usize, 480, 512] {
-        let mut live = soundcraft_mix::MixEngine::new(s.sample_rate.as_f64() as f32, 512);
+        let mut live = orion_mix::MixEngine::new(s.sample_rate.as_f64() as f32, 512);
         live.measure_loudness(true);
-        let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(s)];
+        let mut out = vec![vec![0.0f32; 512]; orion_mix::main_channels(s)];
         let mut pos = r.start;
         while pos < r.end {
             let n = block.min(usize::try_from(r.end - pos).unwrap());
@@ -930,12 +928,12 @@ fn loudness_measured_while_playing_matches_the_bounce_report() {
 /// measurement starts again, as it does when the channel count changes.
 #[test]
 fn loudness_starts_again_when_the_main_format_changes_at_the_same_channel_count() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     e.execute("setup.main_format", &serde_json::json!({"format": "7.1.2"})).unwrap();
     let rate = e.session().sample_rate;
-    let mut live = soundcraft_mix::MixEngine::new(rate.as_f64() as f32, 512);
+    let mut live = orion_mix::MixEngine::new(rate.as_f64() as f32, 512);
     live.measure_loudness(true);
-    let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(e.session())];
+    let mut out = vec![vec![0.0f32; 512]; orion_mix::main_channels(e.session())];
     assert_eq!(out.len(), 10);
     let mut pos = rate.samples(10.0);
     for _ in 0..100 {
@@ -947,14 +945,14 @@ fn loudness_starts_again_when_the_main_format_changes_at_the_same_channel_count(
     live.sync(e.session());
     assert!(live.main_loudness.integrated_lufs > -60.0);
     e.execute("setup.main_format", &serde_json::json!({"format": "5.1.4"})).unwrap();
-    assert_eq!(soundcraft_mix::main_channels(e.session()), 10);
+    assert_eq!(orion_mix::main_channels(e.session()), 10);
     live.sync(e.session());
-    assert_eq!(live.main_loudness, soundcraft_mix::Loudness::default());
+    assert_eq!(live.main_loudness, orion_mix::Loudness::default());
 }
 
 #[test]
 fn bounce_delivery_rate_leaves_default_and_session_unchanged() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let sr = e.session().sample_rate.hz();
     let before = e.session_arc();
     let dir = scratch("bounce-delivery-rate");
@@ -981,7 +979,7 @@ fn bounce_delivery_rate_leaves_default_and_session_unchanged() {
 
 #[test]
 fn converted_bounce_only_replaces_when_requested_and_keeps_delivery_position() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let rate = e.session().sample_rate.hz();
     let delivery = if rate == 44_100 { 48_000 } else { 44_100 };
     e.session_mut().timecode_start = i64::from(rate) * 60;
@@ -1010,9 +1008,9 @@ fn converted_bounce_only_replaces_when_requested_and_keeps_delivery_position() {
 
 #[test]
 fn converted_bounce_preserves_channels_output_meter_and_timecode() {
-    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    use orion_model::{ChannelFormat, Clip, TrackKind};
     let rate = 48_000u32;
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let s = e.session_mut();
     s.timecode_start = i64::from(rate) * 60;
     s.outputs[0].format = ChannelFormat::Surround60;
@@ -1022,10 +1020,10 @@ fn converted_bounce_preserves_channels_output_meter_and_timecode() {
             (0..n).map(|i| (std::f32::consts::TAU * (220.0 + ch as f32 * 71.0) * i as f32 / rate as f32).sin() * (ch + 1) as f32 / 24.0).collect()
         })
         .collect();
-    let id = soundcraft_engine::io::add_source(s, "synthetic", craft_audio::AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
+    let id = orion_engine::io::add_source(s, "synthetic", craft_audio::AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Surround60, Some("Test"));
     let c = Clip::audio(s.new_clip_id(), "Test", id, 0, 0, i64::try_from(n).unwrap());
-    soundcraft_engine::edit::place_clip(s, t, c);
+    orion_engine::edit::place_clip(s, t, c);
     let dir = scratch("bounce-converted-surround");
     let path = dir.join("Converted.wav");
     let delivery = 44_100;
@@ -1050,11 +1048,11 @@ fn converted_bounce_preserves_channels_output_meter_and_timecode() {
     assert_eq!(decoded.channels.len(), 6);
     let peaks: Vec<_> = decoded.channels.iter().map(|ch| ch.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
     assert!(peaks.windows(2).all(|p| p[1] > p[0]));
-    assert!((peaks.last().unwrap() - soundcraft_dsp::db_to_gain(-0.1)).abs() < 1e-6);
-    let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(delivery as f32, 6);
+    assert!((peaks.last().unwrap() - orion_dsp::db_to_gain(-0.1)).abs() < 1e-6);
+    let mut meter = orion_dsp::meter::LoudnessMeter::new(delivery as f32, 6);
     // The bounce weighs each channel by its speaker, not by the channel count alone.
     for (c, sp) in ChannelFormat::Surround60.speakers().iter().enumerate() {
-        meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
+        meter.set_channel_weight(c, orion_mix::loudness_weight(*sp));
     }
     meter.process(&decoded.channels, decoded.frames());
     // The bounce completes the true-peak interpolation past the last sample before it reports.
@@ -1066,13 +1064,12 @@ fn converted_bounce_preserves_channels_output_meter_and_timecode() {
 
 #[test]
 fn cancel_converted_bounce_preserves_destination() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let dir = scratch("bounce-conversion-cancel");
     let path = dir.join("Mix.wav");
     std::fs::write(&path, b"existing file").unwrap();
     let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
-    let delivery =
-        soundcraft_engine::io::BounceDelivery { sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(), normalize: false, fold: None };
+    let delivery = orion_engine::io::BounceDelivery { sample_rate: orion_time::SampleRate::new(96_000).unwrap(), normalize: false, fold: None };
     let mut job = Bounce::new_at_rate(e.session_arc(), &path, Range::new(0, 12_003), &opts, None, delivery).unwrap();
     while job.progress() <= 0.36 {
         assert!(job.step(|| false).unwrap().is_none());
@@ -1087,8 +1084,8 @@ fn cancel_converted_bounce_preserves_destination() {
 #[test]
 fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
     use craft_audio::EncodeFormat;
-    use soundcraft_engine::Engine;
-    use soundcraft_time::MAX_POSITION;
+    use orion_engine::Engine;
+    use orion_time::MAX_POSITION;
 
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("delivery.wav");
@@ -1104,8 +1101,8 @@ fn malformed_render_windows_leave_existing_output_and_directory_untouched() {
 
 /// A session of four seconds, silent but for a note in the last one, whose edit selection, from 1 s to 3 s, no bounce
 /// with a `start` of its own may use.
-fn four_seconds() -> soundcraft_engine::Engine {
-    let mut e = soundcraft_engine::Engine::default();
+fn four_seconds() -> orion_engine::Engine {
+    let mut e = orion_engine::Engine::default();
     for (id, p) in [
         ("track.new", serde_json::json!({"kind": "instrument", "name": "Keys"})),
         ("mix.instrument", serde_json::json!({"track": "Keys", "plugin": "subtractive_synth"})),
@@ -1152,14 +1149,14 @@ fn a_bounce_that_would_start_where_the_session_ends_is_refused() {
 
 #[test]
 fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
-    let e = soundcraft_engine::demo::demo_engine();
+    let e = orion_engine::demo::demo_engine();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("long.wav");
     let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
-    let delivery = soundcraft_engine::io::BounceDelivery {
-        sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(),
+    let delivery = orion_engine::io::BounceDelivery {
+        sample_rate: orion_time::SampleRate::new(44_100).unwrap(),
         normalize: true,
-        fold: Some(soundcraft_mix::downmix::Downmix::Stereo),
+        fold: Some(orion_mix::downmix::Downmix::Stereo),
     };
     let range = Range::new(0, e.session().sample_rate.samples(3600.0));
     let mut bounce = Bounce::new_at_rate(e.session_arc(), &path, range, &opts, None, delivery).unwrap();
@@ -1173,7 +1170,7 @@ fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
 /// muted track that the mix plays nothing of gets none.
 #[test]
 fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
     let frames = sr as usize / 4;
     let tone = |hz: f32| {
@@ -1181,13 +1178,13 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
         craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] }
     };
     let s = e.session_mut();
-    let verb = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
-    let nowhere = s.add_bus("Nowhere", soundcraft_model::ChannelFormat::Stereo);
-    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
-    s.track_mut(ret).unwrap().mixer.input = soundcraft_model::Route::Bus(verb);
-    let dome = s.add_bus("Dome", soundcraft_model::ChannelFormat::Ambisonics(1));
-    let dome_ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Ambisonics(1), Some("Dome"));
-    s.track_mut(dome_ret).unwrap().mixer.input = soundcraft_model::Route::Bus(dome);
+    let verb = s.add_bus("Verb", orion_model::ChannelFormat::Stereo);
+    let nowhere = s.add_bus("Nowhere", orion_model::ChannelFormat::Stereo);
+    let ret = s.add_track(orion_model::TrackKind::Aux, orion_model::ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(ret).unwrap().mixer.input = orion_model::Route::Bus(verb);
+    let dome = s.add_bus("Dome", orion_model::ChannelFormat::Ambisonics(1));
+    let dome_ret = s.add_track(orion_model::TrackKind::Aux, orion_model::ChannelFormat::Ambisonics(1), Some("Dome"));
+    s.track_mut(dome_ret).unwrap().mixer.input = orion_model::Route::Bus(dome);
     // Name, whether it is muted, and its send: the bus, pre-fader, the send's own mute, and its level. "Lane" ones
     // get automation of the send below.
     let tracks = [
@@ -1207,14 +1204,14 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
         ("Plain", true, None),
     ];
     for (i, (name, mute, send)) in tracks.into_iter().enumerate() {
-        let source = soundcraft_engine::io::add_source(s, name, tone(220.0 * (i + 1) as f32), None, FileFormat::Wav);
-        let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
-        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
-        soundcraft_engine::edit::place_clip(s, id, clip);
+        let source = orion_engine::io::add_source(s, name, tone(220.0 * (i + 1) as f32), None, FileFormat::Wav);
+        let id = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some(name));
+        let clip = orion_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, frames as i64);
+        orion_engine::edit::place_clip(s, id, clip);
         let mixer = &mut s.track_mut(id).unwrap().mixer;
         mixer.mute = mute;
         mixer.sends[0] = send.map(|(bus, pre_fader, mute, level_db)| {
-            let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus));
+            let mut send = orion_model::SendSlot::new(orion_model::Route::Bus(bus));
             send.level_db = level_db;
             send.pre_fader = pre_fader;
             send.mute = mute;
@@ -1223,19 +1220,19 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
     }
     let half = frames as i64 / 2;
     for (name, param, points) in [
-        ("Lane muted", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0), (half, 1.0)]),
-        ("Lane down", soundcraft_model::AutoParam::SendLevel(0), vec![(0, -144.0)]),
+        ("Lane muted", orion_model::AutoParam::SendMute(0), vec![(0, 1.0), (half, 1.0)]),
+        ("Lane down", orion_model::AutoParam::SendLevel(0), vec![(0, -144.0)]),
         // It is only on after the range that is bounced.
-        ("Lane later", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0), (4 * half, 0.0)]),
+        ("Lane later", orion_model::AutoParam::SendMute(0), vec![(0, 1.0), (4 * half, 0.0)]),
         // Heard while the level rises, until the mute: neither point has it both on and turned up.
-        ("Lane rises", soundcraft_model::AutoParam::SendMute(0), vec![(0, 0.0), (half, 1.0)]),
-        ("Lane rises", soundcraft_model::AutoParam::SendLevel(0), vec![(0, -144.0), (half, 0.0)]),
+        ("Lane rises", orion_model::AutoParam::SendMute(0), vec![(0, 0.0), (half, 1.0)]),
+        ("Lane rises", orion_model::AutoParam::SendLevel(0), vec![(0, -144.0), (half, 0.0)]),
         // It is down by the time it is on: never heard, though each happens in the range.
-        ("Lane falls", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0), (100, 0.0)]),
-        ("Lane falls", soundcraft_model::AutoParam::SendLevel(0), vec![(0, 0.0), (100, -144.0)]),
+        ("Lane falls", orion_model::AutoParam::SendMute(0), vec![(0, 1.0), (100, 0.0)]),
+        ("Lane falls", orion_model::AutoParam::SendLevel(0), vec![(0, 0.0), (100, -144.0)]),
         // The mixer doesn't follow mute automation of a send to an ambisonic bus, only its own mute.
-        ("Lane unread", soundcraft_model::AutoParam::SendMute(0), vec![(0, 1.0)]),
-        ("Lane unread off", soundcraft_model::AutoParam::SendMute(0), vec![(0, 0.0)]),
+        ("Lane unread", orion_model::AutoParam::SendMute(0), vec![(0, 1.0)]),
+        ("Lane unread off", orion_model::AutoParam::SendMute(0), vec![(0, 0.0)]),
     ] {
         let track = s.tracks.iter_mut().find(|t| t.name == name).unwrap();
         let lane = track.lane_mut(&param);
@@ -1244,11 +1241,11 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
         }
     }
     // A track the reverb is recorded onto plays its own clip, not its input: it is in no other stem.
-    let source = soundcraft_engine::io::add_source(s, "Print", tone(5_000.0), None, FileFormat::Wav);
-    let print = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Print"));
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "Print", source, 0, 0, frames as i64);
-    soundcraft_engine::edit::place_clip(s, print, clip);
-    s.track_mut(print).unwrap().mixer.input = soundcraft_model::Route::Bus(verb);
+    let source = orion_engine::io::add_source(s, "Print", tone(5_000.0), None, FileFormat::Wav);
+    let print = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Print"));
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "Print", source, 0, 0, frames as i64);
+    orion_engine::edit::place_clip(s, print, clip);
+    s.track_mut(print).unwrap().mixer.input = orion_model::Route::Bus(verb);
     // Solo Safe is for playing on under a solo: it puts neither track into the other's stem.
     for track in s.tracks.iter_mut().filter(|t| ["Drums", "Vocal"].contains(&t.name.as_str())) {
         track.mixer.solo_safe = true;
@@ -1276,15 +1273,15 @@ fn a_muted_tracks_stem_holds_what_its_pre_fader_send_plays_in_the_mix() {
 
 /// Adds to `e` a stereo track `name` with two quiet seconds, a click as loud as a float can hold
 /// after the first, and a Gain that turns it up by 24 dB: past what a float can hold.
-fn add_overflowing_track(e: &mut soundcraft_engine::Engine, name: &str) -> soundcraft_model::TrackId {
+fn add_overflowing_track(e: &mut orion_engine::Engine, name: &str) -> orion_model::TrackId {
     let mut samples = vec![0.01_f32; 96_000];
     samples[48_000..48_010].fill(3e38);
     let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone(), samples] };
     let s = e.session_mut();
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
-    let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 96_000);
-    soundcraft_engine::edit::place_clip(s, track, clip);
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some(name));
+    let source = orion_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 96_000);
+    orion_engine::edit::place_clip(s, track, clip);
     e.execute("mix.insert", &serde_json::json!({"track": track.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
     track
 }
@@ -1294,7 +1291,7 @@ fn add_overflowing_track(e: &mut soundcraft_engine::Engine, name: &str) -> sound
 fn a_render_names_the_plugins_that_dropped_out_of_it() {
     use serde_json::{Value, json};
     let dir = scratch("bounce-failed-plugins");
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let vox = add_overflowing_track(&mut e, "Vox");
     let path = dir.join("Mix.wav");
     let one = json!([{"plugin": "Gain", "track": "Vox"}]);
@@ -1306,7 +1303,7 @@ fn a_render_names_the_plugins_that_dropped_out_of_it() {
     assert_eq!((&r["failed_plugins"], r["warning"].as_str()), (&one, Some(says)));
     let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
     let (before, after) = (file.channels[0][30_000], file.channels[0][90_000]);
-    assert!(after > 0.0 && (before / after - soundcraft_dsp::db_to_gain(24.0)).abs() < 0.01, "{before} and {after}");
+    assert!(after > 0.0 && (before / after - orion_dsp::db_to_gain(24.0)).abs() < 0.01, "{before} and {after}");
 
     // Found in the pass that measures, and once; the other warning stays in front.
     let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "target_lufs": -10, "true_peak_ceiling_db": -20})).unwrap();
@@ -1326,11 +1323,11 @@ fn a_render_names_the_plugins_that_dropped_out_of_it() {
     assert_eq!(r["warning"], format!("2 plugins put out invalid audio, so the rest was rendered without them: {named}"));
 
     // A bus has only what reaches it, and two tracks of one name are two.
-    let bus = e.session_mut().add_bus("Stem", soundcraft_model::ChannelFormat::Stereo);
-    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
+    let bus = e.session_mut().add_bus("Stem", orion_model::ChannelFormat::Stereo);
+    e.session_mut().track_mut(bass).unwrap().mixer.output = orion_model::Route::Bus(bus);
     let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "source": "Stem"})).unwrap();
     assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Bass"}]));
-    e.session_mut().track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Main;
+    e.session_mut().track_mut(bass).unwrap().mixer.output = orion_model::Route::Main;
     e.session_mut().track_mut(bass).unwrap().name = "Vox".into();
     let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true})).unwrap();
     assert_eq!(r["failed_plugins"].as_array().map(Vec::len), Some(2));
@@ -1343,7 +1340,7 @@ fn a_render_names_the_plugins_that_dropped_out_of_it() {
 
     // Commit leaves the VCA out, however low it is.
     let s = e.session_mut();
-    let vca = s.add_track(soundcraft_model::TrackKind::Vca, soundcraft_model::ChannelFormat::Stereo, None);
+    let vca = s.add_track(orion_model::TrackKind::Vca, orion_model::ChannelFormat::Stereo, None);
     s.track_mut(vca).unwrap().mixer.volume_db = -144.0;
     s.track_mut(vox).unwrap().mixer.vca = Some(vca.0);
     let r = e.execute("track.commit", &json!({"tracks": [vox.0]})).unwrap();
@@ -1358,15 +1355,15 @@ fn a_render_names_the_plugins_that_dropped_out_of_it() {
 fn a_plugin_shared_by_stems_is_named_with_the_stems_it_is_missing_from() {
     use serde_json::json;
     let dir = scratch("stems-failed-plugins");
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let (loud, calm) = (add_overflowing_track(&mut e, "Loud"), add_overflowing_track(&mut e, "Calm"));
     let s = e.session_mut();
-    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
-    let aux = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
-    s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Bus(bus);
+    let bus = s.add_bus("Verb", orion_model::ChannelFormat::Stereo);
+    let aux = s.add_track(orion_model::TrackKind::Aux, orion_model::ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = orion_model::Route::Bus(bus);
     for t in [loud, calm] {
         let mixer = &mut s.track_mut(t).unwrap().mixer;
-        mixer.output = soundcraft_model::Route::Bus(bus);
+        mixer.output = orion_model::Route::Bus(bus);
         mixer.inserts[0] = None;
     }
     s.track_mut(calm).unwrap().mixer.volume_db = -60.0;
@@ -1379,25 +1376,25 @@ fn a_plugin_shared_by_stems_is_named_with_the_stems_it_is_missing_from() {
 }
 
 /// A saved session with a clip on each of `tracks` whose file has gone away, opened again.
-fn with_missing_audio(dir: &std::path::Path, tracks: &[&str]) -> soundcraft_engine::Engine {
-    let mut e = soundcraft_engine::Engine::default();
+fn with_missing_audio(dir: &std::path::Path, tracks: &[&str]) -> orion_engine::Engine {
+    let mut e = orion_engine::Engine::default();
     let s = e.session_mut();
     for name in tracks {
-        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some(name));
+        let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, Some(name));
         let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
         let take = format!("{name} take");
-        let source = soundcraft_engine::io::add_source(s, &take, audio, None, FileFormat::Wav);
+        let source = orion_engine::io::add_source(s, &take, audio, None, FileFormat::Wav);
         // Two clips of one file.
         for start in [0, 48_000] {
-            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), &take, source, 0, start, 48_000);
-            soundcraft_engine::edit::place_clip(s, track, clip);
+            let clip = orion_model::Clip::audio(s.new_clip_id(), &take, source, 0, start, 48_000);
+            orion_engine::edit::place_clip(s, track, clip);
         }
     }
     let path = dir.join("Song.scraft");
-    soundcraft_engine::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+    orion_engine::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     std::fs::remove_dir_all(dir.join("Audio Files")).unwrap();
-    let mut e = soundcraft_engine::Engine::default();
-    assert_eq!(soundcraft_engine::io::open_session(&mut e, &path).unwrap().len(), tracks.len());
+    let mut e = orion_engine::Engine::default();
+    assert_eq!(orion_engine::io::open_session(&mut e, &path).unwrap().len(), tracks.len());
     e
 }
 
@@ -1458,14 +1455,14 @@ fn a_plugin_sample_is_heard_where_the_midi_track_offset_puts_the_notes() {
     let vox = e.session().tracks[0].id;
     e.session_mut().track_mut(vox).unwrap().mixer.mute = true;
     let source = e.session().sources[0].id;
-    let keys = e.session_mut().add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, Some("Keys"));
-    let clip = soundcraft_model::Clip::midi(e.session_mut().new_clip_id(), "Keys", 96_000, 48_000, Default::default());
-    soundcraft_engine::edit::place_clip(e.session_mut(), keys, clip);
-    let mut sampler = soundcraft_model::Insert::new("ir_reverb");
+    let keys = e.session_mut().add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, Some("Keys"));
+    let clip = orion_model::Clip::midi(e.session_mut().new_clip_id(), "Keys", 96_000, 48_000, Default::default());
+    orion_engine::edit::place_clip(e.session_mut(), keys, clip);
+    let mut sampler = orion_model::Insert::new("ir_reverb");
     sampler.sample = Some(source);
     e.session_mut().track_mut(keys).unwrap().instrument = Some(sampler);
     let path = dir.path().join("Mix.wav");
-    let bounce = |e: &mut soundcraft_engine::Engine, start: i64| {
+    let bounce = |e: &mut orion_engine::Engine, start: i64| {
         e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "start": start, "end": start + 48_000})).unwrap()
     };
     let named = json!([{"audio": "Vox take", "track": "Keys"}]);
@@ -1487,10 +1484,10 @@ fn stems_name_the_missing_audio_of_a_muted_track_that_still_sends() {
     let dir = tempfile::tempdir().unwrap();
     let mut e = with_missing_audio(dir.path(), &["Vox"]);
     let s = e.session_mut();
-    let verb = soundcraft_model::Route::Bus(s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo));
-    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    let verb = orion_model::Route::Bus(s.add_bus("Verb", orion_model::ChannelFormat::Stereo));
+    let ret = s.add_track(orion_model::TrackKind::Aux, orion_model::ChannelFormat::Stereo, Some("Verb"));
     s.track_mut(ret).unwrap().mixer.input = verb.clone();
-    let mut send = soundcraft_model::SendSlot::new(verb);
+    let mut send = orion_model::SendSlot::new(verb);
     (send.pre_fader, send.level_db) = (true, 0.0);
     let mixer = &mut s.tracks[0].mixer;
     mixer.mute = true;
@@ -1525,18 +1522,18 @@ fn track_bounce_refuses_audio_that_is_missing() {
 
 /// "Vox" and "Bass" play into the return "First", which plays into "Second", by outputs or by sends. "First" is an aux
 /// or a folder. No return is Solo Safe, as in a song from before new auxes were.
-fn two_returns_in_a_row(first: &str, by_send: bool) -> soundcraft_engine::Engine {
+fn two_returns_in_a_row(first: &str, by_send: bool) -> orion_engine::Engine {
     use serde_json::json;
-    let mut s = soundcraft_model::Session::new("Song", soundcraft_time::SampleRate::new(8_000).unwrap());
+    let mut s = orion_model::Session::new("Song", orion_time::SampleRate::new(8_000).unwrap());
     for (n, name) in ["Vox", "Bass"].into_iter().enumerate() {
-        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+        let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some(name));
         let tone: Vec<f32> = (0..2_000).map(|i| 0.25 * (0.1 * (n + 2) as f32 * i as f32).sin()).collect();
         let audio = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![tone.clone(), tone] };
-        let source = soundcraft_engine::io::add_source(&mut s, name, audio, None, FileFormat::Wav);
-        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 2_000);
-        soundcraft_engine::edit::place_clip(&mut s, track, clip);
+        let source = orion_engine::io::add_source(&mut s, name, audio, None, FileFormat::Wav);
+        let clip = orion_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 2_000);
+        orion_engine::edit::place_clip(&mut s, track, clip);
     }
-    let mut e = soundcraft_engine::Engine::new(s);
+    let mut e = orion_engine::Engine::new(s);
     let mut run = |id: &str, params: serde_json::Value| e.execute(id, &params).unwrap_or_else(|err| panic!("{id} {params}: {err}"));
     for (kind, name, bus) in [(first, "First", "A"), ("aux", "Second", "B")] {
         run("mix.new_bus", json!({"name": bus}));
@@ -1561,7 +1558,7 @@ fn stems_hold_what_comes_through_several_returns_in_a_row() {
         for by_send in [false, true] {
             let e = two_returns_in_a_row(first, by_send);
             let range = Range::new(0, 2_000);
-            let mix = soundcraft_mix::render_range(e.session(), range, 1024);
+            let mix = orion_mix::render_range(e.session(), range, 1024);
             let dir = tempfile::tempdir().unwrap();
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let files = bounce_stems(&e, &dir.path().to_string_lossy(), range, &opts).unwrap();
@@ -1582,14 +1579,14 @@ fn stems_hold_what_comes_through_several_returns_in_a_row() {
 /// opened later is.
 #[test]
 fn stems_leave_out_a_return_that_nothing_reaches() {
+    use orion_model::AutoParam;
     use serde_json::json;
-    use soundcraft_model::AutoParam;
     /// Whether the tone of "Second" is in the stems of "Vox" and "Bass" after `change` to the track `on`: "First", or
     /// "Group", the VCA Master it is a member of.
-    fn tone_in_stems(on: &str, change: impl Fn(&mut soundcraft_model::Track)) -> Vec<bool> {
+    fn tone_in_stems(on: &str, change: impl Fn(&mut orion_model::Track)) -> Vec<bool> {
         let mut e = two_returns_in_a_row("aux", true);
-        let group = e.session_mut().add_track(soundcraft_model::TrackKind::Vca, soundcraft_model::ChannelFormat::Mono, Some("Group"));
-        let stems = |e: &soundcraft_engine::Engine| -> Vec<_> {
+        let group = e.session_mut().add_track(orion_model::TrackKind::Vca, orion_model::ChannelFormat::Mono, Some("Group"));
+        let stems = |e: &orion_engine::Engine| -> Vec<_> {
             let dir = tempfile::tempdir().unwrap();
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let files = bounce_stems(e, &dir.path().to_string_lossy(), Range::new(0, 2_000), &opts).unwrap();
@@ -1601,18 +1598,18 @@ fn stems_leave_out_a_return_that_nothing_reaches() {
         e.execute("mix.insert", &json!({"track": "Second", "slot": 0, "plugin": "signal_generator"})).unwrap();
         stems(&e).iter().zip(&without).map(|(with, without)| with != without).collect()
     }
-    let send_muted = |t: &mut soundcraft_model::Track| t.mixer.sends[0].as_mut().unwrap().mute = true;
+    let send_muted = |t: &mut orion_model::Track| t.mixer.sends[0].as_mut().unwrap().mute = true;
     assert_eq!(tone_in_stems("First", send_muted), [false, false], "a muted send");
     assert_eq!(tone_in_stems("First", |t| t.mixer.mute = true), [false, false], "a muted return");
     let send = AutoParam::SendMute(0);
     for (on, param, switch_muted) in
         [("First", &send, false), ("First", &send, true), ("First", &AutoParam::Mute, false), ("Group", &AutoParam::Mute, false)]
     {
-        let mute = |t: &mut soundcraft_model::Track| {
+        let mute = |t: &mut orion_model::Track| {
             t.mixer.sends[0].iter_mut().for_each(|send| send.mute = switch_muted);
             t.lane_mut(param).set_point(0, 1.0);
         };
-        let opened_later = |t: &mut soundcraft_model::Track| {
+        let opened_later = |t: &mut orion_model::Track| {
             mute(t);
             t.lane_mut(param).set_point(1_000, 0.0);
         };
@@ -1620,7 +1617,7 @@ fn stems_leave_out_a_return_that_nothing_reaches() {
         assert_eq!(tone_in_stems(on, mute), [false, false], "{case}: muted all through");
         assert_eq!(tone_in_stems(on, opened_later), [true, true], "{case}: opened later");
     }
-    let pre_fader = |t: &mut soundcraft_model::Track| {
+    let pre_fader = |t: &mut orion_model::Track| {
         t.mixer.sends[0].as_mut().unwrap().pre_fader = true;
         t.lane_mut(&AutoParam::Mute).set_point(0, 1.0);
     };

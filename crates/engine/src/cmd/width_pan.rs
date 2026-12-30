@@ -4,7 +4,7 @@
 //! the far channel comes along to that side. The middle between the two panners is where the mono one was, so changing
 //! back restores it.
 
-use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Track};
+use orion_model::{AutoParam, AutomationLane, AutomationPoint, Track};
 
 /// The left and the right panner of a stereo track for the pan of a mono one.
 fn spread(pan: f32) -> [f32; 2] {
@@ -106,7 +106,7 @@ pub(super) fn to_mono(tr: &mut Track) -> Vec<f32> {
         tr.automation.push(AutomationLane { param: AutoParam::Pan(0), points, enabled });
     }
     // The right panner is gone: a view of its lane would show a lane the track no longer has.
-    if soundcraft_model::parse_auto_param(&tr.view) == Some(AutoParam::Pan(1)) {
+    if orion_model::parse_auto_param(&tr.view) == Some(AutoParam::Pan(1)) {
         tr.view = "pan".into();
     }
     vec![middle(still[0], still[1])]

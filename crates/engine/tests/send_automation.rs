@@ -1,9 +1,9 @@
 //! Existing commands/history and saved session PCM for bounded send automation.
 use craft_audio::AudioBuffer;
+use orion_engine::{Engine, io};
+use orion_model::{AutoParam, ChannelFormat, Clip, FileFormat, Route, Session, TrackKind};
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, FileFormat, Route, Session, TrackKind};
-use soundcraft_time::Range;
 use std::sync::Arc;
 
 fn fixture() -> Engine {
@@ -25,7 +25,7 @@ fn fixture() -> Engine {
     e
 }
 fn render(e: &Engine) -> Vec<Vec<f32>> {
-    let out = soundcraft_mix::render_range(e.session(), Range::new(0, 512), 37);
+    let out = orion_mix::render_range(e.session(), Range::new(0, 512), 37);
     assert_eq!(out.len(), 2);
     assert!(out.iter().all(|c| c.len() == 512));
     out
@@ -50,7 +50,7 @@ fn commands_undo_redo_reuse_renderer_and_preserve_render_state() {
     let revision = e.revision;
     let history = e.undo_history();
     let dirty = e.is_dirty();
-    let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
+    let mut mix = orion_mix::MixEngine::new(48_000.0, 512);
     let mut out = vec![vec![0.0; 512]; 2];
     mix.render(e.session(), 0, 512, &mut out);
     assert_eq!(out, after);
@@ -81,7 +81,7 @@ fn lane_commands_survive_folder_and_bundle_save_reopen_with_exact_pcm() {
     e.execute("automation.write_range", &json!({"track":"Original","param":"send_a_mute","start":97,"end":173,"value":1.0})).unwrap();
     let expected = render(&e);
     assert!(expected.iter().flatten().any(|v| v.abs() > 0.05));
-    let dir = std::env::temp_dir().join(format!("soundcraft-send-automation-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-send-automation-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("Original/Send.scraft").to_string_lossy().into_owned();
     io::save_session(&mut e, &path).unwrap();
@@ -115,5 +115,5 @@ fn absent_enabled_field_keeps_legacy_reader_behavior() {
     old.pool = e.session().pool.clone();
     let tr = old.tracks.iter().find(|t| t.name == "Original").unwrap();
     assert!(tr.automation.iter().all(|l| !l.enabled));
-    assert_eq!(soundcraft_mix::render_range(&old, Range::new(0, 512), 100), expected);
+    assert_eq!(orion_mix::render_range(&old, Range::new(0, 512), 100), expected);
 }

@@ -1,12 +1,12 @@
 //! Send automation follows the delayed audio at its tap, without changing existing PDC routing.
 
 use craft_audio::AudioBuffer;
-use soundcraft_dsp::pan::PanLaw;
-use soundcraft_mix::{MixEngine, render_bus};
-use soundcraft_model::{
+use orion_dsp::pan::PanLaw;
+use orion_mix::{MixEngine, render_bus};
+use orion_model::{
     AutoParam, AutomationLane, BusId, ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind,
 };
-use soundcraft_time::Range;
+use orion_time::Range;
 use std::sync::Arc;
 
 // The built-in Maximizer uses 1.5 ms of lookahead: 72 samples at 48 kHz, with a declared

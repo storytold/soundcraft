@@ -68,7 +68,7 @@ pub const DYNAMICS: [&str; 4] = ["None", "Compressor", "Gate", "Limiter"];
 const DYNAMICS_IDS: [&str; 4] = ["", "clap:com.hamelatoire.compressor", "clap:com.hamelatoire.gate", "clap:com.hamelatoire.limiter"];
 const SLOTS: &[&str] = &["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
 const HOLDS: &[&str] = &["3 Seconds", "Infinite", "None"];
-/// The fade shapes, as [`soundcraft_model::FadeShape::from_id`] takes them in lower case.
+/// The fade shapes, as [`orion_model::FadeShape::from_id`] takes them in lower case.
 const SHAPES: &[&str] = &["Equal Power", "Linear", "S-Curve", "Exponential", "Logarithmic"];
 pub const METERS: &[&str] =
     &["Sample Peak", "Linear", "RMS", "VU", "Digital VU", "PPM Digital", "PPM EBU", "PPM DIN", "PPM Nordic", "PPM BBC", "K-12", "K-14", "K-20"];
@@ -204,9 +204,9 @@ impl Prefs {
     }
 
     /// The shape a new fade takes: the `key` names which preference.
-    pub fn fade(&self, key: &str) -> soundcraft_model::FadeShape {
+    pub fn fade(&self, key: &str) -> orion_model::FadeShape {
         let name = SHAPES.get(self.choice(key)).map(|s| s.to_lowercase()).unwrap_or_default();
-        soundcraft_model::FadeShape::from_id(&name).unwrap_or(soundcraft_model::FadeShape::EqualPower)
+        orion_model::FadeShape::from_id(&name).unwrap_or(orion_model::FadeShape::EqualPower)
     }
 
     /// The plugins a new track starts with, and the insert slot of each.
@@ -239,7 +239,7 @@ mod tests {
         for key in ["fade_in_shape", "fade_out_shape", "crossfade_shape"] {
             for (at, shape) in SHAPES.iter().enumerate() {
                 prefs.set(key, at as f64);
-                assert_eq!(Some(prefs.fade(key)), soundcraft_model::FadeShape::from_id(&shape.to_lowercase()), "{shape}");
+                assert_eq!(Some(prefs.fade(key)), orion_model::FadeShape::from_id(&shape.to_lowercase()), "{shape}");
             }
         }
     }

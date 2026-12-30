@@ -15,7 +15,7 @@
 //! Plugins and threads: hosted third-party plugins (CLAP/VST3) are created, given their stored
 //! state and prepared on the thread that calls [`Player::update_session`] (the UI thread), and
 //! travel to the audio thread together with the session snapshot that needs them; the mix
-//! engine adopts them (see `soundcraft_mix`'s crate docs). Instances the engine retires, and the
+//! engine adopts them (see `orion_mix`'s crate docs). Instances the engine retires, and the
 //! session snapshots the callback replaces, are retained in control-owned publications and dropped on the UI
 //! thread ([`Player::idle`]). Plugin editors are driven, and plugin states for saving read
 //! ([`Player::capture_states`]), on the UI thread
@@ -43,10 +43,10 @@ pub use devices::{AudioConfig, output_ready};
 pub use load::AudioLoad;
 pub use preview::{PreviewFile, PreviewStatus, Wanted};
 
-use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
-use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
-use soundcraft_time::{Range, Samples};
+use orion_dsp::{Plugin, PluginEditor, PluginStateReader};
+use orion_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use orion_model::{LivePlugins, LiveSlot, Session, TrackId};
+use orion_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -63,7 +63,7 @@ const OLD_SESSIONS: usize = 16;
 pub use callback::AudioHealth;
 /// The realtime audio thread marker lives in the mix engine, which renders every strip on the
 /// marked thread itself; the cpal callbacks here set it.
-pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
+pub use orion_mix::{mark_audio_thread, on_audio_thread};
 
 mod audition;
 mod callback;
@@ -210,14 +210,14 @@ enum Cmd {
     CutAuditions(usize),
     #[cfg(test)]
     Forget(Vec<TrackId>),
-    /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
+    /// Bands held soloed for listening, outside the session (see [`orion_mix::BandAudition`]).
     Auditions(Auditions),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
     /// A plugin may have left the session's value of this parameter: it gets that value again.
     ResendParam(TrackId, usize, &'static str),
     /// Measure the round trip of a hardware insert ([`Player::ping`]).
-    Ping(TrackId, usize, Arc<soundcraft_dsp::plugins::relay::Ping>),
+    Ping(TrackId, usize, Arc<orion_dsp::plugins::relay::Ping>),
     /// Give the main mix to this as it plays, without the metronome ([`Player::capture_mix`]).
     Capture(Option<Arc<record::MixCapture>>),
 }
@@ -362,7 +362,7 @@ fn spawn_open(open: impl FnOnce() -> Tried + Send + 'static) -> std::io::Result<
     let (answer, answered) = channel();
     let running = Arc::new(());
     let token = Arc::downgrade(&running);
-    std::thread::Builder::new().name("soundcraft-audio-open".into()).spawn(move || {
+    std::thread::Builder::new().name("orion-audio-open".into()).spawn(move || {
         let _running = running;
         // Nobody listening: the player was replaced meanwhile, and the stream closes here.
         let _ = answer.send(open());
@@ -760,7 +760,7 @@ impl Player {
         side: Arc<Mutex<Side>>,
         gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
-        let s = Arc::new(Session::new("Untitled", soundcraft_time::SampleRate::new(rate).unwrap_or_default()));
+        let s = Arc::new(Session::new("Untitled", orion_time::SampleRate::new(rate).unwrap_or_default()));
         Player::silent_clock_with(shared, tx, rx, s, side, gtx)
     }
 
@@ -781,7 +781,7 @@ impl Player {
         let failed = Arc::clone(&fault);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let spawn = std::thread::Builder::new().name("soundcraft-clock".into()).spawn(move || {
+        let spawn = std::thread::Builder::new().name("orion-clock".into()).spawn(move || {
             let mut buf = vec![0.0f32; 4096];
             let mut last = std::time::Instant::now();
             while !stopped.load(Ordering::Relaxed) {
@@ -918,7 +918,7 @@ impl Player {
 
     /// Whether the player keeps its instance in this slot when it takes a session that needs
     /// `spec` there: `(plugin id, channel count, state generation, sidechain on)` (see
-    /// [`soundcraft_mix::instance_specs`]), or `None` for a slot with no instance of that kind.
+    /// [`orion_mix::instance_specs`]), or `None` for a slot with no instance of that kind.
     /// False when taking that session replaces or drops the instance.
     pub fn holds_instance(&self, track: TrackId, slot: usize, spec: Option<(&str, usize, u64, bool)>) -> bool {
         self.side().holds((track, slot), spec)
@@ -964,7 +964,7 @@ impl Player {
 
     /// Gives every open editor window its turn, where [`Self::idle`] leaves some for the next frame.
     /// For just before the last [`Self::idle`] that counts, as when the instances are about to be
-    /// replaced; not for every frame, since slow windows hold SoundCraft up meanwhile.
+    /// replaced; not for every frame, since slow windows hold Orion-Studio up meanwhile.
     pub fn service_every_window(&self) {
         self.side().service_every_window();
     }
@@ -976,7 +976,7 @@ impl Player {
     }
 
     /// The programs of the plugin in this slot, when it says which it has. Main thread only.
-    pub fn program_lists(&self, track: TrackId, slot: usize) -> Arc<[soundcraft_dsp::ProgramList]> {
+    pub fn program_lists(&self, track: TrackId, slot: usize) -> Arc<[orion_dsp::ProgramList]> {
         self.side().editors.get_mut(&(track, slot)).map(|e| e.program_lists()).unwrap_or_default()
     }
 
@@ -1027,7 +1027,7 @@ impl Player {
         self.side().editors.get(&(track, slot)).is_some_and(|e| e.is_open())
     }
 
-    /// Hides the open editor windows while SoundCraft asks something, or brings them back (see
+    /// Hides the open editor windows while Orion-Studio asks something, or brings them back (see
     /// `PluginEditor::set_aside`). Main thread only.
     pub fn set_editors_aside(&self, aside: bool) {
         for e in self.side().editors.values_mut() {
@@ -1041,7 +1041,7 @@ impl Player {
     }
 
     /// What the open editor window of a slot shows now. Main thread only.
-    pub fn editor_picture(&self, track: TrackId, slot: usize) -> Option<soundcraft_dsp::WindowPicture> {
+    pub fn editor_picture(&self, track: TrackId, slot: usize) -> Option<orion_dsp::WindowPicture> {
         self.side().editors.get_mut(&(track, slot)).filter(|e| e.is_open())?.picture()
     }
 
@@ -1050,13 +1050,13 @@ impl Player {
     }
 
     /// The notes each ARA plugin finds in the clips of its track. Main thread only.
-    pub fn ara_notes(&self) -> Vec<(TrackId, soundcraft_dsp::ara::AraNotes)> {
+    pub fn ara_notes(&self) -> Vec<(TrackId, orion_dsp::ara::AraNotes)> {
         self.side().editors.iter_mut().filter(|(_, e)| e.is_ara()).filter_map(|((t, _), e)| Some((*t, e.ara_notes()?))).collect()
     }
 
     /// For every ARA plugin: tells its window the clips and time selected on its track, as `selected` gives them, and
     /// returns what the windows asked of the transport since the last call. Main thread only.
-    pub fn serve_ara(&self, selected: impl Fn(TrackId) -> Option<(Vec<u64>, Option<(f64, f64)>)>) -> Vec<soundcraft_dsp::ara::AraRequest> {
+    pub fn serve_ara(&self, selected: impl Fn(TrackId) -> Option<(Vec<u64>, Option<(f64, f64)>)>) -> Vec<orion_dsp::ara::AraRequest> {
         let mut out = Vec::new();
         for ((t, _), e) in self.side().editors.iter_mut().filter(|(_, e)| e.is_ara()) {
             if let Some((clips, range)) = selected(*t).filter(|_| e.is_open()) {
@@ -1097,13 +1097,13 @@ impl Player {
         }
     }
 
-    /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,
+    /// Tells the player that a value of the plugin in this slot was just set in Orion-Studio's own panel,
     /// so the others it moves count as edits. [`Player::editor_set_param`] does this by itself.
     pub fn value_set(&self, track: TrackId, slot: usize) {
         self.side().value_set((track, slot));
     }
 
-    /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
+    /// The plugin's own text for a parameter value when Orion-Studio's format would be wrong for it
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
@@ -1161,9 +1161,9 @@ impl Player {
 
     /// Measures how long sound takes through the hardware insert in `slot` of `track`: watch the answer, and hold it until
     /// it says it is finished. It never does when the insert is out of the signal path.
-    pub fn ping(&self, track: TrackId, slot: usize) -> Arc<soundcraft_dsp::plugins::relay::Ping> {
+    pub fn ping(&self, track: TrackId, slot: usize) -> Arc<orion_dsp::plugins::relay::Ping> {
         let rate = self.side().rate;
-        let ping = soundcraft_dsp::plugins::relay::Ping::new(rate);
+        let ping = orion_dsp::plugins::relay::Ping::new(rate);
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Ping(track, slot, Arc::clone(&ping)));
@@ -1204,8 +1204,8 @@ impl Player {
     /// its next block, also while the transport is stopped. False when the queue was full: the
     /// note is dropped, and every auditioned note is released at the next block, as the dropped
     /// one may have been a release. With the silent clock (no device) nothing is heard.
-    pub fn audition(&self, track: TrackId, event: soundcraft_mix::AuditionEvent) -> bool {
-        self.shared.audition.push(soundcraft_mix::Audition { track, event })
+    pub fn audition(&self, track: TrackId, event: orion_mix::AuditionEvent) -> bool {
+        self.shared.audition.push(orion_mix::Audition { track, event })
     }
 
     /// Listen to a file that is not in the session, from second `at` of it on: `open` opens it, on a thread of its own, and
@@ -1278,7 +1278,7 @@ impl Player {
         self.asked.ask(&self.tx, Some(false), None, Cmd::Stop);
     }
 
-    /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next
+    /// Hold `a` over the instances it names (see [`orion_mix::BandAudition`]) until the next
     /// call; the session is not touched.
     pub fn set_auditions(&self, a: Auditions) {
         let mut side = self.side();
@@ -1505,7 +1505,7 @@ impl LivePlugins for PlayerLive {
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let want = session.sample_rate.hz();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
-    let needed = u16::try_from(soundcraft_mix::device_outputs_needed(session)).unwrap_or(want_ch);
+    let needed = u16::try_from(orion_mix::device_outputs_needed(session)).unwrap_or(want_ch);
     let shared = Shared::new();
     // The audio system every candidate is found on. It does not depend on the device's own id.
     let host_name = devices::host(cfg).id().name();

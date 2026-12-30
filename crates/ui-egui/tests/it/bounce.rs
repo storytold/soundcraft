@@ -4,18 +4,18 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
 
 fn harness() -> Harness<'static, SoundApp> {
-    harness_with_app(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()))
+    harness_with_app(SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default()))
 }
 
 fn harness_with_app(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_max_steps(1_000)
         .build_ui_state(
@@ -45,7 +45,7 @@ fn finish_bounce(h: &mut Harness<'_, SoundApp>) {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("soundcraft-ui-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-ui-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -142,7 +142,7 @@ fn publication_has_its_own_frame_and_escape_does_not_cancel_it() {
         events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
         ..Default::default()
     };
-    ctx.run_ui(raw, |ui| soundcraft_ui_egui::bounce::show(h.state_mut(), ui.ctx())).textures_delta.clear();
+    ctx.run_ui(raw, |ui| orion_ui_egui::bounce::show(h.state_mut(), ui.ctx())).textures_delta.clear();
     assert!(h.state().bounce.is_some());
     finish_bounce(&mut h);
     assert!(h.state().ui.status.starts_with("Bounced Mix.wav"));
@@ -161,7 +161,7 @@ fn enter_publication(app: &mut SoundApp) {
         if app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
             return;
         }
-        soundcraft_ui_egui::bounce::step(app, &ctx);
+        orion_ui_egui::bounce::step(app, &ctx);
     }
     panic!("bounce did not reach publication");
 }
@@ -172,17 +172,17 @@ fn publishing_refuses_link_import_and_competing_export_until_the_worker_is_joine
     let dir = scratch("bounce-publish-reservation");
     let path = dir.join("Mix.wav");
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut h = harness_with_app(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()).with_control(rx));
+    let mut h = harness_with_app(SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default()).with_control(rx));
     let app = h.state_mut();
     let source_count = app.engine.session().sources.len();
     let params = json!({"path": path, "start": 0, "end": 1024, "format": "wav"});
-    soundcraft_ui_egui::bounce::start(app, &params);
+    orion_ui_egui::bounce::start(app, &params);
     // Launch the real publication worker but do not poll/join it yet.
     enter_publication(app);
     let request = |app: &mut SoundApp, method: &str, params: serde_json::Value| {
-        let (req, reply) = soundcraft_ui_egui::ControlRequest::new(method, params);
+        let (req, reply) = orion_ui_egui::ControlRequest::new(method, params);
         tx.send(req).unwrap();
-        soundcraft_ui_egui::control::drain(app, &egui::Context::default());
+        orion_ui_egui::control::drain(app, &egui::Context::default());
         reply.try_recv().unwrap()
     };
     for (command, params) in [
@@ -207,13 +207,13 @@ fn publishing_refuses_link_import_and_competing_export_until_the_worker_is_joine
         assert!(app.run(command, json!({})).is_ok(), "{command}");
     }
     // A Toggle behind a Stop that is waiting must not start playback again: it is a Stop too.
-    assert!(!app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::TogglePlay)));
+    assert!(!app.engine.transport_requests.iter().any(|r| matches!(r, orion_engine::TransportRequest::TogglePlay)));
     app.engine.transport.playing = false;
     assert!(app.run("transport.toggle", json!({})).is_err());
     assert!(app.run("transport.play", json!({})).is_err());
     app.engine.transport_requests.clear();
     assert_eq!(app.engine.session().sources.len(), source_count);
-    soundcraft_ui_egui::import::start(app, json!({"path": path, "link": true}));
+    orion_ui_egui::import::start(app, json!({"path": path, "link": true}));
     assert!(!app.imports.busy());
     finish_bounce(&mut h);
     let bytes = std::fs::read(&path).unwrap();
@@ -232,7 +232,7 @@ fn replacement_rechecks_live_session_when_rendering_finishes() {
     // Make a valid existing WAV without adding it to the session.
     app.run("file.bounce_mix", json!({"path": path, "start": 0, "end": 1024})).unwrap();
     let original = std::fs::read(&path).unwrap();
-    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "replace": true, "start": 0, "end": 2048}));
+    orion_ui_egui::bounce::start(app, &json!({"path": path, "replace": true, "start": 0, "end": 2048}));
     assert!(app.bounce.is_some());
     // While rendering is still cancellable, the live session adopts the old file.
     app.run("file.import_audio", json!({"path": path, "link": true})).unwrap();
@@ -242,7 +242,7 @@ fn replacement_rechecks_live_session_when_rendering_finishes() {
             break;
         }
         assert!(!app.bounce.as_ref().unwrap().is_publishing(), "linked media must not be published");
-        soundcraft_ui_egui::bounce::step(app, &ctx);
+        orion_ui_egui::bounce::step(app, &ctx);
     }
     assert!(app.bounce.is_none());
     assert!(app.ui.status.contains("session media"), "{}", app.ui.status);
@@ -257,24 +257,24 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     let path = dir.join("Mix.wav");
     let mut h = harness();
     let app = h.state_mut();
-    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    orion_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
     assert!(app.bounce.is_some());
     assert!(app.run("transport.record", json!({})).unwrap_err().contains("before recording"));
     assert!(app.bounce.is_some());
     // Model a request already enqueued before the bounce's command gate could refuse it.
-    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
-    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    app.engine.transport_requests.push(orion_engine::TransportRequest::Record);
+    orion_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());
     assert!(!path.exists());
     assert!(app.ui.status.contains("before recording"));
     // Return to Zero turns a queued Record into RecordInto; that take cancels the bounce as well.
-    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    orion_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
     assert!(app.bounce.is_some());
     app.ui.status.clear();
     app.engine.transport_requests.clear();
-    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000)));
-    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ReturnToZero);
-    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    app.engine.transport_requests.push(orion_engine::TransportRequest::RecordInto(orion_time::Range::new(0, 48_000)));
+    app.engine.transport_requests.push(orion_engine::TransportRequest::ReturnToZero);
+    orion_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());
     assert!(!path.exists());
     assert!(app.ui.status.contains("before recording"));
@@ -290,7 +290,7 @@ fn quit_during_publication_reissues_close_without_approving_unsaved_changes() {
     let app = h.state_mut();
     app.run("track.new", json!({})).unwrap();
     assert!(app.engine.is_dirty());
-    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    orion_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
     enter_publication(app);
     assert!(app.run("app.quit", json!({})).unwrap_err().contains("finish publishing"));
     assert!(!app.quit_requested);
@@ -305,7 +305,7 @@ fn quit_during_publication_reissues_close_without_approving_unsaved_changes() {
     let mut closed = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| soundcraft_ui_egui::bounce::step(h.state_mut(), ctx));
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| orion_ui_egui::bounce::step(h.state_mut(), ctx));
         closed |=
             output.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|v| v.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
         if h.state().bounce.is_none() {
@@ -330,12 +330,12 @@ fn native_quit_during_publication_reissues_close_and_preserves_save_decision() {
         let app = h.state_mut();
         app.run("track.new", json!({})).unwrap();
         assert!(app.engine.is_dirty());
-        soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+        orion_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
         enter_publication(app);
         match route {
-            0 => soundcraft_ui_egui::menus::invoke_menu(app, "app.quit", ""),
-            1 => drop(soundcraft_ui_egui::dialogs::run_or_ask(app, "app.quit", json!({}))),
-            _ => assert!(soundcraft_ui_egui::menus::invoke_shortcut_dialog(app, "app.quit")),
+            0 => orion_ui_egui::menus::invoke_menu(app, "app.quit", ""),
+            1 => drop(orion_ui_egui::dialogs::run_or_ask(app, "app.quit", json!({}))),
+            _ => assert!(orion_ui_egui::menus::invoke_shortcut_dialog(app, "app.quit")),
         }
         assert!(app.dialogs.open.is_none(), "{name} must wait before asking");
         assert!(!app.quit_requested);
@@ -343,7 +343,7 @@ fn native_quit_during_publication_reissues_close_and_preserves_save_decision() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut closed = false;
         while std::time::Instant::now() < deadline {
-            let output = ctx.run_logic(&egui::RawInput::default(), |ctx| soundcraft_ui_egui::bounce::step(h.state_mut(), ctx));
+            let output = ctx.run_logic(&egui::RawInput::default(), |ctx| orion_ui_egui::bounce::step(h.state_mut(), ctx));
             closed |= output
                 .viewport_commands
                 .get(&egui::ViewportId::ROOT)
@@ -370,20 +370,20 @@ fn accepted_control_quit_during_rendering_does_not_start_publication() {
     let dir = scratch("bounce-rendering-quit");
     let path = dir.join("Mix.wav");
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut h = harness_with_app(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()).with_control(rx));
+    let mut h = harness_with_app(SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default()).with_control(rx));
     let app = h.state_mut();
     app.run("track.new", json!({})).unwrap();
     // Existing mix must remain untouched when the accepted quit stops rendering.
     app.run("file.bounce_mix", json!({"path": path, "start": 0, "end": 1024})).unwrap();
     let before = std::fs::read(&path).unwrap();
-    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "replace": true, "start": 0, "end": 2048}));
+    orion_ui_egui::bounce::start(app, &json!({"path": path, "replace": true, "start": 0, "end": 2048}));
     assert!(app.bounce.as_ref().is_some_and(|job| !job.is_publishing()));
-    let (req, reply) = soundcraft_ui_egui::ControlRequest::new("app.quit", json!({}));
+    let (req, reply) = orion_ui_egui::ControlRequest::new("app.quit", json!({}));
     tx.send(req).unwrap();
-    soundcraft_ui_egui::control::drain(app, &egui::Context::default());
+    orion_ui_egui::control::drain(app, &egui::Context::default());
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
     assert!(app.quit_requested);
-    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    orion_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none(), "accepted quit must not start publishing");
     assert!(app.quit_requested);
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -638,16 +638,16 @@ fn the_status_line_names_a_plugin_that_dropped_out_of_a_bounce() {
     samples[4_800..4_810].fill(3e38);
     let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone(), samples] };
     let app = h.state_mut();
-    app.engine = soundcraft_engine::Engine::default();
+    app.engine = orion_engine::Engine::default();
     let s = app.engine.session_mut();
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vox"));
-    let source = soundcraft_engine::io::add_source(s, "hot", audio, None, soundcraft_model::FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "hot", source, 0, 0, 9_600);
-    soundcraft_engine::edit::place_clip(s, track, clip);
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some("Vox"));
+    let source = orion_engine::io::add_source(s, "hot", audio, None, orion_model::FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "hot", source, 0, 0, 9_600);
+    orion_engine::edit::place_clip(s, track, clip);
     app.run("mix.insert", json!({"track": track.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
     let says = "Gain on Vox put out invalid audio, so the rest was rendered without it.";
 
-    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav")}));
+    orion_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav")}));
     finish_bounce(&mut h);
     let status = &h.state().ui.status;
     assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
@@ -666,17 +666,17 @@ fn the_status_line_names_audio_that_is_missing_from_a_bounce() {
     let dir = scratch("bounce-missing-audio");
     let mut h = harness();
     let app = h.state_mut();
-    app.engine = soundcraft_engine::Engine::default();
+    app.engine = orion_engine::Engine::default();
     let s = app.engine.session_mut();
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Vox"));
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, Some("Vox"));
     let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 9_600]] };
-    let source = soundcraft_engine::io::add_source(s, "Take", audio, None, soundcraft_model::FileFormat::Wav);
-    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "Take", source, 0, 0, 9_600);
-    soundcraft_engine::edit::place_clip(s, track, clip);
+    let source = orion_engine::io::add_source(s, "Take", audio, None, orion_model::FileFormat::Wav);
+    let clip = orion_model::Clip::audio(s.new_clip_id(), "Take", source, 0, 0, 9_600);
+    orion_engine::edit::place_clip(s, track, clip);
     s.pool.remove(source);
     let says = "The audio file of Take on Vox is missing, so this was rendered without it.";
 
-    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav")}));
+    orion_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav")}));
     finish_bounce(&mut h);
     let status = &h.state().ui.status;
     assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
@@ -713,13 +713,13 @@ fn a_bounce_runs_beside_imports_but_not_over_a_file_one_is_to_read() {
     app.run("file.bounce_mix", json!({"path": source, "start": 0, "end": 1024})).unwrap();
     let original = std::fs::read(&source).unwrap();
     let source_count = app.engine.session().sources.len();
-    soundcraft_ui_egui::import::start(app, json!({"path": source}));
-    assert!(!soundcraft_ui_egui::bounce::start(app, &json!({"path": source, "replace": true, "start": 0, "end": 2048})));
+    orion_ui_egui::import::start(app, json!({"path": source}));
+    assert!(!orion_ui_egui::bounce::start(app, &json!({"path": source, "replace": true, "start": 0, "end": 2048})));
     assert!(app.bounce.is_none());
     assert_eq!(std::fs::read(&source).unwrap(), original);
     // Another destination bounces with that import waiting, and takes one more meanwhile.
-    assert!(soundcraft_ui_egui::bounce::start(app, &json!({"path": mix, "start": 0, "end": 1024})));
-    soundcraft_ui_egui::import::start(app, json!({"path": source}));
+    assert!(orion_ui_egui::bounce::start(app, &json!({"path": mix, "start": 0, "end": 1024})));
+    orion_ui_egui::import::start(app, json!({"path": source}));
     assert_eq!(app.engine.session().sources.len(), source_count);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while h.state().bounce.is_some() || h.state().imports.busy() {
@@ -764,7 +764,7 @@ fn space_stops_playback_while_the_mix_is_being_written() {
     h.run_steps(2);
     let app = h.state_mut();
     assert!(app.is_playing());
-    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    orion_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
     let mut frames = 0;
     while !h.state().bounce.as_ref().is_some_and(|job| job.is_publishing()) {
         assert!(h.state().bounce.is_some(), "{}", h.state().ui.status);

@@ -16,7 +16,7 @@ use super::routing::structure_fingerprint;
 use super::send_automation::SignalAge;
 use super::strip::{BusBuf, DelayLine, PluginSlot, SlotRoom, Strip, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, Overlaps, StripMeter, is_live, main_channels, waits_as_output};
-use soundcraft_model::{Bus, BusId, Insert, Session, Track, TrackId};
+use orion_model::{Bus, BusId, Insert, Session, Track, TrackId};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 

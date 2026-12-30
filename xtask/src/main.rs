@@ -22,7 +22,7 @@ fn cargo_child(args: &[&str]) -> Command {
     let mut cmd = Command::new(cargo_bin());
     cmd.args(args).current_dir(root());
     if matches!(args, ["test", ..] | ["nextest", "run", ..]) {
-        cmd.env("SOUNDCRAFT_AU_APPLE_ONLY", "1");
+        cmd.env("ORION_AU_APPLE_ONLY", "1");
     }
     cmd
 }
@@ -37,7 +37,7 @@ fn cargo_command(mut command: Command, args: &[&str]) -> Result<(), String> {
     if st.success() { Ok(()) } else { Err(format!("cargo {} failed", args.join(" "))) }
 }
 
-/// Layer table: crate name (minus `soundcraft-`) → layer. Apps and xtask are exempt.
+/// Layer table: crate name (minus `orion-studio-`) → layer. Apps and xtask are exempt.
 const LAYERS: &[(&str, u8)] = &[
     ("time", 0),
     ("ltc", 1),
@@ -50,7 +50,6 @@ const LAYERS: &[(&str, u8)] = &[
     ("clap-host", 1),
     ("vst3-host", 1),
     ("au-host", 1),
-    ("unmix", 2),
     ("transcribe", 2),
     ("model", 2),
     ("mix", 3),
@@ -65,7 +64,7 @@ const STANDALONE: &[&str] = &["time", "midi", "video", "dsp", "engrave", "guitar
 /// Another author's models with their own licence, which a standalone crate may use.
 const FOREIGN: &[&str] = &["engrave", "guitar", "valvra"];
 const UI_CRATES: &[&str] = &["craft-ui", "egui", "eframe", "winit", "egui_kittest", "rfd", "egui-wgpu", "egui_glow"];
-const EXEMPT: &[&str] = &["soundcraft", "soundcraft-cli", "soundcraft-web", "xtask"];
+const EXEMPT: &[&str] = &["orion-studio", "orion-cli", "orion-web", "xtask"];
 
 fn layers() -> Result<(), String> {
     let out =
@@ -77,7 +76,7 @@ fn layers() -> Result<(), String> {
         if EXEMPT.contains(&name.as_str()) {
             continue;
         }
-        let short = name.trim_start_matches("soundcraft-");
+        let short = name.trim_start_matches("orion-");
         let Some(&(_, layer)) = LAYERS.iter().find(|(n, _)| *n == short) else {
             problems.push(format!("{name}: not registered in xtask LAYERS"));
             continue;
@@ -88,7 +87,7 @@ fn layers() -> Result<(), String> {
             if UI_CRATES.contains(&dn) && layer < 6 && kind != "dev" {
                 problems.push(format!("{name} (L{layer}) depends on UI crate {dn}"));
             }
-            if let Some(ds) = dn.strip_prefix("soundcraft-") {
+            if let Some(ds) = dn.strip_prefix("orion-") {
                 if STANDALONE.contains(&short) && !FOREIGN.contains(&ds) && kind != "dev" {
                     problems.push(format!("{name} is standalone but depends on {dn}"));
                 }
@@ -142,29 +141,29 @@ fn assets() -> Result<(), String> {
 }
 
 fn parity() -> Result<(), String> {
-    cargo(&["run", "-q", "-p", "soundcraft-cli", "--", "parity", "--write", "docs/parity-checklist.md"])
+    cargo(&["run", "-q", "-p", "orion-cli", "--", "parity", "--write", "docs/parity-checklist.md"])
 }
 
 /// How many tracks play in time and how much memory long sessions take, on this computer. Not part
 /// of `ci`: the numbers depend on the machine.
 fn bench(args: &[String]) -> Result<(), String> {
-    let run = ["run", "--release", "-q", "-p", "soundcraft-engine", "--example", "session_bench", "--"];
+    let run = ["run", "--release", "-q", "-p", "orion-engine", "--example", "session_bench", "--"];
     cargo(&run.into_iter().chain(args.iter().map(String::as_str)).collect::<Vec<_>>())
 }
 
 /// Crates that must compile for the web.
 const WASM: &[&str] = &[
-    "soundcraft-time",
-    "soundcraft-ltc",
-    "soundcraft-midi",
-    "soundcraft-video",
-    "soundcraft-dsp",
-    "soundcraft-model",
-    "soundcraft-mix",
-    "soundcraft-engine",
-    "soundcraft-playback",
-    "soundcraft-automation",
-    "soundcraft-ui-egui",
+    "orion-time",
+    "orion-ltc",
+    "orion-midi",
+    "orion-video",
+    "orion-dsp",
+    "orion-model",
+    "orion-mix",
+    "orion-engine",
+    "orion-playback",
+    "orion-automation",
+    "orion-ui-egui",
 ];
 
 fn wasm() -> Result<(), String> {
@@ -173,9 +172,9 @@ fn wasm() -> Result<(), String> {
         args.push("-p");
         args.push(c);
     }
-    if root().join("apps/soundcraft-web/Cargo.toml").exists() {
+    if root().join("apps/orion-web/Cargo.toml").exists() {
         args.push("-p");
-        args.push("soundcraft-web");
+        args.push("orion-web");
     }
     cargo(&args)
 }
@@ -335,7 +334,7 @@ mod test_child_policy {
     #[test]
     fn audio_unit_isolation_applies_only_to_test_children() {
         let restriction =
-            |args: &[&str]| cargo_child(args).get_envs().any(|(name, value)| name == "SOUNDCRAFT_AU_APPLE_ONLY" && value == Some(OsStr::new("1")));
+            |args: &[&str]| cargo_child(args).get_envs().any(|(name, value)| name == "ORION_AU_APPLE_ONLY" && value == Some(OsStr::new("1")));
         assert!(restriction(&["test", "--workspace"]));
         assert!(restriction(&["test", "--workspace", "--doc"]));
         assert!(restriction(&["nextest", "run", "--workspace"]));

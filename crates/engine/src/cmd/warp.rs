@@ -7,10 +7,10 @@ use super::beats::{attacks_in, to_grid};
 use super::{CommandSpec, always, bad, clip::warp_original, clip_ids_param, has_selection, spectral::source_sound};
 use crate::{Engine, Result, cmd, edit};
 use craft_audio::AudioBuffer;
+use orion_dsp::warp::{Method, moved, origin, warp};
+use orion_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId};
+use orion_time::{GridValue, Samples};
 use serde_json::{Value, json};
-use soundcraft_dsp::warp::{Method, moved, origin, warp};
-use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId};
-use soundcraft_time::{GridValue, Samples};
 
 /// The longest clip that can be warped, in seconds.
 const LONGEST: f64 = 3600.0;
@@ -157,7 +157,7 @@ pub fn warp_of(s: &Session, id: ClipId) -> Option<Warp> {
         points.push((original.length, stored(s, id, "long")?));
     } else {
         // Stretched as a whole by Elastic Properties.
-        points.push((original.length, soundcraft_time::to_samples(original.length as f64 * s.edit.value(&format!("elastic.{}.ratio", id.0), 1.0))));
+        points.push((original.length, orion_time::to_samples(original.length as f64 * s.edit.value(&format!("elastic.{}.ratio", id.0), 1.0))));
     }
     let long = points.last().map_or(0, |p| p.1);
     let offset = c.source_offset();
@@ -389,8 +389,8 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
-    use soundcraft_time::Range;
+    use orion_model::{ChannelFormat, FileFormat, TrackKind};
+    use orion_time::Range;
 
     const LATE: [i64; 8] = [0, 1400, -900, 1900, -1600, 900, 2100, -1400];
 
@@ -414,7 +414,7 @@ mod tests {
     }
 
     fn heard(e: &Engine, t: TrackId) -> Vec<f32> {
-        soundcraft_mix::render_clips(e.session(), t, Range::new(96_000, 288_000)).swap_remove(0)
+        orion_mix::render_clips(e.session(), t, Range::new(96_000, 288_000)).swap_remove(0)
     }
 
     fn clip(e: &Engine, id: u64) -> Clip {

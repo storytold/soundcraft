@@ -214,7 +214,7 @@ mod tests {
     fn an_oversized_saved_list_is_capped_on_the_first_frame() {
         let paths = |count: usize| (0..count).map(|i| format!("{i}.scraft")).collect::<Vec<_>>();
         for (saved, kept) in [(1000, MAX_RECENT), (MAX_RECENT + 1, MAX_RECENT), (MAX_RECENT, MAX_RECENT), (3, 3), (0, 0)] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.ui = serde_json::from_value(json!({"recent_sessions": paths(saved)})).unwrap();
             let mut harness = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut SoundApp| app.logic(&ui.ctx().clone()), app);
             assert_eq!(harness.state().ui.recent_sessions, paths(kept), "{saved} saved entries");

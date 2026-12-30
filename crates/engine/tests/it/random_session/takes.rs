@@ -4,10 +4,10 @@
 
 use super::{Dice, place, stretches};
 use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
+use orion_engine::{Engine, io};
+use orion_model::{Clip, ClipContent, Route, Session, SourceId, TrackId, TrackKind};
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::{Clip, ClipContent, Route, Session, SourceId, TrackId, TrackKind};
-use soundcraft_time::Range;
 use std::path::Path;
 
 /// What went wrong, and the details.
@@ -75,7 +75,7 @@ impl Kept {
     pub fn changed(&self, s: &Session) -> Option<String> {
         self.0.iter().filter(|(id, ..)| s.source(*id).is_some()).find_map(|(id, known, from)| {
             let Some(audio) = s.pool.get(*id) else { return Some(format!("source {} has no audio", id.0)) };
-            let how = match soundcraft_mix::whole(audio) {
+            let how = match orion_mix::whole(audio) {
                 Ok(audio) => known.differs(&audio.buffer.channels, s.sample_rate.hz(), *from),
                 Err(why) => Some(why),
             };
@@ -106,7 +106,7 @@ pub fn step(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, Wr
 }
 
 /// Record-enables only one or two tracks that `can`.
-fn arm(e: &mut Engine, d: &mut Dice, can: impl Fn(&soundcraft_model::Track) -> bool) -> Option<Vec<TrackId>> {
+fn arm(e: &mut Engine, d: &mut Dice, can: impl Fn(&orion_model::Track) -> bool) -> Option<Vec<TrackId>> {
     let all: Vec<u64> = e.session().tracks.iter().filter(|t| t.mixer.record_arm).map(|t| t.id.0).collect();
     if !all.is_empty() {
         e.execute("mix.record_arm", &json!({"tracks": all, "value": false, "follow_groups": false})).ok()?;
@@ -236,7 +236,7 @@ fn placed_right(before: &Session, now: &Session, track: TrackId, parts: &[(Known
         for (_, c) in &clips {
             let ClipContent::Audio { source, .. } = c.content else { continue };
             let Some(audio) = now.pool.get(source) else { return wrong("a take has no audio", c.name.clone()) };
-            let audio = soundcraft_mix::whole(audio).or_else(|why| wrong("a take can't be played", why))?;
+            let audio = orion_mix::whole(audio).or_else(|why| wrong("a take can't be played", why))?;
             if known.differs(&audio.buffer.channels, song, *from).is_none() {
                 found = Some((source, audio.buffer.channels.first().map_or(0, Vec::len) as i64));
             }
@@ -299,7 +299,7 @@ struct Key {
 }
 
 fn midi_take(e: &mut Engine, d: &mut Dice) -> Result<Option<Done>, Wrong> {
-    let can = |t: &soundcraft_model::Track| matches!(t.kind, TrackKind::Midi | TrackKind::Instrument) && t.mixer.input == Route::None;
+    let can = |t: &orion_model::Track| matches!(t.kind, TrackKind::Midi | TrackKind::Instrument) && t.mixer.input == Route::None;
     let Some(armed) = arm(e, d, can) else { return Ok(None) };
     let inputs = io::midi_record_inputs(e);
     let pass = Pass::new(d, e.session());

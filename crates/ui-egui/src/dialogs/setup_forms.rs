@@ -14,8 +14,8 @@ use craft_ui::contract::Bind;
 use craft_ui::dialog::{DialogId, DialogResult};
 use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft_ui::runtime::requests::PathKind;
+use orion_model::SESSION_EXTENSION;
 use serde_json::{Value, json};
-use soundcraft_model::SESSION_EXTENSION;
 use std::sync::{Arc, OnceLock};
 
 /// New Session's choice of starting point: `blank`, `demo` or a template's path. Picking one sets the Template and demo
@@ -166,7 +166,7 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
     let text = |s: &str| crate::localization::text(s).to_owned();
     match d {
         Dialog::Session { frame_rate, bit_depth } => {
-            let rates = soundcraft_time::FrameRate::ALL.iter().map(|r| (r.label().to_owned(), text(r.label()).into())).collect();
+            let rates = orion_time::FrameRate::ALL.iter().map(|r| (r.label().to_owned(), text(r.label()).into())).collect();
             let depths = ["16", "24", "32f"].iter().map(|b| ((*b).to_owned(), text(b).into())).collect();
             vec![
                 Param::new("frame_rate", text("Timecode Rate"), ParamKind::choice(rates, Some(frame_rate.clone()))),
@@ -195,7 +195,7 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
             Param::new("show_track_names", text("Show track names"), ParamKind::bool(*show_track_names)),
         ],
         Dialog::NewSession { name, sample_rate, template, .. } => {
-            let rates = soundcraft_time::SampleRate::COMMON.iter().map(|r| (r.to_string(), format!("{r} Hz").into())).collect();
+            let rates = orion_time::SampleRate::COMMON.iter().map(|r| (r.to_string(), format!("{r} Hz").into())).collect();
             // A template and the demo keep their own rate: the one chosen is a blank session's.
             let title = text("New Session");
             let mut rows = vec![Param::custom("band", "", move |ui, _, _| new_session::band(ui, &title)).full_width()];
@@ -344,7 +344,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
     let params = params(d, can_pick, templates);
     // New Session's rows again once its templates are read, with the list in them; built once.
     let (templates, listed_rows, opened) = (templates.clone(), OnceLock::new(), d.clone());
-    // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
+    // Orion-Studio's own words, so the footer follows its interface language rather than craft-ui's catalog.
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
     let n = instance(d, ids_epoch);
@@ -379,7 +379,7 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
         form.values(Bind::bound(values))
             .ok_label(ok.clone().into())
             .cancel_label(cancel.clone().into())
-            // Alt does not turn Cancel into Reset: SoundCraft's dialogs never had it, and Alt-click must still cancel.
+            // Alt does not turn Cancel into Reset: Orion-Studio's dialogs never had it, and Alt-click must still cancel.
             .alt_resets(false)
     });
     // The memory-location dialog's OK files its values for `finish` to check, so a refused number or position keeps it
@@ -435,7 +435,7 @@ fn new_session_status(error: Option<&str>, from_template: bool, demo: bool) -> S
     } else if from_template {
         crate::localization::text("The template's tracks, routing and settings, with no clips, at the template's sample rate.").to_owned()
     } else if demo {
-        crate::localized_format!("The demo session, at its own sample rate of {hz} Hz.", hz = soundcraft_engine::demo::SAMPLE_RATE.hz())
+        crate::localized_format!("The demo session, at its own sample rate of {hz} Hz.", hz = orion_engine::demo::SAMPLE_RATE.hz())
     } else {
         crate::localization::text("No template: a blank session at the sample rate chosen.").to_owned()
     }
@@ -455,14 +455,14 @@ fn template_list(app: &SoundApp, ctx: &egui::Context) -> Templates {
     let folder = app.dialogs.template_dir.as_deref()?.to_str()?.to_owned();
     let slot = Arc::new(OnceLock::new());
     // Opened unconfined stays unconfined, even when an agent's queued input confines the pass that draws it.
-    let roots = app.dialogs.template_roots.clone().unwrap_or_else(soundcraft_engine::file_access::current);
+    let roots = app.dialogs.template_roots.clone().unwrap_or_else(orion_engine::file_access::current);
     let (filled, ctx, list) = (slot.clone(), ctx.clone(), app.services.list_templates.clone());
     let read = move || {
         // By reference: `list` lives until this closure ends, after the result is published.
-        let listed = soundcraft_engine::file_access::confine(roots.as_ref(), || match &list {
+        let listed = orion_engine::file_access::confine(roots.as_ref(), || match &list {
             Some(list) => list(&folder),
             None => {
-                let r = soundcraft_engine::Engine::default().execute("session.templates", &json!({"folder": folder}));
+                let r = orion_engine::Engine::default().execute("session.templates", &json!({"folder": folder}));
                 r.map(|r| r["templates"].as_array().cloned().unwrap_or_default()).map_err(|err| err.to_string())
             }
         });
@@ -773,7 +773,7 @@ fn take_closed(app: &mut SoundApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_engine::file_access;
+    use orion_engine::file_access;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Opens New Session, inside an agent's folders or not, draws it in a pass that is or isn't confined, and tells
@@ -786,7 +786,7 @@ mod tests {
             Ok(Vec::new())
         });
         let services = crate::Services { list_templates: Some(list), ..crate::Services::default() };
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, services);
         app.dialogs.template_dir = Some("Templates".into());
         let agent = file_access::AutomationRoots::none();
         let at = |on: bool| on.then_some(&agent);

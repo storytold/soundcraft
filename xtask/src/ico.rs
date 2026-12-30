@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn committed_icon_is_valid() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap_or(Path::new("."));
-        let path = root.join("assets/app-icon/soundcraft.ico");
+        let path = root.join("assets/app-icon/orion-studio.ico");
         let Ok(ico) = std::fs::read(&path) else { return };
         assert_eq!(&ico[..4], &[0, 0, 1, 0]);
         let n = u16::from_le_bytes([ico[4], ico[5]]) as usize;

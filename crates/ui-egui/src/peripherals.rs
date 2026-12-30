@@ -24,7 +24,7 @@ pub(crate) struct Peripherals {
     /// The MIDI outputs there are, and when they were looked for.
     outputs: (Vec<String>, f64),
     /// The output that plays a test note, until when.
-    test: Option<(soundcraft_playback::sync::MidiOut, f64)>,
+    test: Option<(orion_playback::sync::MidiOut, f64)>,
     trouble: String,
 }
 
@@ -106,7 +106,7 @@ fn end_test(app: &mut SoundApp, ctx: &egui::Context) {
 fn outputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     let now = ui.input(|i| i.time);
     if app.peripherals.outputs.1 <= now {
-        app.peripherals.outputs = (soundcraft_playback::sync::output_ports().unwrap_or_default(), now + LOOK_AGAIN);
+        app.peripherals.outputs = (orion_playback::sync::output_ports().unwrap_or_default(), now + LOOK_AGAIN);
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LOOK_AGAIN));
     if app.peripherals.outputs.0.is_empty() {
@@ -118,7 +118,7 @@ fn outputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             let test = ui.add_enabled(free, egui::Button::new(text("Test")));
             if test.on_hover_text(text("Plays a note on this output")).clicked() {
                 app.peripherals.trouble.clear();
-                let sent = soundcraft_playback::sync::MidiOut::open(&name).and_then(|mut out| out.send(&[0x90, TEST_NOTE, 100]).map(|()| out));
+                let sent = orion_playback::sync::MidiOut::open(&name).and_then(|mut out| out.send(&[0x90, TEST_NOTE, 100]).map(|()| out));
                 match sent {
                     Ok(out) => app.peripherals.test = Some((out, now + TEST_SECONDS)),
                     Err(why) => app.peripherals.trouble = format!("{name}: {}", crate::localization::error_text(&why)),

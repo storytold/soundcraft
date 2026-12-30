@@ -3,7 +3,7 @@
 use crate::SoundApp;
 use crate::theme::bold;
 use egui::{Align2, vec2};
-use soundcraft_dsp::plugin_activity::{Action, Note};
+use orion_dsp::plugin_activity::{Action, Note};
 
 /// Show the notices of the last crash, one at a time, then open the files that waited for them.
 /// `esc_taken` when a dialog, Preferences or Search was open in this pass: an Esc then closes that one.
@@ -50,9 +50,9 @@ fn open_waiting(app: &mut SoundApp) {
     }
     let files = std::mem::take(&mut app.open_after_crash_notice);
     // Each is opened as it was given, whoever closed the notice.
-    soundcraft_engine::file_access::unconfined(|| {
+    orion_engine::file_access::unconfined(|| {
         for (path, roots) in files {
-            soundcraft_engine::file_access::confine(roots.as_ref(), || super::open_path(app, &path));
+            orion_engine::file_access::confine(roots.as_ref(), || super::open_path(app, &path));
         }
     });
 }

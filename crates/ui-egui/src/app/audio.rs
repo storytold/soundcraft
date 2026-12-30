@@ -1,7 +1,7 @@
 use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
-type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
+type StoredStates = std::collections::BTreeMap<(orion_model::TrackId, usize), Option<Vec<u8>>>;
 
 pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
     engine.set_live_plugins(Some(player.live_plugins()));
@@ -15,13 +15,13 @@ pub(crate) struct Reopening {
     tries: u32,
     opened: Option<web_time::Instant>,
     /// Where playback stopped with it.
-    playing_at: Option<soundcraft_time::Samples>,
+    playing_at: Option<orion_time::Samples>,
 }
 
 impl Reopening {
     const MOST: u32 = 12;
 
-    fn lost(&mut self, now: web_time::Instant, trouble: OutputTrouble, playing_at: Option<soundcraft_time::Samples>) {
+    fn lost(&mut self, now: web_time::Instant, trouble: OutputTrouble, playing_at: Option<orion_time::Samples>) {
         // One that lasted counts afresh; one that goes each time it is opened comes to an end.
         if self.opened.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= 20) {
             self.tries = 0;
@@ -60,24 +60,24 @@ impl SoundApp {
         self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
     }
 
-    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
+    /// Whether the meters are live: while playing, and while inputs are heard ([`orion_mix::hears_audio_input`]).
     pub(crate) fn meters_live(&self) -> bool {
         self.engine.transport.playing
-            || (self.recorder.is_some() && soundcraft_mix::hears_audio_input(self.engine.session()))
+            || (self.recorder.is_some() && orion_mix::hears_audio_input(self.engine.session()))
             || (self.midi_connected() && self.plays_live_midi())
     }
 
     /// Whether a track plays the live MIDI input.
     fn plays_live_midi(&self) -> bool {
         let s = self.engine.session();
-        s.tracks.iter().any(|t| t.kind.is_midi() && (soundcraft_mix::midi_thru(s, t) || super::playback::plays_live(s, t)))
+        s.tracks.iter().any(|t| t.kind.is_midi() && (orion_mix::midi_thru(s, t) || super::playback::plays_live(s, t)))
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
     /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
     /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
     /// then stays the configuration of the open device.
-    pub fn apply_audio_config(&mut self, cfg: soundcraft_playback::AudioConfig) -> Result<(), String> {
+    pub fn apply_audio_config(&mut self, cfg: orion_playback::AudioConfig) -> Result<(), String> {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
@@ -105,7 +105,7 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_for(&self.ui.audio, soundcraft_mix::device_inputs_needed(self.engine.session())) {
+        match orion_playback::record::Recorder::open_for(&self.ui.audio, orion_mix::device_inputs_needed(self.engine.session())) {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
@@ -156,7 +156,7 @@ impl SoundApp {
             ctx.request_repaint_after(due.saturating_duration_since(now).max(std::time::Duration::from_millis(100)));
             return;
         }
-        if !soundcraft_playback::output_ready(&self.ui.audio) {
+        if !orion_playback::output_ready(&self.ui.audio) {
             self.reopening_output.later(now);
             return;
         }
@@ -252,7 +252,7 @@ impl SoundApp {
         }
         let device = matches!(trouble, Trouble::Device(_));
         // How to get the device back: said after what Stop told about the take when quitting and
-        // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
+        // opening Orion-Studio again, which reopens the devices too, isn't what recovers that take.
         let mut reconnect = None;
         let (what, then) = match trouble {
             Trouble::Device(what) => {
@@ -322,7 +322,7 @@ impl SoundApp {
     /// Why a recording stopped, in front of what Stop said about the take it couldn't read back,
     /// which becomes the notice later faults follow. When the take isn't waiting in a saved plan (the
     /// session has no autosave folder, or the autosave couldn't be written), quitting and opening
-    /// SoundCraft again isn't the way back for the device either: `reconnect`, how to get it back,
+    /// Orion-Studio again isn't the way back for the device either: `reconnect`, how to get it back,
     /// follows then.
     fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
         // Some causes are whole sentences.
@@ -395,16 +395,16 @@ impl SoundApp {
         self.retire_player();
         // ASIO calls the streams back in the order they were opened. With the input first, what comes back from outboard
         // hardware is heard in the same buffer, not in the next.
-        let input_first = one_driver_per_process(&self.ui.audio) && soundcraft_mix::uses_hardware(self.engine.session());
+        let input_first = one_driver_per_process(&self.ui.audio) && orion_mix::uses_hardware(self.engine.session());
         self.relay.input_first = input_first;
         let mut recorder = None;
         let player = reopen(&mut self.player, &self.ui.audio, || {
             if input_first {
                 // At the output's rate: both run on one clock.
                 let rate = self.ui.audio.sample_rate.or(Some(self.engine.session().sample_rate.hz()));
-                let audio = soundcraft_playback::AudioConfig { sample_rate: rate, ..self.ui.audio.clone() };
-                let needed = soundcraft_mix::device_inputs_needed(self.engine.session());
-                recorder = soundcraft_playback::record::Recorder::open_for(&audio, needed).inspect_err(|e| log::warn!("audio input: {e}")).ok();
+                let audio = orion_playback::AudioConfig { sample_rate: rate, ..self.ui.audio.clone() };
+                let needed = orion_mix::device_inputs_needed(self.engine.session());
+                recorder = orion_playback::record::Recorder::open_for(&audio, needed).inspect_err(|e| log::warn!("audio input: {e}")).ok();
             }
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
@@ -488,7 +488,7 @@ impl SoundApp {
     /// Says which plugins save command `id` wrote with older settings, because the current ones of those in `unread`
     /// could not be read: on the status line, where screen readers hear it, and in the command's `reply`
     /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands.
-    pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(soundcraft_model::TrackId, usize)], reply: &mut serde_json::Value) {
+    pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(orion_model::TrackId, usize)], reply: &mut serde_json::Value) {
         if !id.starts_with("session.save") {
             return;
         }
@@ -518,17 +518,17 @@ impl SoundApp {
         let mut out = StoredStates::new();
         for t in &self.engine.session().tracks {
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
-            let instrument = t.instrument.as_ref().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i));
+            let instrument = t.instrument.as_ref().map(|i| (orion_mix::INSTRUMENT_SLOT, i));
             out.extend(inserts.chain(instrument).map(|(slot, i)| ((t.id, slot), i.state_bytes())));
         }
         out
     }
 
     /// The state the session holds in each of `slots`.
-    pub(super) fn plugin_states_in(&self, slots: &[(soundcraft_model::TrackId, usize)]) -> StoredStates {
-        let held = |&(track, slot): &(soundcraft_model::TrackId, usize)| {
+    pub(super) fn plugin_states_in(&self, slots: &[(orion_model::TrackId, usize)]) -> StoredStates {
+        let held = |&(track, slot): &(orion_model::TrackId, usize)| {
             let t = self.engine.session().track(track)?;
-            let insert = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+            let insert = if slot == orion_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
             Some(((track, slot), insert?.state_bytes()))
         };
         slots.iter().filter_map(held).collect()
@@ -601,7 +601,7 @@ impl SoundApp {
             // A command during playback can put audio not read from disk yet under the playhead: a
             // new render, one Redo or unmuting brings back, or the copies Save As plays from.
             if self.engine.transport.playing {
-                soundcraft_mix::prime_streams(&session, self.engine.transport.position, self.play_loop.map(|l| l.start));
+                orion_mix::prime_streams(&session, self.engine.transport.position, self.play_loop.map(|l| l.start));
             }
             p.update_session_with(session, self.engine.state_generations(), auditions)
         })
@@ -628,9 +628,9 @@ impl SoundApp {
         }
     }
 
-    fn restore_plugin_state(&mut self, (t, slot): (soundcraft_model::TrackId, usize), was: Option<&[u8]>) {
-        let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
-        let params = serde_json::json!({"track": t.0, "slot": slot, "state": was.map(soundcraft_model::b64::encode)});
+    fn restore_plugin_state(&mut self, (t, slot): (orion_model::TrackId, usize), was: Option<&[u8]>) {
+        let slot = if slot == orion_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
+        let params = serde_json::json!({"track": t.0, "slot": slot, "state": was.map(orion_model::b64::encode)});
         if let Err(e) = self.engine.execute("mix.insert_state", &params) {
             log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
@@ -655,10 +655,10 @@ fn audio_problem_line(shown: Option<&(String, bool)>, said: String, stopped_take
 }
 
 /// The plugins in `slots`, each by name and the name of its track.
-fn plugins_in<'a>(s: &'a soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Vec<(&'a str, &'a str)> {
-    let named = |&(track, slot): &(soundcraft_model::TrackId, usize)| {
+fn plugins_in<'a>(s: &'a orion_model::Session, slots: &[(orion_model::TrackId, usize)]) -> Vec<(&'a str, &'a str)> {
+    let named = |&(track, slot): &(orion_model::TrackId, usize)| {
         let t = s.track(track)?;
-        let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
+        let ins = if slot == orion_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
         Some((crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name), t.name.as_str()))
     };
     slots.iter().filter_map(named).collect()
@@ -666,7 +666,7 @@ fn plugins_in<'a>(s: &'a soundcraft_model::Session, slots: &[(soundcraft_model::
 
 /// What to say about the plugins in `slots`, whose current settings could not be read before the
 /// player they ran in was replaced, or for a save: each by name and track. `None` when there are none.
-fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
+fn unread_settings_status(s: &orion_model::Session, slots: &[(orion_model::TrackId, usize)]) -> Option<String> {
     let named: Vec<String> =
         plugins_in(s, slots).into_iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
     if named.is_empty() {
@@ -678,7 +678,7 @@ fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_mo
     ))
 }
 
-/// An input SoundCraft opened: its audio system, device and rate.
+/// An input Orion-Studio opened: its audio system, device and rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenInput {
     system: Option<String>,
@@ -686,7 +686,7 @@ struct OpenInput {
     rate: u32,
 }
 
-/// What SoundCraft measured about the open input's signal (see `SoundApp::watch_signal`).
+/// What Orion-Studio measured about the open input's signal (see `SoundApp::watch_signal`).
 #[derive(Debug, Default)]
 pub(crate) struct SignalWatch {
     /// The last input that delivered a signal.
@@ -732,7 +732,7 @@ impl SoundApp {
     }
 
     /// Say what the open input delivers, from what its stream measured
-    /// ([`soundcraft_playback::record::InputSignal`]): exact zeros on every channel for a second
+    /// ([`orion_playback::record::InputSignal`]): exact zeros on every channel for a second
     /// after the stream opened mean the device sends no audio at this configuration (ASIO4ALL on
     /// a TASCAM Model 12 opened at 44.1 kHz while the interface runs at 48 kHz streams them with
     /// no error). The device rate is the user's choice, so the status line says what was measured and
@@ -741,7 +741,7 @@ impl SoundApp {
     /// A recording is never stopped or refused for it: digital silence can be real (a digital
     /// source that isn't playing yet), so the take is kept and said to be silent.
     pub(super) fn watch_signal(&mut self) {
-        use soundcraft_playback::record::InputSignal;
+        use orion_playback::record::InputSignal;
         let Some(r) = &self.recorder else { return };
         let here = OpenInput { system: self.ui.audio.system.clone(), device: r.device_name.clone(), rate: r.sample_rate };
         match r.signal() {
@@ -758,7 +758,7 @@ impl SoundApp {
                 }
             }
             // Open for outboard hardware alone: a unit that puts out nothing while nothing plays is no fault.
-            InputSignal::Silent if soundcraft_mix::uses_hardware(self.engine.session()) && !tracks_want_audio_input(self.engine.session()) => {}
+            InputSignal::Silent if orion_mix::uses_hardware(self.engine.session()) && !tracks_want_audio_input(self.engine.session()) => {}
             InputSignal::Silent => {
                 let channels = r.channels;
                 self.input_silent(here, channels);
@@ -773,11 +773,11 @@ impl SoundApp {
     /// the stream runs on, which the device-wide check (`watch_signal`, from the stream's open)
     /// cannot: a cable pulled, or an interface unplugged under ASIO4ALL, which goes on calling back
     /// with zeros. Only the channels a take records are looked at
-    /// ([`soundcraft_playback::record::Recorder::silent_inputs`]), so a Model 12's unused inputs,
+    /// ([`orion_playback::record::Recorder::silent_inputs`]), so a Model 12's unused inputs,
     /// exact zeros by design, are never reported. When every input has been silent since the open,
     /// the device-wide status already says so: this one stays out of its way.
     fn watch_recorded_inputs(&mut self) {
-        use soundcraft_playback::record::InputSignal;
+        use orion_playback::record::InputSignal;
         let (now, name) = match &self.recorder {
             Some(r) if self.engine.transport.recording && r.signal() == InputSignal::Heard => (r.silent_inputs(), r.device_name.clone()),
             Some(r) => (Vec::new(), r.device_name.clone()),
@@ -791,7 +791,7 @@ impl SoundApp {
             log::warn!(
                 "audio input silent: “{name}” In {} delivered only exact zeros for {:?} or more while recording",
                 channel + 1,
-                soundcraft_playback::record::SILENT_AFTER
+                orion_playback::record::SILENT_AFTER
             );
         }
         if recording {
@@ -848,7 +848,7 @@ impl SoundApp {
             log::warn!(
                 "audio input silent: “{}” delivered only exact zeros on all {channels} channel(s) for {:?} after it opened at {} Hz",
                 here.device,
-                soundcraft_playback::record::SILENT_AFTER,
+                orion_playback::record::SILENT_AFTER,
                 here.rate
             );
         }
@@ -910,7 +910,7 @@ impl SoundApp {
     /// `watch_signal`). A take recorded from it is silent.
     pub(super) fn silent_input(&self) -> Option<(String, u32)> {
         let r = self.recorder.as_ref()?;
-        (r.signal() == soundcraft_playback::record::InputSignal::Silent).then(|| (r.device_name.clone(), r.sample_rate))
+        (r.signal() == orion_playback::record::InputSignal::Silent).then(|| (r.device_name.clone(), r.sample_rate))
     }
 }
 
@@ -924,9 +924,9 @@ impl SoundApp {
 /// device's `channels` (a track with no input) are left out, as they record silence by design, and so
 /// are inputs that no placed clip holds, as when their take couldn't be read.
 pub(super) fn silent_where_kept(
-    s: &soundcraft_model::Session,
-    ids: &[soundcraft_model::ClipId],
-    inputs: &[(soundcraft_model::TrackId, Vec<usize>)],
+    s: &orion_model::Session,
+    ids: &[orion_model::ClipId],
+    inputs: &[(orion_model::TrackId, Vec<usize>)],
     channels: usize,
     whole_take: Vec<usize>,
 ) -> Vec<usize> {
@@ -939,7 +939,7 @@ pub(super) fn silent_where_kept(
     let wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
     let found = s.tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|p| &p.clips).filter(|c| wanted.contains(&c.id)).map(move |c| (t.id, c)));
     for (track, clip) in found {
-        let soundcraft_model::ClipContent::Audio { source, offset } = &clip.content else { continue };
+        let orion_model::ClipContent::Audio { source, offset } = &clip.content else { continue };
         let (Some(audio), Some((_, recorded))) = (s.pool.get(*source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
         let from = usize::try_from(*offset).unwrap_or(0);
         let to = from.saturating_add(usize::try_from(clip.length).unwrap_or(0));
@@ -989,7 +989,7 @@ pub(super) const METER_STALE_SECS: f64 = 0.5;
 /// when the last block came in `last_block`, and clear `snap`'s readings once none has come for
 /// [`METER_STALE_SECS`]. Otherwise the last block's levels would be fed to the meters every frame
 /// and never fall.
-pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: bool, now: f64, last_block: &mut f64) {
+pub(super) fn age_meters(snap: &mut orion_playback::MeterSnapshot, fresh: bool, now: f64, last_block: &mut f64) {
     if fresh {
         *last_block = now;
     } else if now - *last_block >= METER_STALE_SECS {
@@ -1006,7 +1006,7 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
 /// (#1864). Elsewhere (Core Audio, WASAPI, ALSA, JACK) a device opens whatever else is open, and the
 /// old one stays open until the new one is there, as before: closing first there would only make the
 /// new device start cold, which on Core Audio holds Apply on the UI thread for about half a second.
-fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open: impl FnOnce() -> T) -> T {
+fn reopen<T>(slot: &mut Option<T>, cfg: &orion_playback::AudioConfig, open: impl FnOnce() -> T) -> T {
     if one_driver_per_process(cfg) {
         drop(slot.take());
     }
@@ -1015,12 +1015,12 @@ fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open:
 
 /// Whether `cfg`'s audio system opens one driver per process (ASIO in cpal 0.18.2), so the device in
 /// use must close before another (or the same one again) can be found.
-pub(crate) fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
+pub(crate) fn one_driver_per_process(cfg: &orion_playback::AudioConfig) -> bool {
     cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
 /// Fold one reading into a strip's meter: `m`, or silence, as `look` shows it.
-pub(super) fn feed_meter(d: &mut MeterDisplay, m: Option<&soundcraft_mix::StripMeter>, dt: f32, look: crate::meter_look::Look) {
+pub(super) fn feed_meter(d: &mut MeterDisplay, m: Option<&orion_mix::StripMeter>, dt: f32, look: crate::meter_look::Look) {
     let fall = 10f32.powf(-look.fall * dt / 20.0);
     let rise = if look.rise > 0.0 { 1.0 - (-dt / look.rise).exp() } else { 1.0 };
     d.clip_age += dt;
@@ -1030,7 +1030,7 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, m: Option<&soundcraft_mix::StripM
     for (c, ((lvl, hold), age)) in channels {
         // The stereo pair is there for a mono strip too.
         let peak = m.and_then(|m| if c < 2 { m.peak.get(c) } else { m.peaks.get(c) }).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
-        let power = |m: &soundcraft_mix::StripMeter| m.power(if m.squares.len() == 1 && c == 1 { 0 } else { c });
+        let power = |m: &orion_mix::StripMeter| m.power(if m.squares.len() == 1 && c == 1 { 0 } else { c });
         let v = if look.power { m.map_or(0.0, power) } else { peak };
         let nv = if v >= *lvl { *lvl + (v - *lvl) * rise } else { (*lvl * fall).max(v) };
         *lvl = if nv < 1e-5 { 0.0 } else { nv };
@@ -1058,14 +1058,14 @@ mod tests {
     use super::MeterDisplay;
 
     fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
-        let m = soundcraft_mix::StripMeter { peak, peaks: peaks.to_vec(), gain_reduction_db: gr, ..Default::default() };
+        let m = orion_mix::StripMeter { peak, peaks: peaks.to_vec(), gain_reduction_db: gr, ..Default::default() };
         super::feed_meter(d, Some(&m), dt, crate::meter_look::of(false));
     }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]
     fn a_save_that_already_has_a_warning_keeps_it_beside_the_plugins() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", serde_json::json!({"name": "Vox"})).unwrap();
         let vox = app.engine.session().tracks.last().unwrap().id;
         app.run("mix.insert", serde_json::json!({"track": vox.0, "slot": 0, "plugin": "compressor"})).unwrap();
@@ -1151,12 +1151,12 @@ mod tests {
 /// instrument track listens to MIDI devices, so arming one does not open an audio device or
 /// complain that there is none.
 /// RELAY needs it for what comes back from the hardware.
-pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    tracks_want_audio_input(s) || crate::track_punch::any_ready(s) || soundcraft_mix::uses_hardware(s)
+pub(super) fn wants_audio_input(s: &orion_model::Session) -> bool {
+    tracks_want_audio_input(s) || crate::track_punch::any_ready(s) || orion_mix::uses_hardware(s)
 }
 
-fn tracks_want_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+fn tracks_want_audio_input(s: &orion_model::Session) -> bool {
+    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || orion_mix::plays_live_input(t))
 }
 
 /// An output that stopped asking for audio, until a device choice: reported, then reopened by
@@ -1175,7 +1175,7 @@ fn reconnected(stall: Option<Stall>, now: web_time::Instant) -> Option<Stall> {
 
 /// How soon after a Reconnect a stall counts as the same one coming back. Seen on Windows after
 /// sleep and wake (Model 12, WASAPI): the reopened output stopped again within 2 s, twice; only
-/// unplugging and replugging the interface brought it back, and a fresh SoundCraft stalled on it
+/// unplugging and replugging the interface brought it back, and a fresh Orion-Studio stalled on it
 /// too, so it was the driver's state, which Reconnect cannot reset.
 const STALLED_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -1245,7 +1245,7 @@ mod stall_tests {
 #[cfg(test)]
 mod reopen_tests {
     use super::reopen;
-    use soundcraft_playback::AudioConfig;
+    use orion_playback::AudioConfig;
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -1327,11 +1327,11 @@ mod unread_settings_tests {
 
     #[test]
     fn plugins_whose_settings_could_not_be_read_are_named_with_their_tracks() {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         let t = e.execute("track.new", &json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
-        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+        let effect = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
         e.execute("mix.insert", &json!({"track": t, "slot": 2, "plugin": effect.id})).unwrap();
-        let track = soundcraft_model::TrackId(t);
+        let track = orion_model::TrackId(t);
         assert_eq!(unread_settings_status(e.session(), &[]), None);
         assert_eq!(unread_settings_status(e.session(), &[(track, 0)]), None, "an empty slot has nothing to name");
         let said = unread_settings_status(e.session(), &[(track, 2)]).unwrap();
@@ -1342,7 +1342,7 @@ mod unread_settings_tests {
 #[cfg(test)]
 mod audio_input_tests {
     use super::wants_audio_input;
-    use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
+    use orion_model::{ChannelFormat, Route, Session, TrackKind};
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {
@@ -1380,9 +1380,9 @@ mod audio_input_tests {
 #[cfg(test)]
 mod meter_tests {
     use super::{METER_STALE_SECS, MeterDisplay, age_meters};
-    use soundcraft_mix::StripMeter;
-    use soundcraft_model::TrackId;
-    use soundcraft_playback::MeterSnapshot;
+    use orion_mix::StripMeter;
+    use orion_model::TrackId;
+    use orion_playback::MeterSnapshot;
 
     /// Runs the UI's meter loop for `secs` at 60 frames a second, polling at 20 Hz as the Edit
     /// window does; `blocks(prev, now)` says whether a block (with `peak`) arrived since the
@@ -1406,7 +1406,7 @@ mod meter_tests {
                 last_poll = now;
             }
             let (peak, peaks) = snap.tracks.get(&t).map_or(([0.0; 2], Vec::new()), |m| (m.peak, m.peaks.clone()));
-            let m = soundcraft_mix::StripMeter { peak, peaks, ..Default::default() };
+            let m = orion_mix::StripMeter { peak, peaks, ..Default::default() };
             super::feed_meter(&mut d, Some(&m), dt as f32, crate::meter_look::of(false));
             if now > 0.0 {
                 lowest = lowest.min(d.level[0]);
@@ -1444,12 +1444,12 @@ mod meter_tests {
 #[cfg(test)]
 mod signal_tests {
     use super::{OpenInput, khz};
-    use soundcraft_playback::record::{InputSignal, Recorder};
+    use orion_playback::record::{InputSignal, Recorder};
 
     const DEV: &str = "ASIO4ALL v2";
 
     fn app() -> super::SoundApp {
-        super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default())
+        super::SoundApp::new(orion_engine::Engine::default(), None, crate::services::Services::default())
     }
 
     /// A stream-less input at `rate` that delivered `seconds` of exact zeros on 12 channels.
@@ -1543,15 +1543,15 @@ mod signal_tests {
             (vec![&from_file], vec![4], vec![4]),
             (vec![&silent], vec![2, 4], vec![4]),
         ] {
-            let mut s = soundcraft_model::Session::default();
-            let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+            let mut s = orion_model::Session::default();
+            let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, None);
             let mut ids = Vec::new();
             for (samples, id) in clips.into_iter().zip(902..) {
                 let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone()] };
-                let source = soundcraft_model::SourceId(id);
-                s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+                let source = orion_model::SourceId(id);
+                s.pool.insert(source, std::sync::Arc::new(orion_model::SourceAudio::new(audio)));
                 let clip = s.new_clip_id();
-                let take = soundcraft_model::Clip::audio(clip, "Take", source, 0, 0, 100);
+                let take = orion_model::Clip::audio(clip, "Take", source, 0, 0, 100);
                 s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(take);
                 ids.push(clip);
             }

@@ -90,10 +90,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     match recover {
         Some(true) => app.recover(&left),
-        Some(false) => match soundcraft_engine::autosave::claim(&left).map(soundcraft_engine::autosave::Claim::discard) {
+        Some(false) => match orion_engine::autosave::claim(&left).map(orion_engine::autosave::Claim::discard) {
             Ok(true) => {}
             Ok(false) => app.ui.status = crate::localized_format!("Couldn't delete all of “{name}”.", name = left.name),
-            // Nothing was deleted: another SoundCraft has it, or it is gone already.
+            // Nothing was deleted: another Orion-Studio has it, or it is gone already.
             Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
         },
         None => {}

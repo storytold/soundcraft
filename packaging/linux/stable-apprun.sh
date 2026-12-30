@@ -5,7 +5,7 @@ here="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 case "${1-}" in
   --cli)
     shift
-    exec "$here/usr/bin/soundcraft-cli" "$@"
+    exec "$here/usr/bin/orion-cli" "$@"
     ;;
 esac
-exec "$here/usr/bin/soundcraft" "$@"
+exec "$here/usr/bin/orion-studio" "$@"

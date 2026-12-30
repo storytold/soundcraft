@@ -2,9 +2,9 @@
 
 use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
+use orion_model::{AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, EditMode, Session, TrackId};
+use orion_time::Range;
 use serde_json::{Value, json};
-use soundcraft_model::{AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, EditMode, Session, TrackId};
-use soundcraft_time::Range;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TRACKS: usize = 4096;
@@ -175,7 +175,7 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize, usize)> {
 /// sequence hides them, and playback skips them, so a whole copy keeps them hidden too
 /// (`keep_hidden`).
 /// Refuses events no clip can hold, or that lie before the tick `first`.
-fn check_sequence(sequence: &soundcraft_midi::Sequence, first: i64) -> Result<()> {
+fn check_sequence(sequence: &orion_midi::Sequence, first: i64) -> Result<()> {
     if sequence.notes.iter().any(|n| {
         n.start < first
             || n.length <= 0
@@ -187,9 +187,9 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence, first: i64) -> Result<()
         c.tick < first
             || c.channel > 15
             || match c.kind {
-                soundcraft_midi::CtrlKind::Cc(number) => number > 127 || !(0..=127).contains(&c.value),
-                soundcraft_midi::CtrlKind::PitchBend => !(-8192..=8191).contains(&c.value),
-                soundcraft_midi::CtrlKind::PolyPressure(pitch) => pitch > 127 || !(0..=127).contains(&c.value),
+                orion_midi::CtrlKind::Cc(number) => number > 127 || !(0..=127).contains(&c.value),
+                orion_midi::CtrlKind::PitchBend => !(-8192..=8191).contains(&c.value),
+                orion_midi::CtrlKind::PolyPressure(pitch) => pitch > 127 || !(0..=127).contains(&c.value),
                 _ => !(0..=127).contains(&c.value),
             }
     }) || sequence.sysex.iter().any(|e| e.tick < first)
@@ -279,11 +279,11 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
     out.id = id;
     if range.start > out.start {
         crate::edit::trim_start(&mut out, range.start);
-        out.fade_in = soundcraft_model::Fade::default();
+        out.fade_in = orion_model::Fade::default();
     }
     if range.end < out.end() {
         out.trim_end_to(range.end);
-        out.fade_out = soundcraft_model::Fade::default();
+        out.fade_out = orion_model::Fade::default();
     }
     if !out.gain_env.is_empty() && (range.start > c.start || range.end < c.end()) {
         // Keep the gain at both ends of the piece. The points the trim left before and past the piece stay
@@ -332,7 +332,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
             // A note that belongs to the piece stays inside it, where the track's delay lets it play. One the
             // clip's end already hid stays hidden.
             let latest = |tick: i64| {
-                let plays = source_base.saturating_add(soundcraft_mix::delayed_tick(tick, delay));
+                let plays = source_base.saturating_add(orion_mix::delayed_tick(tick, delay));
                 let hidden = s.tempo.tick_to_samples(plays, s.sample_rate) >= c.end();
                 if open || hidden { i64::MAX } else { last.saturating_sub(delay) }
             };
@@ -365,13 +365,13 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
 /// A copy placed at `start` of the material in `source`, which reaches its clip's end, keeps the events
 /// hidden past that end hidden: the copy's origin can round to another tick, which would move such an event
 /// inside the copy. Hidden and shown are judged where playback puts an event, after the track's real-time `delay`.
-fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, source: Range, start: i64, delay: i64) {
+fn keep_hidden(s: &Session, sequence: &mut orion_midi::Sequence, source: Range, start: i64, delay: i64) {
     let (sr, tempo) = (s.sample_rate, &s.tempo);
     let (from, to) = (tempo.samples_to_ticks(source.start, sr), tempo.samples_to_ticks(start, sr));
     let end = start.saturating_add(source.len());
     // Playback delays notes and controllers by the track's real-time delay; SysEx is not
     // scheduled by playback, and export judges it on its plain tick, so it takes no delay.
-    let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= source.end;
+    let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(orion_mix::delayed_tick(tick, delay)), sr) >= source.end;
     // The first tick at or past the copy's end, as playback places it.
     let mut first = tempo.samples_to_ticks(end, sr).saturating_sub(to);
     for _ in 0..4 {
@@ -415,7 +415,7 @@ struct Plan {
     removed: BTreeSet<ClipId>,
     values: Vec<(String, f64)>,
     flags: Vec<String>,
-    performances: Vec<(u64, soundcraft_midi::Sequence)>,
+    performances: Vec<(u64, orion_midi::Sequence)>,
     next_id: u64,
     selection: Range,
     selected_clips: Vec<ClipId>,
@@ -579,7 +579,7 @@ fn check_params(s: &Session, p: &Value, kind: Kind) -> Result<()> {
         if text.len() > 256 {
             return Err(cmd::bad(kind.id(), "position text exceeds 256 bytes"));
         }
-        let body = text.split_once(':').filter(|(prefix, _)| soundcraft_time::TimeFormat::from_id(prefix).is_some()).map_or(text, |(_, body)| body);
+        let body = text.split_once(':').filter(|(prefix, _)| orion_time::TimeFormat::from_id(prefix).is_some()).map_or(text, |(_, body)| body);
         if body.split(['|', '.', ' ']).filter_map(|part| part.parse::<i64>().ok()).any(|n| !(-cmd::MAX_POSITION..=cmd::MAX_POSITION).contains(&n)) {
             return Err(cmd::bad(kind.id(), "position component exceeds the supported bound"));
         }
@@ -648,16 +648,16 @@ struct Span {
     delay: i64,
 }
 
-fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
-    if !matches!(track.kind, soundcraft_model::TrackKind::Audio | soundcraft_model::TrackKind::Midi | soundcraft_model::TrackKind::Instrument) {
+fn check_target(s: &Session, track: &orion_model::Track) -> Result<()> {
+    if !matches!(track.kind, orion_model::TrackKind::Audio | orion_model::TrackKind::Midi | orion_model::TrackKind::Instrument) {
         return Err(unsupported("only audio, MIDI and instrument tracks are supported"));
     }
     // Every clip view (waveform, blocks, notes, regions, clip gain, playlists) edits the active
     // playlist; an automation view would mean editing that lane alone, which this planner doesn't.
-    if soundcraft_model::parse_auto_param(&track.view).is_some() {
+    if orion_model::parse_auto_param(&track.view).is_some() {
         return Err(unsupported("tracks shown in an automation view are not supported"));
     }
-    if s.edit.tool == soundcraft_model::Tool::Grabber && track.kind.is_midi() {
+    if s.edit.tool == orion_model::Tool::Grabber && track.kind.is_midi() {
         return Err(unsupported("MIDI Grabber note selection requires a separate merge policy"));
     }
     if track.kind.is_midi() && s.tempo.tempos().len() != 1 {
@@ -719,9 +719,9 @@ fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budg
 
 fn cost_lane(lane: &AutomationLane, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
     let destination = span.destination;
-    if matches!(lane.param, soundcraft_model::AutoParam::Pan(index) if index > 1)
-        || matches!(&lane.param, soundcraft_model::AutoParam::Plugin { param, .. } if param.len() > 4096)
-        || (!matches!(lane.param, soundcraft_model::AutoParam::Mute | soundcraft_model::AutoParam::SendMute(_))
+    if matches!(lane.param, orion_model::AutoParam::Pan(index) if index > 1)
+        || matches!(&lane.param, orion_model::AutoParam::Plugin { param, .. } if param.len() > 4096)
+        || (!matches!(lane.param, orion_model::AutoParam::Mute | orion_model::AutoParam::SendMute(_))
             && lane.points.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| !(b.value - a.value).is_finite())))
     {
         return Err(unsupported("automation parameter or interpolation exceeds the supported bounds"));
@@ -915,7 +915,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let track = s.track(id).ok_or_else(|| unsupported("target disappeared"))?;
         let limit = shuffle_limits.get(&id).copied().ok_or_else(|| unsupported("target insertion boundary disappeared"))?;
         let mut clips = Vec::new();
-        let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
+        let span = Span { delay: orion_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
             // Outside Shuffle the destination cuts the clips it overlaps, so a crossfade at its edges keeps its
             // level as a gain line, like the copies. Shuffle cuts them at its insertion point instead.

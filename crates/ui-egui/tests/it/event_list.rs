@@ -1,12 +1,12 @@
 use egui::{Event, Key, Modifiers, PointerButton, accesskit::Role, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::ClipContent;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::ClipContent;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The MIDI Event List of a clip with two notes.
 fn event_list() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"kind": "midi", "name": "Keys"})).unwrap();
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
     for start in [0, 960] {
@@ -14,14 +14,13 @@ fn event_list() -> Harness<'static, SoundApp> {
     }
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("window.event_list", json!({})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }

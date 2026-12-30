@@ -6,25 +6,24 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_engine::Engine;
+use orion_engine::demo::demo_engine;
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::localization::Language;
+use orion_ui_egui::menus::{self, dynamic};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_engine::demo::demo_engine;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::localization::Language;
-use soundcraft_ui_egui::menus::{self, dynamic};
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(engine: Engine, set: impl FnOnce(&mut SoundApp)) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     set(&mut app);
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -54,7 +53,7 @@ fn run_until_said(h: &mut Harness<'_, SoundApp>, words: &str) {
 
 /// A template or a session that isn't there.
 fn gone() -> String {
-    std::env::temp_dir().join("soundcraft-refusals-heard").join("Gone.scraft").to_string_lossy().into_owned()
+    std::env::temp_dir().join("orion-refusals-heard").join("Gone.scraft").to_string_lossy().into_owned()
 }
 
 #[test]
@@ -102,7 +101,7 @@ fn a_refusal_from_a_dialog_or_a_menu_is_heard_in_the_interface_language() {
     press(&mut h, Key::Enter);
     heard(&h, "`event.transpose` no está disponible");
     // A plugin picked for a slot of a VCA Master, which takes none.
-    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let plugin = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let mut engine = Engine::default();
     engine.execute("track.new", &json!({"name": "Group", "kind": "vca"})).unwrap();
     let mut h = harness(engine, |app| {
@@ -171,7 +170,7 @@ fn a_refusal_that_is_said_where_it_happened_is_not_said_again() {
 /// A disk that can't be written fails again after every edit: screen readers hear of it once, not over and over.
 #[test]
 fn a_failing_autosave_is_heard_once() {
-    let blocked = std::env::temp_dir().join(format!("soundcraft-autosave-heard-{}", std::process::id()));
+    let blocked = std::env::temp_dir().join(format!("orion-autosave-heard-{}", std::process::id()));
     std::fs::write(&blocked, "a file where the autosave folder should be").unwrap();
     let mut h = harness(demo_engine(), |app| app.autosave_dir = Some(blocked.clone()));
     let before = h.state().ui.announcements;
@@ -211,7 +210,7 @@ fn until_status(h: &mut Harness<'_, SoundApp>, status: &str) {
 /// Autosave that worked in between, in the background, makes the next failure news again, also with the same words.
 #[test]
 fn a_failing_autosave_is_heard_again_after_one_that_worked() {
-    let root = std::env::temp_dir().join(format!("soundcraft-autosave-again-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("orion-autosave-again-{}", std::process::id()));
     let mut h = harness(demo_engine(), |app| app.autosave_dir = Some(root.clone()));
     let edit = |h: &mut Harness<'_, SoundApp>| {
         h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
@@ -258,21 +257,20 @@ fn a_failing_autosave_is_heard_again_after_one_that_worked() {
 /// Another message in the same pass takes the status line, but the failure, said only once, is heard too.
 #[test]
 fn a_failing_autosave_is_heard_when_another_message_replaces_it_at_once() {
-    let blocked = std::env::temp_dir().join(format!("soundcraft-autosave-replaced-{}", std::process::id()));
+    let blocked = std::env::temp_dir().join(format!("orion-autosave-replaced-{}", std::process::id()));
     std::fs::write(&blocked, "a file where the autosave folder should be").unwrap();
     let mut app = SoundApp::new(demo_engine(), None, Services::default());
     app.autosave_dir = Some(blocked.clone());
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                if app.ui.status.starts_with("Autosave failed") {
-                    app.ui.say("Cleared the list".into());
-                }
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            if app.ui.status.starts_with("Autosave failed") {
+                app.ui.say("Cleared the list".into());
+            }
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
     until_status(&mut h, "Cleared the list");

@@ -1,6 +1,6 @@
 //! MIDI Machine Control: the messages that arm tracks of an external recorder and run it with the session.
 
-use soundcraft_time::Timecode;
+use orion_time::Timecode;
 
 use crate::sync::CodeRate;
 

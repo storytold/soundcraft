@@ -4,10 +4,10 @@
 use super::{CommandSpec, always, bad, i64_or, str_param, track_param};
 use crate::score::{Clef, NoteRef, clef_of, set_clef};
 use crate::{Engine, Result, cmd};
+use orion_midi::Note;
+use orion_model::{ClipContent, ClipId, TrackId};
+use orion_time::TICKS_PER_QUARTER;
 use serde_json::{Value, json};
-use soundcraft_midi::Note;
-use soundcraft_model::{ClipContent, ClipId, TrackId};
-use soundcraft_time::TICKS_PER_QUARTER;
 
 const CLEF: &str = "score.clef";
 const ADD: &str = "score.note_add";
@@ -82,8 +82,8 @@ fn note_add(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn clip_at(e: &Engine, t: TrackId, at: i64) -> Option<ClipId> {
     let s = e.session();
-    let from = |c: &soundcraft_model::Clip| s.tempo.samples_to_ticks(c.start, s.sample_rate);
-    let to = |c: &soundcraft_model::Clip| s.tempo.samples_to_ticks(c.start.saturating_add(c.length), s.sample_rate);
+    let from = |c: &orion_model::Clip| s.tempo.samples_to_ticks(c.start, s.sample_rate);
+    let to = |c: &orion_model::Clip| s.tempo.samples_to_ticks(c.start.saturating_add(c.length), s.sample_rate);
     let clips = s.track(t)?.clips().iter().filter(|c| matches!(c.content, ClipContent::Midi { .. }) && !c.muted);
     clips.into_iter().find(|c| from(c) <= at && at < to(c)).map(|c| c.id)
 }

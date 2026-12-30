@@ -3,7 +3,7 @@
 
 use egui::{Rect, Shape, pos2, vec2};
 use egui_kittest::Harness;
-use soundcraft_ui_egui::{Services, SoundApp, theme::Tokens, toolbar};
+use orion_ui_egui::{Services, SoundApp, theme::Tokens, toolbar};
 
 /// What the toolbar painted: its panel, the group backgrounds, anything wide and thin (a scroll bar) and everything
 /// else it holds (the groups and what is not in one, such as the output meter).
@@ -17,15 +17,14 @@ struct Painted {
 }
 
 fn paint(width: f32) -> Painted {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let mut harness =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 956.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
+    let mut harness = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 956.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
     for _ in 0..8 {
         harness.step();
     }

@@ -1,6 +1,6 @@
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers};
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp, menus, shortcuts};
+use orion_ui_egui::{MainWindow, Services, SoundApp, menus, shortcuts};
 
 const MAC_CMD: Modifiers = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
 
@@ -13,7 +13,7 @@ fn press(ctx: &egui::Context, app: &mut SoundApp, key: Key, modifiers: Modifiers
 fn window_shortcuts_open_and_close_windows() {
     let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
     for (os, cmd) in [(OperatingSystem::Mac, MAC_CMD), (OperatingSystem::Windows, pc_ctrl), (OperatingSystem::Nix, pc_ctrl)] {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let ctx = egui::Context::default();
         ctx.set_os(os);
         for key in [Key::Num1, Key::Num3, Key::Num4, Key::Num5, Key::Num9] {
@@ -32,7 +32,7 @@ fn window_shortcuts_open_and_close_windows() {
 
 #[test]
 fn cmd_ctrl_equals_opens_the_score_editor_on_a_mac() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let ctx = egui::Context::default();
     ctx.set_os(OperatingSystem::Mac);
     press(&ctx, &mut app, Key::Equals, Modifiers { ctrl: true, ..MAC_CMD });
@@ -48,7 +48,7 @@ fn command_m_inverts_selected_clips_once_per_press() {
 
     let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
     for (os, cmd) in [(OperatingSystem::Mac, MAC_CMD), (OperatingSystem::Windows, pc_ctrl), (OperatingSystem::Nix, pc_ctrl)] {
-        let mut engine = soundcraft_engine::demo::demo_engine();
+        let mut engine = orion_engine::demo::demo_engine();
         let ids: Vec<_> = engine.session().tracks.iter().flat_map(|t| t.clips()).take(3).map(|c| c.id).collect();
         assert_eq!(ids.len(), 3);
         for (id, muted) in ids.iter().zip([false, true, false]) {

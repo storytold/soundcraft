@@ -1,7 +1,7 @@
 //! How the level meters read and look: their type, colours and holds (Preferences › Metering). The mixer measures peaks
 //! and mean power; a type says which of them a meter shows, how fast it moves and where its zero is.
 
-use soundcraft_engine::prefs::Prefs;
+use orion_engine::prefs::Prefs;
 use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,7 +43,7 @@ impl Look {
         // Programme meters: IEC 60268-10, with the time their needle takes to rise and fall.
         let programme = |rise: f32, fall: f32| Look { rise, fall, ..at(-9.0, 3.0) };
         let power = |zero: f32, over: f32| Look { power: true, rise: 0.3, fall: 20.0, ..at(zero, over) };
-        match soundcraft_engine::prefs::METERS.get(prefs.choice(key)).copied().unwrap_or_default() {
+        match orion_engine::prefs::METERS.get(prefs.choice(key)).copied().unwrap_or_default() {
             "Linear" => Look { linear: true, ..plain },
             "RMS" => Look { power: true, rise: 0.3, ..plain },
             "VU" => power(-18.0, 3.0),
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn a_type_of_its_own_for_the_master_only_when_they_are_not_linked() {
         let mut prefs = Prefs::default();
-        let k20 = soundcraft_engine::prefs::METERS.iter().position(|m| *m == "K-20").unwrap() as f64;
+        let k20 = orion_engine::prefs::METERS.iter().position(|m| *m == "K-20").unwrap() as f64;
         assert!(prefs.set("master_meters", k20));
         follow(&prefs);
         assert_eq!((of(true), of(false)), (Look::PLAIN, Look::PLAIN));

@@ -4,9 +4,9 @@ use super::{Roll, clip_notes, note_actions, say_error};
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use egui::{Align2, Color32, CursorIcon, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::cmd::MidiEditorTool;
+use orion_model::ClipId;
 use serde_json::json;
-use soundcraft_engine::cmd::MidiEditorTool;
-use soundcraft_model::ClipId;
 
 /// A Velocity drag: the notes it changes, with the velocities they had, and where it began.
 #[derive(Debug, Clone)]
@@ -53,9 +53,9 @@ fn split(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &egui::Re
 }
 
 /// The note `i` is joined with: the next one of its pitch and channel.
-fn next_of(notes: &[soundcraft_midi::Note], i: usize) -> Option<usize> {
+fn next_of(notes: &[orion_midi::Note], i: usize) -> Option<usize> {
     let n = notes.get(i)?;
-    let after = |(j, m): &(usize, &soundcraft_midi::Note)| *j != i && (m.pitch, m.channel) == (n.pitch, n.channel) && (m.start, *j) > (n.start, i);
+    let after = |(j, m): &(usize, &orion_midi::Note)| *j != i && (m.pitch, m.channel) == (n.pitch, n.channel) && (m.start, *j) > (n.start, i);
     notes.iter().enumerate().filter(after).min_by_key(|(j, m)| (m.start, *j)).map(|(j, _)| j)
 }
 
@@ -66,7 +66,7 @@ fn mute(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &egui::Res
     let Some((i, _)) = resp.interact_pointer_pos().filter(|_| resp.clicked()).and_then(|p| g.hit(p)) else { return };
     let on = with_selection(app, i);
     // The note clicked says which way all of them go.
-    let muted = g.sequence.notes.get(i).is_some_and(|n| !soundcraft_midi::is_muted(n));
+    let muted = g.sequence.notes.get(i).is_some_and(|n| !orion_midi::is_muted(n));
     let done = app.run("midi.notes_mute", json!({"clip": cid.0, "indices": on, "muted": muted}));
     say_error(app, done);
 }
@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn a_note_joins_the_next_of_its_pitch_and_channel() {
-        let note = |pitch, start, channel| soundcraft_midi::Note { pitch, velocity: 90, release_velocity: 64, channel, start, length: 100 };
+        let note = |pitch, start, channel| orion_midi::Note { pitch, velocity: 90, release_velocity: 64, channel, start, length: 100 };
         let notes = [note(60, 0, 0), note(62, 50, 0), note(60, 200, 1), note(60, 300, 0), note(60, 600, 0)];
         assert_eq!(next_of(&notes, 0), Some(3));
         assert_eq!(next_of(&notes, 4), None);

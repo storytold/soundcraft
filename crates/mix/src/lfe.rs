@@ -6,7 +6,7 @@
 
 use super::pan::{Matrix, PanSpec, build_matrix};
 use super::{ChannelFormat, MAX_CHANNELS, PanLaw, Session, Speaker, SurroundPan};
-use soundcraft_dsp::biquad::{Biquad, FilterType};
+use orion_dsp::biquad::{Biquad, FilterType};
 
 /// The session value (`EditState::values`) holding the corner frequency in Hz; 0 or absent is off.
 pub const LFE_LOWPASS_KEY: &str = "surround.lfe_lowpass_hz";

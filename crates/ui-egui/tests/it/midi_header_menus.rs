@@ -7,26 +7,25 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// A MIDI clip with one note at `start` ticks, selected and open in the MIDI Editor.
 fn harness(start: i64) -> (Harness<'static, SoundApp>, Value) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Menus", "kind": "midi"})).unwrap();
     let clip = app.run("midi.new_clip", json!({"track": "Menus", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
     app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 240, "velocity": 80})).unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("view.grid", json!({"value": "1/4"})).unwrap();
     app.ui.show_midi_editor = true;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(5);
     (h, clip)
 }
@@ -113,7 +112,7 @@ fn the_grid_menu_names_and_sets_the_editor_grid() {
 #[test]
 fn quantize_options_pass_their_strength() {
     // Three quarters of a beat in, on a quarter-note grid: full strength would land on the beat.
-    let quarter = soundcraft_time::TICKS_PER_QUARTER;
+    let quarter = orion_time::TICKS_PER_QUARTER;
     let from = quarter * 3 / 4;
     let (mut h, clip) = harness(from);
     open(&mut h, "Quantize options");

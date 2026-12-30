@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-au-host"
-description = "SoundCraft Audio Unit (AUv2, macOS) plugin host: lists, loads and runs system-registered Audio Units behind the safe soundcraft-dsp Plugin trait (an isolated unsafe FFI crate)"
+name = "orion-au-host"
+description = "Orion-Studio Audio Unit (AUv2, macOS) plugin host: lists, loads and runs system-registered Audio Units behind the safe orion-dsp Plugin trait (an isolated unsafe FFI crate)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,12 +8,12 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-soundcraft-dsp.workspace = true
+orion-dsp.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
 
-# The editor host window (an NSWindow holding the unit's Cocoa view), as in soundcraft-vst3-host.
+# The editor host window (an NSWindow holding the unit's Cocoa view), as in orion-vst3-host.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString"] }
@@ -23,7 +23,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 name = "editor_main_thread"
 harness = false
 
-# An isolated unsafe helper crate, like soundcraft-vst3-host: this crate
+# An isolated unsafe helper crate, like orion-vst3-host: this crate
 # opts out of the workspace `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere
 # and allows it solely on the FFI module (`src/ffi.rs`). The rest mirrors `[workspace.lints]`.
 [lints.rust]

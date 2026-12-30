@@ -198,7 +198,7 @@ pub(crate) fn still_write_again(mut before: Arc<Session>, now: &Session) -> Arc<
 }
 
 /// Have the audio of the sources `ids` of `doc` written by its next save.
-fn mark_unsaved(doc: &mut Arc<Session>, ids: &[soundcraft_model::SourceId]) {
+fn mark_unsaved(doc: &mut Arc<Session>, ids: &[orion_model::SourceId]) {
     if !ids.is_empty() {
         Arc::make_mut(doc).sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
     }
@@ -211,7 +211,7 @@ fn rebind_streams(s: &mut Session, saved: &Path, overviews: Option<&Overviews>) 
         if linked(&src) {
             continue;
         }
-        let Some(st) = s.pool.get(src.id).and_then(|a| soundcraft_mix::streamed(a)) else { continue };
+        let Some(st) = s.pool.get(src.id).and_then(|a| orion_mix::streamed(a)) else { continue };
         let Ok(abs) = stored_path(&src.path, saved) else { continue };
         // A save that left the media where it was keeps the take that was opened, even when
         // another program has replaced the file since; Save As plays the copy it wrote.
@@ -343,7 +343,7 @@ pub(super) fn decode_source(bytes: &[u8], ext: Option<&str>, rate: u32) -> std::
 /// What to report of `src` when its file held less audio than the session saved for it, as a file does that
 /// was cut off while it was copied. The audio there is plays; the rest of `src` is silent.
 pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
-    let frames = soundcraft_mix::source_frames(audio) as u64;
+    let frames = orion_mix::source_frames(audio) as u64;
     let (expected, rounding) = expected_frames(src, audio);
     (frames.saturating_add(rounding) < expected)
         .then(|| format!("{}: its audio is shorter than the session expects ({frames} of {expected} frames)", src.path))
@@ -353,7 +353,7 @@ pub(crate) fn cut_short(src: &Source, audio: &SourceAudio) -> Option<String> {
 /// the length it should have, so that opening names it again until it is whole. Not of a recording that opens only at
 /// its saved length ([`length_checked`]): with another one it would be offline.
 pub(crate) fn frames_to_save(src: &Source, audio: &SourceAudio) -> u64 {
-    let frames = soundcraft_mix::source_frames(audio) as u64;
+    let frames = orion_mix::source_frames(audio) as u64;
     if length_checked(src) {
         return frames;
     }
@@ -456,7 +456,7 @@ impl SourceReader {
         let want = Want { rate: self.rate, whole, overviews: self.overviews.as_ref() };
         // A digestless AAF path is only a hint. Import may have refused it
         // because copies disagreed. Never grant it a digest by reopening.
-        let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
+        let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(orion_model::MediaIdentity::Mxf { .. }));
         if unresolved && !self.finder.enabled() {
             return Err("unverified MXF recording: scan Media Folders to resolve it".into());
         }
@@ -548,8 +548,8 @@ impl Drop for StreamThreshold {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn stream_file(p: &Path, rate: u32, overviews: Option<&Overviews>) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
     match overviews {
-        Some(o) => soundcraft_mix::open_streamed_kept(p, rate, stream_min_samples(), &o.file_of(p)),
-        None => soundcraft_mix::open_streamed(p, rate, stream_min_samples()),
+        Some(o) => orion_mix::open_streamed_kept(p, rate, stream_min_samples(), &o.file_of(p)),
+        None => orion_mix::open_streamed(p, rate, stream_min_samples()),
     }
 }
 
@@ -569,7 +569,7 @@ mod save_tests {
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            let dir = std::env::temp_dir().join(format!("soundcraft-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("orion-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Scratch(dir)
@@ -599,7 +599,7 @@ mod save_tests {
 
     #[test]
     fn a_session_too_large_to_open_is_not_saved_and_leaves_nothing_behind() {
-        // #892: what SoundCraft saves, it opens again. A refused save writes no audio and no
+        // #892: what Orion-Studio saves, it opens again. A refused save writes no audio and no
         // session; the limit is lowered for this test so a small session reaches it.
         let dir = Scratch::new("refused-save");
         let path = |p: &str| dir.0.join(p).to_string_lossy().into_owned();
@@ -610,7 +610,7 @@ mod save_tests {
             let _limit = crate::io::SessionLimit::set(saved - 1);
             let mut e = with_take(0.5);
             let err = save_session(&mut e, &path("B/Song.scraft")).unwrap_err().to_string();
-            assert_eq!(err, format!("{} is too large to save: over {} bytes, more than SoundCraft opens", path("B/Song.scraft"), saved - 1));
+            assert_eq!(err, format!("{} is too large to save: over {} bytes, more than Orion-Studio opens", path("B/Song.scraft"), saved - 1));
             assert!(e.is_dirty() && e.path.is_none());
             let err = e.execute("session.save_copy", &json!({"path": path("C/Song.scraft")})).unwrap_err().to_string();
             assert!(err.contains("too large to save"), "{err}");
@@ -669,8 +669,8 @@ mod save_tests {
             let mut e = Engine::default();
             let missing = open_session(&mut e, &path).unwrap();
             let audio = e.session().pool.get(e.session().sources[0].id).unwrap();
-            assert_eq!(soundcraft_mix::streamed(audio).is_some(), streamed);
-            let left = soundcraft_mix::source_frames(audio);
+            assert_eq!(orion_mix::streamed(audio).is_some(), streamed);
+            let left = orion_mix::source_frames(audio);
             assert!((1..4_800).contains(&left), "{left}");
             assert_eq!(missing, [format!("Audio Files/Audio 1_02.wav: its audio is shorter than the session expects ({left} of 4800 frames)")]);
             assert_eq!(e.execute("session.revert", &json!({})).unwrap()["missing"], json!(missing));
@@ -691,7 +691,7 @@ mod save_tests {
     fn autosave_copy_leaves_document_untouched_and_reuses_audio() {
         let mut e = crate::demo::demo_engine();
         e.execute("mix.volume", &serde_json::json!({"track": "Kick", "db": -7.0})).unwrap();
-        let dir = std::env::temp_dir().join(format!("soundcraft-autosave-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-autosave-{}", std::process::id()));
         let path = dir.join("Midnight Groove.scraft");
         let p = path.to_string_lossy().into_owned();
         let n1 = save_copy(&e, &p).unwrap();
@@ -1021,7 +1021,7 @@ mod save_tests {
             e.execute("session.save", &json!({})).unwrap();
             assert!(!e.is_dirty(), "a save settles it");
             let s = reopen(&path);
-            let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+            let frames = |e: &Engine| orion_mix::source_frames(e.session().pool.get(id).unwrap());
             assert_eq!(frames(&s), frames(&e), "streamed: {streamed}");
         }
     }
@@ -1054,7 +1054,7 @@ mod save_tests {
             assert!(!file.exists() && e.is_dirty(), "streamed: {streamed}, renamed: {renamed}");
             e.execute("session.save", &json!({})).unwrap();
             assert!(!e.is_dirty(), "a save settles it");
-            let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+            let frames = |e: &Engine| orion_mix::source_frames(e.session().pool.get(id).unwrap());
             assert_eq!(frames(&reopen(&path)), frames(&e));
         }
     }
@@ -1063,7 +1063,7 @@ mod save_tests {
     /// process of its own for that, as the working folder is the whole process's.
     #[test]
     fn a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room() {
-        const CHILD: &str = "SOUNDCRAFT_TEST_BARE_NAME";
+        const CHILD: &str = "ORION_TEST_BARE_NAME";
         if std::env::var_os(CHILD).is_none() {
             let dir = Scratch::new("bare-name");
             let test = "io::session::save_tests::a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room";
@@ -1142,7 +1142,7 @@ mod save_tests {
     fn long_takes_play_from_disk_within_a_memory_bound_and_sound_as_decoded() {
         // #1403: long PCM files at the session rate are not decoded into memory on open.
         let dir = Scratch::new("stream-open");
-        let (tracks, frames) = (3, 96 * soundcraft_mix::STREAM_BLOCK);
+        let (tracks, frames) = (3, 96 * orion_mix::STREAM_BLOCK);
         let path = long_takes(&dir, tracks, frames);
         let decoded = reopen(&path);
         assert_eq!(sample_bytes(&decoded), tracks * 2 * frames * 4, "below the threshold a file is decoded");
@@ -1150,10 +1150,10 @@ mod save_tests {
         let mut disk = reopen(&path);
         assert_eq!(sample_bytes(&disk), 0, "the pool holds no samples of a streamed file");
         let range = Range::new(0, frames as i64 + 10_000);
-        assert_eq!(soundcraft_mix::render_range(disk.session(), range, 1_024), soundcraft_mix::render_range(decoded.session(), range, 1_024));
-        let streams: Vec<_> = disk.session().sources.iter().filter_map(|src| soundcraft_mix::streamed(disk.session().pool.get(src.id)?)).collect();
+        assert_eq!(orion_mix::render_range(disk.session(), range, 1_024), orion_mix::render_range(decoded.session(), range, 1_024));
+        let streams: Vec<_> = disk.session().sources.iter().filter_map(|src| orion_mix::streamed(disk.session().pool.get(src.id)?)).collect();
         assert_eq!(streams.len(), tracks);
-        let cache_bound = soundcraft_mix::STREAM_CACHE_BLOCKS * soundcraft_mix::STREAM_BLOCK * 2 * 4;
+        let cache_bound = orion_mix::STREAM_CACHE_BLOCKS * orion_mix::STREAM_BLOCK * 2 * 4;
         let held: usize = streams.iter().map(|st| st.cached_bytes() + st.overview_bytes()).sum();
         let overview: usize = streams.iter().map(|st| st.overview_bytes()).sum();
         assert!(held <= tracks * cache_bound + overview, "{held} bytes held");
@@ -1164,14 +1164,14 @@ mod save_tests {
         save_session_copy(&disk, &copy).unwrap();
         drop(_threshold);
         let copied = reopen(&copy);
-        assert_eq!(soundcraft_mix::render_range(copied.session(), range, 1_024), soundcraft_mix::render_range(decoded.session(), range, 1_024));
+        assert_eq!(orion_mix::render_range(copied.session(), range, 1_024), orion_mix::render_range(decoded.session(), range, 1_024));
     }
 
     /// The streamed takes of `e`, once every overview waiting to be saved is written.
-    fn takes(e: &Engine) -> Vec<Arc<soundcraft_mix::StreamedAudio>> {
+    fn takes(e: &Engine) -> Vec<Arc<orion_mix::StreamedAudio>> {
         assert!(super::super::finish_overviews(std::time::Duration::from_secs(60)));
         let s = e.session();
-        s.sources.iter().map(|src| soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).expect("the take plays from disk")).collect()
+        s.sources.iter().map(|src| orion_mix::streamed(s.pool.get(src.id).unwrap()).expect("the take plays from disk")).collect()
     }
 
     fn loaded(e: &Engine) -> Vec<bool> {
@@ -1188,7 +1188,7 @@ mod save_tests {
     fn a_session_opened_again_loads_the_overviews_it_saved() {
         // #2229: the first open scans each take for its waveform; later ones load what that saved.
         let dir = Scratch::new("overviews");
-        let path = long_takes(&dir, 2, 5 * soundcraft_mix::STREAM_BLOCK + 99);
+        let path = long_takes(&dir, 2, 5 * orion_mix::STREAM_BLOCK + 99);
         let _threshold = StreamThreshold::set(1 << 10);
         let first = reopen(&path);
         assert_eq!(loaded(&first), [false, false]);
@@ -1220,7 +1220,7 @@ mod save_tests {
     #[test]
     fn save_as_saves_the_overviews_of_the_takes_it_copies() {
         let dir = Scratch::new("overviews-save-as");
-        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let _threshold = StreamThreshold::set(1 << 10);
         let mut e = reopen(&path);
         let copy = dir.0.join("Other/Other.scraft").to_string_lossy().into_owned();
@@ -1233,7 +1233,7 @@ mod save_tests {
     #[test]
     fn a_linked_takes_overview_is_saved_with_the_session_not_beside_the_take() {
         let dir = Scratch::new("overviews-linked");
-        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let library = dir.0.join("Library");
         std::fs::create_dir(&library).unwrap();
         let take = library.join("Take.wav");
@@ -1255,7 +1255,7 @@ mod save_tests {
     fn a_session_in_a_media_folder_writes_no_overviews_there() {
         // Its scan, which opening a session can start, fails when the folder changes under it.
         let dir = Scratch::new("overviews-media-folder");
-        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let _threshold = StreamThreshold::set(1 << 10);
         let mut e = Engine::default();
         e.execute("media.configure", &json!({"enabled": true, "folders": [dir.0]})).unwrap();
@@ -1280,7 +1280,7 @@ mod save_tests {
     fn media_folders_set_after_opening_or_hidden_from_automation_count_too() {
         use crate::file_access::{AutomationRoots, confine};
         let dir = Scratch::new("overviews-media-later");
-        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let song = dir.0.join("Long");
         let _threshold = StreamThreshold::set(1 << 10);
         // Another drive's folder that isn't there doesn't stop them.
@@ -1319,9 +1319,9 @@ mod save_tests {
 
     #[test]
     fn only_an_old_part_of_an_overview_is_cleaned_up() {
-        // Another SoundCraft that has the session open may still be writing a recent one.
+        // Another Orion-Studio that has the session open may still be writing a recent one.
         let dir = Scratch::new("overviews-parts");
-        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let _threshold = StreamThreshold::set(1 << 10);
         assert_eq!(loaded(&reopen(&path)), [false]);
         let saved = peak_files(&dir.0.join("Long")).remove(0);
@@ -1344,7 +1344,7 @@ mod save_tests {
     #[test]
     fn a_session_whose_overviews_cannot_be_written_opens_as_before() {
         let dir = Scratch::new("overviews-refused");
-        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let _threshold = StreamThreshold::set(1 << 10);
         // A file of the folder's name: no peak file can be made on any platform.
         std::fs::write(dir.0.join("Long").join(super::super::overviews::FOLDER), b"taken").unwrap();
@@ -1359,7 +1359,7 @@ mod save_tests {
     fn an_agent_saves_overviews_only_inside_its_write_root() {
         use crate::file_access::{AutomationRoots, confine};
         let dir = Scratch::new("overviews-confined");
-        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 5 * orion_mix::STREAM_BLOCK);
         let song = dir.0.join("Long");
         let out = dir.0.join("Out");
         std::fs::create_dir(&out).unwrap();
@@ -1378,7 +1378,7 @@ mod save_tests {
     fn a_room_tone_is_set_and_filled_from_a_streamed_take() {
         // A streamed take holds no samples in the pool: room tone must measure it by its file.
         let dir = Scratch::new("stream-room-tone");
-        let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 4 * orion_mix::STREAM_BLOCK);
         let _threshold = StreamThreshold::set(1 << 10);
         let mut e = reopen(&path);
         assert_eq!(sample_bytes(&e), 0, "the take plays from disk");
@@ -1400,14 +1400,14 @@ mod save_tests {
         e.execute("track.new", &json!({"kind": "instrument", "format": "stereo"})).unwrap();
         let t = e.session().tracks.last().unwrap().id;
         crate::io::load_sampler_bytes(&mut e, t, "tone.wav", &bytes).unwrap();
-        let mut seq = soundcraft_midi::Sequence::default();
-        seq.notes.push(soundcraft_midi::Note {
+        let mut seq = orion_midi::Sequence::default();
+        seq.notes.push(orion_midi::Note {
             pitch: 60,
             velocity: 127,
             release_velocity: 64,
             channel: 0,
             start: 0,
-            length: soundcraft_time::TICKS_PER_QUARTER,
+            length: orion_time::TICKS_PER_QUARTER,
         });
         let s = e.session_mut();
         let cid = s.new_clip_id();
@@ -1415,26 +1415,26 @@ mod save_tests {
         let path = dir.0.join("Sampler/Sampler.scraft").to_string_lossy().into_owned();
         save_session(&mut e, &path).unwrap();
         let range = Range::new(0, 48_000);
-        let before = soundcraft_mix::render_range(e.session(), range, 512);
+        let before = orion_mix::render_range(e.session(), range, 512);
         let _threshold = StreamThreshold::set(1 << 12);
         let back = reopen(&path);
         let id = back.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample).unwrap();
         let audio = back.session().pool.get(id).unwrap();
         assert!(!audio.buffer.channels.is_empty() && !audio.buffer.channels[0].is_empty(), "the sampler keeps its sample");
-        assert!(soundcraft_mix::streamed(audio).is_none());
-        let after = soundcraft_mix::render_range(back.session(), range, 512);
+        assert!(orion_mix::streamed(audio).is_none());
+        let after = orion_mix::render_range(back.session(), range, 512);
         assert!(after[0].iter().fold(0.0f32, |m, v| m.max(v.abs())) > 0.05, "the note sounds");
         assert_eq!(after, before);
     }
     #[test]
     fn an_over_budget_split_of_a_streamed_take_is_refused_before_any_decode() {
         let dir = Scratch::new("stream-split");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
         let src = e.session().sources[0].clone();
-        assert!(soundcraft_mix::streamed(e.session().pool.get(src.id).unwrap()).is_some());
+        assert!(orion_mix::streamed(e.session().pool.get(src.id).unwrap()).is_some());
         std::fs::remove_dir_all(dir.0.join("Long/Audio Files")).unwrap();
         let (tracks, sources) = (e.session().tracks.len(), e.session().sources.len());
         let _budget = crate::cmd::track::SplitBudget::set(frames);
@@ -1445,7 +1445,7 @@ mod save_tests {
     #[test]
     fn a_split_counts_retained_output_with_the_live_decode_of_the_next_take() {
         let dir = Scratch::new("stream-split-peak");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 2, frames);
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
@@ -1463,7 +1463,7 @@ mod save_tests {
     #[test]
     fn a_bounce_fails_when_a_streamed_block_cannot_be_read() {
         let dir = Scratch::new("stream-bounce");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let _threshold = StreamThreshold::set(1 << 20);
         let e = reopen(&path);
@@ -1479,7 +1479,7 @@ mod save_tests {
     #[test]
     fn stems_fail_when_the_audio_of_a_muted_tracks_send_cannot_be_read() {
         let dir = Scratch::new("stream-stems");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let _threshold = StreamThreshold::set(1 << 20);
         let end = frames as i64 - 5_000;
@@ -1488,10 +1488,10 @@ mod save_tests {
         let open = || {
             let mut e = reopen(&path);
             let s = e.session_mut();
-            let verb = soundcraft_model::Route::Bus(s.add_bus("Verb", ChannelFormat::Stereo));
+            let verb = orion_model::Route::Bus(s.add_bus("Verb", ChannelFormat::Stereo));
             let ret = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
             s.track_mut(ret).unwrap().mixer.input = verb.clone();
-            let mut send = soundcraft_model::SendSlot::new(verb);
+            let mut send = orion_model::SendSlot::new(verb);
             (send.pre_fader, send.level_db) = (true, 0.0);
             let take = s.tracks.iter_mut().find(|t| !t.clips().is_empty()).unwrap();
             take.mixer.mute = true;
@@ -1513,7 +1513,7 @@ mod save_tests {
     #[test]
     fn a_failed_bounce_stays_failed_when_stepped_again() {
         let dir = Scratch::new("stream-bounce-retry");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let _threshold = StreamThreshold::set(1 << 20);
         let e = reopen(&path);
@@ -1539,8 +1539,8 @@ mod save_tests {
     #[test]
     fn offline_edits_leave_the_session_intact_on_a_stream_read_failure() {
         let dir = Scratch::new("stream-offline-edits");
-        let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
-        let end = 4 * soundcraft_mix::STREAM_BLOCK as i64;
+        let path = long_takes(&dir, 1, 4 * orion_mix::STREAM_BLOCK);
+        let end = 4 * orion_mix::STREAM_BLOCK as i64;
         let _threshold = StreamThreshold::set(1 << 10);
         let mut e = reopen(&path);
         let track = &e.session().tracks[0];
@@ -1568,11 +1568,11 @@ mod save_tests {
     #[test]
     fn save_as_moves_a_streamed_take_to_the_saved_copy() {
         let dir = Scratch::new("stream-save-as");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let decoded = reopen(&path);
         let range = Range::new(0, frames as i64);
-        let want = soundcraft_mix::render_range(decoded.session(), range, 1_024);
+        let want = orion_mix::render_range(decoded.session(), range, 1_024);
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
         let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
@@ -1580,13 +1580,13 @@ mod save_tests {
         let st = &takes(&e)[0];
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
-        assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
+        assert_eq!(orion_mix::render_range(e.session(), range, 1_024), want);
     }
 
     #[test]
     fn a_paste_after_save_as_still_finds_the_copied_streamed_take_held() {
         let dir = Scratch::new("stream-save-as-paste");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
@@ -1609,7 +1609,7 @@ mod save_tests {
         let dir = Scratch::new("wide");
         let file = dir.0.join("wide.wav");
         let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([4; 16])));
-        let width = usize::from(soundcraft_mix::MAX_STREAM_CHANNELS) + 1;
+        let width = usize::from(orion_mix::MAX_STREAM_CHANNELS) + 1;
         let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 256]; width] }, &opts).unwrap();
         std::fs::write(&file, wav).unwrap();
         let mut e = Engine::default();
@@ -1662,7 +1662,7 @@ mod save_tests {
     fn identified_pcm_streams_on_link_reopen_and_recovery() {
         use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
         use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
-        let frames = 4 * soundcraft_mix::STREAM_BLOCK + 51;
+        let frames = 4 * orion_mix::STREAM_BLOCK + 51;
         let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([9; 16])));
         let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; frames]] }, &opts).unwrap();
         let ids = PackageIds::from_seed("stream", "Dialogue");
@@ -1683,10 +1683,10 @@ mod save_tests {
                 let src = &e.session().sources[0];
                 assert!(src.media_identity.is_some());
                 let audio = e.session().pool.get(src.id).unwrap();
-                let disk = soundcraft_mix::streamed(audio).expect("identified take should stream");
+                let disk = orion_mix::streamed(audio).expect("identified take should stream");
                 assert_eq!(disk.frames(), frames as u64);
                 assert!(disk.decode_span(frames as u64 - 8, 8).unwrap()[0].iter().all(|x| *x > 0.1));
-                soundcraft_mix::render_range(e.session(), Range::new(0, 4096), 128)
+                orion_mix::render_range(e.session(), Range::new(0, 4096), 128)
             };
             let expected = check(&e);
             assert!(expected[0].iter().any(|x| *x > 0.01));
@@ -1700,7 +1700,7 @@ mod save_tests {
             std::fs::write(&file, b"another file").unwrap();
             e.execute("session.save", &json!({})).unwrap();
             assert_eq!(check(&e), expected);
-            let disk = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+            let disk = orion_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
             assert_eq!(disk.path(), moved);
             let mut changed = bytes;
             changed[2000] ^= 1;
@@ -1712,11 +1712,11 @@ mod save_tests {
     #[test]
     fn a_linked_take_streams_and_stays_where_it_is() {
         let dir = Scratch::new("stream-linked");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let range = Range::new(0, frames as i64);
         let mut e = reopen(&path);
-        let want = soundcraft_mix::render_range(e.session(), range, 1_024);
+        let want = orion_mix::render_range(e.session(), range, 1_024);
         let file = dir.0.join("Long").join(&e.session().sources[0].path);
         let src = &mut e.session_mut().sources[0];
         (src.path, src.reference.external) = (file.to_string_lossy().into_owned(), true);
@@ -1725,14 +1725,14 @@ mod save_tests {
         let _threshold = StreamThreshold::set(1 << 20);
         let stream = |e: &Engine| {
             let src = e.session().sources.last().unwrap();
-            soundcraft_mix::streamed(e.session().pool.get(src.id).unwrap()).expect("the take plays from disk").path().to_path_buf()
+            orion_mix::streamed(e.session().pool.get(src.id).unwrap()).expect("the take plays from disk").path().to_path_buf()
         };
         let mut e = reopen(&path);
         let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
         save_session(&mut e, &moved).unwrap();
         for e in [&e, &reopen(&moved)] {
             assert_eq!(stream(e), file, "Save As leaves a linked take where it is");
-            assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
+            assert_eq!(orion_mix::render_range(e.session(), range, 1_024), want);
         }
         assert!(!dir.0.join("Moved/Audio Files").exists());
 
@@ -1744,7 +1744,7 @@ mod save_tests {
     #[test]
     fn a_linked_sampler_sample_stays_in_memory_when_a_session_reopens() {
         let dir = Scratch::new("stream-linked-sampler");
-        let path = long_takes(&dir, 1, 4 * soundcraft_mix::STREAM_BLOCK);
+        let path = long_takes(&dir, 1, 4 * orion_mix::STREAM_BLOCK);
         let mut e = reopen(&path);
         e.execute("track.new", &json!({"kind": "instrument", "format": "stereo"})).unwrap();
         let t = e.session().tracks.last().unwrap().id;
@@ -1762,19 +1762,19 @@ mod save_tests {
         let back = reopen(&path);
         let id = back.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample).unwrap();
         let sample = back.session().pool.get(id).unwrap();
-        assert!(soundcraft_mix::streamed(sample).is_none() && sample.frames() == 48_000, "the sampler reads its sample directly");
+        assert!(orion_mix::streamed(sample).is_none() && sample.frames() == 48_000, "the sampler reads its sample directly");
     }
 
     #[test]
     fn an_ordinary_save_keeps_the_streamed_take_that_was_opened() {
         let dir = Scratch::new("stream-save");
-        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let frames = 96 * orion_mix::STREAM_BLOCK;
         let path = long_takes(&dir, 1, frames);
         let range = Range::new(0, frames as i64);
-        let want = soundcraft_mix::render_range(reopen(&path).session(), range, 1_024);
+        let want = orion_mix::render_range(reopen(&path).session(), range, 1_024);
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
-        let file = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap().path().to_path_buf();
+        let file = orion_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap().path().to_path_buf();
         // Another program writes a new file over the take (a new file renamed into place).
         let silence = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]; 2] };
         let bytes = craft_audio::encode(&silence, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
@@ -1782,12 +1782,12 @@ mod save_tests {
         std::fs::write(&tmp, bytes).unwrap();
         std::fs::rename(&tmp, &file).unwrap();
         save_session(&mut e, &path).unwrap();
-        assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want, "the open take still plays");
+        assert_eq!(orion_mix::render_range(e.session(), range, 1_024), want, "the open take still plays");
     }
 
     #[test]
     fn saving_never_replaces_audio_of_another_session() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-no-replace-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-no-replace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = |p: &str| dir.join(p).to_string_lossy().into_owned();
         save_session(&mut with_take(0.5), &path("A/A.scraft")).unwrap();
@@ -1804,13 +1804,13 @@ mod save_tests {
 
     #[test]
     fn consolidating_twice_keeps_both_renders() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-consolidate-twice-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-consolidate-twice-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Song.scraft").to_string_lossy().into_owned();
         let mut e = crate::demo::demo_engine();
         let kick = e.session().track_by_name("Kick").unwrap().id;
         let end = e.session().content_end();
-        let render = |e: &Engine| soundcraft_mix::render_clips(e.session(), kick, Range::new(0, end));
+        let render = |e: &Engine| orion_mix::render_clips(e.session(), kick, Range::new(0, end));
         e.execute("edit.consolidate", &json!({"tracks": [kick.0], "start": 500_000, "end": 560_000})).unwrap();
         save_session(&mut e, &path).unwrap();
         e.execute("edit.consolidate", &json!({"tracks": [kick.0], "start": 1_400_000, "end": 1_500_000})).unwrap();
@@ -1821,7 +1821,7 @@ mod save_tests {
 
     #[test]
     fn saving_after_undo_reuses_the_saved_audio() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-undo-resave-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-undo-resave-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Song.scraft").to_string_lossy().into_owned();
         let mut e = with_take(0.5);
@@ -1835,7 +1835,7 @@ mod save_tests {
 
     #[test]
     fn saved_audio_is_trusted_only_in_the_folder_it_was_saved_in() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-own-folder-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-own-folder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = |p: &str| dir.join(p).to_string_lossy().into_owned();
         let level = |r: &Engine| r.session().pool.get(r.session().sources[0].id).unwrap().buffer.channels[0][0];
@@ -1864,7 +1864,7 @@ mod save_tests {
 
     #[test]
     fn saving_over_another_session_needs_replace() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-replace-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-replace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Song.scraft").to_string_lossy().into_owned();
         let mut first = with_take(0.5);
@@ -1892,7 +1892,7 @@ mod save_tests {
 
     #[test]
     fn saving_keeps_the_last_ten_versions_as_backups() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Song.scraft");
@@ -1926,7 +1926,7 @@ mod save_tests {
     /// recent versions remain, even long after the first ten names were reused.
     #[test]
     fn every_save_keeps_exactly_the_ten_most_recent_versions() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-recent-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-recent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Song.scraft");
@@ -1947,7 +1947,7 @@ mod save_tests {
     /// rather than giving up, and still keeps the ten most recent versions.
     #[test]
     fn backup_numbers_wrap_around_instead_of_running_out() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-wrap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let path = dir.join("Song.scraft");
@@ -1974,7 +1974,7 @@ mod save_tests {
     /// from it.
     #[test]
     fn a_sparse_older_history_keeps_its_newest_backup() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-sparse-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-sparse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let path = dir.join("Song.scraft");
@@ -2001,7 +2001,7 @@ mod save_tests {
     /// versions, and the folder is left alone.
     #[test]
     fn a_folder_named_like_a_backup_does_not_take_a_place() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-folder-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-folder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let planted = dir.join(format!("Backups/Song backup {}.scraft", BACKUP_RUN_LIMIT));
         std::fs::create_dir_all(&planted).unwrap();
@@ -2042,7 +2042,7 @@ mod save_tests {
     /// every save keeps the ten most recent versions.
     #[test]
     fn backups_copied_in_at_the_top_of_the_range_are_pruned_as_the_oldest() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-copied-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-copied-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let mut replaced: Vec<Vec<u8>> = Vec::new();
@@ -2074,7 +2074,7 @@ mod save_tests {
     /// the future is not trusted: those backups rank below every real one and are pruned first.
     #[test]
     fn backups_dated_in_the_future_never_outrank_a_real_save() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-future-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-future-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let mut replaced: Vec<Vec<u8>> = Vec::new();
@@ -2113,7 +2113,7 @@ mod save_tests {
     /// are still newer than the ones before the wrap, so those are the ones pruned.
     #[test]
     fn a_freed_name_after_a_wrap_keeps_the_numbering_in_order() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-gap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-wrap-gap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let held = dir.join("Backups/Song backup 2.scraft");
         std::fs::create_dir_all(&held).unwrap();
@@ -2146,7 +2146,7 @@ mod save_tests {
     /// rather than pruning the backup it just wrote, and the folder is left alone.
     #[test]
     fn a_wrap_past_a_folder_at_the_last_number_keeps_the_numbering_in_order() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-folder-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-wrap-folder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let held = dir.join(format!("Backups/Song backup {BACKUP_RUN_LIMIT}.scraft"));
         std::fs::create_dir_all(&held).unwrap();
@@ -2179,7 +2179,7 @@ mod save_tests {
     /// holds; `a_backup_steps_past_a_name_taken_behind_the_scan` covers the stepping on any volume.)
     #[test]
     fn a_session_renamed_by_case_only_still_gets_a_backup() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-case-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-case-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let lower = dir.join("song.scraft");
@@ -2227,7 +2227,7 @@ mod save_tests {
     /// held backup name, so every save tried each of the million numbers in turn.
     #[test]
     fn a_file_named_backups_stops_the_backup_at_once() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-file-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Backups"), b"not a folder").unwrap();
@@ -2244,7 +2244,7 @@ mod save_tests {
     /// taken for a planted time and pruned ahead of older backups.
     #[test]
     fn a_file_server_clock_ahead_never_costs_the_newest_backup() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-server-clock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-server-clock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let mut replaced: Vec<Vec<u8>> = Vec::new();
@@ -2278,7 +2278,7 @@ mod save_tests {
     /// in its place.
     #[test]
     fn a_zero_padded_name_is_not_a_backup_and_never_costs_the_real_one() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-padded-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-padded-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         for n in 1..=10 {
@@ -2304,7 +2304,7 @@ mod save_tests {
     /// free number, however many names in a row are held.
     #[test]
     fn a_held_name_after_a_wrap_does_not_stop_backups() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-held-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-wrap-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups/Song backup 3.scraft")).unwrap();
         let mut replaced: Vec<Vec<u8>> = Vec::new();
@@ -2337,7 +2337,7 @@ mod save_tests {
     /// written or deleted where the link points.
     #[test]
     fn a_linked_backups_folder_is_left_alone() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-linked-dir-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-linked-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -2369,7 +2369,7 @@ mod save_tests {
     /// entry already at the name it writes.
     #[test]
     fn backup_never_overwrites_an_existing_entry() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-full-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-full-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let path = dir.join("Song.scraft");
@@ -2388,7 +2388,7 @@ mod save_tests {
     #[cfg(unix)]
     #[test]
     fn backup_never_writes_through_a_link_to_an_outside_file() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-link-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Project/Backups")).unwrap();
         let outside = dir.join("outside.txt");
@@ -2416,7 +2416,7 @@ mod save_tests {
     /// "numbers are exhausted" and wrote nothing. Numbering now walks the run from 1.
     #[test]
     fn a_planted_high_backup_number_does_not_turn_backups_off() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-planted-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-planted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let path = dir.join("Song.scraft");
@@ -2433,7 +2433,7 @@ mod save_tests {
     /// keeps the most recent versions around it rather than the highest numbers.
     #[test]
     fn a_planted_number_inside_the_run_does_not_prune_the_real_backups() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-backups-run-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-backups-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
         let path = dir.join("Song.scraft");
@@ -2464,7 +2464,7 @@ mod save_tests {
         add_source(&mut s, "tone", loud, Some("Audio Files/tone.wav"), FileFormat::Wav);
         add_source(&mut s, "tone", quiet, Some("Audio Files/tone.wav"), FileFormat::Wav);
         let mut e = Engine::new(s);
-        let dir = std::env::temp_dir().join(format!("soundcraft-shared-path-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-shared-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Shared.scraft");
@@ -2487,7 +2487,7 @@ mod open_tests {
 
     #[test]
     fn a_file_named_by_many_sources_is_decoded_once() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-shared-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-shared-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
@@ -2508,7 +2508,7 @@ mod open_tests {
 
     #[test]
     fn sources_playing_one_file_share_it_when_saved() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-shared-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-shared-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Audio Files")).unwrap();
         let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
@@ -2540,7 +2540,7 @@ mod open_tests {
 
     #[test]
     fn stored_media_paths_are_followed_only_on_this_computer() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-stored-paths-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-stored-paths-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
@@ -2563,7 +2563,7 @@ mod open_tests {
             let mut s = saved.clone();
             s.sources[0].path.clone_from(&p);
             let id = SourceId(s.alloc());
-            s.videos.push(soundcraft_model::VideoSource {
+            s.videos.push(orion_model::VideoSource {
                 id,
                 name: "x".into(),
                 path: p.clone(),
@@ -2598,7 +2598,7 @@ mod open_tests {
     /// no copy (offline, path kept); its stored path is refused, with or without such a copy.
     #[test]
     fn each_movie_is_kept_relinked_or_offline() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-relink-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-relink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Movies")).unwrap();
         std::fs::create_dir_all(dir.join("Video Files")).unwrap();
@@ -2617,7 +2617,7 @@ mod open_tests {
         ];
         for path in stored {
             let id = SourceId(s.alloc());
-            s.videos.push(soundcraft_model::VideoSource {
+            s.videos.push(orion_model::VideoSource {
                 id,
                 name: path.into(),
                 path: path.into(),
@@ -2651,14 +2651,14 @@ mod open_tests {
         // the Video track never opens the stored string (the working directory would resolve
         // it), and the string is kept: saved into another folder, the session finds the movie
         // once it is back there under the same relative path.
-        let dir = std::env::temp_dir().join(format!("soundcraft-missing-movie-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-missing-movie-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (first, moved) = (dir.join("a"), dir.join("b"));
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(moved.join("Movies")).unwrap();
         let mut s = Session::default();
         let id = SourceId(s.alloc());
-        s.videos.push(soundcraft_model::VideoSource {
+        s.videos.push(orion_model::VideoSource {
             id,
             name: "gone".into(),
             path: "Movies/gone.mov".into(),
@@ -2697,7 +2697,7 @@ mod pipe_tests {
 
     #[test]
     fn a_pipe_named_as_media_is_refused_not_waited_on() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-pipe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-pipe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("pipe.wav");
@@ -2726,7 +2726,7 @@ mod pipe_tests {
 fn save_session_copy_writes_the_exact_checked_extensionless_path() {
     // The extensionless file is chosen while it exists. If it disappears before writing, the
     // normal path resolver would otherwise redirect this copy over the open .scraft file.
-    let dir = std::env::temp_dir().join(format!("soundcraft-copy-resolved-path-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-copy-resolved-path-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let open = dir.join("Song.scraft");
     let extensionless = dir.join("Song");

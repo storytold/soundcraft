@@ -181,7 +181,7 @@ impl HostWindow {
             .map_err(|e| err(&e))?;
         let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
         let _ = x.conn.change_property8(PropMode::REPLACE, id, x.net_wm_name, x.utf8, title.as_bytes());
-        let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"soundcraft\0Orion-Studio\0");
+        let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_CLASS, AtomEnum::STRING, b"orion-studio\0Orion-Studio\0");
         let _ = x.conn.change_property32(PropMode::REPLACE, id, x.wm_protocols, AtomEnum::ATOM, &[x.wm_delete]);
         x.size_hints(id, width.into(), height.into());
         // A round trip, so the window exists before the plugin (on its own connection)
@@ -217,7 +217,7 @@ impl HostWindow {
     /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
     pub fn service(&self) {}
 
-    /// The window manager puts the window behind SoundCraft's when that is clicked, so it covers no
+    /// The window manager puts the window behind Orion-Studio's when that is clicked, so it covers no
     /// question asked there.
     pub fn set_aside(&self, _aside: bool) {}
 
@@ -227,7 +227,7 @@ impl HostWindow {
     }
 
     /// What the window shows, the plugin's own window in it included. `None` when it is partly off the screen.
-    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+    pub fn picture(&self) -> Option<orion_dsp::WindowPicture> {
         use x11rb::protocol::xproto::ImageFormat;
         let x = x().filter(|_| on_main_thread() && self.is_open())?;
         let size = x.conn.get_geometry(self.id).ok()?.reply().ok()?;
@@ -235,7 +235,7 @@ impl HostWindow {
         let (width, height) = (usize::from(size.width), usize::from(size.height));
         // Blue, green, red and an unused byte: what every screen of 24 or 32 bits has.
         let rgb = image.data.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect::<Vec<_>>();
-        (rgb.len() == width * height * 3).then_some(soundcraft_dsp::WindowPicture { width, height, rgb })
+        (rgb.len() == width * height * 3).then_some(orion_dsp::WindowPicture { width, height, rgb })
     }
 
     pub fn is_open(&self) -> bool {

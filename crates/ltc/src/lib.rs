@@ -6,7 +6,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use soundcraft_time::{FrameRate, SampleRate, Timecode};
+use orion_time::{FrameRate, SampleRate, Timecode};
 
 /// Bits in one LTC frame.
 pub const BITS_PER_FRAME: usize = 80;

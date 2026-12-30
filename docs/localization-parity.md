@@ -2,7 +2,7 @@
 
 > **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-03 · **Change:** minor (the Han fallback now leads with the unambiguously Simplified macOS faces, and the UI families append the system Japanese, Chinese and Korean faces ordered by the interface language, with an OFL web subset; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
-SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
+Orion-Studio defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
 Simplified Chinese and Finnish. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR, and the
 Finnish catalog covers most of them (missing strings show in English);
 the French catalog covers every fixed UI string, which `every_interface_string_is_in_french` checks. The pt-BR and zh-Hans catalogs
@@ -40,7 +40,7 @@ Open work: PR #141 (bundled multilingual font fallbacks), issue #67 (Ukrainian).
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 
 Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.) Outside the key languages,
-SoundCraft also ships **Finnish** (`fi`), covering most of the same fixed UI strings and engine error
+Orion-Studio also ships **Finnish** (`fi`), covering most of the same fixed UI strings and engine error
 templates as pt-BR (native review pending).
 
 Per-language hours exclude the shared catalog and script work above. Every UI family appends the
@@ -59,7 +59,7 @@ since the Han list is Simplified-first.
   another one is picked.
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
   `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"fi"`); with no parameter it reports the
-  current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
+  current language. Example: `orion-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
 - Strings missing from the catalog fall back to English. The tests check placeholder parity and

@@ -2,9 +2,9 @@
 //! MIDI timecode that comes in; the MIDI beat clock goes out to the output chosen for it.
 
 use super::{Samples, SoundApp};
-use soundcraft_model::Session;
-use soundcraft_playback::sync::{BeatClock, CodeRate, Incoming, Playhead};
-use soundcraft_time::FrameRate;
+use orion_model::Session;
+use orion_playback::sync::{BeatClock, CodeRate, Incoming, Playhead};
+use orion_time::FrameRate;
 
 /// How often the playhead is compared with the timecode while following.
 const LOOK: std::time::Duration = std::time::Duration::from_millis(15);
@@ -29,7 +29,7 @@ pub(crate) struct Sync {
     /// The output that couldn't be opened, why, and when that was.
     failed: Option<(String, String, f64)>,
     /// The tempo as the clock has it, by the engine's revision.
-    tempo: Option<(u64, std::sync::Arc<soundcraft_time::TempoMap>)>,
+    tempo: Option<(u64, std::sync::Arc<orion_time::TempoMap>)>,
     told_playing: bool,
 }
 

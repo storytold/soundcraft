@@ -3,25 +3,24 @@
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::{Value, json};
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
 
 fn demo() -> SoundApp {
-    SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default())
+    SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default())
 }
 
 fn choose(h: &mut Harness<'_, SoundApp>, path: &str) {
@@ -70,7 +69,7 @@ fn the_transcript_lists_finds_and_goes_to_the_words() {
         .tracks
         .iter()
         .flat_map(|t| t.clips())
-        .find(|c| matches!(c.content, soundcraft_model::ClipContent::Audio { .. }) && c.end() - c.start > 48_000)
+        .find(|c| matches!(c.content, orion_model::ClipContent::Audio { .. }) && c.end() - c.start > 48_000)
         .unwrap();
     let (id, start) = (clip.id.0, clip.start);
     let phrases = json!([{"start": 0.1, "end": 0.4, "text": "Bonjour la nuit"}, {"start": 0.5, "end": 0.9, "text": "le vent se lève"}]);

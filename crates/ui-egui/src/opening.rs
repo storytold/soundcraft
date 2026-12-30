@@ -6,10 +6,10 @@
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
+use orion_engine::file_access::{self, AutomationRoots};
+use orion_engine::io::{LoadedSession, OpenProgress, OpenRequest};
+use orion_model::Session;
 use serde_json::{Value, json};
-use soundcraft_engine::file_access::{self, AutomationRoots};
-use soundcraft_engine::io::{LoadedSession, OpenProgress, OpenRequest};
-use soundcraft_model::Session;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -32,7 +32,7 @@ pub struct Opening {
     /// Files opened meanwhile (given on the command line or dropped), for after it, with the
     /// folders in force when each was asked for.
     after: Vec<(PathBuf, Option<Arc<AutomationRoots>>)>,
-    /// The session the last read was opened as ([`soundcraft_engine::Engine::session_serial`]), for
+    /// The session the last read was opened as ([`orion_engine::Engine::session_serial`]), for
     /// the files in `after` to follow it into. `None` while it is read or asked about.
     installed: Option<u64>,
     /// The session read last, while a question about the open one's changes holds it back.
@@ -291,7 +291,7 @@ fn advance(app: &mut SoundApp, wait: Duration) -> Option<Result<Value, String>> 
     Some(done)
 }
 
-fn spawn(engine: &soundcraft_engine::Engine, job: &Job) -> Option<Worker> {
+fn spawn(engine: &orion_engine::Engine, job: &Job) -> Option<Worker> {
     let request = OpenRequest::new(engine, &job.path);
     let (roots, progress) = (job.roots.clone(), Arc::clone(&job.progress));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -366,7 +366,7 @@ fn file_name(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::Services;
-    use soundcraft_engine::Engine;
+    use orion_engine::Engine;
     use std::sync::mpsc::Sender;
 
     /// A folder with the demo session saved in it as `Song.scraft`, removed when the test ends.
@@ -377,7 +377,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("sc-ui-opening-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            soundcraft_engine::demo::demo_engine().execute("session.save", &json!({"path": dir.join("Song.scraft")})).unwrap();
+            orion_engine::demo::demo_engine().execute("session.save", &json!({"path": dir.join("Song.scraft")})).unwrap();
             Self(dir)
         }
 
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn a_bounce_started_while_a_session_is_read_does_not_lose_that_session() {
         let saved = Saved::new("bounce");
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         let tx = start(&mut app, &saved.song());
         crate::menus::invoke_menu(&mut app, "file.bounce_mix", "File > Bounce Mix...");
         assert_eq!(app.dialogs.open_name(), Some("bounce"));
@@ -889,7 +889,7 @@ mod tests {
     #[test]
     fn a_plugin_knob_still_held_when_a_session_is_read_is_asked_about() {
         let saved = Saved::new("held");
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         let track = app.engine.session().track_by_name("Keys").unwrap().id;
         app.run("mix.instrument_param", json!({"track": track.0, "param": "cutoff", "value": 1000})).unwrap();
         let tx = start(&mut app, &saved.song());
@@ -898,7 +898,7 @@ mod tests {
             param: "cutoff".into(),
             value: 1234.0,
             session_at_queue: Some(1000.0),
-            generation: app.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT),
+            generation: app.engine.state_generation(track, orion_mix::INSTRUMENT_SLOT),
         });
         tx.send(saved.read()).unwrap();
         step(&mut app);
@@ -908,11 +908,11 @@ mod tests {
     #[test]
     fn a_plugin_edit_let_go_before_the_read_ended_without_its_state_is_asked_about() {
         let saved = Saved::new("let-go");
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         let track = app.engine.session().track_by_name("Keys").unwrap().id;
         let tx = start(&mut app, &saved.song());
         // The gesture ends and the plugin gives no state, so the session never holds the edit.
-        app.editor_states.push((track, soundcraft_mix::INSTRUMENT_SLOT));
+        app.editor_states.push((track, orion_mix::INSTRUMENT_SLOT));
         app.editor_poll_fixture = Some(Box::new(|pending| crate::editor_changes(pending, Vec::new(), Vec::new(), |_| false, |_| Vec::new())));
         app.editor_poll_due = true;
         app.apply_editor_edits();
@@ -926,9 +926,9 @@ mod tests {
     #[test]
     fn a_plugin_edit_the_session_holds_in_its_parameters_or_a_save_took_is_not_asked_about() {
         let saved = Saved::new("let-go-held");
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         let track = app.engine.session().track_by_name("Keys").unwrap().id;
-        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let slot = orion_mix::INSTRUMENT_SLOT;
         let ends_without_state = |app: &mut SoundApp| {
             app.editor_states.push((track, slot));
             app.editor_poll_fixture = Some(Box::new(|pending| crate::editor_changes(pending, Vec::new(), Vec::new(), |_| false, |_| Vec::new())));
@@ -972,7 +972,7 @@ mod tests {
     /// A session that opens drops the files that wait for a crash notice. One given while it is read belongs to it.
     #[test]
     fn a_file_opened_meanwhile_under_a_crash_notice_waits_for_the_new_session_first() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let saved = Saved::new("after-notice");
         let wav = extra(&saved);
         let mut app = app();
@@ -990,7 +990,7 @@ mod tests {
     /// A session chosen after the files that wait for the notice comes first, also while it is still being read.
     #[test]
     fn a_session_being_opened_comes_before_the_files_that_wait_for_the_crash_notice() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let (launch, later) = (Saved::new("notice-launch"), Saved::new("notice-later"));
         for opens in [true, false] {
             let mut app = app();
@@ -1017,7 +1017,7 @@ mod tests {
     #[test]
     fn a_file_waiting_for_the_crash_notice_is_opened_as_it_was_given() {
         use egui_kittest::kittest::Queryable;
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let (saved, own) = (Saved::new("notice-roots"), Saved::new("notice-own"));
         let roots = AutomationRoots::new(&[own.0.as_path()], &[]).unwrap();
         let mut app = app();
@@ -1035,7 +1035,7 @@ mod tests {
     /// The Esc that closes the notice doesn't also call off opening the session that waited for it.
     #[test]
     fn escape_closes_the_crash_notice_and_not_the_session_being_opened() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let mut app = app();
         app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
         let _tx = start(&mut app, Path::new("Song.scraft"));
@@ -1049,7 +1049,7 @@ mod tests {
     /// The question about the open session's changes is about the session picked: the launch file leaves it up.
     #[test]
     fn the_launch_file_waits_for_the_question_about_another_session() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let (launch, picked) = (Saved::new("notice-asked-launch"), Saved::new("notice-asked-picked"));
         let mut app = app();
         app.run("track.new", json!({"name": "Vocal"})).unwrap();
@@ -1071,7 +1071,7 @@ mod tests {
     /// take the question's place on the same key.
     #[test]
     fn escape_on_a_question_over_the_crash_notice_leaves_the_notice_up() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let (launch, picked) = (Saved::new("notice-esc-launch"), Saved::new("notice-esc-picked"));
         let mut app = app();
         app.run("track.new", json!({"name": "Vocal"})).unwrap();
@@ -1092,7 +1092,7 @@ mod tests {
     /// The Escape that closes the notice doesn't answer the question the session that waited for it asks.
     #[test]
     fn escape_on_the_crash_notice_leaves_the_question_of_the_waiting_session_up() {
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let launch = Saved::new("notice-esc-asks");
         let mut app = app();
         app.run("track.new", json!({"name": "Vocal"})).unwrap();

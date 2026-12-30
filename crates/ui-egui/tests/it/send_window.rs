@@ -5,11 +5,11 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, os::OperatingSystem, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{ControlRequest, MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{ControlRequest, MainWindow, Services, SoundApp};
 
-fn harness() -> (Harness<'static, SoundApp>, soundcraft_model::TrackId) {
-    let mut engine = soundcraft_engine::Engine::default();
+fn harness() -> (Harness<'static, SoundApp>, orion_model::TrackId) {
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let vox = engine.session().tracks[0].id;
     for (slot, bus) in [(0, "Verb"), (1, "Delay")] {
@@ -19,7 +19,7 @@ fn harness() -> (Harness<'static, SoundApp>, soundcraft_model::TrackId) {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -369,7 +369,7 @@ fn retargeting_a_send_discards_its_bus_rename_draft() {
 fn retargeting_and_restoring_a_send_between_passes_discards_its_bus_rename_draft() {
     let (mut h, vox) = harness();
     let (tx, rx) = std::sync::mpsc::channel();
-    let app = std::mem::replace(h.state_mut(), SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()));
+    let app = std::mem::replace(h.state_mut(), SoundApp::new(orion_engine::Engine::default(), None, Services::default()));
     *h.state_mut() = app.with_control(rx);
     h.get_by_label("Verb, Send A level for Vox").click();
     h.run_steps(3);
@@ -478,7 +478,7 @@ fn the_menus_rename_bus_dialog_renames_its_bus_after_another_bus_takes_its_name(
     let s = h.state().engine.session();
     assert_eq!(s.bus(verb).unwrap().name, "Room");
     assert_eq!(s.bus(delay).unwrap().name, "Verb");
-    assert_eq!(s.track(vox).unwrap().mixer.sends[0].as_ref().unwrap().target, soundcraft_model::Route::Bus(verb));
+    assert_eq!(s.track(vox).unwrap().mixer.sends[0].as_ref().unwrap().target, orion_model::Route::Bus(verb));
 }
 
 #[test]

@@ -1,10 +1,10 @@
 use super::pan::mono_instrument_pan;
 use super::send_automation::Clock;
 use super::{AutoParam, BusId, Range, Route, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
-use soundcraft_dsp::MIN_DB;
-use soundcraft_model::{AutomationLane, SurroundPan, TrackId};
+use orion_dsp::MIN_DB;
+use orion_model::{AutomationLane, SurroundPan, TrackId};
 
-pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool, cycle: Option<soundcraft_time::Range>) -> Transport {
+pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool, cycle: Option<orion_time::Range>) -> Transport {
     let sr = s.sample_rate;
     let ticks = Some(s.tempo.samples_to_ticks_f(pos, sr)).filter(|t| t.is_finite()).unwrap_or(0.0);
     let tick = ticks.floor() as i64;
@@ -26,7 +26,7 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
         cycle: cycle.filter(|r| r.end > r.start).map(|r| {
             let quarters = |at| Some(s.tempo.samples_to_ticks_f(at, sr) / q).filter(|t| t.is_finite()).unwrap_or(0.0);
             let seconds = |at| at as f64 / sr.as_f64().max(1.0);
-            soundcraft_dsp::Cycle { quarters: (quarters(r.start), quarters(r.end)), seconds: (seconds(r.start), seconds(r.end)) }
+            orion_dsp::Cycle { quarters: (quarters(r.start), quarters(r.end)), seconds: (seconds(r.start), seconds(r.end)) }
         }),
     }
 }
@@ -120,7 +120,7 @@ pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], 
 /// A track's volume: its automation lane when the mode reads it, else the fader.
 pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     if t.mixer.automation_mode.reads()
-        && t.mixer.automation_mode != soundcraft_model::AutomationMode::Write
+        && t.mixer.automation_mode != orion_model::AutomationMode::Write
         && let Some(l) = t.lane(&AutoParam::Volume)
         && !l.points.is_empty()
     {
@@ -142,7 +142,7 @@ pub(crate) fn trim_level(t: &Track) -> Level<'_> {
 /// points and flat outside them, so the sum is highest at a point of one of them or an end of the range.
 pub(crate) fn ever_opens(levels: &[Level<'_>], range: Range) -> bool {
     let points = levels.iter().flat_map(|l| if let Level::Lane(l, _) = l { l.points.as_slice() } else { &[] });
-    let open = |at: Samples| soundcraft_dsp::db_to_gain(levels.iter().map(|l| l.at(0, at)).sum()) > 0.0;
+    let open = |at: Samples| orion_dsp::db_to_gain(levels.iter().map(|l| l.at(0, at)).sum()) > 0.0;
     let last = range.end.saturating_sub(1).max(range.start);
     open(range.start) || open(last) || points.map(|p| p.at).filter(|at| range.start < *at && *at < last).any(open)
 }
@@ -304,7 +304,7 @@ pub(crate) fn guided_surround(t: &Track, guide: Option<&Track>, pos: Samples) ->
     Some(SurroundPan { x: (own.x + x).clamp(-1.0, 1.0), y: (own.y + y).clamp(-1.0, 1.0), z: (own.z + z).clamp(0.0, 1.0), ..own })
 }
 
-/// The [`EditState`](soundcraft_model::EditState) value with the track whose pan `track` follows.
+/// The [`EditState`](orion_model::EditState) value with the track whose pan `track` follows.
 pub fn pan_guide_key(track: TrackId) -> String {
     format!("pan_guide.{}", track.0)
 }
@@ -416,7 +416,7 @@ fn send_level_ramp(t: &Track, i: usize, clock: Clock, span: std::ops::Range<usiz
     let (from, to) = (lane.points.partition_point(|p| p.at <= first), lane.points.partition_point(|p| p.at <= last));
     // The level as [`send_level`] holds it: a lane below the silent floor or above the fader's top
     // is one gain, wherever it goes there.
-    let held_at = |db: f32| db.clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB);
+    let held_at = |db: f32| db.clamp(orion_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB);
     let start = held_at(level.at(0, first));
     // A recorded fader leaves many breakpoints on one value.
     let held = lane.points.get(from..to).unwrap_or_default().iter().all(|p| held_at(p.value) == start);
@@ -424,5 +424,5 @@ fn send_level_ramp(t: &Track, i: usize, clock: Clock, span: std::ops::Range<usiz
 }
 
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
-    send_lane(t, i).map_or(base, |l| l.value_at(pos, base).clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB))
+    send_lane(t, i).map_or(base, |l| l.value_at(pos, base).clamp(orion_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB))
 }

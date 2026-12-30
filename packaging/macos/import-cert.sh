@@ -18,11 +18,11 @@ if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
 fi
 
 TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-KEYCHAIN="$TMP/soundcraft-signing.keychain-db"
+KEYCHAIN="$TMP/orion-signing.keychain-db"
 # The decoded certificate goes in a folder of this run's own (mktemp creates it, owner-only):
 # a name another account could plant in the shared folder must not receive or redirect it.
-CERT_DIR="$(mktemp -d "$TMP/soundcraft-signing.XXXXXX")"
-CERT="$CERT_DIR/soundcraft-signing.p12"
+CERT_DIR="$(mktemp -d "$TMP/orion-signing.XXXXXX")"
+CERT="$CERT_DIR/orion-signing.p12"
 KC_PASS="${KEYCHAIN_PASSWORD:-$(openssl rand -hex 24)}"
 
 trap 'rm -rf "$CERT_DIR"' EXIT

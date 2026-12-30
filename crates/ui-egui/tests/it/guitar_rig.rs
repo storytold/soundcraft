@@ -3,19 +3,19 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_dsp::plugins::guitar::ID;
+use orion_dsp::plugins::guitar::rig::Rig;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_dsp::plugins::guitar::ID;
-use soundcraft_dsp::plugins::guitar::rig::Rig;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let track = app.run("track.new", json!({"name": "Strings", "kind": "audio"})).unwrap()["tracks"][0].clone();
     app.run("mix.insert", json!({"track": track, "slot": 0, "plugin": ID})).unwrap();
     app.run("window.plugin", json!({"track": track, "slot": 0})).unwrap();
     app.ui.window = MainWindow::Edit;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1500.0, 1000.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(

@@ -1,9 +1,9 @@
 //! Options › TrackPunch: tracks punched in and out one by one during a take, each by its record-enable button. Every ready
 //! track is recorded all along the pass; what is kept is where it was record-enabled.
 
-use soundcraft_engine::io::{Take, track_punch_ready};
-use soundcraft_model::{Session, TrackId};
-use soundcraft_time::{Range, Samples};
+use orion_engine::io::{Take, track_punch_ready};
+use orion_model::{Session, TrackId};
+use orion_time::{Range, Samples};
 
 /// A track's spans so far: the last one has no end while the track is in.
 type Punches = Vec<(TrackId, Range)>;

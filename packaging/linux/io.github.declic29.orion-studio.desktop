@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Orion-Studio
+GenericName=Digital Audio Workstation
+Comment=Record, edit and mix audio and MIDI
+Exec=orion-studio %F
+TryExec=orion-studio
+Icon=io.github.declic29.orion-studio
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.declic29.orion-studio
+Categories=AudioVideo;Audio;Midi;Mixer;Sequencer;Recorder;
+MimeType=application/x-orion-session;audio/x-wav;audio/wav;audio/vnd.wave;audio/x-aiff;audio/aiff;audio/flac;audio/x-flac;audio/mpeg;audio/midi;audio/x-midi;
+Keywords=daw;audio;mixer;recording;multitrack;midi;editor;music;

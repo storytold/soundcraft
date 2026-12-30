@@ -3,7 +3,7 @@
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
+use orion_ui_egui::{Services, SoundApp, menus};
 
 const SIZE: egui::Vec2 = vec2(1200.0, 420.0);
 
@@ -17,8 +17,8 @@ fn step(h: &mut Harness<'_, SoundApp>) {
 
 #[test]
 fn a_long_main_menu_scrolls_to_its_last_item() {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(SIZE).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);

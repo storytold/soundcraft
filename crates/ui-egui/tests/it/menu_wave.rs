@@ -2,14 +2,14 @@
 
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::MarkerKind;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::MarkerKind;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1500.0, 950.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -194,7 +194,7 @@ fn the_midi_editor_has_the_tracks_real_time_properties() {
         .tracks
         .iter()
         .flat_map(|t| t.clips())
-        .find(|c| matches!(c.content, soundcraft_model::ClipContent::Midi { .. }))
+        .find(|c| matches!(c.content, orion_model::ClipContent::Midi { .. }))
         .unwrap()
         .id;
     h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();

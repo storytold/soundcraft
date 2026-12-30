@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(query "clip.inspect", "Inspect Clip", [], None, "{clip}", always, |e, p| {
             let id = p.get("clip").and_then(Value::as_u64).ok_or_else(|| bad("clip.inspect", "`clip` id required"))?;
-            crate::inspect::clip(e, soundcraft_model::ClipId(id)).ok_or_else(|| bad("clip.inspect", "no such clip"))
+            crate::inspect::clip(e, orion_model::ClipId(id)).ok_or_else(|| bad("clip.inspect", "no such clip"))
         }),
         cmd!(query "engine.commands", "List Commands", [], None, "{filter?}", always, |e, p| {
             let f = str_param(p, "filter").map(str::to_ascii_lowercase);
@@ -26,14 +26,14 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(query "engine.history", "Undo History", ["Window"], None, "{}", always, |e, _| Ok(json!({"undo": e.undo_history(), "can_redo": e.can_redo()}))),
         cmd!(query "engine.plugins", "List Plugins", [], None, "{}", always, |_, _| {
-            let v: Vec<_> = soundcraft_dsp::plugins().iter().map(|p| json!({"id": p.id, "name": p.name, "category": p.category, "instrument": p.is_instrument, "params": p.params})).collect();
+            let v: Vec<_> = orion_dsp::plugins().iter().map(|p| json!({"id": p.id, "name": p.name, "category": p.category, "instrument": p.is_instrument, "params": p.params})).collect();
             Ok(json!(v))
         }),
         cmd!(query "engine.parity", "Parity Report", [], None, "{}", always, |_, _| Ok(crate::catalog::parity_json())),
         cmd!(query "session.format_time", "Format Time", [], None, "{at: samples, format?: bars_beats|min_secs|timecode|feet_frames|samples}", always, |e, p| {
             let at = position_param(e, "session.format_time", p, "at")?.unwrap_or(0);
             let s = e.session();
-            let f = str_param(p, "format").and_then(soundcraft_time::TimeFormat::from_id).unwrap_or(s.edit.main_counter);
+            let f = str_param(p, "format").and_then(orion_time::TimeFormat::from_id).unwrap_or(s.edit.main_counter);
             Ok(json!({"text": s.format_position(at, f)}))
         }),
         cmd!(query "session.templates", "List Session Templates", [], None, "{folder} → {templates: [{path, name, bpm, meter, sample_rate, tracks: [{name, kind, instrument?}], busses} | {path, name, error}]}", always, |_, p| {
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
 fn templates(folder: &std::path::Path) -> crate::Result<Vec<Value>> {
     let mut files: Vec<(String, String)> = crate::io::folder_files(folder)?
         .into_iter()
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(soundcraft_model::SESSION_EXTENSION)))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(orion_model::SESSION_EXTENSION)))
         .filter_map(|p| Some((p.file_stem()?.to_str()?.to_owned(), p.to_str()?.to_owned())))
         .filter(|(name, _)| !name.starts_with('.'))
         .collect();
@@ -62,7 +62,7 @@ fn templates(folder: &std::path::Path) -> crate::Result<Vec<Value>> {
 /// What the template at `path` starts, as [`templates`] lists it.
 fn template_summary(name: String, path: String) -> Value {
     let read = crate::io::read_session_text(&path)
-        .and_then(|text| soundcraft_model::Session::from_json(&text).map_err(|err| crate::EngineError::Io(err.to_string())));
+        .and_then(|text| orion_model::Session::from_json(&text).map_err(|err| crate::EngineError::Io(err.to_string())));
     let s = match read {
         Ok(s) => s,
         Err(err) => return json!({"path": path, "name": name, "error": err.to_string()}),
@@ -71,7 +71,7 @@ fn template_summary(name: String, path: String) -> Value {
     let tracks: Vec<Value> = s
         .tracks
         .iter()
-        .filter(|t| t.kind != soundcraft_model::TrackKind::Master)
+        .filter(|t| t.kind != orion_model::TrackKind::Master)
         .map(|t| json!({"name": t.name, "kind": t.kind, "instrument": t.instrument.as_ref().map(|i| &i.plugin)}))
         .collect();
     json!({

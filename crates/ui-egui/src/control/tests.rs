@@ -94,7 +94,7 @@ fn raw_input(width: f32, height: f32, max_texture_side: usize) -> RawInput {
 
 /// A demo-backed app with no player, for control tests.
 fn app() -> SoundApp {
-    SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default())
+    SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default())
 }
 
 /// Run one real UI pass: feed raw input, then logic and UI, dropping texture deltas the tests do not inspect.
@@ -158,7 +158,7 @@ fn take_callbacks(out: &egui::FullOutput) -> Vec<egui::ScreenshotCallback> {
 
 /// A process-unique temporary PNG path for one test.
 fn tmp(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("soundcraft-shot-{}-{name}.png", std::process::id()))
+    std::env::temp_dir().join(format!("orion-shot-{}-{name}.png", std::process::id()))
 }
 
 /// A completed capture writes one file and returns its dimensions once; draining the single completion leaves no
@@ -558,7 +558,7 @@ fn a_request_its_sender_gave_up_on_is_skipped() {
         let (mut a, ctx) = (app(), egui::Context::default());
         crate::framework::install_headless(&ctx);
         warm(&mut a, &ctx);
-        let session = soundcraft_engine::inspect::session(&a.engine, true);
+        let session = orion_engine::inspect::session(&a.engine, true);
         let undo = a.engine.undo_history();
         let (tx, rx) = channel();
         a.control_rx = Some(rx);
@@ -591,11 +591,11 @@ fn a_request_its_sender_gave_up_on_is_skipped() {
 /// command runs once the take has ended, instead of being refused.
 #[test]
 fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
-    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    use orion_playback::midi::{MidiInputs, RecordedMidi};
     for (ends, params) in
         [("transport.stop", json!({})), ("transport.toggle", json!({})), ("transport.record", json!({})), ("transport.locate", json!({"at": 0}))]
     {
-        let mut a = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut a = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
         a.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();

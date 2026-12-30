@@ -7,9 +7,9 @@ use crate::localization::text;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{SelectorLabels, clip_light, inset, meter, meter_scale, multi_meter, selector_box_named};
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_mix::Loudness;
+use orion_model::{ChannelFormat, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_mix::Loudness;
-use soundcraft_model::{ChannelFormat, TrackKind};
 
 /// The least and the most room of the loudness's bar and its scale.
 const LOUDNESS_W: (f32, f32) = (56.0, 86.0);
@@ -60,7 +60,7 @@ impl Measure {
 
     /// Its value, and the highest since the last reset where there is one; none until measured.
     fn read(self, l: &Loudness) -> (Option<f32>, Option<f32>) {
-        let level = |v: f32| (v.is_finite() && v > soundcraft_dsp::MIN_DB).then_some(v);
+        let level = |v: f32| (v.is_finite() && v > orion_dsp::MIN_DB).then_some(v);
         match self {
             Self::Momentary => (level(l.momentary_lufs), level(l.max_momentary_lufs)),
             Self::ShortTerm => (level(l.short_term_lufs), level(l.max_short_term_lufs)),
@@ -179,7 +179,7 @@ fn range_bar(ui: &Ui, r: Rect, now: Option<f32>) {
 const SCALE_W: f32 = 18.0;
 
 fn channels(format: ChannelFormat) -> usize {
-    format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS)
+    format.channels().clamp(1, orion_mix::MAX_CHANNELS)
 }
 
 /// The most a meter of `n` bars takes with its scale: beyond it bars look like blocks rather than a meter.
@@ -351,7 +351,7 @@ fn main_meters(app: &mut SoundApp, ui: &mut Ui) {
     highest(ui, at.peak, &md);
 
     let l = if app.player.is_some() { app.meter_snapshot.loudness } else { Loudness::default() };
-    let db = (l.true_peak_db.is_finite() && l.true_peak_db > soundcraft_dsp::MIN_DB).then_some(l.true_peak_db);
+    let db = (l.true_peak_db.is_finite() && l.true_peak_db > orion_dsp::MIN_DB).then_some(l.true_peak_db);
     let column = |of: Rect| Rect::from_x_y_ranges(bars.max.x - width..=bars.max.x, of.y_range());
     loudness(ui, column(at.meter), column(at.peak), app.ui.loudness_measure, &l, db.is_some_and(|v| v > PEAK_LIMIT));
     true_peak(ui, peak, db);

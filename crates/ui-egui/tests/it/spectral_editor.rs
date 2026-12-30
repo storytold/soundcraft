@@ -5,9 +5,9 @@ use craft_audio::AudioBuffer;
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackKind};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackKind};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const RATE: usize = 48_000;
 
@@ -17,18 +17,18 @@ fn tone(hz: f64, level: f64) -> Vec<f32> {
 
 /// The window over a clip of two seconds with a low and a high tone.
 fn harness() -> (Harness<'static, SoundApp>, u64) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let s = app.engine.session_mut();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Voice"));
     let both = tone(300.0, 0.3).iter().zip(tone(4000.0, 0.3)).map(|(a, b)| a + b).collect();
     let buffer = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![both] };
-    let source = soundcraft_engine::io::add_source(s, "voice.wav", buffer, None, FileFormat::Wav);
+    let source = orion_engine::io::add_source(s, "voice.wav", buffer, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Voice", source, 0, 0, 2 * RATE as i64));
+    orion_engine::edit::place_clip(s, track, Clip::audio(id, "Voice", source, 0, 0, 2 * RATE as i64));
     app.run("edit.select", json!({"clips": [id.0]})).unwrap();
     app.run("window.spectral", json!({})).unwrap();
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1700.0, 1050.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -61,7 +61,7 @@ fn settle(h: &mut Harness<'_, SoundApp>) -> Value {
 
 /// Where a time and a frequency of the whole clip are.
 fn place(h: &Harness<'_, SoundApp>, at: f64, hz: f64) -> Pos2 {
-    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-spectrum"))).unwrap();
+    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("orion-spectrum"))).unwrap();
     let up = (hz / 20.0).log2() / (22_000.0_f64 / 20.0).log2();
     egui::pos2(r.min.x + r.width() * (at / 2.0) as f32, r.max.y - r.height() * up as f32)
 }
@@ -86,7 +86,7 @@ fn drag(h: &mut Harness<'_, SoundApp>, path: &[Pos2]) {
 fn level(h: &Harness<'_, SoundApp>, track: usize, hz: f64) -> f64 {
     let s = h.state().engine.session();
     let t = &s.tracks[track];
-    let sound = soundcraft_mix::render_clips(s, t.id, soundcraft_time::Range::new(24_000, 72_000));
+    let sound = orion_mix::render_clips(s, t.id, orion_time::Range::new(24_000, 72_000));
     let turn = |i: usize| i as f64 * hz * std::f64::consts::TAU / RATE as f64;
     let sum = sound[0].iter().enumerate().fold((0.0, 0.0), |(a, b), (i, x)| (a + f64::from(*x) * turn(i).cos(), b + f64::from(*x) * turn(i).sin()));
     20.0 * (2.0 * sum.0.hypot(sum.1) / 48_000.0).max(1e-9).log10()
@@ -192,7 +192,7 @@ fn every_tool_selects_and_the_wheel_zooms() {
     h.run_steps(2);
     drag(&mut h, &[at, at + vec2(200.0, 60.0)]);
     let s = state(&mut h)["selection"].clone();
-    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-spectrum"))).unwrap();
+    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("orion-spectrum"))).unwrap();
     let long = s[1].as_f64().unwrap() - s[0].as_f64().unwrap();
     assert!((s[0].as_f64().unwrap() - 1.0).abs() < 0.01, "{s}");
     assert!(long < 0.7 * 2.0 * 200.0 / f64::from(r.width()), "{long}");

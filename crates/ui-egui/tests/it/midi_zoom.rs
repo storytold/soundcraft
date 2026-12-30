@@ -3,20 +3,20 @@
 use egui::accesskit::Role;
 use egui::{Modifiers, Pos2, Rect, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::ClipId;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_model::ClipId;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The editor over a MIDI clip of one bar with a note on its first beat.
 fn harness() -> (Harness<'static, SoundApp>, u64) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
     let clip = app.run("midi.new_clip", json!({"track": track, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
     app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 240})).unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("window.midi_editor", json!({"value": true})).unwrap();
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1500.0, 950.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -31,7 +31,7 @@ fn harness() -> (Harness<'static, SoundApp>, u64) {
 }
 
 fn roll(h: &Harness<'_, SoundApp>) -> Rect {
-    h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-midi-roll"))).unwrap()
+    h.ctx.data(|d| d.get_temp(egui::Id::unique("orion-midi-roll"))).unwrap()
 }
 
 fn zoom(h: &mut Harness<'_, SoundApp>) -> (Option<f64>, f64, f64) {
@@ -103,8 +103,8 @@ fn the_pencil_past_the_end_makes_the_clip_longer() {
     let s = h.state().engine.session();
     let (_, c) = s.find_clip(ClipId(clip)).unwrap();
     assert_eq!(c.length, 3 * 96_000, "to the end of the third bar");
-    let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { panic!("a MIDI clip") };
-    let bar = soundcraft_time::TICKS_PER_QUARTER * 4;
+    let orion_model::ClipContent::Midi { sequence } = &c.content else { panic!("a MIDI clip") };
+    let bar = orion_time::TICKS_PER_QUARTER * 4;
     assert!(sequence.notes.iter().any(|n| (bar * 2..bar * 3).contains(&n.start)), "with the note in it");
 }
 

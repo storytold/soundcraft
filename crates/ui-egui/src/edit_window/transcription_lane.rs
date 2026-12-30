@@ -4,9 +4,9 @@
 use super::layout::x_of;
 use super::{Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, pos2, regular, rgb, vec2};
 use crate::localization::text;
-use soundcraft_engine::cmd::transcript::{SaidInFile, of_clip};
-use soundcraft_model::{ClipId, TrackId};
-use soundcraft_time::Range;
+use orion_engine::cmd::transcript::{SaidInFile, of_clip};
+use orion_model::{ClipId, TrackId};
+use orion_time::Range;
 
 pub const LANE_H: f32 = 20.0;
 

@@ -32,14 +32,14 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     // without `run`, which does the same for the command).
     app.settle_take_tail();
     app.take_editor_edits_for_export();
-    if soundcraft_mix::uses_hardware(app.engine.session()) {
+    if orion_mix::uses_hardware(app.engine.session()) {
         // Outboard hardware plays in real time only.
         if let Err(e) = crate::relay::start_live_bounce(app, params) {
             app.ui.say(e);
         }
         return true;
     }
-    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
+    match orion_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
@@ -55,7 +55,7 @@ pub(crate) fn start_adm(app: &mut SoundApp, params: &Value) -> Result<Value, Str
         return Err("finish recording before bouncing".into());
     }
     app.take_editor_edits_for_export();
-    app.adm = Some(soundcraft_engine::cmd::adm_job(&app.export_engine(), params).map_err(|e| e.to_string())?);
+    app.adm = Some(orion_engine::cmd::adm_job(&app.export_engine(), params).map_err(|e| e.to_string())?);
     Ok(serde_json::json!({"started": true}))
 }
 
@@ -130,7 +130,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             .engine
             .transport_requests
             .iter()
-            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
+            .any(|r| matches!(r, orion_engine::TransportRequest::Record | orion_engine::TransportRequest::RecordInto(_)))
     {
         app.bounce = None;
         app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
@@ -203,7 +203,7 @@ pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
 
 /// Is a desktop publication writing `path`? Another writer onto any other file doesn't meet it.
 pub(crate) fn publishing_to(app: &SoundApp, path: &std::path::Path) -> bool {
-    app.bounce.as_ref().is_some_and(|job| job.is_publishing() && soundcraft_engine::io::same_bounce_file(job.path(), path))
+    app.bounce.as_ref().is_some_and(|job| job.is_publishing() && orion_engine::io::same_bounce_file(job.path(), path))
 }
 
 /// Apply the same publication hold to programmatic commands and menu invocations. Stopping
@@ -212,7 +212,7 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
     // A Toggle while playing is a Stop: asked as a Toggle, it would start playback again when a Stop
     // already waiting in the transport queue is applied first.
     if id == "transport.toggle" && publishing(app) && app.is_playing() {
-        app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
+        app.engine.transport_requests.push(orion_engine::TransportRequest::Stop);
         return Some(Ok(serde_json::json!({})));
     }
     let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause" | "cancel_take"));
@@ -259,7 +259,7 @@ fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
             track = track
         )),
         many => {
-            let named = many.iter().take(soundcraft_engine::io::NAMED_MISSING_AUDIO);
+            let named = many.iter().take(orion_engine::io::NAMED_MISSING_AUDIO);
             let names: Vec<String> = named.map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
             let more = many.len().saturating_sub(names.len());
             let mut names = names.join(", ");

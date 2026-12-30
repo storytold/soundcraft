@@ -1,8 +1,8 @@
 //! A track that changes between mono and stereo keeps its place between left and right.
 
+use orion_engine::Engine;
+use orion_model::{AutoParam, AutomationPoint, ChannelFormat, Session, Track, TrackId, TrackKind};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::{AutoParam, AutomationPoint, ChannelFormat, Session, Track, TrackId, TrackKind};
 
 fn track(kind: TrackKind, format: ChannelFormat) -> (Engine, TrackId) {
     let mut s = Session::default();
@@ -117,7 +117,7 @@ fn a_jump_at_the_first_point_of_a_lane_is_kept_in_mono() {
     {
         let tr = e.session_mut().track_mut(t).unwrap();
         let points = [(100, -1.0), (100, 1.0), (200, 1.0)].map(|(at, value)| AutomationPoint { at, value });
-        tr.automation.push(soundcraft_model::AutomationLane { param: AutoParam::Pan(0), points: points.to_vec(), enabled: true });
+        tr.automation.push(orion_model::AutomationLane { param: AutoParam::Pan(0), points: points.to_vec(), enabled: true });
     }
     width(&mut e, t, "mono");
     let mono = e.session().track(t).unwrap();
@@ -142,7 +142,7 @@ fn a_jump_at_the_first_time_of_a_lane_that_starts_later_reads_the_same_in_mono()
             let tr = e.session_mut().track_mut(t).unwrap();
             for (index, points) in [(0, &[(64, -1.0), (64, 1.0), (128, 1.0)][..]), (1, right)] {
                 let points = points.iter().map(|&(at, value)| AutomationPoint { at, value }).collect();
-                tr.automation.push(soundcraft_model::AutomationLane { param: AutoParam::Pan(index), points, enabled: true });
+                tr.automation.push(orion_model::AutomationLane { param: AutoParam::Pan(index), points, enabled: true });
             }
         }
         let stereo = e.session().track(t).unwrap().clone();

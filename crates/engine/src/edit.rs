@@ -5,11 +5,11 @@
 //! Placing a clip overwrites whatever is under it (like the incumbent's Slip mode); Shuffle
 //! mode also ripples later clips.
 
-use soundcraft_midi::Sequence;
-use soundcraft_model::{
+use orion_midi::Sequence;
+use orion_model::{
     AutoParam, AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, SourceId, Track, TrackId, TrackKind,
 };
-use soundcraft_time::{MAX_POSITION, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
+use orion_time::{MAX_POSITION, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Edit-state flag: the Edit cursor and selections snap to the grid in Shuffle, Slip and Spot.
@@ -185,7 +185,7 @@ pub fn limited_move(s: &Session, ids: &[ClipId], delta: Samples, dest: &[(TrackI
 
 /// The time `at` in samples at `from` Hz, in samples at `to` Hz, rounded as the length of converted audio is.
 fn at_rate(at: Samples, from: u32, to: u32) -> Samples {
-    let there = soundcraft_dsp::offline::converted_len(at.unsigned_abs(), from, to);
+    let there = orion_dsp::offline::converted_len(at.unsigned_abs(), from, to);
     Samples::try_from(there).unwrap_or(MAX_POSITION).min(MAX_POSITION) * at.signum()
 }
 
@@ -566,7 +566,7 @@ fn pair_in_order(notes: &[(i64, usize)], places: &[(i64, usize)]) -> Vec<(usize,
 
 /// The length of a note that a cut leaves at `start`, which is negative when it was played before the cut. A short
 /// one stays long enough to hear.
-fn length_after_cut(n: &soundcraft_midi::Note, start: i64) -> i64 {
+fn length_after_cut(n: &orion_midi::Note, start: i64) -> i64 {
     n.length.saturating_add(start.min(0)).max(n.length.min(TICKS_PER_QUARTER / 16))
 }
 
@@ -583,7 +583,7 @@ pub(crate) fn performance_piece(played: &Sequence, shown: &[i64], keep: impl Fn(
             return *n;
         }
         let start = n.start.saturating_sub(base);
-        soundcraft_midi::Note { start: start.min(latest(n.start)).max(0), length: length_after_cut(n, start), ..*n }
+        orion_midi::Note { start: start.min(latest(n.start)).max(0), length: length_after_cut(n, start), ..*n }
     }));
     out.ctrls.extend(played.ctrls.iter().filter(|c| keep(c.tick)).cloned());
     out.ctrls.iter_mut().for_each(|c| c.tick = place(c.tick));
@@ -793,7 +793,7 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
 }
 
 /// Gives `c` the next name of its Auto Rename scheme, when it has one, and counts the scheme up.
-fn take_auto_name(schemes: &mut std::collections::BTreeMap<u64, soundcraft_model::AutoName>, c: &mut Clip) {
+fn take_auto_name(schemes: &mut std::collections::BTreeMap<u64, orion_model::AutoName>, c: &mut Clip) {
     if let Some(scheme) = c.auto_name.and_then(|k| schemes.get_mut(&k)) {
         c.name = crate::io::StripNames::from(&*scheme).clip_name(0);
         scheme.number = scheme.number.saturating_add(1);
@@ -1090,7 +1090,7 @@ pub fn take_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
 /// sounds (muted clips stay silent). Returns false for tracks that aren't MIDI or instrument tracks.
 pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     let Some(name) = s.track(track).filter(|t| t.kind.is_midi()).map(|t| t.name.clone()) else { return false };
-    let mut merged = soundcraft_midi::Sequence::default();
+    let mut merged = orion_midi::Sequence::default();
     {
         let t = TimeCtx::of(s);
         let base = t.ticks(range.start);
@@ -2068,7 +2068,7 @@ pub fn move_clips_counted(s: &mut Session, ids: &[ClipId], delta: Samples, dest:
 /// Whether a move outside Shuffle carries automation: Shuffle leaves it where it is when Nudge or
 /// Shift moves clips without rippling.
 fn follows_moves(s: &Session) -> bool {
-    s.edit.automation_follows_edit && s.edit.edit_mode != soundcraft_model::EditMode::Shuffle
+    s.edit.automation_follows_edit && s.edit.edit_mode != orion_model::EditMode::Shuffle
 }
 
 /// The curves of `track`'s lanes with points over a clip's place, as [`move_clips`] reads them.

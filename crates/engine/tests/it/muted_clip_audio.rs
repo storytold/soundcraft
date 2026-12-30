@@ -1,10 +1,10 @@
 //! A mute is a switch: what a command makes of a muted clip still has the clip's audio.
 
 use craft_audio::AudioBuffer;
+use orion_engine::Engine;
+use orion_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackKind};
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackKind};
-use soundcraft_time::Range;
 
 /// A muted clip of a steady level on a mono track.
 fn muted_clip() -> (Engine, ClipId) {
@@ -12,9 +12,9 @@ fn muted_clip() -> (Engine, ClipId) {
     let s = e.session_mut();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Take"));
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
-    let source = soundcraft_engine::io::add_source(s, "take", buf, None, FileFormat::Wav);
+    let source = orion_engine::io::add_source(s, "take", buf, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, track, Clip { muted: true, ..Clip::audio(id, "Take", source, 0, 0, 4_800) });
+    orion_engine::edit::place_clip(s, track, Clip { muted: true, ..Clip::audio(id, "Take", source, 0, 0, 4_800) });
     (e, id)
 }
 
@@ -31,7 +31,7 @@ fn a_muted_clip_that_gets_new_audio_can_be_unmuted() {
         let clip = &e.session().tracks[0].clips()[0];
         assert!(clip.muted && clip.source() != old, "{command}: new audio, still muted");
         e.session_mut().find_clip_mut(id).unwrap().muted = false;
-        let heard = soundcraft_mix::render_clips(e.session(), track, Range::new(0, 4_800));
+        let heard = orion_mix::render_clips(e.session(), track, Range::new(0, 4_800));
         assert!(heard[0].iter().all(|x| (x - 0.25).abs() < 1e-4), "{command}: {:?}", &heard[0][..4]);
     }
 }

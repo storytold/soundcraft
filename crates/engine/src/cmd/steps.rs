@@ -4,10 +4,10 @@ use super::midi::{note_map, seq_mut, seq_ref, sort_notes_by};
 use super::{CommandSpec, always, bad, clip_id};
 
 use crate::{Engine, Result, cmd};
+use orion_midi::Note;
+use orion_model::ClipId;
+use orion_time::TICKS_PER_QUARTER;
 use serde_json::{Value, json};
-use soundcraft_midi::Note;
-use soundcraft_model::ClipId;
-use soundcraft_time::TICKS_PER_QUARTER;
 use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<CommandSpec> {

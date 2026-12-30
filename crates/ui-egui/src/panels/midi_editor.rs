@@ -9,12 +9,12 @@ use crate::SoundApp;
 use crate::shortcuts::{Press, deletes_notes, pressed_for_itself};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::cmd::{MidiEditorTool, MidiEditorView};
+use orion_midi::Note;
+use orion_midi::harmony::Key as MusicKey;
+use orion_model::{ClipContent, ClipId, Session, Tool, TrackId};
+use orion_time::TICKS_PER_QUARTER;
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
-use soundcraft_midi::Note;
-use soundcraft_midi::harmony::Key as MusicKey;
-use soundcraft_model::{ClipContent, ClipId, Session, Tool, TrackId};
-use soundcraft_time::TICKS_PER_QUARTER;
 
 const KEY_W: f32 = 48.0;
 /// A pitch's row before any zoom, in points.
@@ -131,7 +131,7 @@ pub struct VelocityDrag {
     pub notes: usize,
     /// Each target note as the drag last left it. A target that no longer matches was changed by
     /// something else (an undo that re-sorts the notes or restores a velocity), so the drag ends.
-    pub expect: Vec<soundcraft_midi::Note>,
+    pub expect: Vec<orion_midi::Note>,
     /// `targets` and the selection as they were when the drag's undo step began. Taking that step
     /// back puts the notes in the places they had then.
     pub step_places: (Vec<usize>, Vec<usize>),
@@ -230,17 +230,13 @@ pub(crate) fn tick_audition(app: &mut SoundApp, hidden: bool) {
 
 /// A Play, Stop or Locate cancelled the auditions still waiting; `later` were asked for after it (see
 /// [`audition`]).
-pub(crate) fn audition_cancelled(app: &mut SoundApp, later: &[soundcraft_engine::TransportRequest]) {
+pub(crate) fn audition_cancelled(app: &mut SoundApp, later: &[orion_engine::TransportRequest]) {
     audition::cancelled(app, later);
 }
 
 /// A Locate while stopped ends a note the pointer holds; its release joins `waiting` (see
 /// [`audition`]).
-pub(crate) fn audition_located(
-    app: &mut SoundApp,
-    waiting: &mut Vec<soundcraft_engine::TransportRequest>,
-    later: &[soundcraft_engine::TransportRequest],
-) {
+pub(crate) fn audition_located(app: &mut SoundApp, waiting: &mut Vec<orion_engine::TransportRequest>, later: &[orion_engine::TransportRequest]) {
     audition::located(app, waiting, later);
 }
 
@@ -600,13 +596,12 @@ fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
 fn reference_notes(s: &Session, edited: ClipId, edited_track: TrackId, base_tick: i64, len_ticks: i64) -> impl Iterator<Item = RefNote> + '_ {
     let range = s.find_clip(edited).map(|(_, c)| c.range());
     let sr = s.sample_rate;
-    let clips = soundcraft_engine::cmd::midi_reference_tracks(s)
-        .into_iter()
-        .filter_map(move |id| s.track(id).filter(|t| t.id != edited_track))
-        .flat_map(move |track| {
+    let clips = orion_engine::cmd::midi_reference_tracks(s).into_iter().filter_map(move |id| s.track(id).filter(|t| t.id != edited_track)).flat_map(
+        move |track| {
             let ink = reference_ink(track.color);
             track.clips().iter().filter(move |c| range.is_some_and(|r| c.range().overlaps(&r))).map(move |c| (ink, c))
-        });
+        },
+    );
     clips.flat_map(move |(ink, other)| {
         let notes = match &other.content {
             ClipContent::Midi { sequence } => sequence.notes.as_slice(),
@@ -662,7 +657,7 @@ fn trimmed(start: i64, length: i64, end: NoteEnd, dx: i64, grid_ticks: i64, room
 
 /// The span note `i` may grow into by trimming: up to its neighbours of the same pitch and
 /// channel, so a trim never makes two notes overlap. Notes that already overlap keep doing so.
-fn trim_room(notes: &[soundcraft_midi::Note], i: usize) -> (i64, i64) {
+fn trim_room(notes: &[orion_midi::Note], i: usize) -> (i64, i64) {
     let Some(n) = notes.get(i) else { return (0, i64::MAX) };
     let same = notes.iter().enumerate().filter(|(j, m)| *j != i && m.pitch == n.pitch && m.channel == n.channel).map(|(_, m)| m);
     let (mut lo, mut hi) = (0, i64::MAX);
@@ -682,7 +677,7 @@ fn trim_room(notes: &[soundcraft_midi::Note], i: usize) -> (i64, i64) {
 
 /// The selection after the engine re-sorted the notes: the edited one at `edited`, and each of
 /// `others` wherever it is now.
-fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note], edited: usize) -> Vec<usize> {
+fn reselected(notes: &[orion_midi::Note], others: &[orion_midi::Note], edited: usize) -> Vec<usize> {
     let mut selected = vec![edited];
     for other in others {
         if let Some(i) = notes.iter().enumerate().position(|(i, n)| n == other && !selected.contains(&i)) {
@@ -697,7 +692,7 @@ fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note],
 /// The piano roll's geometry: where it is drawn and how ticks and pitches map onto it.
 #[derive(Clone, Copy)]
 struct Roll<'a> {
-    sequence: &'a soundcraft_midi::Sequence,
+    sequence: &'a orion_midi::Sequence,
     roll: Rect,
     keys: Rect,
     vel: Rect,
@@ -1004,7 +999,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         len_ticks,
         scroll,
         grid_ticks,
-        free: !soundcraft_engine::cmd::midi_editor_magnet(app.engine.session()),
+        free: !orion_engine::cmd::midi_editor_magnet(app.engine.session()),
         rows,
         left,
         row_h,
@@ -1013,7 +1008,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     };
     let busy = own_window && others::press(app, ui, &g, cid);
     let painter = ui.painter().with_clip_rect(roll.union(keys));
-    draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window, soundcraft_engine::cmd::midi_editor_key(&s));
+    draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window, orion_engine::cmd::midi_editor_key(&s));
     // Other tracks' notes behind the edited ones; they take no part in editing.
     if own_window {
         others::draw(app, &painter, &g, &s, (cid, base_tick));
@@ -1037,7 +1032,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     note_keys(app, ui, &g.with_notes_of(&after_pointer, cid), cid);
     let after_keys = app.engine.session_arc();
     note_actions::keys(app, ui, &g.with_notes_of(&after_keys, cid), cid);
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("orion-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
     lanes::show(app, ui, &g, cid, lane_area, full.min.x, base);
@@ -1130,7 +1125,7 @@ fn playhead_text(tick: i64) -> String {
 
 /// The reference tracks shown behind `edited_track`'s clip.
 fn shown_tracks(s: &Session, edited_track: TrackId) -> Vec<TrackId> {
-    soundcraft_engine::cmd::midi_reference_tracks(s).into_iter().filter(|id| *id != edited_track).collect()
+    orion_engine::cmd::midi_reference_tracks(s).into_iter().filter(|id| *id != edited_track).collect()
 }
 
 /// The `shown` tracks by name, or `None` when there are none.
@@ -1288,7 +1283,7 @@ fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 
 /// The empty state: a prompt that adds a clip on the selected MIDI track when clicked.
 fn empty_state(app: &mut SoundApp, ui: &mut Ui, full: Rect, header: Rect) {
     // With no roll on screen, its shortcuts go back to the Edit window.
-    ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("soundcraft-midi-roll")));
+    ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("orion-midi-roll")));
     let t = Tokens::current();
     let track = {
         let s = app.engine.session();
@@ -1313,7 +1308,7 @@ fn empty_state(app: &mut SoundApp, ui: &mut Ui, full: Rect, header: Rect) {
 /// The grid step in ticks, from the Edit window's grid value.
 fn grid_ticks_of(app: &SoundApp) -> i64 {
     match app.engine.session().edit.grid {
-        soundcraft_time::GridValue::Note { value, dotted, triplet } => {
+        orion_time::GridValue::Note { value, dotted, triplet } => {
             let mut g = value.ticks();
             if dotted {
                 g = g * 3 / 2;
@@ -1350,7 +1345,7 @@ fn toolbar_width(app: &SoundApp) -> f32 {
 /// even that row is too narrow, wraps onto more lines. Returns its left edge and its bottom.
 /// The magnet of the MIDI Editor: notes go to its grid, or move freely. Its width.
 fn magnet_button(app: &mut SoundApp, ui: &mut Ui) -> f32 {
-    let on = soundcraft_engine::cmd::midi_editor_magnet(app.engine.session());
+    let on = orion_engine::cmd::midi_editor_magnet(app.engine.session());
     let resp = crate::widgets::icon_button(ui, vec2(22.0, 18.0), "magnet", on, "Magnet: notes go to the grid; without it they move freely (J)");
     if resp.clicked() {
         let _ = app.run("midi.editor_magnet", json!({}));
@@ -1393,7 +1388,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
         // The fretboard always names the notes on its neck.
         if MidiEditorView::current(app.engine.session()) != MidiEditorView::Fretboard {
             ui.separator();
-            let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+            let mut names = orion_engine::cmd::midi_editor_note_names(app.engine.session());
             if ui.checkbox(&mut names, crate::localization::text("Show Note Names")).changed() {
                 let _ = app.run("midi.editor_note_names", json!({"value": names}));
             }
@@ -1491,7 +1486,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
 /// not a note value (timecode, say) the editor snaps to sixteenths, and the menu says so.
 pub(crate) fn grid_menu(app: &mut SoundApp, ui: &mut Ui, other: &str) -> f32 {
     use crate::toolbar::{note_value_id, note_value_name};
-    use soundcraft_time::{GridValue, NoteValue};
+    use orion_time::{GridValue, NoteValue};
     let current = match app.engine.session().edit.grid {
         GridValue::Note { value, dotted, triplet } => Some((value, dotted, triplet)),
         _ => None,
@@ -1550,13 +1545,7 @@ const NO_NOTE_GRID: &str = "The session's grid is not a note value; the editor s
 const BAR: i64 = TICKS_PER_QUARTER * 4;
 
 /// Background rows, piano keys and the grid.
-fn draw_roll_background(
-    painter: &egui::Painter,
-    g: &Roll<'_>,
-    (tempo, base): (&soundcraft_time::TempoMap, i64),
-    numbers: bool,
-    key: Option<MusicKey>,
-) {
+fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>, (tempo, base): (&orion_time::TempoMap, i64), numbers: bool, key: Option<MusicKey>) {
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, row_h, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
@@ -1582,7 +1571,7 @@ fn draw_roll_background(
             painter.text(
                 pos2(key.max.x - 3.0, key.center().y),
                 Align2::RIGHT_CENTER,
-                soundcraft_midi::note_name(pitch as u8),
+                orion_midi::note_name(pitch as u8),
                 regular(8.0),
                 Color32::from_rgb(40, 40, 40),
             );
@@ -1654,14 +1643,14 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     let Roll { sequence, grid_ticks, .. } = *g;
     // Notes.
     let drag = app.midi.drag.clone();
-    let held = soundcraft_engine::cmd::midi_editor_held_key(app.engine.session());
+    let held = orion_engine::cmd::midi_editor_held_key(app.engine.session());
     // A move shifts every selected note by one delta, held back so the earliest stops at tick 0, as
     // the engine applies it: draw the notes where the release will put them.
     let move_dx = drag
         .as_ref()
         .filter(|d| d.trim.is_none())
         .map_or(0, |d| others::hold_back(app, shared_delta(&sequence.notes, &app.midi.selected, d.dx_ticks)));
-    let names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+    let names = orion_engine::cmd::midi_editor_note_names(app.engine.session());
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         let sel = app.midi.selected.contains(&i);
@@ -1691,7 +1680,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         }
         let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
         // A muted note is an empty outline, struck through.
-        let muted = soundcraft_midi::is_muted(n);
+        let muted = orion_midi::is_muted(n);
         let edge = if sel { Color32::WHITE } else { base.gamma_multiply(0.75) };
         let (fill, edge) = if muted { (fill.gamma_multiply(if sel { 0.35 } else { 0.12 }), edge) } else { (fill, Color32::BLACK) };
         g.draw_note(painter, g.note_rect(st, ln, p), fill, edge);
@@ -1727,7 +1716,7 @@ fn draw_note_name(painter: &egui::Painter, note: Rect, pitch: u8, fill: Color32)
         return;
     }
     let ink = crate::mix_window::ink_on(fill);
-    let name = painter.layout_no_wrap(soundcraft_midi::note_name(pitch), regular(size), ink);
+    let name = painter.layout_no_wrap(orion_midi::note_name(pitch), regular(size), ink);
     if name.size().x + NAME_PAD * 2.0 <= seen.width() {
         painter.with_clip_rect(seen).galley(pos2(seen.min.x + NAME_PAD, note.center().y - name.size().y / 2.0), name, ink);
     }
@@ -1735,14 +1724,14 @@ fn draw_note_name(painter: &egui::Painter, note: Rect, pitch: u8, fill: Color32)
 
 /// `dx` ticks for the `selected` notes as one move shifts them: held back so the earliest selected
 /// note stops at tick 0 and the notes keep their spacing (`midi.notes_move` does the same).
-fn shared_delta(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64) -> i64 {
+fn shared_delta(notes: &[orion_midi::Note], selected: &[usize], dx: i64) -> i64 {
     selected.iter().filter_map(|&i| notes.get(i)).map(|n| n.start).min().map_or(dx, |earliest| dx.max(earliest.saturating_neg().min(0)))
 }
 
 /// Whether a copy drag of the selection by `dx` ticks and `dy` semitones adds any note, as the
 /// engine adds them: a copy held back at tick 0 or at the pitch range's edges onto its own note, or
 /// one that starts at or past the clip's end (`len_ticks`), is left out.
-fn moves_any(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64, dy: i64, len_ticks: i64) -> bool {
+fn moves_any(notes: &[orion_midi::Note], selected: &[usize], dx: i64, dy: i64, len_ticks: i64) -> bool {
     let dx = shared_delta(notes, selected, dx);
     selected
         .iter()
@@ -1795,7 +1784,7 @@ fn note_pointer(
     {
         return;
     }
-    let held = soundcraft_engine::cmd::midi_editor_held_key(app.engine.session());
+    let held = orion_engine::cmd::midi_editor_held_key(app.engine.session());
     let in_key = held.is_some();
     // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
     // left a narrow note or its trim zone: hit-test where the button went down, not where it is now.
@@ -2136,8 +2125,7 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     let id = ui.scope_id().with("midi_piano_keys");
     let cursor = app.midi.key.unwrap_or(60);
     let resp = ui.interact(g.keys, id, Sense::click_and_drag());
-    let name =
-        crate::localized_format!("Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it", key = soundcraft_midi::note_name(cursor));
+    let name = crate::localized_format!("Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it", key = orion_midi::note_name(cursor));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     if resp.has_focus() {
         // Up and Down choose a key here; they do not move egui's focus to another widget.
@@ -2161,7 +2149,7 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
             } else if y + g.row_h > g.roll.max.y {
                 app.midi.scroll += y + g.row_h - g.roll.max.y;
             }
-            announce(app, soundcraft_midi::note_name(u8::try_from(next).unwrap_or(60)));
+            announce(app, orion_midi::note_name(u8::try_from(next).unwrap_or(60)));
         }
     }
     // The pointer holds a key while the button is down on the keys and the pointer is over them.
@@ -2237,7 +2225,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
                 cid,
                 false,
                 "midi.notes_move",
-                json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi, "in_key": semi.abs() < 12 && soundcraft_engine::cmd::midi_editor_held_key(app.engine.session()).is_some()}),
+                json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi, "in_key": semi.abs() < 12 && orion_engine::cmd::midi_editor_held_key(app.engine.session()).is_some()}),
             );
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
@@ -2269,7 +2257,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
         let col = if app.midi.selected.contains(&i) {
             Color32::WHITE
-        } else if soundcraft_midi::is_muted(n) {
+        } else if orion_midi::is_muted(n) {
             base.gamma_multiply(0.35)
         } else {
             base
@@ -2395,7 +2383,7 @@ impl MidiEditorState {
     /// velocity.
     fn velocity_gesture(
         &mut self,
-        notes: &[soundcraft_midi::Note],
+        notes: &[orion_midi::Note],
         x_of: impl Fn(i64) -> f32,
         vel: Rect,
         ptr: LanePointer,
@@ -2426,7 +2414,7 @@ impl MidiEditorState {
 /// an ended drag.
 fn begin_velocity_drag(
     selected: &mut Vec<usize>,
-    notes: &[soundcraft_midi::Note],
+    notes: &[orion_midi::Note],
     x_of: impl Fn(i64) -> f32,
     press: egui::Pos2,
     add: bool,
@@ -2434,7 +2422,7 @@ fn begin_velocity_drag(
     let Some(grab) = select_velocity_stem(selected, notes, x_of, press, add) else { return VelocityDrag::default() };
     let mut targets = velocity_targets(grab, selected);
     targets.retain(|&i| i < notes.len());
-    let expect: Vec<soundcraft_midi::Note> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
+    let expect: Vec<orion_midi::Note> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
     let start = expect.iter().map(|n| n.velocity).collect();
     VelocityDrag { targets, start, press_y: press.y, notes: notes.len(), expect, ..Default::default() }
 }
@@ -2444,7 +2432,7 @@ fn begin_velocity_drag(
 /// press is away from every stem.
 fn select_velocity_stem(
     selected: &mut Vec<usize>,
-    notes: &[soundcraft_midi::Note],
+    notes: &[orion_midi::Note],
     x_of: impl Fn(i64) -> f32,
     press: egui::Pos2,
     add: bool,
@@ -2463,7 +2451,7 @@ fn select_velocity_stem(
 /// One frame of a velocity drag with the pointer at height `y` over the lane `vel`: the
 /// velocities to set, when they differ from the notes' own. Ends the drag for good when the clip
 /// gained or lost notes since the press, or a target note is no longer as the drag left it.
-fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], vel: Rect, y: f32) -> Option<Vec<i64>> {
+fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[orion_midi::Note], vel: Rect, y: f32) -> Option<Vec<i64>> {
     if drag.targets.is_empty() {
         return None;
     }
@@ -2516,7 +2504,7 @@ fn drag_values(start: &[u8], delta: i64) -> Vec<i64> {
 /// an unselected one at the same distance (a chord's stems sit on top of each other). When the
 /// note found isn't selected, the last note with its start and pitch stands in for it: a synth
 /// plays that one, as the Step Sequencer shows it.
-fn velocity_stem_at(notes: &[soundcraft_midi::Note], selected: &[usize], x_of: impl Fn(i64) -> f32, x: f32) -> Option<usize> {
+fn velocity_stem_at(notes: &[orion_midi::Note], selected: &[usize], x_of: impl Fn(i64) -> f32, x: f32) -> Option<usize> {
     let found = notes
         .iter()
         .enumerate()
@@ -2563,7 +2551,7 @@ mod tests {
     #[test]
     fn a_pasted_note_does_not_take_the_string_of_the_note_it_lands_on() {
         for shorter_by in [-10, 0, 10] {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
             let clip = app.run("midi.new_clip", json!({"track": track})).unwrap()["clip"].as_u64().unwrap();
             app.run("midi.fret_write", json!({"clip": clip, "string": 2, "fret": 5, "start_ticks": 0, "length_ticks": 480})).unwrap();
@@ -2639,7 +2627,7 @@ mod tests {
 
     #[test]
     fn a_trim_stops_at_the_next_note_of_the_same_pitch() {
-        let note = |pitch, start, length| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length };
+        let note = |pitch, start, length| orion_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length };
         // C at 0–480, C at 960–1440, and a D across both that must not limit them.
         let notes = [note(60, 0, 480), note(60, 960, 480), note(62, 0, 2000)];
         let (s, l) = trimmed(0, 480, NoteEnd::End, 5000, 120, trim_room(&notes, 0));
@@ -2659,7 +2647,7 @@ mod tests {
 
     #[test]
     fn the_other_selected_notes_stay_selected_after_a_re_sort() {
-        let note = |start| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
+        let note = |start| orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
         // The note trimmed from 300 now sorts first; the selected note at 100 moved up a place.
         let notes = [note(50), note(100), note(200)];
         assert_eq!(reselected(&notes, &[note(200)], 0), [0, 2]);
@@ -2667,7 +2655,7 @@ mod tests {
 
     #[test]
     fn a_velocity_drag_changes_the_selected_notes() {
-        let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
+        let note = |pitch, start| orion_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 10 };
         // A C-major chord at 0 and single notes after it; one point per tick.
         let notes = [note(60, 0), note(64, 0), note(67, 0), note(60, 100), note(62, 200)];
         let x_of = |t: i64| t as f32;
@@ -2684,15 +2672,15 @@ mod tests {
     }
 
     /// Notes at ticks 0, 100, 200, … with the given velocities, one point per tick.
-    fn vel_notes(vels: &[u8]) -> Vec<soundcraft_midi::Note> {
+    fn vel_notes(vels: &[u8]) -> Vec<orion_midi::Note> {
         vels.iter()
             .enumerate()
-            .map(|(i, &velocity)| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 100 * i as i64, length: 10 })
+            .map(|(i, &velocity)| orion_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 100 * i as i64, length: 10 })
             .collect()
     }
 
     /// Runs one drag frame at height `y` and applies what it sends, as the engine would.
-    fn drag_to(drag: &mut VelocityDrag, notes: &mut [soundcraft_midi::Note], vel: Rect, y: f32) {
+    fn drag_to(drag: &mut VelocityDrag, notes: &mut [orion_midi::Note], vel: Rect, y: f32) {
         if let Some(values) = velocity_drag_step(drag, notes, vel, y) {
             for (&i, v) in drag.targets.iter().zip(values) {
                 notes[i].velocity = v as u8;
@@ -2720,7 +2708,7 @@ mod tests {
     #[test]
     fn pressing_the_shared_stem_of_two_stacked_notes_raises_the_one_a_synth_plays() {
         let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
-        let note = |velocity| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 0, length: 240 };
+        let note = |velocity| orion_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 0, length: 240 };
         let mut notes = vec![note(80), note(100)];
         let mut selected = Vec::new();
         let press = pos2(0.0, 90.0);
@@ -2730,7 +2718,7 @@ mod tests {
         drag_to(&mut drag, &mut notes, vel, press.y - 60.0);
         assert_eq!((notes[0].velocity, notes[1].velocity), (80, 127), "the raised note is the last one in the sequence");
         // A chord's other pitches are not swept in: only the same start and pitch count.
-        let chord = [soundcraft_midi::Note { pitch: 64, ..note(90) }, note(80), note(100)];
+        let chord = [orion_midi::Note { pitch: 64, ..note(90) }, note(80), note(100)];
         assert_eq!(velocity_stem_at(&chord, &[], |t| t as f32, 0.0), Some(0), "the chord's first pitch stays the pick");
     }
 
@@ -2785,7 +2773,7 @@ mod tests {
     #[test]
     fn an_undo_that_re_sorts_the_notes_ends_the_velocity_drag() {
         let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
-        let note = |pitch, velocity| soundcraft_midi::Note { pitch, velocity, release_velocity: 64, channel: 0, start: 0, length: 10 };
+        let note = |pitch, velocity| orion_midi::Note { pitch, velocity, release_velocity: 64, channel: 0, start: 0, length: 10 };
         let mut notes = vec![note(60, 100), note(62, 50)];
         let mut selected = vec![0];
         let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, pos2(0.0, 60.0), false);
@@ -2803,8 +2791,8 @@ mod tests {
 
     #[test]
     fn a_release_in_the_frame_notes_are_deleted_leaves_the_other_notes_alone() {
-        use soundcraft_model::{ChannelFormat, TrackKind};
-        let mut e = soundcraft_engine::Engine::default();
+        use orion_model::{ChannelFormat, TrackKind};
+        let mut e = orion_engine::Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
         for (start, v) in [(0, 100), (480, 50)] {
@@ -2833,10 +2821,10 @@ mod tests {
 
     #[test]
     fn a_cancelled_velocity_drag_that_shares_or_splits_its_undo_step_still_restores_the_velocity() {
-        use soundcraft_model::{ChannelFormat, TrackKind};
+        use orion_model::{ChannelFormat, TrackKind};
         // An automation pass holds every edit in its own step; without one, the command below splits the drag in two.
         for hold in [Some("pass"), None] {
-            let mut e = soundcraft_engine::Engine::default();
+            let mut e = orion_engine::Engine::default();
             let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
             let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
             // The quieter of two notes in one place is dragged past the other; they keep their places.
@@ -2865,8 +2853,8 @@ mod tests {
 
     #[test]
     fn the_selection_stays_on_a_note_a_velocity_edit_raises_past_another() {
-        use soundcraft_model::{ChannelFormat, TrackKind};
-        let mut e = soundcraft_engine::Engine::default();
+        use orion_model::{ChannelFormat, TrackKind};
+        let mut e = orion_engine::Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
         // Two notes identical except for velocity; the quieter is selected and raised past the other.
@@ -2915,7 +2903,7 @@ mod tests {
 
     #[test]
     fn a_move_preview_holds_back_at_tick_zero_as_the_engine_does() {
-        let note = |start| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
+        let note = |start| orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
         let notes = [note(0), note(480), note(960)];
         assert_eq!(shared_delta(&notes, &[0, 1], -480), 0, "the earliest selected note is already at 0");
         let dx = shared_delta(&notes, &[1, 2], -960);
@@ -2925,7 +2913,7 @@ mod tests {
 
     #[test]
     fn a_drag_held_back_at_the_edges_moves_nothing() {
-        let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
+        let note = |pitch, start| orion_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
         let notes = [note(60, 0), note(127, 480)];
         assert!(!moves_any(&notes, &[0], -480, 0, 3840), "held at tick 0");
         assert!(!moves_any(&notes, &[1], 0, 3, 3840), "held at the top pitch");
@@ -2937,13 +2925,13 @@ mod tests {
 
     #[test]
     fn reference_notes_keep_their_time_inside_the_edited_clip_only() {
-        use soundcraft_model::{ChannelFormat, TrackKind};
-        let mut e = soundcraft_engine::Engine::default();
+        use orion_model::{ChannelFormat, TrackKind};
+        let mut e = orion_engine::Engine::default();
         let keys = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let pad = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("Pad"));
         let sr = e.session().sample_rate;
         let bar = e.session().tempo.tick_to_samples(TICKS_PER_QUARTER * 4, sr);
-        let clip = |e: &mut soundcraft_engine::Engine, track: TrackId, start, end| {
+        let clip = |e: &mut orion_engine::Engine, track: TrackId, start, end| {
             ClipId(e.execute("midi.new_clip", &json!({"track": track.0, "start": start, "end": end})).unwrap()["clip"].as_u64().unwrap())
         };
         // Keys edits bars 2–3; Pad's clip runs over bars 1–4.
@@ -2994,14 +2982,14 @@ mod tests {
 
     impl NoteRig {
         fn new() -> NoteRig {
-            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
             app.ui.show_midi_editor = true;
             let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
             app.run("edit.select", json!({"clips": [clip]})).unwrap();
             app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
             app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
             let track = app.engine.session().find_clip(ClipId(clip)).unwrap().0;
-            let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+            let mut player = orion_playback::Player::new(app.engine.session_arc());
             player.silent = false;
             app.player = Some(player);
             let ctx = egui::Context::default();
@@ -3010,7 +2998,7 @@ mod tests {
             for _ in 0..6 {
                 rig.frame(vec![]);
             }
-            let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+            let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("orion-midi-body"))).unwrap();
             rig.at = pos2(body.left() + 200.0, body.top() + 60.0);
             // Draw the note, then work on it with Select.
             rig.down();
@@ -3114,7 +3102,7 @@ mod tests {
     }
 
     /// Every clip but `open`, as it is.
-    fn other_clips(rig: &NoteRig, open: ClipId) -> Vec<soundcraft_model::Clip> {
+    fn other_clips(rig: &NoteRig, open: ClipId) -> Vec<orion_model::Clip> {
         rig.app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.id != open).cloned().collect()
     }
 
@@ -3153,7 +3141,7 @@ mod tests {
         for lane in [false, true] {
             let (mut rig, open) = second_clip_in("piano_roll", &[60, 64]);
             if lane {
-                let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+                let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("orion-midi-body"))).unwrap();
                 rig.frame(vec![egui::Event::PointerMoved(pos2(rig.at.x, body.max.y - VEL_H / 2.0))]);
             }
             let before = other_clips(&rig, open);
@@ -3247,7 +3235,7 @@ mod tests {
         rig.frame(vec![]);
         rig.frame(vec![]);
         let list = rig.ctx.memory(|m| m.area_rect(egui::Id::unique(crate::panels::windows::EVENT_LIST))).unwrap();
-        let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+        let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("orion-midi-body"))).unwrap();
         // Onto the roll by its title bar, away from its close button.
         let grip = pos2(list.left() + 60.0, list.top() + 10.0);
         let to = grip + (body.center() - list.center());
@@ -3486,7 +3474,7 @@ mod tests {
     /// or the note would be left sounding.
     #[test]
     fn a_stopped_locate_releases_a_note_still_waiting_to_go_out() {
-        use soundcraft_engine::TransportRequest as R;
+        use orion_engine::TransportRequest as R;
         let mut rig = NoteRig::new();
         rig.app.last_rev = rig.app.engine.revision.wrapping_sub(1);
         audition::press(&mut rig.app, rig.track, 60, 100);

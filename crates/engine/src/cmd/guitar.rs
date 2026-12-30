@@ -1,16 +1,16 @@
 //! The guitar rig: which pedals, amplifiers and cabinets an insert's Orion Guitar has, in what order, and how they are set.
 //!
 //! The rig is the insert's state, so it is saved, copied, undone and bounced with it. The one that plays follows the session
-//! (`soundcraft_mix::follow_rigs`); its levels are ordinary parameters (`mix.insert_param`, `input` and `output`).
+//! (`orion_mix::follow_rigs`); its levels are ordinary parameters (`mix.insert_param`, `input` and `output`).
 
 use super::{CommandSpec, bad, has_selection, str_param};
 use crate::{Engine, Result, cmd};
+use orion_dsp::plugins::guitar::catalog::{Effect, effects};
+use orion_dsp::plugins::guitar::rig::{MOST, Node, Rig};
+use orion_dsp::plugins::guitar::rigs::RIGS;
+use orion_dsp::plugins::guitar::{ID, INFO};
+use orion_model::{INSERT_SLOTS, Insert, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::plugins::guitar::catalog::{Effect, effects};
-use soundcraft_dsp::plugins::guitar::rig::{MOST, Node, Rig};
-use soundcraft_dsp::plugins::guitar::rigs::RIGS;
-use soundcraft_dsp::plugins::guitar::{ID, INFO};
-use soundcraft_model::{INSERT_SLOTS, Insert, TrackId};
 use std::path::Path;
 
 const RIG: &str = "mix.guitar_rig";

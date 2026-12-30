@@ -6,24 +6,23 @@
 use egui::accesskit::{Live, Role, Toggled};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
+use orion_model::ClipId;
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_model::ClipId;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 type AppHarness = Harness<'static, SoundApp>;
 
 fn harness(open: impl FnOnce(&mut SoundApp)) -> AppHarness {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     open(&mut app);
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -117,7 +116,7 @@ fn fades_lists_its_shapes_as_radio_buttons_with_the_chosen_one_checked() {
     let dialog = h.get_by_role_and_label(Role::Dialog, "Fades");
     let radios: Vec<(String, Option<Toggled>)> =
         dialog.query_all_by_role(Role::RadioButton).filter_map(|n| n.accesskit_node().label().map(|l| (l, n.accesskit_node().toggled()))).collect();
-    let shapes: Vec<&str> = soundcraft_model::FadeShape::ALL.iter().map(|s| s.label()).collect();
+    let shapes: Vec<&str> = orion_model::FadeShape::ALL.iter().map(|s| s.label()).collect();
     for shape in &shapes {
         assert!(radios.iter().any(|(name, _)| name.starts_with(shape)), "{shape} is a radio button: {radios:?}");
     }
@@ -143,7 +142,7 @@ fn fades_picks_a_shape_and_runs_by_keyboard_alone() {
         press(&mut h, Key::Tab);
         seen.push(focused_name(&h).unwrap_or_default());
     }
-    for _ in 0..soundcraft_model::FadeShape::ALL.len() {
+    for _ in 0..orion_model::FadeShape::ALL.len() {
         if focused_name(&h).is_some_and(|n| n.starts_with("Linear")) {
             break;
         }
@@ -168,16 +167,16 @@ fn fades_picks_a_shape_and_runs_by_keyboard_alone() {
 }
 
 /// The notes (pitch, start tick) of MIDI clip `id`.
-fn notes(app: &SoundApp, id: soundcraft_model::ClipId) -> Vec<(u8, i64)> {
+fn notes(app: &SoundApp, id: orion_model::ClipId) -> Vec<(u8, i64)> {
     match &app.engine.session().find_clip(id).expect("the clip").1.content {
-        soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| (n.pitch, n.start)).collect(),
+        orion_model::ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| (n.pitch, n.start)).collect(),
         _ => Vec::new(),
     }
 }
 
 #[test]
 fn quantize_strength_moves_an_off_grid_note_by_the_typed_share_from_the_keyboard() {
-    let grid = soundcraft_time::TICKS_PER_QUARTER / 4; // the command's default grid, a sixteenth
+    let grid = orion_time::TICKS_PER_QUARTER / 4; // the command's default grid, a sixteenth
     let mut clip = None;
     let mut h = harness(|app| {
         let id = app
@@ -186,7 +185,7 @@ fn quantize_strength_moves_an_off_grid_note_by_the_typed_share_from_the_keyboard
             .tracks
             .iter()
             .flat_map(|t| t.clips())
-            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
+            .find(|c| matches!(&c.content, orion_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
             .map(|c| c.id)
             .expect("the demo has a MIDI clip with notes");
         // Put its first note 40 ticks after a grid line: full strength would move it back 40, half strength 20.
@@ -229,7 +228,7 @@ fn alt_click_on_cancel_still_cancels() {
 #[test]
 fn the_footer_buttons_follow_the_interface_language() {
     let h = harness(|app| {
-        app.ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+        app.ui.language = orion_ui_egui::localization::Language::PortugueseBrazil;
         menus::invoke_menu(app, "edit.shift", "Edit > Shift...");
     });
     assert!(h.query_by_role_and_label(Role::Button, "Cancelar").is_some(), "Cancel is shown in the interface language");
@@ -246,7 +245,7 @@ fn a_typed_plus_number_is_the_value_not_an_addition() {
             .tracks
             .iter()
             .flat_map(|t| t.clips())
-            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
+            .find(|c| matches!(&c.content, orion_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
             .map(|c| c.id)
             .expect("the demo has a MIDI clip with notes");
         app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
@@ -419,7 +418,7 @@ fn elastic_properties_sets_clips_that_differ_to_the_typed_ratio_and_leaves_midi_
 /// The menu item is on while a track is selected, and its shortcut always runs.
 #[test]
 fn elastic_properties_without_an_audio_clip_says_so_and_runs_nothing() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let midi = app.engine.session().track_by_name("Keys").unwrap().clips()[0].id;
     for clips in [vec![], vec![midi]] {
         app.run("edit.select_none", json!({})).unwrap();
@@ -488,7 +487,7 @@ fn elastic_properties_stays_open_when_the_longer_clips_would_cover_each_other() 
     type_over(&mut h, "0.5");
     press(&mut h, Key::Enter);
     assert_eq!(h.state().dialogs.open_name(), None, "a ratio that leaves them room goes through");
-    let ratios: Vec<_> = clips.iter().map(|id| soundcraft_engine::cmd::elastic_ratio(h.state().engine.session(), *id)).collect();
+    let ratios: Vec<_> = clips.iter().map(|id| orion_engine::cmd::elastic_ratio(h.state().engine.session(), *id)).collect();
     assert_eq!(ratios, [Some(0.5); 3]);
 }
 
@@ -528,7 +527,7 @@ fn elastic_properties_takes_a_refused_ratio_again_once_the_session_changed() {
     assert!(!h.state().ui.status.contains("outside"), "also from the status line: {}", h.state().ui.status);
     press(&mut h, Key::Enter);
     assert_eq!(h.state().dialogs.open_name(), None, "OK takes the same ratio now");
-    assert_eq!(soundcraft_engine::cmd::elastic_ratio(h.state().engine.session(), clips[0]), Some(0.05));
+    assert_eq!(orion_engine::cmd::elastic_ratio(h.state().engine.session(), clips[0]), Some(0.05));
 }
 
 /// A session can be open without one of its audio files.

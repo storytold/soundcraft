@@ -4,10 +4,10 @@ use super::{Drawn, Place, ScoreEditor, Shown, Tool, on_selected, run, ticks};
 use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use orion_engine::score::{Clef, Key, NoteRef, QUARTER, pitch_at};
+use orion_engrave::{Page, Staff};
+use orion_model::TrackId;
 use serde_json::json;
-use soundcraft_engine::score::{Clef, Key, NoteRef, QUARTER, pitch_at};
-use soundcraft_engrave::{Page, Staff};
-use soundcraft_model::TrackId;
 
 /// The width of a page at 100 %.
 const ACROSS: f32 = 860.0;
@@ -221,7 +221,7 @@ fn place_of<'a>(shown: &Shown, d: &'a Drawn, at: i64, on: Option<(TrackId, usize
 
 fn play_line(app: &SoundApp, ui: &Ui, frames: &[(usize, Frame)]) {
     let s = app.engine.session();
-    let at = s.tempo.samples_to_ticks(app.position(), s.sample_rate) / soundcraft_engine::score::UNIT;
+    let at = s.tempo.samples_to_ticks(app.position(), s.sample_rate) / orion_engine::score::UNIT;
     let ed = &app.score;
     for (n, f) in frames {
         let Some(Some(d)) = ed.shown.pages.get(*n) else { continue };
@@ -352,7 +352,7 @@ pub(super) fn put(app: &mut SoundApp, track: TrackId, staff: usize, start: i64, 
     let p = json!({"track": track.0, "pitch": pitch, "at_ticks": ticks(start), "length_ticks": ticks(length)});
     let Some(done) = run(app, "score.note_add", &p, None) else { return };
     if let (Some(clip), Some(index)) = (done["clip"].as_u64(), done["index"].as_u64()) {
-        app.score.selected = vec![NoteRef { clip: soundcraft_model::ClipId(clip), index: index as usize }];
+        app.score.selected = vec![NoteRef { clip: orion_model::ClipId(clip), index: index as usize }];
     }
     app.score.caret = Some((track, staff, start + length));
     app.score.last_pitch = pitch;
@@ -395,7 +395,7 @@ fn select(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, frames: &[(usize, 
                 if !more {
                     app.score.selected.clear();
                 }
-                Drag { from: pos, note: NoteRef { clip: soundcraft_model::ClipId(0), index: 0 }, pitch: 0, start: 0, to: None, band: true }
+                Drag { from: pos, note: NoteRef { clip: orion_model::ClipId(0), index: 0 }, pitch: 0, start: 0, to: None, band: true }
             }
         });
     }

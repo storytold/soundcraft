@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use soundcraft_model::TrackId;
+use orion_model::TrackId;
 
 /// What [`Recorder::finish`] returns: the files of the takes that hold audio, a take's files in
 /// order, and the first problem met.
@@ -1199,7 +1199,7 @@ mod tests {
 
     #[test]
     fn a_managed_take_cannot_recreate_a_disconnected_folder() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-missing-media-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-missing-media-{}", std::process::id()));
         let path = dir.join("take.wav");
         let managed = TakeFiles { create_parent: false, ..ONE_FILE };
         assert!(TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, managed).is_err());
@@ -1275,7 +1275,7 @@ mod tests {
 
     #[test]
     fn take_files_keep_float_headroom_signed_zero_subnormals_and_silence() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-float-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-float-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Headroom.wav");
@@ -1447,7 +1447,7 @@ mod tests {
     /// a track with no input is not an input.
     #[test]
     fn an_armed_input_of_exact_zeros_after_a_signal_is_reported_until_it_returns() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-armed-silence-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-armed-silence-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut r = Recorder::detached("Model 12", 1_000, 12);
         assert!(r.input_silence().is_empty(), "nothing is watched before a recording");
@@ -1487,7 +1487,7 @@ mod tests {
     /// to its last; a channel that delivered exact zeros before the recording counts from there.
     #[test]
     fn a_take_of_only_exact_zeros_names_its_input() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-silent-input-take-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-silent-input-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut r = Recorder::detached("Model 12", 1_000, 12);
         for _ in 0..30 {
@@ -1546,7 +1546,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_is_trouble_while_still_recording() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-failed-take-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-failed-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, ONE_FILE).unwrap();
         take.file = File::open(&take.path).unwrap();
@@ -1569,7 +1569,7 @@ mod tests {
 
     #[test]
     fn takes_stream_into_their_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-takes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-takes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let gtr = TakeWriter::create(TrackId(1), vec![1, 2], dir.join("Gtr_01.wav"), 48_000, ONE_FILE).unwrap();
         let mut vox = TakeWriter::create(TrackId(2), vec![0], dir.join("Vox_01.wav"), 48_000, ONE_FILE).unwrap();
@@ -1599,12 +1599,12 @@ mod tests {
     /// follow the order of the inputs: each clip in the session holds exactly what came into the inputs of its track.
     #[test]
     fn every_input_lands_on_its_own_track() {
-        use soundcraft_engine::{Engine, io};
+        use orion_engine::{Engine, io};
         const FRAMES: usize = 4_800;
         // The input and the place in time of a sample, both to be read back from it.
         let sound = |input: usize, frame: usize| (input * FRAMES + frame + 1) as f32 / (1 << 20) as f32;
         for inputs in [8, 18, 32] {
-            let dir = std::env::temp_dir().join(format!("soundcraft-inputs-{inputs}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("orion-inputs-{inputs}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let mut e = Engine::default();
             e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
@@ -1653,7 +1653,7 @@ mod tests {
             let s = e.session();
             for (track, from) in tracks {
                 let [clip] = s.track(track).unwrap().clips() else { panic!("one clip on the track of inputs {from:?} of {inputs}") };
-                let audio = soundcraft_mix::whole(s.pool.get(clip.source().unwrap()).unwrap()).unwrap();
+                let audio = orion_mix::whole(s.pool.get(clip.source().unwrap()).unwrap()).unwrap();
                 let expected: Vec<Vec<f32>> = from.clone().map(|i| (0..FRAMES).map(|frame| sound(i, frame)).collect()).collect();
                 assert!(audio.buffer.channels == expected, "the track of inputs {from:?} of {inputs} holds what came into them");
             }
@@ -1664,7 +1664,7 @@ mod tests {
     #[test]
     fn a_channel_the_device_does_not_have_is_recorded_as_digital_silence() {
         // A track with no input records `usize::MAX`, a channel no device has.
-        let dir = std::env::temp_dir().join(format!("soundcraft-silent-take-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-silent-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut take = TakeWriter::create(TrackId(1), vec![usize::MAX, 0], dir.join("Vox_01.wav"), 48_000, ONE_FILE).unwrap();
         take.write(&[0.25; 200], 2);
@@ -1676,7 +1676,7 @@ mod tests {
     /// Files of 100 stereo or 200 mono frames: blocks that straddle a file's end are split there.
     #[test]
     fn a_take_that_fills_its_file_goes_on_in_the_next() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-parts-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-parts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let files = TakeFiles { samples: 200, ..ONE_FILE };
         let gtr = TakeWriter::create(TrackId(1), vec![1, 2], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
@@ -1716,7 +1716,7 @@ mod tests {
     /// keeps the full file as it was, header included; the file in the way is left alone.
     #[test]
     fn a_take_whose_next_file_cannot_be_made_stops_there() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-part-taken-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-part-taken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         std::fs::write(dir.join("Vox_01-2.wav"), b"someone else's").unwrap();
@@ -1747,7 +1747,7 @@ mod tests {
     /// for its next file, a Media Folder take never does and stops with the error instead.
     #[test]
     fn only_a_session_take_makes_its_folder_again_for_its_next_file() {
-        let root = std::env::temp_dir().join(format!("soundcraft-take-folder-gone-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orion-take-folder-gone-{}", std::process::id()));
         for create_parent in [true, false] {
             let _ = std::fs::remove_dir_all(&root);
             let (first, parts) = (root.join("take").join("Vox_01.wav"), root.join("parts"));
@@ -1776,7 +1776,7 @@ mod tests {
 
     #[test]
     fn a_take_sums_itself_up_for_drawing_while_it_records() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-live-take-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-live-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut take = TakeWriter::create(TrackId(4), vec![2, 0], dir.join("Gtr_01.wav"), 48_000, ONE_FILE).unwrap();
         let input: Vec<f32> = (0..300).flat_map(|f| [f as f32, -1.0, -(f as f32)]).collect();
@@ -1803,7 +1803,7 @@ mod tests {
     /// records on, and both the running recording and Stop say what happened.
     #[test]
     fn a_panic_in_the_take_writer_keeps_the_takes_and_says_so() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-panic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-panic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
         let mut r = recorder(&shared);
@@ -1828,7 +1828,7 @@ mod tests {
     /// A panic in a take's last header, at Stop, loses neither that take nor the ones after it.
     #[test]
     fn a_panic_at_stop_keeps_every_take() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-stop-panic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-stop-panic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
         let mut r = recorder(&shared);
@@ -1848,7 +1848,7 @@ mod tests {
     /// file is kept, and its header covers the block.
     #[test]
     fn a_panic_after_a_block_is_written_keeps_the_block() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-take-block-panic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-take-block-panic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Gtr_01.wav");
         let mut take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
@@ -1870,7 +1870,7 @@ mod tests {
     /// take and says so. A file in the place of the next one that it didn't make is left out.
     #[test]
     fn a_writer_that_is_gone_is_reported_with_its_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-writer-gone-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-writer-gone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (vox, gtr) = (dir.join("Vox_01.wav"), dir.join("Gtr_01.wav"));
         let mut long = TakeWriter::create(TrackId(1), vec![0], vox.clone(), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();

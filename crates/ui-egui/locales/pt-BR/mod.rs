@@ -41,9 +41,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "All" => "Tudo",
         "All audio clips checked" => "Todos os clipes de áudio verificados",
         "All audio clips have loaded media within source bounds." => "Todos os clipes de áudio têm mídia carregada dentro dos limites da origem.",
-        "An open-source digital audio workstation, based on SoundCraft by the ArtCraft team." => {
-            "Uma estação de trabalho de áudio digital de código aberto, baseada no SoundCraft da equipe ArtCraft."
-        }
         "Analyses the captured range on the selected tracks." => "Analisa o intervalo capturado nas faixas selecionadas.",
         "Analyses the edit selection on the selected tracks." => "Analisa a seleção de edição nas faixas selecionadas.",
         "Analyze at most {minutes} minutes at a time." => "Analise no máximo {minutes} minutos por vez.",

@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-model"
-description = "Compatibility facade for SoundCraft's shared native session format"
+name = "orion-model"
+description = "Compatibility facade for Orion-Studio's shared native session format"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

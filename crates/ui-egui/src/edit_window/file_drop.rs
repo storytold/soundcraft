@@ -10,10 +10,10 @@ use crate::SoundApp;
 use crate::import::Prepared;
 use crate::theme::{Tokens, regular};
 use egui::{Align2, Pos2, Rect, Stroke, StrokeKind, pos2};
+use orion_engine::io::DecodedImport;
+use orion_model::{Track, TrackId, TrackKind};
+use orion_time::Samples;
 use serde_json::json;
-use soundcraft_engine::io::DecodedImport;
-use soundcraft_model::{Track, TrackId, TrackKind};
-use soundcraft_time::Samples;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
@@ -257,7 +257,7 @@ impl Hover {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         let work = move || {
-            let _ = tx.send(soundcraft_engine::io::decode_import(&text, rate).map_err(|e| e.to_string()));
+            let _ = tx.send(orion_engine::io::decode_import(&text, rate).map_err(|e| e.to_string()));
             drop(running);
             ctx.request_repaint();
         };

@@ -3,9 +3,9 @@
 
 use super::MAX_CHANNELS;
 use super::pan::Matrix;
-use soundcraft_dsp::pan::{PanLaw, gains};
-use soundcraft_model::{AutoParam, AutomationPoint, Track};
-use soundcraft_time::{Range, Samples};
+use orion_dsp::pan::{PanLaw, gains};
+use orion_model::{AutoParam, AutomationPoint, Track};
+use orion_time::{Range, Samples};
 
 /// Source-sample age metadata only; it never changes routing or audio delay compensation.
 /// A mixed-age sum has no single source clock, so new send readers retain their legacy clock.
@@ -253,7 +253,7 @@ pub(super) fn apply_gated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{AutomationLane, ChannelFormat, Session, TrackKind};
+    use orion_model::{AutomationLane, ChannelFormat, Session, TrackKind};
 
     fn track(points: &[(i64, f32)], mute: bool) -> Track {
         let mut s = Session::default();

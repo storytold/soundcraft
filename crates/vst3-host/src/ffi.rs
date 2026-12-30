@@ -7,7 +7,7 @@
 //!
 //! Soundness rests on the VST3 contract (the plugin honours the COM vtable signatures and the
 //! documented pointer lifetimes). A plugin that violates it can still crash the process: hosting
-//! in-process can't prevent that. What this module guarantees is that *SoundCraft* never hands
+//! in-process can't prevent that. What this module guarantees is that *Orion-Studio* never hands
 //! the plugin dangling or mis-sized pointers and never reads plugin strings beyond their bounds.
 
 // VST3 enum constants are `c_int` on Windows and `c_uint` elsewhere, so casts that are no-ops on
@@ -15,7 +15,7 @@
 #![allow(clippy::unnecessary_cast)]
 
 use crate::{Vst3Error, scan};
-use soundcraft_dsp::Transport;
+use orion_dsp::Transport;
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ mod module;
 mod process;
 /// The `Linux::IRunLoop` a view gets through its frame. X11 plugin editors have no event loop of
 /// their own: they register their display connection's file descriptor and their repaint timers
-/// here, and the host calls them back on the main thread. SoundCraft drives this from the editor
+/// here, and the host calls them back on the main thread. Orion-Studio drives this from the editor
 /// link's `idle`, once per UI frame (the UI repaints at least every 30 ms while an editor is open).
 #[cfg(all(unix, not(target_os = "macos")))]
 mod run_loop;
@@ -277,7 +277,7 @@ mod tests {
             samples: 96_000,
             quarters: 3.5,
             bar_start: 3.0,
-            cycle: Some(soundcraft_dsp::Cycle { quarters: (1.0, 5.0), seconds: (0.5, 2.5) }),
+            cycle: Some(orion_dsp::Cycle { quarters: (1.0, 5.0), seconds: (0.5, 2.5) }),
             ..Transport::default()
         };
         apply_transport(&mut c, &t);

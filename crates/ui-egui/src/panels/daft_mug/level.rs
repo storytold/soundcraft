@@ -4,7 +4,7 @@ use super::View;
 use super::style::{self, ENGRAVED, LCD};
 use super::word as tr;
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
-use soundcraft_dsp::plugins::daft_mug::Live;
+use orion_dsp::plugins::daft_mug::Live;
 
 const FLOOR: f32 = -60.0;
 /// What one light stands for.

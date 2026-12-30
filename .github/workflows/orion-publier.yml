@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   windows:
-    if: github.repository != 'storytold/soundcraft'
+    if: github.repository == 'declic29/ORION-STUDIO'
     runs-on: windows-latest
     timeout-minutes: 180
     defaults:
@@ -23,7 +23,7 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      SOUNDCRAFT_BUILD_CHANNEL: stable
+      ORION_BUILD_CHANNEL: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

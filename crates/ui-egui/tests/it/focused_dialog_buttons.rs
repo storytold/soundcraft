@@ -8,21 +8,20 @@ use egui::accesskit::Role;
 use egui::epaint::ClippedShape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::GroupId;
+use orion_ui_egui::dialogs::{Dialog, LoopBy, ask_to_save};
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_model::GroupId;
-use soundcraft_ui_egui::dialogs::{Dialog, LoopBy, ask_to_save};
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
@@ -59,7 +58,7 @@ fn enter_on_widget(h: &mut Harness<'_, SoundApp>, role: Role, label: &str) {
 
 #[test]
 fn enter_on_a_focused_cancel_closes_the_dialog_without_its_action() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let groups = app.engine.session().groups.len();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
     let mut h = harness(app);
@@ -71,7 +70,7 @@ fn enter_on_a_focused_cancel_closes_the_dialog_without_its_action() {
 
 #[test]
 fn enter_on_a_focused_dont_save_closes_without_saving() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("mix.mute", json!({"track": "Kick"})).unwrap();
     menus::invoke_menu(&mut app, "session.close", "File > Close Session");
     let mut h = harness(app);
@@ -85,7 +84,7 @@ fn enter_on_a_focused_dont_save_closes_without_saving() {
 fn enter_on_a_focused_browse_browses_without_pressing_ok() {
     let picked = "picked/Song.scraft";
     let services = Services { pick_open: Some(Box::new(move |_, _| Some(PathBuf::from(picked)))), ..Services::default() };
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
     menus::invoke_menu(&mut app, "session.open", "File > Open Session...");
     let mut h = harness(app);
     enter_on(&mut h, "Browse…");
@@ -97,7 +96,7 @@ fn enter_on_a_focused_browse_browses_without_pressing_ok() {
 fn enter_on_a_focused_browse_in_bounce_mix_does_not_bounce() {
     let picked = "picked/Mix.flac";
     let services = Services { pick_save: Some(Box::new(move |_, _| Some(PathBuf::from(picked)))), ..Services::default() };
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
     menus::invoke_menu(&mut app, "file.bounce_mix", "File > Bounce Mix...");
     let mut h = harness(app);
     enter_on(&mut h, "Browse…");
@@ -113,7 +112,7 @@ fn browse_in_save_as_template_asks_where_to_save() {
     // The app sets both pickers: a second Browse that opens files must not show up next to it.
     let pick_open: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(|_, _| panic!("Save As Template opened a file to read"));
     let services = Services { pick_save: Some(pick_save), pick_open: Some(pick_open), ..Services::default() };
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
     menus::invoke_menu(&mut app, "session.save_template", "File > Save As Template...");
     let mut h = harness(app);
     enter_on(&mut h, "Browse…");
@@ -136,7 +135,7 @@ fn browse_in_an_export_asks_where_to_save() {
             Box::new(move |purpose, _| (purpose == id).then(|| PathBuf::from(picked)));
         let pick_open: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(move |_, _| panic!("{id} asked for a file to open"));
         let services = Services { pick_save: Some(pick_save), pick_open: Some(pick_open), ..Services::default() };
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
         assert!(app.dialogs.open_for_command(&app.engine, id), "{id}");
         let mut h = harness(app);
         enter_on(&mut h, "Browse…");
@@ -146,7 +145,7 @@ fn browse_in_an_export_asks_where_to_save() {
 
 #[test]
 fn enter_on_a_focused_default_button_runs_its_action_once() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let tracks = app.engine.session().tracks.len();
     assert!(app.dialogs.open_for_command(&app.engine, "track.new"));
     let mut h = harness(app);
@@ -157,7 +156,7 @@ fn enter_on_a_focused_default_button_runs_its_action_once() {
 
 #[test]
 fn enter_on_a_focused_checkbox_toggles_it_and_keeps_the_dialog_open() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     menus::invoke_menu(&mut app, "file.score_setup", "File > Score Setup...");
     let mut h = harness(app);
     let Some(Dialog::ScoreSetup { show_track_names: before, .. }) = h.state().dialogs.open.clone() else { panic!("Score Setup did not open") };
@@ -167,7 +166,7 @@ fn enter_on_a_focused_checkbox_toggles_it_and_keeps_the_dialog_open() {
 
 #[test]
 fn enter_on_a_focused_radio_button_picks_it_and_keeps_the_dialog_open() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     menus::invoke_menu(&mut app, "edit.fades_create", "Edit > Fades > Create...");
     let mut h = harness(app);
     assert_eq!(h.state().dialogs.open_name(), Some("fades"));
@@ -177,7 +176,7 @@ fn enter_on_a_focused_radio_button_picks_it_and_keeps_the_dialog_open() {
 
 #[test]
 fn enter_with_nothing_focused_presses_the_default_button() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     menus::invoke_menu(&mut app, "edit.fades_create", "Edit > Fades > Create...");
     let mut h = harness(app);
     assert_eq!(h.state().dialogs.open_name(), Some("fades"));
@@ -188,7 +187,7 @@ fn enter_with_nothing_focused_presses_the_default_button() {
 
 #[test]
 fn a_dialog_opened_while_a_window_button_has_the_focus_takes_enter() {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let mut h = harness(app);
     h.get_all_by_role(Role::Button).next().expect("the window has a button").focus();
     h.run_steps(2);
@@ -203,9 +202,9 @@ fn a_dialog_opened_while_a_window_button_has_the_focus_takes_enter() {
 
 #[test]
 fn the_enter_that_opens_a_dialog_does_not_press_its_default_button() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     run_frame(&ctx, &mut app, vec![]);
     menus::invoke_menu(&mut app, "edit.fades_create", "Edit > Fades > Create...");
     run_frame(&ctx, &mut app, vec![enter_key(false), enter_up()]);
@@ -235,9 +234,9 @@ fn enter_up() -> Event {
 
 #[test]
 fn the_enter_that_replaces_an_open_dialog_does_not_press_the_new_default_button() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
     run_frame(&ctx, &mut app, vec![]);
     run_frame(&ctx, &mut app, vec![]);
@@ -251,9 +250,9 @@ fn the_enter_that_replaces_an_open_dialog_does_not_press_the_new_default_button(
 
 #[test]
 fn a_rename_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_frame() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
     run_frame(&ctx, &mut app, vec![]);
     run_frame(&ctx, &mut app, vec![]);
@@ -265,7 +264,7 @@ fn a_rename_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_f
 }
 
 /// The first Kick clip of `app`.
-fn kick_clip(app: &SoundApp) -> soundcraft_model::ClipId {
+fn kick_clip(app: &SoundApp) -> orion_model::ClipId {
     app.engine.session().track_by_name("Kick").unwrap().clips()[0].id
 }
 
@@ -292,9 +291,9 @@ fn clear_auto_rename_modify_group_and_save_changes_replacing_a_dialog_ignore_the
         }),
     ];
     for (name, open) in cases {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         let ctx = egui::Context::default();
-        soundcraft_ui_egui::framework::install_headless(&ctx);
+        orion_ui_egui::framework::install_headless(&ctx);
         menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
         run_frame(&ctx, &mut app, vec![]);
         run_frame(&ctx, &mut app, vec![]);
@@ -306,10 +305,10 @@ fn clear_auto_rename_modify_group_and_save_changes_replacing_a_dialog_ignore_the
 
 #[test]
 fn a_tempo_change_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_frame() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
-    // A dialog in SoundCraft's own window, which leaves the rulers behind it live.
+    orion_ui_egui::framework::install_headless(&ctx);
+    // A dialog in Orion-Studio's own window, which leaves the rulers behind it live.
     let clip = kick_clip(&app);
     assert!(app.dialogs.open_clear(&app.engine, vec![clip], vec![]));
     run_frame(&ctx, &mut app, vec![]);
@@ -334,9 +333,9 @@ fn a_tempo_change_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_f
 
 #[test]
 fn a_held_enter_does_not_press_the_default_button_until_it_is_pressed_again() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     run_frame(&ctx, &mut app, vec![]);
     menus::invoke_menu(&mut app, "edit.fades_create", "Edit > Fades > Create...");
     run_frame(&ctx, &mut app, vec![enter_key(false)]);
@@ -350,9 +349,9 @@ fn a_held_enter_does_not_press_the_default_button_until_it_is_pressed_again() {
 
 #[test]
 fn an_enter_held_through_opening_session_setup_presses_nothing() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     run_frame(&ctx, &mut app, vec![]);
     let before = app.engine.session().frame_rate;
     menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
@@ -367,7 +366,7 @@ fn an_enter_held_through_opening_session_setup_presses_nothing() {
 
 #[test]
 fn enter_on_a_focused_combo_box_opens_it_and_keeps_the_dialog_open() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
     let mut h = harness(app);
     assert_eq!(h.state().dialogs.open_name(), Some("session"));
@@ -381,7 +380,7 @@ fn enter_on_a_focused_combo_box_opens_it_and_keeps_the_dialog_open() {
 /// text field; a new press answers it.
 fn a_held_enter_leaves_it_open(app: &mut SoundApp, name: &str) {
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     run_frame(&ctx, app, vec![enter_key(false)]);
     for _ in 0..3 {
         run_frame(&ctx, app, vec![enter_key(true)]);
@@ -395,7 +394,7 @@ fn a_held_enter_leaves_it_open(app: &mut SoundApp, name: &str) {
 #[test]
 fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
     let dir = tempfile::tempdir().unwrap();
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("session.save_as", json!({"path": dir.path().join("Song.scraft")})).unwrap();
     app.run("track.new", json!({"kind": "audio"})).unwrap();
     let tracks = app.engine.session().tracks.len();
@@ -426,7 +425,7 @@ fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
 /// Group's, still answers a repeated Enter when it has the focus, as before.
 #[test]
 fn a_held_enter_still_presses_another_dialogs_focused_ok() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let groups = app.engine.session().groups.len();
     app.run("edit.select", json!({"tracks": ["Kick"]})).unwrap();
     menus::invoke_menu(&mut app, "track.group", "Track > Group...");
@@ -452,13 +451,13 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Band.scraft");
-    let mut demo = soundcraft_engine::demo::demo_engine();
+    let mut demo = orion_engine::demo::demo_engine();
     demo.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
     let tracks: Vec<String> = demo.session().tracks.iter().map(|t| t.name.clone()).collect();
 
     let picked = file.clone();
     let services = Services { pick_open: Some(Box::new(move |_, _| Some(picked.clone()))), ..Services::default() };
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, services);
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
     // A live region says what the rate and demo choices do, and changes when a template is picked.
@@ -484,12 +483,12 @@ fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_a
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
     let file = dir.join("Hard Techno.scraft");
-    let mut maker = soundcraft_engine::Engine::default();
+    let mut maker = orion_engine::Engine::default();
     maker.execute("event.tempo", &json!({"bpm": 150.0, "at": 0})).unwrap();
     maker.execute("track.new", &json!({"name": "HT Drums", "kind": "instrument"})).unwrap();
     maker.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
 
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.dialogs.template_dir = Some(dir.clone());
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
@@ -519,7 +518,7 @@ fn file_new_says_why_the_templates_folder_cannot_be_read_instead_of_calling_it_e
     let tmp = tempfile::tempdir().unwrap();
     let not_a_folder = tmp.path().join("Templates");
     std::fs::write(&not_a_folder, b"not a folder").unwrap();
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.dialogs.template_dir = Some(not_a_folder.clone());
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
@@ -541,7 +540,7 @@ fn file_new_opens_at_once_and_a_late_template_list_reaches_only_its_own_form() {
         counted.fetch_add(1, Ordering::SeqCst);
         Ok(vec![json!({"path": "Late.scraft", "name": "Late", "bpm": 99.0, "meter": "4/4", "sample_rate": 48_000, "tracks": [], "busses": []})])
     });
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services { list_templates: Some(list.clone()), ..Services::default() });
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services { list_templates: Some(list.clone()), ..Services::default() });
     // Each reading thread holds a clone of `list` until it has published its result: back at this count, none runs.
     let idle = std::sync::Arc::strong_count(&list);
     // Lets the next listing go and runs the app once that listing is published, or fails after a deadline.
@@ -588,7 +587,7 @@ fn file_new_opens_at_once_and_a_late_template_list_reaches_only_its_own_form() {
 #[test]
 fn a_template_that_cannot_be_used_keeps_the_new_session_form_open() {
     let missing = std::env::temp_dir().join(format!("sc-ui-template-missing-{}", std::process::id())).join("Gone.scraft");
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let tracks = app.engine.session().tracks.len();
     let template = missing.to_string_lossy().into_owned();
     app.dialogs.open = Some(Dialog::NewSession { name: "Song B".into(), sample_rate: 48_000, demo: false, template: template.clone() });
@@ -615,7 +614,7 @@ fn template_error(h: &Harness<'_, SoundApp>) -> Option<String> {
 
 #[test]
 fn the_new_session_status_gives_the_demo_its_own_rate() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.dialogs.open = Some(Dialog::NewSession { name: "Untitled".into(), sample_rate: 44_100, demo: false, template: String::new() });
     let mut h = harness(app);
     let status = |h: &Harness<'_, SoundApp>| {
@@ -626,7 +625,7 @@ fn the_new_session_status_gives_the_demo_its_own_rate() {
     enter_on_widget(&mut h, Role::RadioButton, "Demo session");
     let demo = status(&h);
     assert_ne!(demo, blank, "picking the demo changes what the status says");
-    let rate = soundcraft_engine::demo::SAMPLE_RATE.hz().to_string();
+    let rate = orion_engine::demo::SAMPLE_RATE.hz().to_string();
     assert!(demo.contains(&rate) && !demo.contains("chosen"), "the demo's own rate, not the one chosen: {demo}");
 }
 
@@ -642,7 +641,7 @@ fn browse_refuses_a_template_name_that_is_not_unicode() {
     return;
     let picked = std::env::temp_dir().join(name);
     let services = Services { pick_open: Some(Box::new(move |_, _| Some(picked.clone()))), ..Services::default() };
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, services);
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
     enter_on(&mut h, "Browse…");
@@ -670,7 +669,7 @@ fn held_enter_after_a_failed_template(tag: &str, focus: impl Fn(&mut Harness<'st
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("Later.scraft");
     let template = path.to_string_lossy().into_owned();
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.dialogs.open = Some(Dialog::NewSession { name: "Song C".into(), sample_rate: 48_000, demo: false, template: template.clone() });
     let mut h = harness(app);
     focus(&mut h);

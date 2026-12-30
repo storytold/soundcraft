@@ -1,7 +1,7 @@
 use egui::{Color32, Event, FullOutput, Rect, Shape, pos2, vec2};
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{Services, SoundApp, theme::ThemeMode};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, theme::ThemeMode};
 
 #[derive(Debug)]
 struct Slot {
@@ -92,7 +92,7 @@ fn press_and_release(harness: &mut egui_kittest::Harness<'_, SoundApp>, at: egui
 /// light, dark and system modes, and a plugin change leaves the rest of the session and audio pool intact.
 #[test]
 fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     assert_eq!(app.ui.theme, ThemeMode::Dark);
     // Keep demo audio loaded for the preservation check while isolating the new strips.
     for track in &mut app.engine.session_mut().tracks {
@@ -113,11 +113,11 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
     }
     let session = app.engine.session().clone();
     assert!(!session.pool.is_empty(), "the fixture must include decoded audio");
-    let proof_dir = std::env::var_os("SOUNDCRAFT_MIX_PROOF_DIR").map(std::path::PathBuf::from);
+    let proof_dir = std::env::var_os("ORION_MIX_PROOF_DIR").map(std::path::PathBuf::from);
     let mut builder = egui_kittest::Harness::builder()
         .with_size(vec2(1600.0, 1000.0))
         .with_pixels_per_point(2.0)
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless);
+        .with_context_setup(orion_ui_egui::framework::install_headless);
     if proof_dir.is_some() {
         builder = builder.wgpu();
     }
@@ -144,7 +144,7 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
         }
         let ordinary = slot(harness.output(), "SubSynth");
         let insert = slot(harness.output(), "EQ7");
-        let palette = if light { soundcraft_ui_egui::theme::Tokens::LIGHT } else { soundcraft_ui_egui::theme::Tokens::DARK };
+        let palette = if light { orion_ui_egui::theme::Tokens::LIGHT } else { orion_ui_egui::theme::Tokens::DARK };
         let face = palette.slot_face;
         assert!(near(insert.faces, palette.slot_lit), "{name}: insert faces {:?}", insert.faces);
         // The empty instrument track's slot sits beside the populated one, drawn as an empty cell.
@@ -201,7 +201,7 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
     let app = harness.state();
     let replacement = app.engine.session().track(instrument).unwrap().instrument.as_ref().unwrap();
     assert_eq!(replacement.plugin, "drum_synth");
-    for param in soundcraft_dsp::plugin_info("drum_synth").unwrap().params {
+    for param in orion_dsp::plugin_info("drum_synth").unwrap().params {
         assert_eq!(replacement.params.get(param.id), Some(&param.default));
     }
     assert_eq!(app.engine.session().edit.selected_tracks, session.edit.selected_tracks);
@@ -225,11 +225,11 @@ fn header_field(output: &FullOutput, label: &str) -> [Color32; 2] {
 /// The id that stands for the name of a plugin that isn't installed is text like any other.
 #[test]
 fn the_id_of_a_plugin_that_is_not_installed_reads_in_its_slot() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap();
-    let missing = |id: &str| Some(soundcraft_model::Insert::new(id));
+    let missing = |id: &str| Some(orion_model::Insert::new(id));
     let keys = &mut app.engine.session_mut().tracks[0];
-    keys.height = soundcraft_model::TrackHeight::Large;
+    keys.height = orion_model::TrackHeight::Large;
     keys.instrument = missing("clap:keys");
     keys.mixer.inserts[0] = missing("clap:on");
     keys.mixer.inserts[1] = missing("clap:off");
@@ -239,7 +239,7 @@ fn the_id_of_a_plugin_that_is_not_installed_reads_in_its_slot() {
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(vec2(1600.0, 1000.0))
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());

@@ -1,7 +1,7 @@
 use super::*;
 use crate::Engine;
 use craft_audio::{AudioBuffer, EncodeOptions};
-use soundcraft_model::ChannelFormat;
+use orion_model::ChannelFormat;
 
 fn tone_wav(dir: &std::path::Path, name: &str) -> String {
     let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
@@ -360,7 +360,7 @@ fn bounce_source_renders_the_named_bus() {
     let track = e.session().tracks[0].id;
     {
         let tr = e.session_mut().track_mut(track).unwrap();
-        let mut send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(stem));
+        let mut send = orion_model::SendSlot::new(orion_model::Route::Bus(stem));
         send.level_db = -12.0;
         tr.mixer.sends[0] = Some(send);
     }
@@ -408,7 +408,7 @@ fn remove_media(dir: &std::path::Path) {
 #[test]
 fn session_open_reports_missing_media() {
     let mut e = crate::demo::demo_engine();
-    let dir = std::env::temp_dir().join(format!("soundcraft-open-missing-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-open-missing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("Gone.scraft").to_string_lossy().into_owned();
     e.execute("session.save_as", &json!({"path": path})).unwrap();
@@ -431,7 +431,7 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
     let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x6F, 0xD800]);
     #[cfg(not(any(unix, windows)))]
     return;
-    let root = std::env::temp_dir().join(format!("soundcraft-save-non-unicode-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("orion-save-non-unicode-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (mut e, _) = tone_engine();
     e.execute("session.save_as", &json!({"path": root.join("old").join("S.scraft").to_string_lossy()})).unwrap();
@@ -453,7 +453,7 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
 
 #[test]
 fn session_open_refuses_to_discard_unsaved_changes() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-open-dirty-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-open-dirty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Song.scraft").to_string_lossy().into_owned();
@@ -506,7 +506,7 @@ fn new_and_close_refuse_to_discard_unsaved_changes() {
 
 #[test]
 fn saving_a_session_without_audio_creates_its_folder() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-new-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("Song").join("Song.scraft");
     Engine::default().execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -520,9 +520,9 @@ fn tone_engine() -> (Engine, u64) {
     let track = e.session().tracks[0].id;
     let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-    let src = crate::io::add_source(e.session_mut(), "tone", buf, None, soundcraft_model::FileFormat::Wav);
+    let src = crate::io::add_source(e.session_mut(), "tone", buf, None, orion_model::FileFormat::Wav);
     let id = e.session_mut().new_clip_id();
-    crate::edit::place_clip(e.session_mut(), track, soundcraft_model::Clip::audio(id, "tone", src, 0, 0, 4_800));
+    crate::edit::place_clip(e.session_mut(), track, orion_model::Clip::audio(id, "tone", src, 0, 0, 4_800));
     e.session_mut().edit.selected_tracks = vec![track];
     (e, track.0)
 }
@@ -533,7 +533,7 @@ fn same_named_clips_export_as_separate_files() {
     let first = e.session().tracks[0].clips()[0].id;
     let src = e.session().tracks[0].clips()[0].source().unwrap();
     let second = e.session_mut().new_clip_id();
-    crate::edit::place_clip(e.session_mut(), soundcraft_model::TrackId(track), soundcraft_model::Clip::audio(second, "tone", src, 0, 10_000, 4_800));
+    crate::edit::place_clip(e.session_mut(), orion_model::TrackId(track), orion_model::Clip::audio(second, "tone", src, 0, 10_000, 4_800));
     for id in [first, second] {
         e.session_mut().find_clip_mut(id).unwrap().name = "Take".into();
     }
@@ -557,7 +557,7 @@ fn hot_and_quiet(width: &str) -> (Engine, serde_json::Value) {
     e.execute("track.new", &json!({"count": 1, "name": "Wide", "format": width})).unwrap();
     let track = e.session().tracks.iter().find(|t| t.name == "Wide").unwrap().id;
     let id = e.session_mut().new_clip_id();
-    crate::edit::place_clip(e.session_mut(), track, soundcraft_model::Clip::audio(id, "Quiet", clip.source().unwrap(), 0, 0, 4_800));
+    crate::edit::place_clip(e.session_mut(), track, orion_model::Clip::audio(id, "Quiet", clip.source().unwrap(), 0, 0, 4_800));
     (e, json!([clip.id.0, id.0]))
 }
 
@@ -606,8 +606,8 @@ fn an_exported_clip_does_not_contain_a_clip_that_overlaps_it() {
     let src = e.session().tracks[0].clips()[0].source().unwrap();
     let second = e.session_mut().new_clip_id();
     // pushed directly: place_clip would trim the first clip, and overlaps come from imports and takes over locked clips
-    let overlapping = soundcraft_model::Clip::audio(second, "other", src, 0, 2_400, 4_800);
-    if let Some(pl) = e.session_mut().track_mut(soundcraft_model::TrackId(track)).and_then(|t| t.playlist_mut()) {
+    let overlapping = orion_model::Clip::audio(second, "other", src, 0, 2_400, 4_800);
+    if let Some(pl) = e.session_mut().track_mut(orion_model::TrackId(track)).and_then(|t| t.playlist_mut()) {
         pl.clips.push(overlapping);
         pl.sort();
     }
@@ -626,7 +626,7 @@ fn an_exported_clip_does_not_contain_a_clip_that_overlaps_it() {
 #[test]
 fn exports_the_selected_clips_and_refuses_an_empty_selection() {
     let mut e = crate::demo::demo_engine();
-    let dir = std::env::temp_dir().join(format!("soundcraft-clips-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-clips-{}", std::process::id()));
     let p = json!({"dir": dir.to_string_lossy()});
     e.execute("edit.select_none", &json!({})).unwrap();
     assert!(e.execute("file.export_clips", &p).is_err());
@@ -638,8 +638,8 @@ fn exports_the_selected_clips_and_refuses_an_empty_selection() {
 }
 
 fn midi_engine() -> Engine {
-    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
-    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    use orion_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    use orion_model::{ChannelFormat, Clip, TrackKind};
     let mut s = Session::default();
     let keys = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Keys"));
     let drums = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Drums"));
@@ -658,11 +658,11 @@ fn midi_engine() -> Engine {
 }
 
 fn cc_numbers(bytes: &[u8]) -> Vec<(String, u8, i32)> {
-    let smf = soundcraft_midi::read_smf(bytes).unwrap();
+    let smf = orion_midi::read_smf(bytes).unwrap();
     let mut out = Vec::new();
     for t in &smf.tracks {
         for c in &t.sequence.ctrls {
-            if let soundcraft_midi::CtrlKind::Cc(n) = c.kind {
+            if let orion_midi::CtrlKind::Cc(n) = c.kind {
                 out.push((t.name.clone(), n, c.value));
             }
         }
@@ -927,9 +927,9 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
     let src = &e.session().sources[0];
     assert!(std::path::Path::new(&src.path).starts_with(&large.dir), "the source plays the converted file: {}", src.path);
     let audio = e.session().pool.get(src.id).unwrap();
-    assert!(soundcraft_mix::streamed(audio).is_some(), "played from disk");
+    assert!(orion_mix::streamed(audio).is_some(), "played from disk");
     assert!(audio.buffer.channels.iter().all(Vec::is_empty), "no samples held in memory");
-    let played = soundcraft_mix::whole(audio).unwrap();
+    let played = orion_mix::whole(audio).unwrap();
     let held = &whole.audio.buffer;
     assert_eq!(played.buffer.channels.len(), held.channels.len());
     for (a, b) in played.buffer.channels.iter().zip(&held.channels) {
@@ -948,7 +948,7 @@ fn a_short_compressed_import_stays_in_memory() {
     let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     assert!(!large.dir.exists());
-    assert!(soundcraft_mix::streamed(&d.audio).is_none());
+    assert!(orion_mix::streamed(&d.audio).is_none());
     assert!(d.audio.frames() > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1013,14 +1013,14 @@ fn a_compressed_import_of_unknown_length_moves_to_a_file_once_it_outgrows_memory
 
     let held = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
     assert!(!large.dir.exists(), "a file that fits is not written");
-    assert!(soundcraft_mix::streamed(&held.audio).is_none());
+    assert!(orion_mix::streamed(&held.audio).is_none());
     assert!(same_samples(&held.audio.buffer, &whole.audio.buffer), "held in memory as an in-memory import is");
 
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 3);
     let d = crate::io::decode_import_into(&flac, rate, Some(&large)).unwrap();
     assert_eq!(files_in(&large.dir), 1);
-    assert!(soundcraft_mix::streamed(&d.audio).is_some(), "played from disk");
-    let played = soundcraft_mix::whole(&d.audio).unwrap();
+    assert!(orion_mix::streamed(&d.audio).is_some(), "played from disk");
+    let played = orion_mix::whole(&d.audio).unwrap();
     assert!(same_samples(&played.buffer, &whole.audio.buffer), "the file holds the in-memory import's samples");
     drop(_limit);
     drop((d, played));
@@ -1093,7 +1093,7 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
     let id = e.session().sources[0].id;
-    let first = soundcraft_mix::streamed(e.session().pool.get(id).unwrap()).unwrap();
+    let first = orion_mix::streamed(e.session().pool.get(id).unwrap()).unwrap();
     assert!(first.path().starts_with(&unsaved), "{}", first.path().display());
 
     let _threshold = crate::io::StreamThreshold::set(1);
@@ -1108,9 +1108,9 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
     let mut r = Engine::default();
     assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
     let audio = r.session().pool.get(r.session().sources[0].id).unwrap();
-    let copy = soundcraft_mix::streamed(audio).expect("played from disk");
+    let copy = orion_mix::streamed(audio).expect("played from disk");
     assert!(copy.path().starts_with(song.join("Audio Files")), "{}", copy.path().display());
-    assert!(same_samples(&soundcraft_mix::whole(audio).unwrap().buffer, &held.audio.buffer), "the copy holds the imported audio");
+    assert!(same_samples(&orion_mix::whole(audio).unwrap().buffer, &held.audio.buffer), "the copy holds the imported audio");
     drop((_threshold, _limit, e, r));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1124,7 +1124,7 @@ fn a_long_import_gets_another_name_than_a_missing_file() {
     let path = dir.join("Song/Song.scraft").to_string_lossy().into_owned();
     let mut e = Engine::default();
     let short = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
-    crate::io::add_source(e.session_mut(), "long", short, None, soundcraft_model::FileFormat::Wav);
+    crate::io::add_source(e.session_mut(), "long", short, None, orion_model::FileFormat::Wav);
     crate::io::save_session(&mut e, &path).unwrap();
     let missing = dir.join("Song/Audio Files/long.wav");
     std::fs::remove_file(&missing).unwrap();
@@ -1156,7 +1156,7 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     e.offer_import(d);
     e.execute("file.import_audio", &json!({"path": flac})).unwrap();
-    let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+    let st = orion_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
@@ -1511,10 +1511,10 @@ fn an_import_longer_than_an_in_memory_conversion_is_never_cut_short() {
     assert!(err.contains("too large"), "{err}");
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     assert_eq!(d.frames(), whole.frames(), "the whole file, not the first part");
-    assert!(soundcraft_mix::streamed(&d.audio).is_some());
+    assert!(orion_mix::streamed(&d.audio).is_some());
     // At its own rate nothing is converted, so it still fits in memory.
     let same = crate::io::decode_import_into(&flac, 44_100, Some(&large)).unwrap();
-    assert!(soundcraft_mix::streamed(&same.audio).is_none());
+    assert!(orion_mix::streamed(&same.audio).is_none());
     assert_eq!(same.frames(), 88_200);
     drop(_cap);
     drop((d, same));
@@ -1531,7 +1531,7 @@ fn the_session_serial_changes_with_the_session_not_with_a_save() {
     assert_ne!(Engine::default().session_serial(), first, "two engines share a serial");
     crate::io::save_session(&mut e, &dir.join("A.scraft").to_string_lossy()).unwrap();
     assert_eq!(e.session_serial(), first, "saving changed it");
-    e.replace_session(soundcraft_model::Session::default());
+    e.replace_session(orion_model::Session::default());
     assert_ne!(e.session_serial(), first, "another session kept it");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1550,7 +1550,7 @@ fn a_file_too_long_at_its_own_rate_is_never_read_whole() {
     let d = crate::io::decode_import_into(&flac, 22_050, Some(&large)).unwrap();
     assert_eq!(crate::io::WHOLE_READS.with(std::cell::Cell::get), before, "the file was read whole before decoding");
     assert_eq!(d.frames(), 44_100);
-    assert!(soundcraft_mix::streamed(&d.audio).is_some());
+    assert!(orion_mix::streamed(&d.audio).is_some());
     drop(_limit);
     drop(d);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1604,7 +1604,7 @@ fn a_template_keeps_its_own_rate_and_refuses_a_different_one() {
     let mut opened = Engine::default();
     opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100, "bit_depth": 16})).unwrap();
     assert_eq!(opened.session().sample_rate.hz(), 44_100);
-    assert_eq!(opened.session().bit_depth, soundcraft_model::BitDepthSetting::Int16, "an explicit bit depth still applies");
+    assert_eq!(opened.session().bit_depth, orion_model::BitDepthSetting::Int16, "an explicit bit depth still applies");
     let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 48_000})).unwrap_err().to_string();
     assert!(err.contains("44100") && err.contains("48000"), "the refusal names both rates: {err}");
     // `null` names no rate; a string is not a rate, and is not taken for the default one.
@@ -1665,10 +1665,10 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
     let source = e.session().sources[0].id;
     {
         let s = e.session_mut();
-        s.midi_originals.insert(clip.0, soundcraft_midi::Sequence::default());
+        s.midi_originals.insert(clip.0, orion_midi::Sequence::default());
         s.edit.selected_clips = vec![clip];
         s.edit.selected_sources = vec![source];
-        let mut sampler = soundcraft_model::Insert::new("sampler");
+        let mut sampler = orion_model::Insert::new("sampler");
         sampler.sample = Some(source);
         s.tracks[0].instrument = Some(sampler);
     }
@@ -1705,7 +1705,7 @@ fn selected_tracks_as_new_session_leaves_out_the_audio_of_other_tracks() {
     e.execute("track.playlist_new", &json!({"track": kick.0})).unwrap();
     assert!(e.session().track(kick).unwrap().clips().is_empty());
     e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().sample = Some(sample);
-    e.session_mut().room_tone = Some(soundcraft_model::RoomTone { source: sample, offset: 0, length: 100, gain_db: 0.0 });
+    e.session_mut().room_tone = Some(orion_model::RoomTone { source: sample, offset: 0, length: 100, gain_db: 0.0 });
     let all = e.session().sources.len();
     for (tracks, used, tone) in [(vec![kick], vec![kick_file], false), (vec![kick, keys], vec![kick_file, sample], true)] {
         let dir = tempfile::tempdir().unwrap();
@@ -1736,7 +1736,7 @@ fn selected_tracks_as_new_session_keeps_what_their_clips_go_back_to() {
     e.execute("track.elastic", &json!({"track": pad.0, "algorithm": "polyphonic"})).unwrap();
     e.execute("clip.elastic_properties", &json!({"clips": [before.id.0], "ratio": 1.5})).unwrap();
     let notes = first(&e, keys).id;
-    let soundcraft_model::ClipContent::Midi { sequence } = first(&e, keys).content else { panic!() };
+    let orion_model::ClipContent::Midi { sequence } = first(&e, keys).content else { panic!() };
     for clip in [notes, first(&e, bass).id] {
         e.session_mut().midi_originals.insert(clip.0, sequence.clone());
     }
@@ -1928,7 +1928,7 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
     e.execute("transport.play", &json!({})).unwrap();
     assert!(e.execute("file.preview_audio", &json!({"path": flac})).is_err());
     use crate::TransportRequest as R;
-    let range = R::PlayRange(soundcraft_time::Range::new(0, 48_000));
+    let range = R::PlayRange(orion_time::Range::new(0, 48_000));
     for (asked, plays) in [
         (vec![range], false),
         (vec![R::Record], false),
@@ -2025,7 +2025,7 @@ fn only_a_large_wav_that_plays_in_blocks_is_looked_into() {
 fn a_movie_without_sound_is_not_read_whole() {
     let dir = fresh_dir("preview-silent-movie");
     let movie = dir.join("Shot.mov");
-    let mut bytes = soundcraft_video::synth::prores_mov(2).unwrap();
+    let mut bytes = orion_video::synth::prores_mov(2).unwrap();
     // The rest is one more box, which takes no room on the disk.
     const SIZE: u64 = 512 << 20;
     bytes.extend(1u32.to_be_bytes());
@@ -2044,10 +2044,10 @@ fn a_movie_without_sound_is_not_read_whole() {
     assert!(pieces.load(std::sync::atomic::Ordering::Relaxed) < 100);
 }
 
-fn ltc_wav(dir: &std::path::Path, name: &str, rate: soundcraft_time::FrameRate, seconds: f64) -> String {
-    let sample_rate = soundcraft_time::SampleRate::HZ_48000;
-    let mut encoder = soundcraft_ltc::Encoder::new(sample_rate, rate, -20.0).unwrap();
-    encoder.start(soundcraft_time::Timecode::parse("01:00:00:00").unwrap()).unwrap();
+fn ltc_wav(dir: &std::path::Path, name: &str, rate: orion_time::FrameRate, seconds: f64) -> String {
+    let sample_rate = orion_time::SampleRate::HZ_48000;
+    let mut encoder = orion_ltc::Encoder::new(sample_rate, rate, -20.0).unwrap();
+    encoder.start(orion_time::Timecode::parse("01:00:00:00").unwrap()).unwrap();
     let mut samples = vec![0.0; (sample_rate.as_f64() * seconds) as usize];
     encoder.fill(&mut samples);
     let buffer = AudioBuffer { sample_rate: sample_rate.hz(), channels: vec![samples] };
@@ -2062,7 +2062,7 @@ fn read_ltc_reads_a_generated_file() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-read-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let wav = ltc_wav(&dir, "ltc.wav", orion_time::FrameRate::Fps30, 1.0);
     let mut e = Engine::default();
     let read = e.execute("file.read_ltc", &json!({"path": wav, "rate": "30"})).unwrap();
     assert!(read["frames_seen"].as_u64().unwrap() >= 25, "{read}");
@@ -2080,7 +2080,7 @@ fn read_ltc_auto_detects_the_rate() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-auto-rate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 2.0);
+    let wav = ltc_wav(&dir, "ltc25.wav", orion_time::FrameRate::Fps25, 2.0);
     let mut e = Engine::default();
     let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
     assert_eq!(read["rate"], "25", "{read}");
@@ -2094,7 +2094,7 @@ fn read_ltc_auto_detects_the_rate_of_a_short_file() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-auto-short-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 0.2);
+    let wav = ltc_wav(&dir, "ltc25.wav", orion_time::FrameRate::Fps25, 0.2);
     let mut e = Engine::default();
     let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
     assert_eq!(read["rate"], "25", "{read}");
@@ -2108,7 +2108,7 @@ fn read_ltc_rejects_an_invalid_channel() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-channel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let wav = ltc_wav(&dir, "ltc.wav", orion_time::FrameRate::Fps30, 1.0);
     let mut e = Engine::default();
     for channel in [json!(-1), json!(1.5), json!("0")] {
         let err = e.execute("file.read_ltc", &json!({"path": wav, "channel": channel})).unwrap_err();
@@ -2122,7 +2122,7 @@ fn read_ltc_rejects_an_invalid_speed() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-speed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let wav = ltc_wav(&dir, "ltc.wav", orion_time::FrameRate::Fps30, 1.0);
     let mut e = Engine::default();
     for speed in [json!("2"), json!(null)] {
         let err = e.execute("file.read_ltc", &json!({"path": wav, "speed": speed})).unwrap_err();
@@ -2175,7 +2175,7 @@ fn read_ltc_reports_reverse_direction() {
     let dir = std::env::temp_dir().join(format!("sc-ltc-reverse-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 2.0);
+    let path = ltc_wav(&dir, "ltc.wav", orion_time::FrameRate::Fps30, 2.0);
     let bytes = std::fs::read(&path).unwrap();
     let (info, buffer) = craft_audio::decode(&bytes, Some("wav")).unwrap();
     let mut samples = buffer.channels.first().cloned().unwrap_or_default();

@@ -4,10 +4,10 @@
 
 use crate::widgets::show_focus;
 use crate::{MainWindow, SoundApp};
+use orion_engine::catalog;
+use orion_engine::cmd::INSERT_SECTIONS;
+use orion_model::{Session, TrackId};
 use serde_json::{Value, json};
-use soundcraft_engine::catalog;
-use soundcraft_engine::cmd::INSERT_SECTIONS;
-use soundcraft_model::{Session, TrackId};
 
 pub mod dynamic;
 
@@ -124,10 +124,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.midi_editor_window", "MIDI Editor Window", "Window > MIDI Editor Window", None),
     ("ui.midi_zoom", "MIDI Editor Zoom", "", None),
     #[cfg(not(target_arch = "wasm32"))]
-    ("window.unmix", "Unmix to Tracks...", "Clip > Unmix to Tracks...", None),
     ("window.transcribe", "Transcribe...", "Clip > Transcribe...", None),
     #[cfg(not(target_arch = "wasm32"))]
-    ("ui.unmix", "Unmix to Tracks", "", None),
     ("ui.transcribe", "Transcribe", "", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("window.audio_editor", "Audio Editor...", "Clip > Audio Editor...", None),
@@ -321,7 +319,7 @@ fn display_menu_label(path: &str, fallback: &str) -> String {
         return fallback.to_string();
     }
     if let Some((_, process)) = AUDIOSUITE.iter().find(|(key, _)| *key == path) {
-        if let Some(info) = soundcraft_dsp::plugin_info(process) {
+        if let Some(info) = orion_dsp::plugin_info(process) {
             return info.name.to_string();
         }
         let label = match *process {
@@ -332,7 +330,7 @@ fn display_menu_label(path: &str, fallback: &str) -> String {
         };
         return label.to_string();
     }
-    soundcraft_engine::feature_names::display_label(fallback).to_string()
+    orion_engine::feature_names::display_label(fallback).to_string()
 }
 
 /// The labels of the items right under the menu `path`.
@@ -374,7 +372,7 @@ pub fn tree() -> Vec<MenuNode> {
     }
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     #[cfg(not(target_arch = "wasm32"))]
-    for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Unmix to Tracks...", "Clip > Transcribe..."] {
+    for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Transcribe..."] {
         insert_path(&mut roots, line);
     }
     // On top, where the menu shows them without being scrolled.
@@ -573,14 +571,14 @@ fn audiosuite_menu(app: &mut SoundApp, ui: &mut egui::Ui, root: &MenuNode, extra
     for n in own {
         menu_node(app, ui, n, extra);
     }
-    let in_pitch = |menu: &str| menu == soundcraft_engine::pack::PITCH_MENU;
+    let in_pitch = |menu: &str| menu == orion_engine::pack::PITCH_MENU;
     if let Some(p) = crate::pack::some_menus(ui, |menu, _| in_pitch(menu)) {
         crate::pack::process(app, p);
         ui.close();
     }
     ui.separator();
     ui.menu_button(crate::localization::text("Built-in Plugins"), |ui| {
-        if !soundcraft_engine::pack::in_use() {
+        if !orion_engine::pack::in_use() {
             for n in built_in {
                 menu_node(app, ui, n, extra);
             }
@@ -626,8 +624,8 @@ fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
 
 /// The first selected instrument track, in track order, or else the first selected MIDI track, which can have an
 /// instrument of its own too.
-fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::TrackId> {
-    use soundcraft_model::TrackKind;
+fn instrument_track(s: &orion_model::Session) -> Option<orion_model::TrackId> {
+    use orion_model::TrackKind;
     let first = |kind| s.tracks.iter().find(|t| t.kind == kind && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id);
     first(TrackKind::Instrument).or_else(|| first(TrackKind::Midi))
 }
@@ -706,7 +704,7 @@ pub(crate) fn not_implemented(id: &str) -> Option<&'static str> {
 /// menu item's path, the command's menu and label; Beat Analysis is "Event > Beat Detective" in the menu. The item is
 /// one of [`MENU_WINDOWS`] or a window command's own (Undo History).
 pub(crate) fn window_command_of(id: &str) -> Option<&'static str> {
-    let command = soundcraft_engine::find_command(id)?;
+    let command = orion_engine::find_command(id)?;
     let path =
         if id == "event.beat_detective" { "Event > Beat Detective".to_owned() } else { format!("{} > {}", command.menu.join(" > "), command.label) };
     let own = UI_COMMANDS.iter().map(|c| (c.2, c.0));
@@ -735,7 +733,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
             {
                 true
             }
-            Some(i) => soundcraft_engine::find_command(i).is_some_and(|c| (c.enabled)(&app.engine).is_ok() && !app.engine.blocked_while_recording(i)),
+            Some(i) => orion_engine::find_command(i).is_some_and(|c| (c.enabled)(&app.engine).is_ok() && !app.engine.blocked_while_recording(i)),
             None => false,
         }
     };
@@ -755,12 +753,12 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.plugin_browser") => app.ui.show_plugin_browser,
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
-        Some("options.quickpunch") => !e.flag(soundcraft_engine::cmd::NO_QUICK_PUNCH),
-        Some("options.midi_thru") => !e.flag(soundcraft_mix::NO_MIDI_THRU),
+        Some("options.quickpunch") => !e.flag(orion_engine::cmd::NO_QUICK_PUNCH),
+        Some("options.midi_thru") => !e.flag(orion_mix::NO_MIDI_THRU),
         Some("options.mirrored_midi") => e.mirrored_midi,
         Some("video.online") => !e.flag(crate::video_track::OFFLINE_FLAG),
         Some("options.scrolling") => params_for(path, "options.scrolling")["mode"] == e.scrolling.as_str(),
-        Some("mix.preamp_all") => soundcraft_engine::cmd::preamp::any_on(app.engine.session()),
+        Some("mix.preamp_all") => orion_engine::cmd::preamp::any_on(app.engine.session()),
         Some("options.pre_post_roll") => e.pre_post_roll,
         Some("options.link_timeline_edit") => e.link_timeline_edit,
         Some("options.link_track_edit") => e.link_track_edit,
@@ -771,17 +769,17 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
-        Some("options.mono_output") => e.flag(soundcraft_mix::mono::MONO_OUTPUT),
+        Some("options.mono_output") => e.flag(orion_mix::mono::MONO_OUTPUT),
         Some("options.pre_fader_metering") => e.pre_fader_metering,
-        Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
+        Some("options.monitor_record_enabled_input") => orion_mix::monitors_armed_input(app.engine.session()),
         Some("options.solo_mode") => match path.rsplit(" > ").next().unwrap_or("") {
-            l if l.starts_with("SIP") => soundcraft_mix::listen_mode(app.engine.session()).is_none(),
-            l if l.starts_with("AFL") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::Listen::Afl),
-            l if l.starts_with("PFL") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::Listen::Pfl),
+            l if l.starts_with("SIP") => orion_mix::listen_mode(app.engine.session()).is_none(),
+            l if l.starts_with("AFL") => orion_mix::listen_mode(app.engine.session()) == Some(orion_mix::Listen::Afl),
+            l if l.starts_with("PFL") => orion_mix::listen_mode(app.engine.session()) == Some(orion_mix::Listen::Pfl),
             l if l.starts_with("X-OR") => e.solo_mode.contains("xor"),
             "Momentary" => e.solo_mode.contains("momentary"),
             "Latch" => !e.solo_mode.contains('+'),
-            l => listen_level(l).is_some_and(|db| (e.value(soundcraft_mix::LISTEN_LEVEL, 0.0) - db).abs() < 0.05),
+            l => listen_level(l).is_some_and(|db| (e.value(orion_mix::LISTEN_LEVEL, 0.0) - db).abs() < 0.05),
         },
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
@@ -797,7 +795,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.config_auto_update") => app.extra.auto_update_config,
         Some("view.mix_section") => path.rsplit(" > ").next().map(mix_section_id).is_some_and(|s| app.ui.mix_views.iter().any(|v| v == s)),
         // Edit Window Views: `view.edit_io` shows the column of the flag `edit_view.io`. All and Minimal have no flag.
-        Some(id) => soundcraft_engine::cmd::switch_flag(id).is_some_and(|flag| e.flag(flag)),
+        Some(id) => orion_engine::cmd::switch_flag(id).is_some_and(|flag| e.flag(flag)),
         None => false,
     }
 }
@@ -876,7 +874,7 @@ pub(crate) fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
-/// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
+/// Menu items that open a Orion-Studio window when clicked (programmatic calls still run the command).
 pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
@@ -1123,15 +1121,15 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         return Ok(json!({"value": true, "slot": null}));
     }
     // A track named or numbered is that track or an error, never the selection instead.
-    let named = soundcraft_engine::cmd::track_param(&app.engine, "ui.plugin_slot", p, "track").map_err(|e| e.to_string())?;
+    let named = orion_engine::cmd::track_param(&app.engine, "ui.plugin_slot", p, "track").map_err(|e| e.to_string())?;
     let track = match named {
         Some(t) => t,
         None => *app.engine.target_tracks().first().ok_or("ui.plugin_slot: `track` required (no track is selected)")?,
     };
     let slot = p.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok()).ok_or("ui.plugin_slot: `slot` required")?;
     let t = app.engine.session().track(track).ok_or_else(|| format!("ui.plugin_slot: no track {}", track.0))?;
-    if slot >= soundcraft_model::INSERT_SLOTS {
-        return Err(format!("ui.plugin_slot: slot {slot} is out of range (0–{})", soundcraft_model::INSERT_SLOTS - 1));
+    if slot >= orion_model::INSERT_SLOTS {
+        return Err(format!("ui.plugin_slot: slot {slot} is out of range (0–{})", orion_model::INSERT_SLOTS - 1));
     }
     if t.mixer.inserts.get(slot).is_some_and(Option::is_some) {
         return Err(format!("ui.plugin_slot: slot {slot} on {} is not empty", t.name));
@@ -1189,7 +1187,6 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "window.midi_editor_window" => crate::panels::midi_editor::window::command,
         "ui.midi_zoom" => crate::panels::midi_editor::zoom::command,
         #[cfg(not(target_arch = "wasm32"))]
-        "ui.unmix" => crate::unmix::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.transcribe" => crate::transcribe::command,
         "ui.machine_arm" => crate::machine::command,
@@ -1226,11 +1223,6 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         #[cfg(not(target_arch = "wasm32"))]
         "window.spectral" => |app, _| {
             app.open_spectral(None)?;
-            Ok(json!({"open": true}))
-        },
-        #[cfg(not(target_arch = "wasm32"))]
-        "window.unmix" => |app, _| {
-            app.open_unmix(None);
             Ok(json!({"open": true}))
         },
         _ => return None,
@@ -1527,7 +1519,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "view.mix_rows" => return Some(crate::mix_window::rows::command(app, p)),
         "view.scroll_into_view" => {
             // `track` (id or name), else the first selected track: the palette passes no params.
-            let track = match soundcraft_engine::cmd::track_param(&app.engine, id, p, "track") {
+            let track = match orion_engine::cmd::track_param(&app.engine, id, p, "track") {
                 Ok(Some(t)) => t,
                 Ok(None) => match app.engine.session().edit.selected_tracks.first() {
                     Some(t) => *t,
@@ -1663,7 +1655,7 @@ mod tests {
     /// them leaves the others alone.
     #[test]
     fn solo_mode_menu_ticks_the_choices_in_effect_and_keeps_them_apart() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let all = [
             "SIP (Solo In Place)",
             "AFL (After Fader Listen)",
@@ -1699,7 +1691,7 @@ mod tests {
     /// Preferences menu entries follow transport safety and the modal window locks every menu.
     #[test]
     fn preferences_menu_state_tracks_transport_and_modality() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         assert!(item_state(&app, "Setup > Preferences...", Some("setup.preferences")).0);
 
         app.engine.transport.playing = true;
@@ -1719,7 +1711,7 @@ mod tests {
     /// of reporting a check that can never run, whichever surface (menu, palette, automation) sent it.
     #[test]
     fn a_nightly_launch_refuses_the_update_check_command() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         // Orion-Studio has no release feed of its own yet, so the check is refused by default.
         assert!(app.run("app.checkForUpdates", json!({})).is_err());
         app.set_update_services_for_test(true);
@@ -1736,7 +1728,7 @@ mod tests {
     /// Re-selecting Preferences through either menu keeps its modal window open.
     #[test]
     fn preferences_menu_always_opens_instead_of_toggling() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         invoke_menu(&mut app, "setup.preferences", "Setup > Preferences...");
         assert!(app.ui.show_preferences);
         invoke_menu(&mut app, "setup.preferences", "Setup > Preferences...");
@@ -1746,7 +1738,7 @@ mod tests {
     /// Generic UI-state updates clamp and immediately synchronize the engine history limit.
     #[test]
     fn ui_set_synchronizes_undo_levels_immediately() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
 
         let result = app.run("ui.set", json!({"undo_levels": 0})).unwrap();
         assert_eq!(result["ui"]["undo_levels"], 1);
@@ -1761,7 +1753,7 @@ mod tests {
     #[test]
     fn sends_default_sets_reads_and_rejects_unknown_levels() {
         use crate::preferences::SendsDefault;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         assert_eq!(app.run("ui.sends_default", json!({})).unwrap(), json!({"level": "-inf"}));
         assert_eq!(app.run("ui.sends_default", json!({"level": "0"})).unwrap(), json!({"level": "0"}));
         assert_eq!(app.ui.sends_default, SendsDefault::Unity);
@@ -1777,7 +1769,7 @@ mod tests {
     #[test]
     fn sends_default_rejects_a_non_string_level() {
         use crate::preferences::SendsDefault;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         for bad in [json!(0), json!(null), json!(false), json!(["0"])] {
             assert!(app.run("ui.sends_default", json!({"level": bad})).is_err(), "{bad} accepted");
             assert_eq!(app.ui.sends_default, SendsDefault::NegativeInfinity, "{bad} changed the setting");
@@ -1788,7 +1780,7 @@ mod tests {
     #[test]
     fn ui_set_takes_the_same_sends_default_levels() {
         use crate::preferences::SendsDefault;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let result = app.run("ui.set", json!({"sends_default": "0"})).unwrap();
         assert_eq!((result["ui"]["sends_default"].clone(), app.ui.sends_default), (json!("0"), SendsDefault::Unity));
         let result = app.run("ui.set", json!({"sends_default": "-inf"})).unwrap();
@@ -1808,7 +1800,7 @@ mod tests {
     #[test]
     fn ui_set_keeps_at_most_ten_recent_sessions() {
         use crate::dialogs::recent::MAX_RECENT;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         for count in [MAX_RECENT + 1, 1000] {
             let result = app.run("ui.set", json!({"recent_sessions": recent_paths(count)})).unwrap();
             assert_eq!(app.ui.recent_sessions, recent_paths(MAX_RECENT), "{count} entries: the first ten, in order");
@@ -1820,7 +1812,7 @@ mod tests {
     #[test]
     fn ui_set_leaves_a_recent_list_within_the_limit_alone() {
         use crate::dialogs::recent::MAX_RECENT;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         for count in [MAX_RECENT, MAX_RECENT - 1, 1, 0] {
             let result = app.run("ui.set", json!({"recent_sessions": recent_paths(count)})).unwrap();
             assert_eq!(app.ui.recent_sessions, recent_paths(count), "{count} entries");
@@ -1832,7 +1824,7 @@ mod tests {
     #[test]
     fn ui_set_applies_other_fields_beside_a_capped_recent_list() {
         use crate::dialogs::recent::MAX_RECENT;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let result = app.run("ui.set", json!({"recent_sessions": recent_paths(25), "undo_levels": 7})).unwrap();
         assert_eq!((app.ui.recent_sessions.len(), app.ui.undo_levels, app.engine.history_limit), (MAX_RECENT, 7, 7));
         assert_eq!(result["ui"]["undo_levels"], 7);
@@ -1844,7 +1836,7 @@ mod tests {
     /// A list that is not an array of strings is refused, however long, and nothing changes.
     #[test]
     fn ui_set_refuses_a_recent_list_of_the_wrong_type() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.run("ui.set", json!({"recent_sessions": recent_paths(3), "undo_levels": 7})).unwrap();
         let numbers: Vec<u32> = (0..25).collect();
         for bad in [json!("a.scraft"), json!(5), json!(null), json!({"0": "a.scraft"}), json!(["a.scraft", 5]), json!(numbers)] {
@@ -1857,7 +1849,7 @@ mod tests {
     /// #864: in the Track menu, greyed out until two mono audio tracks are selected.
     #[test]
     fn the_track_menu_merges_two_selected_mono_tracks() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         let track = tree().into_iter().find(|n| n.path == "Track").unwrap();
         let item = track.children.iter().find(|n| n.label == "Merge into Stereo").expect("the menu lists it");
         let id = command_for_path(&item.path, &[]).expect("it runs a command");
@@ -1882,7 +1874,7 @@ mod tests {
 
     #[test]
     fn programmatic_dialog_commands_stay_closed_and_the_menu_opens_them() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let err = app.run("ui.new_tracks_dialog", json!({})).unwrap_err();
         assert!(err.contains("track.new"), "{err}");
         let err = app.run("ui.bounce_dialog", json!({})).unwrap_err();
@@ -1899,7 +1891,7 @@ mod tests {
     /// #1623: both are in the Edit menu and move the selected clip from there.
     #[test]
     fn the_edit_menu_moves_a_clip_to_the_next_track_and_back() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
         app.engine.execute("edit.select", &json!({"clips": [clip.0]})).unwrap();
         let edit = tree().into_iter().find(|n| n.path == "Edit").unwrap();
@@ -1914,14 +1906,14 @@ mod tests {
 
     #[test]
     fn save_asks_for_a_path_until_the_session_has_one() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         invoke_menu(&mut app, "session.save", "File > Save Session");
         assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::PathPrompt { cmd, .. }) if cmd == "session.save_as"));
         app.dialogs.open = None;
         assert!(invoke_shortcut_dialog(&mut app, "session.save"));
         app.dialogs.open = None;
 
-        let dir = std::env::temp_dir().join(format!("soundcraft-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-save-{}", std::process::id()));
         let path = dir.join("Song.scraft");
         app.run("session.save_as", json!({"path": path.to_string_lossy()})).unwrap();
         app.run("track.new", json!({})).unwrap();
@@ -1936,7 +1928,7 @@ mod tests {
     /// window, as the menu item does.
     #[test]
     fn keys_saved_for_a_windows_twin_open_the_window() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         assert!(!app.ui.show_playback_engine && !app.ui.show_time_ops && !app.ui.show_beat_detective);
         for id in ["setup.hardware", "event.time_ops_window", "event.beat_detective"] {
             assert!(invoke_shortcut_dialog(&mut app, id), "{id}");
@@ -1946,7 +1938,7 @@ mod tests {
 
     #[test]
     fn track_instrument_menu_targets_the_selected_instrument_track() {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         let audio = e.execute("track.new", &json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
         assert_eq!(instrument_track(e.session()), None);
         let inst = e.execute("track.new", &json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
@@ -1960,7 +1952,7 @@ mod tests {
     /// track it plays, the menu stays with that one, wherever the two are.
     #[test]
     fn track_instrument_menu_targets_a_midi_track_when_no_instrument_track_is_selected() {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         let [above, inst, below] =
             ["midi", "instrument", "midi"].map(|kind| e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
         for (selected, target) in [(vec![above], above), (vec![below], below), (vec![above, below], above), (vec![above, inst, below], inst)] {
@@ -1971,11 +1963,11 @@ mod tests {
 
     #[test]
     fn audiosuite_sci_fi_opens_the_ring_modulator() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         invoke_menu(&mut app, "audiosuite.process", "AudioSuite > Modulation > Sci-Fi");
         assert_eq!(app.ui.audiosuite.as_deref(), Some("ring_mod"));
-        let info = soundcraft_dsp::plugin_info("ring_mod").unwrap();
-        assert!(info.audiosuite && info.category == soundcraft_dsp::Category::Modulation);
+        let info = orion_dsp::plugin_info("ring_mod").unwrap();
+        assert!(info.audiosuite && info.category == orion_dsp::Category::Modulation);
     }
 
     #[test]
@@ -1986,7 +1978,7 @@ mod tests {
             if DEFERRED_LABELS.contains(path) {
                 continue;
             }
-            if let Some(info) = soundcraft_dsp::plugin_info(process) {
+            if let Some(info) = orion_dsp::plugin_info(process) {
                 assert_eq!(display_menu_label(path, "ignored"), info.name);
             }
         }
@@ -1995,7 +1987,7 @@ mod tests {
         assert_eq!(offline.label, "AudioSuite");
         let dynamics = offline.children.iter().find(|node| node.path == "AudioSuite > Dynamics").unwrap();
         assert_eq!(dynamics.children.iter().filter(|node| node.label == "Compressor/Limiter").count(), 1);
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let command = command_for_path("Event > Beat Detective", &ui_aliases()).unwrap();
         invoke_menu(&mut app, &command, "Event > Beat Detective");
         assert!(app.ui.show_beat_detective);
@@ -2077,17 +2069,17 @@ mod tests {
         for (_, label, _, _) in UI_COMMANDS {
             assert_eq!(retired_feature_label(label), None, "UI command: {label}");
         }
-        for command in soundcraft_engine::cmd::command_specs() {
+        for command in orion_engine::cmd::command_specs() {
             assert_eq!(retired_feature_label(command.label), None, "{}: {}", command.id, command.label);
         }
-        for plugin in soundcraft_dsp::plugins() {
+        for plugin in orion_dsp::plugins() {
             assert_eq!(retired_feature_label(plugin.name), None, "{}: {}", plugin.id, plugin.name);
             assert_eq!(retired_feature_label(plugin.short_name), None, "{}: {}", plugin.id, plugin.short_name);
         }
         // The guard only checks built-in display values. Paths, processor ids and user text stay unchanged.
         assert!(AUDIOSUITE.iter().any(|(path, _)| *path == "AudioSuite > Harmonic > Lo-Fi"));
-        assert!(soundcraft_dsp::plugin_info("lofi").is_some());
-        assert_eq!(soundcraft_engine::feature_names::display_label("A future descriptive feature"), "A future descriptive feature");
+        assert!(orion_dsp::plugin_info("lofi").is_some());
+        assert_eq!(orion_engine::feature_names::display_label("A future descriptive feature"), "A future descriptive feature");
     }
 
     /// Our own Window leaves resolve to their commands, so they draw enabled and open their windows.
@@ -2112,7 +2104,7 @@ mod tests {
         }
         let waiting: Vec<&str> = NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
         assert!(waiting.is_empty() && NOT_AVAILABLE_YET.is_empty());
-        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let mut paths = Vec::new();
         leaves(&tree(), &mut paths);
         for path in [
@@ -2141,7 +2133,7 @@ mod tests {
         fn children<'a>(nodes: &'a [MenuNode], path: &str) -> Option<&'a [MenuNode]> {
             nodes.iter().find_map(|n| if n.path == path { Some(n.children.as_slice()) } else { children(&n.children, path) })
         }
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let tree = tree();
         let views = children(&tree, "View > Mix Window Views").expect("the Mix Window Views menu");
         let all = "View > Mix Window Views > All";

@@ -1,6 +1,6 @@
-//! With the real networks, in the folder `SOUNDCRAFT_TRANSCRIBE_MODELS` names; without it there is nothing to test. Every
+//! With the real networks, in the folder `ORION_TRANSCRIBE_MODELS` names; without it there is nothing to test. Every
 //! `<name>.f32` there (mono, 16 kHz) is transcribed and its text must be close to `<name>.txt`.
-use soundcraft_transcribe::{Model, Progress, transcribe};
+use orion_transcribe::{Model, Progress, transcribe};
 
 fn plain(text: &str) -> Vec<String> {
     let text = text.to_lowercase();
@@ -24,7 +24,7 @@ fn wrong(a: &[String], b: &[String]) -> f64 {
 
 #[test]
 fn the_words_are_those_that_are_said() {
-    let Some(dir) = std::env::var_os("SOUNDCRAFT_TRANSCRIBE_MODELS").map(std::path::PathBuf::from) else { return };
+    let Some(dir) = std::env::var_os("ORION_TRANSCRIBE_MODELS").map(std::path::PathBuf::from) else { return };
     for file in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "f32")) {
         let sound: Vec<f32> = std::fs::read(&file).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let expected = plain(&std::fs::read_to_string(file.with_extension("txt")).unwrap());

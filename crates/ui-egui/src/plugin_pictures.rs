@@ -19,7 +19,7 @@ const SIZES: [u32; 4] = [96, 192, 384, 560];
 /// A screen of 8K, 4 bytes a pixel.
 const MOST_BYTES: usize = 7680 * 4320 * 4;
 
-type Slot = (soundcraft_model::TrackId, usize);
+type Slot = (orion_model::TrackId, usize);
 
 /// One plugin's picture, in `SIZES`.
 type Kept = [TextureHandle; SIZES.len()];
@@ -136,7 +136,7 @@ pub(crate) fn take(app: &mut SoundApp, at: Slot) {
 
 /// Takes a picture of any open window of `plugin`.
 pub(crate) fn take_open(app: &mut SoundApp, plugin: &str) {
-    let mut open = app.player().map(soundcraft_playback::Player::open_editors).unwrap_or_default();
+    let mut open = app.player().map(orion_playback::Player::open_editors).unwrap_or_default();
     open.extend(&app.ui.plugin_windows);
     match open.into_iter().find(|at| slot_plugin(app, *at).as_deref() == Some(plugin)) {
         Some(at) => take(app, at),
@@ -147,7 +147,7 @@ pub(crate) fn take_open(app: &mut SoundApp, plugin: &str) {
 /// Goes on with a picture of one of the app's own windows. Every frame, after the windows are drawn.
 pub(crate) fn serve(app: &mut SoundApp, ctx: &egui::Context) {
     // The camera buttons in the plugins' own windows.
-    for at in app.player().map(soundcraft_playback::Player::pictures_asked).unwrap_or_default() {
+    for at in app.player().map(orion_playback::Player::pictures_asked).unwrap_or_default() {
         take(app, at);
     }
     let Some(mut taking) = app.plugin_pictures.taking.take() else { return };
@@ -242,7 +242,7 @@ mod tests {
         assert!(cut(&frame, Rect::from_min_max(pos2(200.0, 5.0), pos2(212.0, 10.0)), 2.0).is_none());
 
         let settings = std::env::temp_dir().join(format!("orion-pictures-{}", std::process::id()));
-        let mut app = SoundApp::new(soundcraft_engine::Engine::new(soundcraft_model::Session::default()), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::new(orion_model::Session::default()), None, crate::Services::default());
         app.engine.set_settings_dir(&settings);
         let ctx = egui::Context::default();
         let pictures = folder(&app);

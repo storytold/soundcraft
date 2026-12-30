@@ -2,8 +2,8 @@
 use super::{CommandSpec, always, bad, bool_or, f32_or, f64_or, i64_or, position_param, str_param};
 
 use crate::{Engine, Result, cmd};
+use orion_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteValue, TimeFormat, TimecodeValue};
 use serde_json::{Value, json};
-use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteValue, TimeFormat, TimecodeValue};
 
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let to = position_param(e, "view.scroll", p, "to")?;
             let by = f64_or(p, "by_px", 0.0);
             let z = e.zoom_mut();
-            let by = soundcraft_time::to_samples(by * z.samples_per_px);
+            let by = orion_time::to_samples(by * z.samples_per_px);
             z.scroll = to.unwrap_or(z.scroll.saturating_add(by)).clamp(0, MAX_POSITION);
             Ok(json!({"scroll": z.scroll}))
         }),
@@ -154,16 +154,16 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     let (old, scroll) = (z.samples_per_px, z.scroll as f64);
     let new = (old * f).clamp(MIN_SPP, MAX_SPP);
     if let Some(x) = x {
-        z.scroll = soundcraft_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
+        z.scroll = orion_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
     } else {
         // Without a pointer the edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
         // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
         // middle (within a sample: scroll is in whole ones). An end left of the view's start is never "in" the view,
         // however narrow the timeline.
         let to_end = selection.end.saturating_sub(z.scroll);
-        let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
+        let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(orion_time::to_samples(middle * old)) <= 1;
         let centre = if end_is_centred { selection.end } else { selection.start };
-        z.scroll = soundcraft_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
+        z.scroll = orion_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
     Ok(json!({"samples_per_px": new, "scroll": z.scroll}))
@@ -247,7 +247,7 @@ pub fn grid_param(p: &Value, key: &str) -> Option<GridValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_time::Samples;
+    use orion_time::Samples;
     /// Grid values accept compact and word-form musical modifiers plus every absolute scale.
     #[test]
     fn grid_values_parse() {
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn legacy_bar_aliases_and_whole_notes_remain_distinct_in_odd_meter() {
         let mut e = Engine::default();
-        e.session_mut().tempo = soundcraft_time::TempoMap::new(120.0, 3, 4).unwrap();
+        e.session_mut().tempo = orion_time::TempoMap::new(120.0, 3, 4).unwrap();
         for (value, expected) in [("1", 72_000), ("1/1", 72_000), ("whole", 96_000)] {
             e.execute("view.grid", &json!({"value": value, "follow_main": false})).unwrap();
             let s = e.session();
@@ -352,7 +352,7 @@ mod tests {
             let mut e = Engine::default();
             e.execute("view.zoom_set", &json!({"samples_per_px": 77.7})).unwrap();
             e.execute("edit.select", &json!({"start": start, "end": end})).unwrap();
-            e.execute("view.scroll", &json!({"to": end - soundcraft_time::to_samples(width / 2.0 * 77.7)})).unwrap();
+            e.execute("view.scroll", &json!({"to": end - orion_time::to_samples(width / 2.0 * 77.7)})).unwrap();
             for step in 0..3 {
                 e.execute(id, &json!({"width_px": width})).unwrap();
                 let (spp, scroll) = view(&e);

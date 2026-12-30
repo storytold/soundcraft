@@ -4,17 +4,17 @@
 use egui::{Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 
 const NAME: &str = "Background Vocal 12";
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &serde_json::json!({"name": NAME})).unwrap();
     let app = SoundApp::new(engine, None, Services::default());
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(

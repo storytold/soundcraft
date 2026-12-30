@@ -21,10 +21,10 @@ use super::{announce, audition};
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Id, Key, Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::cmd::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
+use orion_midi::Note;
+use orion_model::{ClipId, TrackId};
 use serde_json::json;
-use soundcraft_engine::cmd::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
-use soundcraft_midi::Note;
-use soundcraft_model::{ClipId, TrackId};
 use std::collections::BTreeMap;
 
 /// The width of the column of open-string names left of the neck.
@@ -587,12 +587,12 @@ mod tests {
     #[test]
     fn a_fret_written_during_playback_still_sounds() {
         for by_keyboard in [true, false] {
-            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
             let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 192_000})).unwrap()["clip"].as_u64().unwrap();
             app.run("transport.locate", json!({"at": 0})).unwrap();
             let clip = ClipId(clip);
             let track = app.engine.session().find_clip(clip).unwrap().0;
-            let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+            let mut player = orion_playback::Player::new(app.engine.session_arc());
             player.silent = false;
             // The player really plays: a transport that shows playing over a player that is not
             // would count as playback that ended by itself, and that Stop cuts the note.

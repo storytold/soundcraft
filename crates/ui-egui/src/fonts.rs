@@ -126,7 +126,7 @@ const MAX_FONT_BYTES: u64 = 64 << 20;
 /// and `ATTRIBUTION.md`. Native builds never embed it: the include is compiled out of them
 /// (`test` keeps it available to the glyph-coverage tests).
 #[cfg(any(target_arch = "wasm32", test))]
-const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-OrionSubset.ttf"));
 
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
 /// used: egui cannot read Type 1 or bitmap fonts, which `fc-match` may return on minimal systems.
@@ -319,7 +319,7 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
 /// Gives the context [`definitions`] through the framework runtime, which keeps its font providers and layout memory in
 /// step with them. The framework's chrome draws in three families besides the monospace one: the signature family
 /// (follows the proportional one) and the semibold family, which titles and strong text use because the stack the
-/// runtime started with has it; SoundCraft's own bold family serves as that one. A family left out draws missing-glyph
+/// runtime started with has it; Orion-Studio's own bold family serves as that one. A family left out draws missing-glyph
 /// boxes.
 pub fn install(ctx: &egui::Context, system_fonts: bool) {
     let mut fonts = definitions(system_fonts);

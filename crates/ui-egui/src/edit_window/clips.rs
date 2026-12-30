@@ -7,7 +7,7 @@ use super::{
 };
 use crate::spot::recorded_at;
 use crate::theme::selected_body_over;
-use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
+use orion_time::{FrameRate, GridScale, SampleRate, Timecode};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
@@ -224,7 +224,7 @@ pub(super) fn clip_name_shown(s: &Session, lane: Rect) -> bool {
     lane.height() >= 40.0 && s.edit.flag("view.clip.name")
 }
 
-pub(crate) fn fade_curve_points(fade: soundcraft_model::Fade, fade_in: bool, a: f32, b: f32, body: Rect, pixels_per_point: f32) -> Vec<Pos2> {
+pub(crate) fn fade_curve_points(fade: orion_model::Fade, fade_in: bool, a: f32, b: f32, body: Rect, pixels_per_point: f32) -> Vec<Pos2> {
     let scale = if pixels_per_point.is_finite() { pixels_per_point.clamp(0.5, 4.0) } else { 1.0 };
     let extent = (b - a).abs().max(body.height().abs()) * scale;
     let extent = if extent.is_finite() { extent.clamp(64.0, 4096.0) } else { 64.0 };
@@ -243,14 +243,14 @@ pub(crate) fn fade_curve_points(fade: soundcraft_model::Fade, fade_in: bool, a: 
         .collect()
 }
 
-pub(super) fn fade_control_position(fade: soundcraft_model::Fade, a: f32, b: f32, body: Rect) -> Pos2 {
+pub(super) fn fade_control_position(fade: orion_model::Fade, a: f32, b: f32, body: Rect) -> Pos2 {
     let padding = body.height().clamp(0.0, 8.0) * 0.5;
     let y = body.max.y - body.height() * fade.gain(0.5);
     // Keep the whole handle inside the body when a bend approaches an edge.
     pos2((a + b) * 0.5, y.max(body.min.y + padding).min(body.max.y - padding))
 }
 
-fn clip_preview_fades(clip: &Clip, gesture: Option<&Gesture>) -> (soundcraft_model::Fade, soundcraft_model::Fade) {
+fn clip_preview_fades(clip: &Clip, gesture: Option<&Gesture>) -> (orion_model::Fade, orion_model::Fade) {
     let (mut fade_in, mut fade_out) = (clip.fade_in, clip.fade_out);
     match gesture {
         Some(Gesture::Fade { clip: id, fade_in: side, to, .. }) if *id == clip.id => {
@@ -277,13 +277,13 @@ fn clip_preview_fades(clip: &Clip, gesture: Option<&Gesture>) -> (soundcraft_mod
 /// The clip a trim drag of `clip` would leave if released now, from the same calculation the
 /// release runs, so the clip follows the dragged edge and does not jump on release.
 pub(super) fn trim_drag_preview(s: &Session, clip: &Clip, gesture: Option<&Gesture>) -> Option<Clip> {
-    let shuffle = s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
+    let shuffle = s.edit.edit_mode == orion_model::EditMode::Shuffle;
     match gesture {
         Some(Gesture::TrimStart { clip: id, to, .. }) if *id == clip.id => {
-            soundcraft_engine::edit::trimmed_clip(s, clip.id, Some((*to).min(clip.end().saturating_sub(1))), None, shuffle)
+            orion_engine::edit::trimmed_clip(s, clip.id, Some((*to).min(clip.end().saturating_sub(1))), None, shuffle)
         }
         Some(Gesture::TrimEnd { clip: id, to, .. }) if *id == clip.id => {
-            soundcraft_engine::edit::trimmed_clip(s, clip.id, None, Some((*to).max(clip.start.saturating_add(1))), shuffle)
+            orion_engine::edit::trimmed_clip(s, clip.id, None, Some((*to).max(clip.start.saturating_add(1))), shuffle)
         }
         _ => None,
     }
@@ -302,22 +302,22 @@ pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> O
     let original = track.clips().iter().find(|c| c.id == *clip)?;
     let preview = trim_drag_preview(s, original, app.gesture.as_ref())?;
     let grows = preview.start < original.start || preview.end() > original.end();
-    let on_top = grows && s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
+    let on_top = grows && s.edit.edit_mode == orion_model::EditMode::Shuffle;
     Some((preview, on_top))
 }
 
 /// Where the pass's plan will place `len` recorded samples; the selection and Loop Record can change while it runs.
 pub(super) fn live_take_span(app: &SoundApp, len: Samples) -> Option<(Samples, Range)> {
     let (start, pass) = app.take_plan.as_ref().map_or((app.record_start, None), |plan| (plan.start, plan.pass));
-    soundcraft_engine::io::live_span(start, pass, app.punch, len)
+    orion_engine::io::live_span(start, pass, app.punch, len)
 }
 
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let Some(rec) = &app.recorder else { return };
     let Some(take) = rec.live_take(track.id) else { return };
-    let block_len = soundcraft_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
-    let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
+    let block_len = orion_playback::record::LIVE_BLOCK as f64 * s.sample_rate.as_f64() / f64::from(rec.sample_rate.max(1));
+    let len = orion_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
     let Some((origin, span)) = live_take_span(app, len) else { return };
     // Under TrackPunch only where the track was punched in.
     let punches = app.take_plan.as_ref().and_then(|plan| plan.punches.as_ref());
@@ -375,7 +375,7 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
     if track.view != "blocks" {
         let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl };
         // The notes that ended, and the keys still down up to where the pass would stop now.
-        let notes: [&[soundcraft_midi::Note]; 2] = [&take.take.sequence().notes, &take.held];
+        let notes: [&[orion_midi::Note]; 2] = [&take.take.sequence().notes, &take.held];
         let pitches = midi_pitch_span(notes.iter().copied().flatten());
         draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), &notes, pitches, wave, false);
     }
@@ -403,7 +403,7 @@ pub(super) struct ClipLane<'a> {
     /// during a trim drag the same with the previewed clip in place.
     pub(super) clips: &'a [&'a Clip],
     /// A clip drawn over its neighbours (a Shuffle trim's extension), which no later clip shades.
-    pub(super) on_top: Option<soundcraft_model::ClipId>,
+    pub(super) on_top: Option<orion_model::ClipId>,
     /// Whether `clips` is sorted by start (worked out once per lane and frame).
     pub(super) sorted: bool,
     pub(super) tl: Rect,
@@ -424,8 +424,8 @@ struct ClipGeom<'a> {
     wave: Color32,
     selected: bool,
     dim: bool,
-    fade_in: soundcraft_model::Fade,
-    fade_out: soundcraft_model::Fade,
+    fade_in: orion_model::Fade,
+    fade_out: orion_model::Fade,
     prev: Option<&'a Clip>,
     /// How the clip meets its neighbours in its playlist (see [`clip_cuts`]).
     cut: ClipCut,
@@ -491,7 +491,7 @@ pub(super) const GAIN_LINE_ALPHA: u8 = 170;
 
 /// The lowest and highest pitch the lane shows for `notes`, worked out once per clip and frame: theirs
 /// with a little room, or two octaves around middle C when there are none.
-fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (u8, u8) {
+fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a orion_midi::Note>) -> (u8, u8) {
     let (lo, hi) = notes.fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
     if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
 }
@@ -506,7 +506,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let greyed = clip.muted || dim;
     let color = clip.color.unwrap_or_else(|| {
         match app.engine.prefs.choice("clip_colors") {
-            1 => usize::try_from(clip.id.0).ok().and_then(|n| soundcraft_model::TRACK_COLORS.get(n % soundcraft_model::TRACK_COLORS.len())).copied(),
+            1 => usize::try_from(clip.id.0).ok().and_then(|n| orion_model::TRACK_COLORS.get(n % orion_model::TRACK_COLORS.len())).copied(),
             2 => Some([128, 128, 128]),
             _ => None,
         }
@@ -658,7 +658,7 @@ fn draw_midi_notes(
     canvas: crate::waveform::Canvas<'_>,
     body_r: Rect,
     span: Range,
-    notes: &[&[soundcraft_midi::Note]],
+    notes: &[&[orion_midi::Note]],
     (lo, hi): (u8, u8),
     wave: Color32,
     selected: bool,
@@ -782,8 +782,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && soundcraft_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint)
-        {
+        if !dim && s.edit.tool == Tool::Smart && orion_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
             // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
             // ring brightens; the dark ring on a selected body grows and thickens instead.
             let covered = in_covered(midpoint.x);
@@ -861,7 +860,7 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if !clip.is_video() && !matches!(clip.content, ClipContent::Midi { .. }) {
         draw_channel_labels(cl, clip, r);
     }
-    let scene = clip.source().filter(|_| s.edit.flag("view.clip.scene_take")).and_then(|c| soundcraft_engine::scene_take::of(s, c));
+    let scene = clip.source().filter(|_| s.edit.flag("view.clip.scene_take")).and_then(|c| orion_engine::scene_take::of(s, c));
     let said: Vec<String> = scene.map(str::to_owned).into_iter().chain(processing_state(s, clip)).collect();
     if !said.is_empty() {
         draw_processing(cl, r, &said.join(" · "));
@@ -879,7 +878,7 @@ const NOTE_COLOR: Color32 = Color32::from_rgb(255, 176, 64);
 
 /// The notes an ARA plugin found in the clip, higher ones higher, over its waveform. Sounds without a pitch are ticks at the
 /// bottom.
-fn draw_notes(cl: &ClipLane<'_>, r: Rect, notes: &[soundcraft_dsp::ara::AraNote]) {
+fn draw_notes(cl: &ClipLane<'_>, r: Rect, notes: &[orion_dsp::ara::AraNote]) {
     let ClipLane { painter, s, tl, .. } = *cl;
     let seen = painter.clip_rect().intersect(r);
     if !seen.is_positive() {
@@ -908,7 +907,7 @@ fn draw_notes(cl: &ClipLane<'_>, r: Rect, notes: &[soundcraft_dsp::ara::AraNote]
         let bar = Rect::from_min_max(pos2(from, y - step.clamp(2.0, 12.0) * 0.5), pos2(to.max(from + 2.0), y + step.clamp(2.0, 12.0) * 0.5));
         painter.rect(bar, 1.5, color, Stroke::new(1.0, Color32::from_black_alpha(140)), egui::StrokeKind::Inside);
         if bar.width() > 26.0 && step > 5.0 {
-            let name = soundcraft_midi::note_name(pitch.round().clamp(0.0, 127.0) as u8);
+            let name = orion_midi::note_name(pitch.round().clamp(0.0, 127.0) as u8);
             painter.text(pos2(bar.min.x + 3.0, y), Align2::LEFT_CENTER, name, regular(8.5), Color32::BLACK);
         }
     }
@@ -971,10 +970,10 @@ fn draw_channel_labels(cl: &ClipLane<'_>, clip: &Clip, r: Rect) {
 
 /// While clips are dragged to `lane`: what they will cover there (View › Clip › Overwrite Indicator), and whether they move or
 /// are copied (Copy/Move Indicators).
-pub(super) fn draw_drop_marks(cl: &ClipLane<'_>, landing: &[Clip], copy: bool, moving: &std::collections::HashSet<soundcraft_model::ClipId>) {
+pub(super) fn draw_drop_marks(cl: &ClipLane<'_>, landing: &[Clip], copy: bool, moving: &std::collections::HashSet<orion_model::ClipId>) {
     let ClipLane { painter, s, clips, tl, lane, .. } = *cl;
     // Shuffle pushes clips along instead of covering them.
-    if s.edit.flag("view.clip.overwrite_indicator") && s.edit.edit_mode != soundcraft_model::EditMode::Shuffle {
+    if s.edit.flag("view.clip.overwrite_indicator") && s.edit.edit_mode != orion_model::EditMode::Shuffle {
         for there in clips.iter().filter(|c| copy || !moving.contains(&c.id)) {
             for l in landing.iter().filter(|l| l.range().overlaps(&there.range())) {
                 let (a, b) = (l.start.max(there.start), l.end().min(there.end()));

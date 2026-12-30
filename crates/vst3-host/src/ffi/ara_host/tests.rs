@@ -3,7 +3,7 @@
 
 use super::api::{self, FALSE, Ref, Str, TRUE};
 use super::{Bound, Document, Factory, lanes, read_string};
-use soundcraft_dsp::ara::{AraAudio, AraClip, AraMeter, AraSource, AraTempo, AraTrack};
+use orion_dsp::ara::{AraAudio, AraClip, AraMeter, AraSource, AraTempo, AraTrack};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;

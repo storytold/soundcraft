@@ -3,10 +3,10 @@
 
 use super::{CommandSpec, bad, has_selection, track_param, tracks_param, tracks_required};
 use crate::{Engine, Result, cmd};
+use orion_mix::{guide_shift, has_pan_and_sends, pan_guide, pan_guide_key};
+use orion_model::{AutoParam, AutomationLane, AutomationPoint, Session, Track, TrackId};
+use orion_time::Samples;
 use serde_json::{Value, json};
-use soundcraft_mix::{guide_shift, has_pan_and_sends, pan_guide, pan_guide_key};
-use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Session, Track, TrackId};
-use soundcraft_time::Samples;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -175,7 +175,7 @@ fn held_in(times: &[Samples], sum: &impl Fn(Samples) -> f32) -> Vec<AutomationPo
 mod tests {
     use super::*;
     use crate::Engine;
-    use soundcraft_time::Range;
+    use orion_time::Range;
 
     /// A tone on two tracks; the second follows the first, which pans from left to right.
     fn session() -> (Engine, u64, u64) {
@@ -184,11 +184,11 @@ mod tests {
         for (name, level) in [("Guide", 0.0f32), ("Follows", 0.5)] {
             let id = e.execute("track.new", &json!({"name": name, "kind": "audio", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
             let s = e.session_mut();
-            let source = soundcraft_model::SourceId(s.alloc());
+            let source = orion_model::SourceId(s.alloc());
             let sound = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![level; 96_000]] };
-            s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(sound)));
+            s.pool.insert(source, std::sync::Arc::new(orion_model::SourceAudio::new(sound)));
             let clip = s.new_clip_id();
-            s.track_mut(TrackId(id)).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(clip, "c", source, 0, 0, 96_000));
+            s.track_mut(TrackId(id)).unwrap().playlist_mut().unwrap().clips.push(orion_model::Clip::audio(clip, "c", source, 0, 0, 96_000));
             made.push(id);
         }
         for (at, value) in [(0, -1.0), (96_000, 1.0)] {
@@ -199,7 +199,7 @@ mod tests {
     }
 
     fn heard(e: &Engine) -> Vec<Vec<f32>> {
-        soundcraft_mix::render_range(e.session(), Range::new(0, 90_000), 1024)
+        orion_mix::render_range(e.session(), Range::new(0, 90_000), 1024)
     }
 
     /// A track follows its guide, and sounds the same once the guide is folded into it.

@@ -32,8 +32,8 @@
 //!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
-use soundcraft_mix::{LiveMidi, MidiPorts, midi_port_bit};
-use soundcraft_time::Samples;
+use orion_mix::{LiveMidi, MidiPorts, midi_port_bit};
+use orion_time::Samples;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1334,7 +1334,7 @@ mod tests {
     fn a_virtual_device_is_found_heard_and_followed_when_it_goes_away() {
         use midir::os::unix::VirtualOutput;
         use std::time::{Duration, Instant};
-        let name = format!("soundcraft-test-{}", std::process::id());
+        let name = format!("orion-test-{}", std::process::id());
         let device = midir::MidiOutput::new("Orion-Studio test device").ok().and_then(|o| o.create_virtual(&name).ok());
         let Some(mut device) = device else {
             eprintln!("skipped: this machine has no MIDI service to make a virtual device with");

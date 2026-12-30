@@ -114,7 +114,7 @@ impl SoundApp {
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
-            meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
+            meter_snapshot: orion_playback::MeterSnapshot::default(),
             gesture: None,
             stopped_volume_overrides: Default::default(),
             stopped_send_overrides: Default::default(),
@@ -241,7 +241,7 @@ impl SoundApp {
             audio_advice: Default::default(),
             suite: None,
             #[cfg(not(target_arch = "wasm32"))]
-            unmix: Default::default(),
+            models_folder: None,
             #[cfg(not(target_arch = "wasm32"))]
             transcriber: Default::default(),
             correction: None,
@@ -440,7 +440,7 @@ impl SoundApp {
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
         crate::control::drain(self, ctx);
-        // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
+        // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints Orion-Studio's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.
         self.sync_look();
@@ -471,7 +471,6 @@ impl SoundApp {
             self.follow_relay(ctx);
             self.follow_audio_advice(ctx);
             #[cfg(not(target_arch = "wasm32"))]
-            self.follow_unmix(ctx);
             self.follow_transcribe(ctx);
             #[cfg(not(target_arch = "wasm32"))]
             self.follow_spectral(ctx);
@@ -522,7 +521,7 @@ impl SoundApp {
         self.forward_auditions_in_frame();
         self.open_inserted();
         self.serve_ara();
-        // Plugin windows stay above SoundCraft's, where its questions are drawn. After the session went to the
+        // Plugin windows stay above Orion-Studio's, where its questions are drawn. After the session went to the
         // player, so the window of a plugin the answer removed is gone and doesn't flash up again.
         if let Some(p) = &self.player {
             p.set_editors_aside(crate::framework::question_open(self, ctx));
@@ -575,7 +574,7 @@ impl SoundApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         crate::window_style::prepare(ui.ctx());
         let roots = self.agent_input_roots.clone();
-        soundcraft_engine::file_access::confine(roots.as_ref(), || {
+        orion_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
             // After every insert slot is drawn: the mouse bypass gesture's path and release. A
             // cancelled synthetic press's events are not read: like `ui_pass`, wait for the next
@@ -852,7 +851,7 @@ impl SoundApp {
 
     /// The auditions if they changed since playback was last given them, taken as given: they go in
     /// the same message as a session, so playback never pairs a session with the old slots.
-    pub(crate) fn audition_changes(&mut self) -> Option<soundcraft_mix::Auditions> {
+    pub(crate) fn audition_changes(&mut self) -> Option<orion_mix::Auditions> {
         (self.engine.auditions_rev() != self.last_audition_rev).then(|| {
             self.last_audition_rev = self.engine.auditions_rev();
             self.engine.auditions()

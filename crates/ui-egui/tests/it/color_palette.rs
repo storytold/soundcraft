@@ -6,20 +6,20 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
-use soundcraft_model::{TrackId, palette_color};
-use soundcraft_time::Range;
-use soundcraft_ui_egui::{Services, SoundApp};
+use orion_model::{TrackId, palette_color};
+use orion_time::Range;
+use orion_ui_egui::{Services, SoundApp};
 
 fn palette_open_on(track: &str) -> (Harness<'static, SoundApp>, TrackId) {
     palette_open_on_screen(track, vec2(1600.0, 1000.0))
 }
 
 fn palette_open_on_screen(track: &str, screen: egui::Vec2) -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let id = app.engine.session().tracks.iter().find(|t| t.name == track).map(|t| t.id).unwrap();
     app.engine.session_mut().edit.selected_tracks = vec![id];
     app.ui.show_color_palette = true;
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(screen).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(screen).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -131,7 +131,7 @@ fn hold_keeps_the_chosen_swatch_and_default_and_none_recolour_the_track() {
     assert_eq!(h.state().engine.session().track(keys).map(|t| t.color), Some([0, 0, 0]), "None makes the track black");
     click(&mut h, "Default");
     let default = h.state().engine.session().track(keys).map(|t| t.color).unwrap_or_default();
-    assert!(soundcraft_model::TRACK_COLORS.contains(&default), "Default gives the track an automatic colour, not {default:?}");
+    assert!(orion_model::TRACK_COLORS.contains(&default), "Default gives the track an automatic colour, not {default:?}");
 }
 
 /// Click the button named `name` with Shift held.
@@ -383,7 +383,7 @@ fn with_shift_the_chip_skips_a_selected_clip_that_is_gone() {
     let (mut h, keys) = palette_open_on("Keys");
     let clip = h.state().engine.session().track(keys).and_then(|t| t.clips().first().cloned()).unwrap();
     h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap().color = Some([10, 20, 30]);
-    let gone = soundcraft_model::ClipId(u64::MAX);
+    let gone = orion_model::ClipId(u64::MAX);
     assert!(h.state().engine.session().find_clip(gone).is_none(), "no clip has that id");
     h.state_mut().engine.session_mut().edit.selected_clips = vec![gone, clip.id];
     h.run_steps(2);
@@ -397,7 +397,7 @@ fn clip_list_chip_skips_a_selected_clip_that_is_gone() {
     let (mut h, keys) = palette_open_on("Keys");
     let clip = h.state().engine.session().track(keys).and_then(|t| t.clips().first().cloned()).unwrap();
     h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap().color = Some([10, 20, 30]);
-    let gone = soundcraft_model::ClipId(u64::MAX);
+    let gone = orion_model::ClipId(u64::MAX);
     assert!(h.state().engine.session().find_clip(gone).is_none(), "no clip has that id");
     choose(&mut h, "Apply to", "Clips in Clip List");
     h.state_mut().engine.session_mut().edit.selected_clips = vec![gone, clip.id];
@@ -426,8 +426,8 @@ fn hold_survives_recalling_a_window_configuration() {
     click(&mut h, "Color 2, row 2");
     let held = h.state().ui.color_palette_held;
     assert!(held.is_some(), "a swatch is held");
-    let layout = serde_json::to_value(soundcraft_ui_egui::UiState::default()).unwrap();
-    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    let layout = serde_json::to_value(orion_ui_egui::UiState::default()).unwrap();
+    orion_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
     assert!(h.state().ui.color_palette_hold, "Hold stays on");
     assert_eq!(h.state().ui.color_palette_held, held, "and keeps its colour");
 }
@@ -442,10 +442,10 @@ fn target_and_picked_item_survive_recalling_a_window_configuration() {
     let verse = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").map(|m| (m.id.0, format!("{} Verse", m.number))).unwrap();
     choose(&mut h, "Marker", &verse.1);
     assert_eq!(h.state().ui.color_palette_item, Some(verse.0), "Verse is picked");
-    let layout = serde_json::to_value(soundcraft_ui_egui::UiState::default()).unwrap();
-    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    let layout = serde_json::to_value(orion_ui_egui::UiState::default()).unwrap();
+    orion_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
     h.run_steps(2);
-    assert_eq!(h.state().ui.color_palette_target, soundcraft_ui_egui::panels::PaletteTarget::Markers, "the target stays");
+    assert_eq!(h.state().ui.color_palette_target, orion_ui_egui::panels::PaletteTarget::Markers, "the target stays");
     assert_eq!(h.state().ui.color_palette_item, Some(verse.0), "and so does the picked memory location");
     h.state_mut().ui.show_color_palette = true;
     h.run_steps(2);
@@ -485,7 +485,7 @@ fn shift_clicks_with_only_a_missing_clip_leave_the_hold_alone() {
     let (mut h, _) = palette_open_on("Keys");
     click(&mut h, "Hold Color");
     click(&mut h, "Color 2, row 2");
-    h.state_mut().engine.session_mut().edit.selected_clips = vec![soundcraft_model::ClipId(u64::MAX)];
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![orion_model::ClipId(u64::MAX)];
     h.state_mut().ui.status.clear();
     h.run_steps(2);
     shift_click(&mut h, "Default");
@@ -506,7 +506,7 @@ fn clip_list_with_only_a_missing_clip_leaves_the_hold_alone() {
     h.run_steps(2);
     click(&mut h, "Hold Color");
     click(&mut h, "Color 2, row 2");
-    h.state_mut().engine.session_mut().edit.selected_clips = vec![soundcraft_model::ClipId(u64::MAX)];
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![orion_model::ClipId(u64::MAX)];
     h.state_mut().ui.status.clear();
     h.run_steps(2);
     click(&mut h, "Color 5, row 1");

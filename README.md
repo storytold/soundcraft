@@ -41,8 +41,7 @@
 - **Rapide et léger.** Écrit en Rust, sans moteur web. Les pistes se répartissent sur les cœurs du processeur, pour laisser
   la puissance au son.
 - **Local.** Pas de compte, pas d'abonnement, pas de service en ligne. L'application ne va sur Internet que pour
-  chercher une mise à jour à votre demande, et télécharger une fois les modèles de démixage et de transcription si vous vous
-  en servez.
+  chercher une mise à jour à votre demande, et télécharger une fois le modèle de transcription si vous vous en servez.
 
 ## En images
 
@@ -85,7 +84,7 @@
 |---|---|
 | **Enregistrer** | Punch à la volée, punch de piste, pré et post-roll, enregistrement en boucle avec une liste de lecture par prise, écoute à travers la tranche, sauvegarde automatique |
 | **Monter** | Modes Shuffle, Slip, Spot et Grille, aimant, fondus, gain de clip, détection des silences, édition en couches, annulation de tout |
-| **Séparer** | Démixage d'un morceau en pistes (voix, batterie, basse…) calculé sur votre ordinateur, transcription des paroles en texte ou en sous-titres, mélodie convertie en notes MIDI |
+| **Transcrire** | Paroles en texte ou en sous-titres, calculées sur votre ordinateur ; mélodie convertie en notes MIDI |
 | **Tempo** | Carte de tempo et de mesures, détection du tempo, étirement rythmique, monophonique ou polyphonique, renumérotation des mesures |
 | **Mixer** | Automation de tous les réglages, groupes, auxiliaires, départs pré ou post, compensation de retard, solo AFL et PFL, coloration de console |
 | **Mesurer** | Vumètres de piste et général, LUFS momentané, court terme et intégré, LRA, True Peak |
@@ -116,7 +115,7 @@ Il faut [Rust](https://rustup.rs), les outils C++ de Visual Studio et, pour l'AS
 git clone https://github.com/declic29/ORION-STUDIO
 cd ORION-STUDIO
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
-cargo run --release -p soundcraft --features asio
+cargo run --release -p orion-studio --features asio
 ```
 
 La première construction est longue ; les suivantes sont bien plus rapides. Le code se construit aussi sous Linux, avec les
@@ -148,33 +147,31 @@ milliers de tests automatiques vérifient le code. Il est développé et utilis�
 moins essayés. Gardez une copie de vos sessions importantes.
 
 Un problème, une idée ? Ouvrez une [*issue*](https://github.com/declic29/ORION-STUDIO/issues), avec si possible le journal
-`%APPDATA%\Orion-Studio\logs\soundcraft.log`.
+`%APPDATA%\Orion-Studio\logs\orion-studio.log`.
 
 | Pour aller plus loin | |
 |---|---|
 | [Publier une version et mettre à jour](docs/mises-a-jour.md) | [Éditeur MIDI](docs/midi-editor.md) |
 | [Plug-ins](docs/plug-ins.md) | [Éditeur audio](docs/audio-editor.md) |
 | [RELAY et le matériel externe](docs/relay.md) | [Éditeur spectral](docs/spectral-editor.md) |
-| [Surfaces de contrôle](docs/control-surfaces.md) | [Démixage](docs/demixage.md) |
+| [Surfaces de contrôle](docs/control-surfaces.md) | [Transcription](docs/transcription.md) |
 | [Guide technique et ligne de commande](docs/technical-guide.md) | [Architecture](docs/architecture.md) |
 
 ## Licence et crédits
 
-Orion-Studio est une version modifiée de [SoundCraft](https://github.com/storytold/soundcraft), de l'équipe ArtCraft et de ses
-contributeurs. C'est un projet indépendant, qu'ils n'ont ni réalisé, ni approuvé. Les fichiers du programme et des sessions
-gardent les noms `soundcraft` et `.scraft`.
+Le code d'Orion-Studio est ouvert, et une partie vient d'autres auteurs, dont les notices sont conservées dans
+[NOTICE](NOTICE) et [ATTRIBUTION.md](ATTRIBUTION.md).
 
-- **Le code de base** est sous licence [MIT](LICENSE-MIT) ou [Apache-2.0](LICENSE-APACHE), au choix.
+- **Le code principal** est sous licence [MIT](LICENSE-MIT) ou [Apache-2.0](LICENSE-APACHE), au choix.
 - **Deux parties ont leur propre licence** : [Orion Guitar](crates/guitar), tirée de Soundshed Guitar, est sous AGPL-3.0, et le
   [préampli](crates/valvra), tiré de Valvra, sous GPL-3.0. L'application construite avec elles se distribue donc, dans son
   ensemble, sous AGPL-3.0, avec son code source.
 - **La gravure des partitions** vient de [Verovio](https://github.com/rism-digital/verovio) (LGPL-3.0).
 
-Les auteurs et les licences de tout le reste sont dans [ATTRIBUTION.md](ATTRIBUTION.md) et [NOTICE](NOTICE). VST et ASIO sont
-des marques de Steinberg Media Technologies GmbH. ARA est une marque de Celemony Software GmbH.
+VST et ASIO sont des marques de Steinberg Media Technologies GmbH. ARA est une marque de Celemony Software GmbH.
 
 ---
 
-<sub><b>In English:</b> Orion-Studio is an open-source digital audio workstation for Windows, written in Rust and based on
-SoundCraft. Its interface is in French first and also available in English. See the
+<sub><b>In English:</b> Orion-Studio is an open-source digital audio workstation for Windows, written in Rust.
+Its interface is in French first and also available in English. See the
 <a href="docs/technical-guide.md">technical guide</a> to build and script it.</sub>

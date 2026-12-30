@@ -2,9 +2,9 @@
 use super::{CommandSpec, always, bad, position_param, str_param};
 
 use crate::{Engine, Result, cmd};
+use orion_model::BitDepthSetting;
+use orion_time::FrameRate;
 use serde_json::{Value, json};
-use soundcraft_model::BitDepthSetting;
-use soundcraft_time::FrameRate;
 
 macro_rules! toggle {
     ($id:literal, $label:literal, [$($m:literal),*], $sc:expr, $field:ident) => {
@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         toggle!("options.loop_record", "Loop Record", ["Options"], Some("Alt+L"), loop_record),
         inverse!("options.quickpunch", "Punch Recording", Some("Cmd+Shift+P"), NO_QUICK_PUNCH),
-        inverse!("options.midi_thru", "MIDI Thru", None, soundcraft_mix::NO_MIDI_THRU),
+        inverse!("options.midi_thru", "MIDI Thru", None, orion_mix::NO_MIDI_THRU),
         toggle!("options.pre_post_roll", "Pre/Post-Roll", ["Options"], Some("Cmd+K"), pre_post_roll),
         toggle!("options.loop_playback", "Loop Playback", ["Options"], Some("Cmd+Shift+L"), loop_playback),
         toggle!("options.link_timeline_edit", "Link Timeline and Edit Selection", ["Options"], Some("Shift+/"), link_timeline_edit),
@@ -146,9 +146,9 @@ fn solo_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     s.edit.solo_mode = format!("{mode}{click}");
     if let Some(level) = level {
-        s.edit.values.insert(soundcraft_mix::LISTEN_LEVEL.into(), level);
+        s.edit.values.insert(orion_mix::LISTEN_LEVEL.into(), level);
     }
-    Ok(json!({"mode": s.edit.solo_mode, "level_db": s.edit.value(soundcraft_mix::LISTEN_LEVEL, 0.0)}))
+    Ok(json!({"mode": s.edit.solo_mode, "level_db": s.edit.value(orion_mix::LISTEN_LEVEL, 0.0)}))
 }
 
 fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {

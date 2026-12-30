@@ -3,8 +3,8 @@
 use crate::ffi::{self, Instance, PARAM_FLAG_DISPLAY_LOG, PARAM_FLAG_METER_READ_ONLY, PARAM_FLAG_NON_REAL_TIME, PARAM_FLAG_WRITABLE, RawParam};
 use crate::plugin::AuPlugin;
 use crate::{AuDescriptor, AuError, SUPPORTED_TYPES, TYPE_EFFECT, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT, parse_id};
-use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
+use orion_dsp::plugin_activity::{Action, note};
+use orion_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -103,7 +103,7 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
-/// Maps an Audio Unit parameter unit (and a custom unit label) to a SoundCraft display unit.
+/// Maps an Audio Unit parameter unit (and a custom unit label) to a Orion-Studio display unit.
 pub(crate) fn unit_for(unit: u32, custom: &str) -> Unit {
     match unit {
         U_DECIBELS => Unit::Db,
@@ -126,7 +126,7 @@ pub(crate) fn unit_for(unit: u32, custom: &str) -> Unit {
     }
 }
 
-/// The SoundCraft description of one parameter (`None` for read-only/meter/broken ones).
+/// The Orion-Studio description of one parameter (`None` for read-only/meter/broken ones).
 pub(crate) fn param_info(p: &RawParam) -> Option<ParamInfo> {
     if p.flags & PARAM_FLAG_WRITABLE == 0 || p.flags & PARAM_FLAG_METER_READ_ONLY != 0 || p.unit == U_METERS {
         return None;

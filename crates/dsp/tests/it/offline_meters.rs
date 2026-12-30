@@ -1,9 +1,9 @@
 use std::f32::consts::TAU;
 
-use soundcraft_dsp::meter::{LoudnessMeter, PeakMeter, RmsMeter};
-use soundcraft_dsp::offline::{self, FadeShape, Waveform};
-use soundcraft_dsp::spectrum::{bin_hz, magnitude_db};
-use soundcraft_dsp::{create, db_to_gain, gain_to_db, pan};
+use orion_dsp::meter::{LoudnessMeter, PeakMeter, RmsMeter};
+use orion_dsp::offline::{self, FadeShape, Waveform};
+use orion_dsp::spectrum::{bin_hz, magnitude_db};
+use orion_dsp::{create, db_to_gain, gain_to_db, pan};
 
 fn sine(freq: f32, amp: f32, sr: f32, len: usize) -> Vec<f32> {
     (0..len).map(|i| amp * (TAU * freq * i as f32 / sr).sin()).collect()
@@ -315,7 +315,7 @@ fn noise(len: usize, seed: u64, amp: f32) -> Vec<f32> {
 fn bits_hash(chans: &[Vec<f32>]) -> u64 {
     chans.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3))
 }
-fn run_blocks(p: &mut dyn soundcraft_dsp::Plugin, input: &[Vec<f32>], block: usize) -> Vec<Vec<f32>> {
+fn run_blocks(p: &mut dyn orion_dsp::Plugin, input: &[Vec<f32>], block: usize) -> Vec<Vec<f32>> {
     let len = input[0].len();
     let mut out = vec![Vec::with_capacity(len); input.len()];
     let mut i = 0;

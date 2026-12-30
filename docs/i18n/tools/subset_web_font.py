@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate `assets/fonts/NotoSansSC-SoundCraftSubset.ttf`.
+"""Regenerate `assets/fonts/NotoSansSC-OrionSubset.ttf`.
 
 Usage (run from the repo root):
     python3 docs/i18n/tools/subset_web_font.py NotoSansSC-VariableFont_wght.ttf
@@ -40,7 +40,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 CATALOG_DIR = REPO / "crates/ui-egui/src/i18n"
-SHIPPED = REPO / "assets/fonts/NotoSansSC-SoundCraftSubset.ttf"
+SHIPPED = REPO / "assets/fonts/NotoSansSC-OrionSubset.ttf"
 
 # Punctuation, arrows and symbols the UI draws outside the catalogs. Comment
 # each addition; the `--check` run against the shipped font catches drift.

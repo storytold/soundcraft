@@ -41,7 +41,7 @@ impl GiveBack {
             return;
         }
         #[cfg(target_os = "linux")]
-        soundcraft_mix::lower_audio_priority();
+        orion_mix::lower_audio_priority();
         self.0.store(cfg!(target_os = "linux"), Ordering::Relaxed);
     }
 }
@@ -60,7 +60,7 @@ impl AskOnce {
         }
         if !self.decided && self.due(frames, rate, times_slept) {
             #[cfg(target_os = "linux")]
-            if let Err(e) = soundcraft_mix::raise_audio_priority() {
+            if let Err(e) = orion_mix::raise_audio_priority() {
                 log::info!("no realtime priority for an audio thread, so a busy computer can interrupt the sound: {e}");
             }
         }
@@ -106,9 +106,9 @@ mod tests {
     fn a_broken_stream_gives_the_priority_back_and_a_working_one_asks_again() {
         use cpal::ErrorKind::{BackendError, Xrun};
         std::thread::spawn(|| {
-            let raised = || soundcraft_mix::lower_audio_priority();
+            let raised = || orion_mix::lower_audio_priority();
             let (mut ask, give_back) = AskOnce::new();
-            if soundcraft_mix::raise_audio_priority().is_err() {
+            if orion_mix::raise_audio_priority().is_err() {
                 return; // Where the user may not have it there is nothing to give back.
             }
             ask.decided = true;

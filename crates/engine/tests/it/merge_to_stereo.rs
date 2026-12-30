@@ -1,9 +1,9 @@
 //! #864: two mono tracks become one stereo track.
 use craft_audio::AudioBuffer;
+use orion_engine::{Engine, io};
+use orion_model::{AutoParam, AutomationMode, ChannelFormat, Clip, FileFormat, Session, TrackId, TrackKind};
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::{AutoParam, AutomationMode, ChannelFormat, Clip, FileFormat, Session, TrackId, TrackKind};
-use soundcraft_time::Range;
 
 /// Two mono tracks with these names, each with its own audio and (start, length) clips.
 fn fixture(names: [&str; 2], clips: [&[(i64, i64)]; 2]) -> (Engine, [TrackId; 2]) {
@@ -33,12 +33,12 @@ fn merge(e: &mut Engine, tracks: [TrackId; 2]) -> TrackId {
 fn each_side_plays_what_its_mono_track_played() {
     let (mut e, [a, b]) = fixture(["Left mic", "Right mic"], [&[(10, 100), (500, 50)], &[(60, 100), (800, 50)]]);
     let all = Range::new(0, 1000);
-    let sides = [a, b].map(|t| soundcraft_mix::render_clips(e.session(), t, all).remove(0));
+    let sides = [a, b].map(|t| orion_mix::render_clips(e.session(), t, all).remove(0));
     let before = e.session().clone();
     let undo_len = e.undo_history().len();
     let new = merge(&mut e, [a, b]);
     let s = e.session();
-    assert_eq!(soundcraft_mix::render_clips(s, new, all), sides);
+    assert_eq!(orion_mix::render_clips(s, new, all), sides);
     let t = s.track(new).unwrap();
     assert_eq!(t.format, ChannelFormat::Stereo);
     assert!(t.name.starts_with("Left mic"), "{}", t.name);
@@ -57,9 +57,9 @@ fn each_side_plays_what_its_mono_track_played() {
 fn names_that_end_in_l_and_r_choose_the_sides() {
     let (mut e, [r, l]) = fixture(["Piano.R", "Piano.L"], [&[(0, 100)], &[(0, 100)]]);
     let all = Range::new(0, 100);
-    let sides = [l, r].map(|t| soundcraft_mix::render_clips(e.session(), t, all).remove(0));
+    let sides = [l, r].map(|t| orion_mix::render_clips(e.session(), t, all).remove(0));
     let new = merge(&mut e, [r, l]);
-    assert_eq!(soundcraft_mix::render_clips(e.session(), new, all), sides);
+    assert_eq!(orion_mix::render_clips(e.session(), new, all), sides);
     assert_eq!(e.session().track(new).unwrap().name, "Piano");
 }
 
@@ -86,7 +86,7 @@ fn muted_clips_are_left_out_and_locked_ones_are_not() {
     let new = merge(&mut e, [a, b]);
     let t = e.session().track(new).unwrap();
     assert_eq!(t.clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, 100)]);
-    let audio = soundcraft_mix::render_clips(e.session(), new, Range::new(0, 100));
+    let audio = orion_mix::render_clips(e.session(), new, Range::new(0, 100));
     assert!(audio.iter().all(|side| side.iter().any(|x| *x != 0.0)), "both sides sound");
     assert_eq!(e.session().track(a).cloned(), before);
 }
@@ -147,7 +147,7 @@ fn what_the_two_tracks_share_is_kept() {
         for (ids, mute) in [(on, false), (off, true)] {
             ids.iter().for_each(|t| s.track_mut(*t).unwrap().mixer.mute = mute);
         }
-        soundcraft_mix::render_range(&s, Range::new(0, 900), 64)
+        orion_mix::render_range(&s, Range::new(0, 900), 64)
     };
     let before = heard(&e, &tracks, &[]);
     let out = e.execute("track.merge_to_stereo", &json!({"tracks": tracks.map(|t| t.0)})).unwrap();
@@ -169,7 +169,7 @@ fn what_differs_starts_fresh_and_is_named() {
     let out = e.execute("track.merge_to_stereo", &json!({"tracks": [a.0, b.0]})).unwrap();
     assert_eq!((&out["started_fresh"], &out["plugins_left_out"]), (&json!(["level", "solo", "trim"]), &json!(1)));
     let new = e.session().track(TrackId(out["track"].as_u64().unwrap())).unwrap();
-    let fresh = soundcraft_model::Mixer::new(ChannelFormat::Stereo);
+    let fresh = orion_model::Mixer::new(ChannelFormat::Stereo);
     assert_eq!((new.mixer.volume_db, new.mixer.trim_db, new.mixer.solo_safe), (fresh.volume_db, fresh.trim_db, fresh.solo_safe));
     assert_eq!(new.mixer.pan, [0.0, 0.5], "each side keeps its pan");
     assert!(new.mixer.inserts.iter().all(Option::is_none));
@@ -220,7 +220,7 @@ fn merged_sounds_the_same(e: &mut Engine, tracks: [TrackId; 2]) -> (bool, serde_
     let heard = |e: &Engine, off: &[TrackId]| {
         let mut s = e.session().clone();
         off.iter().for_each(|t| s.track_mut(*t).unwrap().inactive = true);
-        soundcraft_mix::render_range(&s, Range::new(0, 900), 64)
+        orion_mix::render_range(&s, Range::new(0, 900), 64)
     };
     let before = heard(e, &[]);
     let out = e.execute("track.merge_to_stereo", &json!({"tracks": tracks.map(|t| t.0)})).unwrap();
@@ -261,7 +261,7 @@ fn trim_and_mute_are_named_for_themselves() {
         let left = e.session_mut().track_mut(tracks[0]).unwrap();
         if what == "trim" {
             let lane = left.automation[0].clone();
-            left.automation.push(soundcraft_model::AutomationLane { param: trim.clone(), ..lane });
+            left.automation.push(orion_model::AutomationLane { param: trim.clone(), ..lane });
         } else {
             left.mixer.mute = true;
         }
@@ -296,7 +296,7 @@ fn merging_a_rear_pair_stays_in_the_rear() {
             let at = mixer.surround.unwrap();
             let send = mixer.sends[0].as_mut().unwrap();
             // A send of its own place, in front, or one that stays out of the surround field.
-            send.surround = own.then_some(soundcraft_model::SurroundPan { y: 1.0, ..at });
+            send.surround = own.then_some(orion_model::SurroundPan { y: 1.0, ..at });
             (send.follow_main_pan, send.pan) = (false, x);
         }
         assert_eq!(merged_sounds_the_same(&mut e, tracks), (*named == kept, named.clone()), "{sides:?} {own}");
@@ -309,7 +309,7 @@ fn merging_inactive_tracks_stays_silent() {
     let (mut e, tracks) = fixture(["A", "B"], [&[(0, 100)], &[(0, 100)]]);
     e.execute("track.make_inactive", &json!({"tracks": tracks.map(|t| t.0), "inactive": true})).unwrap();
     merge(&mut e, tracks);
-    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 100), 64);
+    let mix = orion_mix::render_range(e.session(), Range::new(0, 100), 64);
     assert!(mix.iter().flatten().all(|x| *x == 0.0));
 }
 

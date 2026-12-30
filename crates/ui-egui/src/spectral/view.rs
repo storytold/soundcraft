@@ -1,7 +1,7 @@
 //! Which part of the sound the picture shows, and where a time and a frequency are in it.
 
 use egui::{Pos2, Rect, pos2};
-use soundcraft_dsp::spectral::{Span, Spot, View};
+use orion_dsp::spectral::{Span, Spot, View};
 
 /// The shortest time shown, in seconds, and the least of an octave.
 const SHORTEST: f64 = 0.01;

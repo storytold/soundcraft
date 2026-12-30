@@ -5,10 +5,10 @@ use super::properties::pitch_of;
 use crate::SoundApp;
 use crate::localization::text;
 use egui::{DragValue, Ui};
+use orion_midi::Note;
+use orion_model::ClipId;
+use orion_time::{BarBeat, TICKS_PER_QUARTER, TempoMap};
 use serde_json::{Value, json};
-use soundcraft_midi::Note;
-use soundcraft_model::ClipId;
-use soundcraft_time::{BarBeat, TICKS_PER_QUARTER, TempoMap};
 
 const STEP: &str = "midi-info-line";
 
@@ -99,8 +99,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
         run(app, cid, "midi.notes_set", json!({"length_add": length - n.length}));
     }
     let mut pitch = i64::from(n.pitch);
-    let shown =
-        DragValue::new(&mut pitch).speed(0.15).range(0..=127).custom_formatter(|p, _| soundcraft_midi::note_name(p as u8)).custom_parser(pitch_of);
+    let shown = DragValue::new(&mut pitch).speed(0.15).range(0..=127).custom_formatter(|p, _| orion_midi::note_name(p as u8)).custom_parser(pitch_of);
     if field(ui, text("Pitch"), shown) {
         run(app, cid, "midi.notes_move", json!({"semitones": pitch - i64::from(n.pitch)}));
     }
@@ -108,7 +107,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     if field(ui, text("Velocity"), DragValue::new(&mut velocity).speed(0.5).range(1..=127)) {
         run(app, cid, "midi.notes_velocity", json!({"add": velocity - i64::from(n.velocity)}));
     }
-    let mut release = soundcraft_midi::release_velocity(&n);
+    let mut release = orion_midi::release_velocity(&n);
     if field(ui, text("Release Velocity"), DragValue::new(&mut release).speed(0.5).range(0..=127)) {
         run(app, cid, "midi.notes_set", json!({"release_velocity": release}));
     }

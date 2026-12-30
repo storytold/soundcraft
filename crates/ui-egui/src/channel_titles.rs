@@ -1,7 +1,7 @@
-//! SoundCraft's native window caption, with an explicitly selected channel name.
+//! Orion-Studio's native window caption, with an explicitly selected channel name.
 
 /// The OS window title beside a native menu bar, which shows neither the document nor its unsaved
-/// marker anywhere else: Stable's exact format, `"{document}{ *} — SoundCraft — {section}"`, with
+/// marker anywhere else: Stable's exact format, `"{document}{ *} — Orion-Studio — {section}"`, with
 /// only the channel's name substituted, so a Nightly window never looks like a stable one.
 pub fn os_title_with_section(app_name: &str, document: Option<(&str, bool)>, section: &str) -> String {
     let Some((name, dirty)) = document else { return app_name.into() };
@@ -9,7 +9,7 @@ pub fn os_title_with_section(app_name: &str, document: Option<(&str, bool)>, sec
 }
 
 /// The OS window title without a native menu bar. The egui menu bar already shows the unsaved
-/// marker, so Stable keeps it out of the title: `"{document} — SoundCraft"`, with only the
+/// marker, so Stable keeps it out of the title: `"{document} — Orion-Studio"`, with only the
 /// channel's name substituted.
 pub fn os_title(app_name: &str, document: Option<&str>) -> String {
     match document {

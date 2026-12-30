@@ -5,22 +5,21 @@
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(kind: &str) -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Keys", "kind": kind})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -32,9 +31,9 @@ fn open_insert_menu(h: &mut Harness<SoundApp>) {
 }
 
 /// A built-in instrument other than the one a new instrument track starts with.
-fn other_instrument(h: &Harness<SoundApp>) -> &'static soundcraft_dsp::PluginInfo {
+fn other_instrument(h: &Harness<SoundApp>) -> &'static orion_dsp::PluginInfo {
     let current = h.state().engine.session().tracks[0].instrument.as_ref().map(|i| i.plugin.clone());
-    soundcraft_dsp::plugins().iter().copied().find(|p| p.is_instrument && Some(p.id) != current.as_deref()).unwrap()
+    orion_dsp::plugins().iter().copied().find(|p| p.is_instrument && Some(p.id) != current.as_deref()).unwrap()
 }
 
 #[test]

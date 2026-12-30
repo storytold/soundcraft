@@ -1,41 +1,40 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
+members = ["crates/*", "apps/orion-studio", "apps/orion-cli", "apps/orion-web", "xtask"]
 exclude = ["vendor"]
-default-members = ["crates/*", "apps/*", "xtask"]
+default-members = ["crates/*", "apps/orion-studio", "apps/orion-cli", "apps/orion-web", "xtask"]
 
 [workspace.package]
 version = "0.21.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
-repository = "https://github.com/storytold/soundcraft"
+repository = "https://github.com/declic29/ORION-STUDIO"
 
 [workspace.dependencies]
 craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-i18n = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 # internal
-soundcraft-interchange = { path = "crates/interchange" }
-soundcraft-time = { path = "crates/time" }
-soundcraft-ltc = { path = "crates/ltc" }
-soundcraft-midi = { path = "crates/midi" }
-soundcraft-video = { path = "crates/video" }
-soundcraft-dsp = { path = "crates/dsp" }
-soundcraft-clap-host = { path = "crates/clap-host" }
-soundcraft-vst3-host = { path = "crates/vst3-host" }
-soundcraft-au-host = { path = "crates/au-host" }
-soundcraft-engrave = { path = "crates/engrave" }
-soundcraft-guitar = { path = "crates/guitar" }
-soundcraft-valvra = { path = "crates/valvra" }
-soundcraft-unmix = { path = "crates/unmix" }
-soundcraft-transcribe = { path = "crates/transcribe" }
-soundcraft-model = { path = "crates/model" }
-soundcraft-mix = { path = "crates/mix" }
-soundcraft-engine = { path = "crates/engine" }
-soundcraft-playback = { path = "crates/playback" }
-soundcraft-automation = { path = "crates/automation" }
-soundcraft-ui-egui = { path = "crates/ui-egui" }
+orion-interchange = { path = "crates/interchange" }
+orion-time = { path = "crates/time" }
+orion-ltc = { path = "crates/ltc" }
+orion-midi = { path = "crates/midi" }
+orion-video = { path = "crates/video" }
+orion-dsp = { path = "crates/dsp" }
+orion-clap-host = { path = "crates/clap-host" }
+orion-vst3-host = { path = "crates/vst3-host" }
+orion-au-host = { path = "crates/au-host" }
+orion-engrave = { path = "crates/engrave" }
+orion-guitar = { path = "crates/guitar" }
+orion-valvra = { path = "crates/valvra" }
+orion-transcribe = { path = "crates/transcribe" }
+orion-model = { path = "crates/model" }
+orion-mix = { path = "crates/mix" }
+orion-engine = { path = "crates/engine" }
+orion-playback = { path = "crates/playback" }
+orion-automation = { path = "crates/automation" }
+orion-ui-egui = { path = "crates/ui-egui" }
 
 # foundation
 thiserror = "2"
@@ -63,11 +62,11 @@ cfb = "0.15"
 zip = { version = "9", default-features = false }
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input devices. Pinned: it talks to the system's MIDI service and runs on its threads.
-# Only soundcraft-playback depends on it, and only on Linux, macOS and Windows; there it builds
+# Only orion-playback depends on it, and only on Linux, macOS and Windows; there it builds
 # alsa (already used by cpal), coremidi + coremidi-sys, or the `windows` crate (already in the
 # tree). Its Android and web dependencies (jni, android-build, java-locator, dlopen2,
 # process_path, wasm-bindgen) are in Cargo.lock because the lock file covers every target, and
-# are never compiled for SoundCraft.
+# are never compiled for Orion-Studio.
 midir = "=0.11.1"
 
 # Which file paths stored in a session may be opened.
@@ -137,10 +136,10 @@ opt-level = 0
 debug = "line-tables-only"
 
 # Keep hot DSP and realtime mix code at opt-level = 1 so audio processing tests stay fast.
-[profile.dev.package.soundcraft-dsp]
+[profile.dev.package.orion-dsp]
 opt-level = 1
 
-[profile.dev.package.soundcraft-mix]
+[profile.dev.package.orion-mix]
 opt-level = 1
 
 # symphonia's FLAC decoder overflows an i32 add on 32-bit LPC FLAC; the wrapped value is correct

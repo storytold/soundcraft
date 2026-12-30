@@ -4,14 +4,14 @@ use egui::accesskit::{Role, Toggled};
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_model::{Route, SendSlot};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{Route, SendSlot};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// A mono and a stereo track that send to a stereo bus from slot B, a track without sends, and a Master Fader to which
 /// a session file gave a send all the same.
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("mix.new_bus", json!({"name": "Verb"})).unwrap();
     for (name, kind, format) in [("Mono", "audio", "mono"), ("Wide", "audio", "stereo"), ("Dry", "audio", "mono"), ("Sum", "master", "stereo")] {
         app.run("track.new", json!({"name": name, "kind": kind, "format": format})).unwrap();
@@ -25,7 +25,7 @@ fn harness() -> Harness<'static, SoundApp> {
     let sum = s.track_by_name("Sum").unwrap().id;
     s.track_mut(sum).unwrap().mixer.sends[1] = Some(SendSlot::new(Route::Bus(bus)));
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(

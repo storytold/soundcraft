@@ -2,25 +2,25 @@
 //! install it as a `.vst3` bundle in a temp folder, then scan → instantiate → process → params →
 //! notes.
 
-use soundcraft_dsp::{Category, ParamAdmission, Plugin, Taper, Unit};
+use orion_dsp::{Category, ParamAdmission, Plugin, Taper, Unit};
 
 use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
 fn id_of(name: &str) -> String {
-    let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
+    let found = orion_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
     found.into_iter().find(|d| d.name == name).unwrap().id
 }
 
 #[test]
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
-    let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
+    let found = orion_vst3_host::scan_paths(&[dir.to_path_buf()]);
     assert_eq!(found.len(), 9, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
     assert_eq!(g.id, want);
-    assert_eq!(g.vendor, "SoundCraft tests", "factory vendor fills an empty class vendor");
+    assert_eq!(g.vendor, "Orion-Studio tests", "factory vendor fills an empty class vendor");
     assert_eq!(g.version, "1.2.3");
     assert_eq!(g.sdk_version, "VST 3.8.0");
     assert_eq!(g.sub_categories, vec!["Fx"]);
@@ -30,7 +30,7 @@ fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let s = found.iter().find(|d| d.name == "Fixture Synth").unwrap();
     assert_eq!(s.category, Category::Instrument);
     assert!(s.is_instrument);
-    let global = soundcraft_vst3_host::scan();
+    let global = orion_vst3_host::scan();
     assert!(global.iter().any(|d| d.id == g.id) && global.iter().any(|d| d.id == s.id));
     if std::env::var_os("VST3_PATH").is_none() {
         assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
@@ -40,7 +40,7 @@ fn scan_lists_both_audio_modules_but_not_the_controller_class() {
 #[test]
 fn info_exposes_visible_params_with_plain_ranges() {
     let gain = id_of("Fixture Gain");
-    let info = soundcraft_vst3_host::plugin_info(&gain).unwrap();
+    let info = orion_vst3_host::plugin_info(&gain).unwrap();
     assert_eq!(info.id, gain);
     assert_eq!(info.short_name, "Fixture ");
     let ids: Vec<&str> = info.params.iter().map(|p| p.id).collect();
@@ -66,26 +66,26 @@ fn info_exposes_visible_params_with_plain_ranges() {
     assert!(!f.automatable);
     assert!((f.min - 20.0).abs() < 1e-3 && (f.max - 20_000.0).abs() < 1e-1, "{f:?}");
     // Cached: the same leaked info every time.
-    assert!(std::ptr::eq(info, soundcraft_vst3_host::plugin_info(&gain).unwrap()));
+    assert!(std::ptr::eq(info, orion_vst3_host::plugin_info(&gain).unwrap()));
 }
 
 /// #599: a plugin whose `normalizedParamToPlain` is the identity (JUCE, the SDK's default
-/// `Parameter`) gives SoundCraft a 0..1 range; its real values are only in its own text, which the
+/// `Parameter`) gives Orion-Studio a 0..1 range; its real values are only in its own text, which the
 /// editor handle reads from the controller on the main thread only (see `editor_main_thread`).
 #[test]
 fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
     let id = id_of("Fixture Gain");
-    let level = soundcraft_vst3_host::plugin_info(&id).unwrap().param("13").unwrap();
+    let level = orion_vst3_host::plugin_info(&id).unwrap().param("13").unwrap();
     assert_eq!((level.min, level.max, level.unit), (0.0, 1.0, Unit::Db));
-    let mut p = soundcraft_vst3_host::instantiate_plugin(&id).unwrap();
-    let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
+    let mut p = orion_vst3_host::instantiate_plugin(&id).unwrap();
+    let mut ed = orion_dsp::Plugin::editor(&mut p).expect("editor handle");
     // libtest workers are never the registered UI thread, on any platform (registration is
     // process-wide, so this binary must not register one); the positive case runs on the real
     // main thread in `editor_main_thread`.
     assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the registered UI thread");
-    assert_eq!(soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
-    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
-    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
+    assert_eq!(orion_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
+    assert_eq!(orion_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
+    assert_eq!(orion_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
     assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
 }
 
@@ -93,14 +93,14 @@ fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
 #[test]
 fn a_controller_introduced_by_a_message_has_its_parameters() {
     let id = id_of("Fixture Gain");
-    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    let mut p = orion_vst3_host::create(&id).unwrap();
     assert!(p.set_param("7", 1.5), "a value the song stores reaches the plugin");
-    assert_eq!(soundcraft_vst3_host::plugin_info(&id).unwrap().params.len(), 6);
+    assert_eq!(orion_vst3_host::plugin_info(&id).unwrap().params.len(), 6);
 }
 
 #[test]
 fn idle_reads_a_latency_the_plugin_has_not_announced_yet() {
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Gain")).unwrap();
     p.prepare(48_000.0, 64, 2);
     assert_eq!(p.latency(), 3);
     assert!(p.set_param("3", 2.0), "mode C takes 16 samples");
@@ -114,12 +114,12 @@ fn idle_reads_a_latency_the_plugin_has_not_announced_yet() {
 #[test]
 fn a_plugin_that_takes_mono_in_with_stereo_out_makes_stereo_from_mono() {
     let mono_in = id_of("Fixture Mono In");
-    assert!(soundcraft_vst3_host::mono_to_stereo(&mono_in));
-    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Gain")), "it takes the same width in and out");
-    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Synth")), "no input");
-    assert!(!soundcraft_vst3_host::mono_to_stereo(&id_of("Fixture Any Layout")), "accepting every layout says nothing");
+    assert!(orion_vst3_host::mono_to_stereo(&mono_in));
+    assert!(!orion_vst3_host::mono_to_stereo(&id_of("Fixture Gain")), "it takes the same width in and out");
+    assert!(!orion_vst3_host::mono_to_stereo(&id_of("Fixture Synth")), "no input");
+    assert!(!orion_vst3_host::mono_to_stereo(&id_of("Fixture Any Layout")), "accepting every layout says nothing");
     // On a stereo strip it runs in that layout, and hears both sides.
-    let mut p = soundcraft_vst3_host::create(&mono_in).unwrap();
+    let mut p = orion_vst3_host::create(&mono_in).unwrap();
     p.prepare(48_000.0, 64, 2);
     let mut io = vec![vec![0.0f32; 64], vec![0.5f32; 64]];
     p.process(&mut io, 64);
@@ -129,7 +129,7 @@ fn a_plugin_that_takes_mono_in_with_stereo_out_makes_stereo_from_mono() {
 
 #[test]
 fn gain_processes_audio_and_follows_params() {
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Gain")).unwrap();
     p.prepare(44_100.0, 256, 2);
     assert_eq!(p.latency(), 3);
     // The controller was synced from the component state (gain 0.5), not the declared default.
@@ -171,11 +171,11 @@ fn gain_processes_audio_and_follows_params() {
 
 /// #722 (audit #885): `set_param` runs on the audio thread and must never call the plugin's
 /// edit controller — real controllers are not internally synchronised, so a call racing the UI
-/// thread's crashes the plugin and SoundCraft with it. The fixture aborts the process if a
+/// thread's crashes the plugin and Orion-Studio with it. The fixture aborts the process if a
 /// controller method runs off the thread that created the instance.
 #[test]
 fn params_set_on_the_audio_thread_never_reach_the_controller() {
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Gain")).unwrap();
     p.prepare(48_000.0, 64, 2);
     let p = std::thread::spawn(move || {
         // "Gain" (plain 0..2 → normalized 0..1) and "Freq" (log) are both `Mapping::Plain`:
@@ -198,7 +198,7 @@ fn params_set_on_the_audio_thread_never_reach_the_controller() {
 /// frequency that was set, also between the points the host sampled the curve at.
 #[test]
 fn log_param_reaches_the_processor_at_the_frequency_set() {
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Gain")).unwrap();
     p.prepare(48_000.0, 64, 2);
     let mut io = vec![vec![0.0f32; 64]; 2];
     let tenth_cent = 2f64.ln() / 12_000.0;
@@ -246,7 +246,7 @@ fn a_setting_restored_on_a_flat_of_the_curve_reaches_the_processor_as_saved() {
             .unwrap()
         })
     };
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Gain")).unwrap();
     assert!(p.load_state(&state));
     p.prepare(48_000.0, 64, 2);
     let stored = p.param("15").unwrap();
@@ -261,10 +261,10 @@ fn a_setting_restored_on_a_flat_of_the_curve_reaches_the_processor_as_saved() {
 #[test]
 fn synth_plays_notes_at_their_offsets() {
     let id = id_of("Fixture Synth");
-    let info = soundcraft_vst3_host::plugin_info(&id).unwrap();
+    let info = orion_vst3_host::plugin_info(&id).unwrap();
     assert!(info.is_instrument);
     assert!(info.params.is_empty());
-    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    let mut p = orion_vst3_host::create(&id).unwrap();
     p.prepare(48_000.0, 64, 2);
     let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
     p.note_on(10, 60, 127);
@@ -308,14 +308,14 @@ fn synth_plays_notes_at_their_offsets() {
 
 /// The gain fixture with a constant input, so the output is its gain (plain, 0 to 2) at each
 /// sample. MIDI CC 5 drives the same parameter "7".
-fn gain_block(p: &mut Box<dyn soundcraft_dsp::Plugin>) -> Vec<f32> {
+fn gain_block(p: &mut Box<dyn orion_dsp::Plugin>) -> Vec<f32> {
     let mut io = vec![vec![1.0f32; 64]; 2];
     p.process(&mut io, 64);
     io.remove(0)
 }
 
-fn prepared_gain() -> Box<dyn soundcraft_dsp::Plugin> {
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+fn prepared_gain() -> Box<dyn orion_dsp::Plugin> {
+    let mut p = orion_vst3_host::create(&id_of("Fixture Gain")).unwrap();
     p.prepare(48_000.0, 64, 2);
     p
 }
@@ -358,7 +358,7 @@ fn a_host_value_and_later_controller_points_in_one_block_all_arrive() {
 
 #[test]
 fn reset_after_all_notes_off_still_releases_held_voices() {
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Synth")).unwrap();
     p.prepare(48_000.0, 64, 2);
     p.note_on(0, 60, 127);
     let mut io = vec![vec![0.0f32; 64], vec![0.0f32; 64]];
@@ -383,7 +383,7 @@ fn reset_after_all_notes_off_still_releases_held_voices() {
 /// next block starts from silence, not from the old tail.
 #[test]
 fn reset_drops_what_an_effect_still_holds() {
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Echo")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Echo")).unwrap();
     p.prepare(48_000.0, 64, 2);
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
@@ -406,8 +406,8 @@ fn reset_drops_what_an_effect_still_holds() {
 fn many_instances_create_and_drop_cleanly() {
     let (g, s) = (id_of("Fixture Gain"), id_of("Fixture Synth"));
     for _ in 0..50 {
-        let mut a = soundcraft_vst3_host::create(&g).unwrap();
-        let b = soundcraft_vst3_host::create(&s).unwrap();
+        let mut a = orion_vst3_host::create(&g).unwrap();
+        let b = orion_vst3_host::create(&s).unwrap();
         let mut io = vec![vec![0.0f32; 32]; 2];
         a.process(&mut io, 32);
         drop(b);
@@ -415,22 +415,22 @@ fn many_instances_create_and_drop_cleanly() {
 }
 
 /// Smoke test against whatever real VST3 plugins are installed (none are required): scan, then
-/// instantiate, prepare and process each one briefly. Set `SOUNDCRAFT_VST3_SMOKE=1` to run it, on its
+/// instantiate, prepare and process each one briefly. Set `ORION_VST3_SMOKE=1` to run it, on its
 /// own: it turns the system folders back on.
 #[test]
 fn installed_plugins_smoke() {
-    if std::env::var_os("SOUNDCRAFT_VST3_SMOKE").is_none() {
+    if std::env::var_os("ORION_VST3_SMOKE").is_none() {
         return;
     }
-    soundcraft_vst3_host::set_system_folders(true);
-    for d in soundcraft_vst3_host::rescan() {
+    orion_vst3_host::set_system_folders(true);
+    for d in orion_vst3_host::rescan() {
         eprintln!("found {} ({}) {:?} [{}] at {}", d.name, d.vendor, d.category, d.sub_categories.join("|"), d.path.display());
-        let info = soundcraft_vst3_host::plugin_info(&d.id);
+        let info = orion_vst3_host::plugin_info(&d.id);
         eprintln!(
             "  info: {:?}",
             info.map(|i| (i.params.len(), i.params.iter().take(5).map(|p| (p.id, p.name, p.min, p.max, p.unit)).collect::<Vec<_>>()))
         );
-        match soundcraft_vst3_host::instantiate(&d.id) {
+        match orion_vst3_host::instantiate(&d.id) {
             Ok(mut p) => {
                 p.prepare(48_000.0, 512, 2);
                 let mut io = vec![vec![0.1f32; 512], vec![0.1f32; 512]];
@@ -445,14 +445,14 @@ fn installed_plugins_smoke() {
 #[test]
 fn state_saves_component_and_controller_and_restores_them() {
     let id = id_of("Fixture Gain");
-    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    let mut p = orion_vst3_host::create(&id).unwrap();
     p.prepare(48_000.0, 64, 2);
     assert!(p.set_param("7", 1.5));
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
     let blob = p.save_state().expect("component state");
     assert!(blob.starts_with(b"SCV3"));
-    let mut q = soundcraft_vst3_host::create(&id).unwrap();
+    let mut q = orion_vst3_host::create(&id).unwrap();
     q.prepare(48_000.0, 64, 2);
     assert_eq!(q.param("7"), Some(0.5));
     assert!(q.load_state(&blob));
@@ -492,7 +492,7 @@ fn a_controller_point_queued_before_a_state_load_is_dropped() {
 #[test]
 fn state_reader_reads_while_another_thread_processes() {
     let id = id_of("Fixture Gain");
-    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    let mut p = orion_vst3_host::create(&id).unwrap();
     p.prepare(48_000.0, 64, 2);
     assert!(p.set_param("7", 1.5));
     p.process(&mut vec![vec![0.5f32; 64]; 2], 64);
@@ -518,7 +518,7 @@ fn host_set_controller_param_survives_state_round_trip() {
     // Freq lives only in the controller (the processor ignores it), so processing never carries
     // the host's value there: the state save has to.
     let id = id_of("Fixture Gain");
-    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    let mut p = orion_vst3_host::create(&id).unwrap();
     p.prepare(48_000.0, 64, 2);
     assert!(p.set_param("7", 1.5));
     assert!(p.set_param("12", 200.0));
@@ -532,13 +532,13 @@ fn host_set_controller_param_survives_state_round_trip() {
     .unwrap();
     assert!((p.param("12").unwrap() - 200.0).abs() < 0.01);
     let blob = p.save_state().expect("state");
-    let mut q = soundcraft_vst3_host::create(&id).unwrap();
+    let mut q = orion_vst3_host::create(&id).unwrap();
     assert!(q.load_state(&blob));
     assert!((q.param("7").unwrap() - 1.5).abs() < 1e-4, "{:?}", q.param("7"));
     assert!((q.param("12").unwrap() - 200.0).abs() < 0.01, "{:?}", q.param("12"));
     assert!(q.set_param("12", 300.0));
     assert!(q.load_state(&blob));
-    let mut r = soundcraft_vst3_host::create(&id).unwrap();
+    let mut r = orion_vst3_host::create(&id).unwrap();
     assert!(r.load_state(&q.save_state().unwrap()));
     assert!((r.param("12").unwrap() - 200.0).abs() < 0.01, "a loaded state replaces earlier edits: {:?}", r.param("12"));
 }
@@ -546,7 +546,7 @@ fn host_set_controller_param_survives_state_round_trip() {
 #[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     // Control: exactly at the limits (16 buses of 64 channels) activates and gets its full layout.
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Wide 16x64")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Wide 16x64")).unwrap();
     p.prepare(44_100.0, 64, 2);
     assert_eq!(p.latency(), 3);
     let mut io = vec![vec![0.5f32; 64]; 2];
@@ -554,7 +554,7 @@ fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     assert!(io.iter().flatten().all(|&x| x == 1.0), "16x64 layout delivered as advertised: {:?}", &io[0][..4]);
     // 65 buses, or a 65-channel bus: never activated, never processed with a cut-down layout.
     for name in ["Fixture Wide 65 buses", "Fixture Wide 65 channels"] {
-        let mut p = soundcraft_vst3_host::create(&id_of(name)).unwrap();
+        let mut p = orion_vst3_host::create(&id_of(name)).unwrap();
         p.prepare(44_100.0, 64, 2);
         assert_eq!(p.latency(), 0, "{name}: not activated");
         let mut io = vec![vec![0.5f32; 64]; 2];
@@ -566,7 +566,7 @@ fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
 #[test]
 fn offline_renders_set_up_and_process_in_offline_mode() {
     for (offline, want) in [(false, 1.0), (true, 2.0)] {
-        let mut p = soundcraft_vst3_host::create(&id_of("Fixture Wide 16x64")).unwrap();
+        let mut p = orion_vst3_host::create(&id_of("Fixture Wide 16x64")).unwrap();
         p.set_offline(offline);
         p.prepare(44_100.0, 64, 2);
         let mut io = vec![vec![0.5f32; 64]; 2];
@@ -579,7 +579,7 @@ fn offline_renders_set_up_and_process_in_offline_mode() {
 fn many_buses_like_multi_out_instruments_are_activated() {
     // Multi-out instruments declare dozens of buses (SSD Sampler 5: 32); only the main one is
     // active, but the plugin must still load, get buffers for every bus and play (#1247).
-    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Wide 32 buses")).unwrap();
+    let mut p = orion_vst3_host::create(&id_of("Fixture Wide 32 buses")).unwrap();
     p.prepare(44_100.0, 64, 2);
     assert_eq!(p.latency(), 3, "32-bus plugin activated");
     let mut io = vec![vec![0.5f32; 64]; 2];
@@ -590,14 +590,14 @@ fn many_buses_like_multi_out_instruments_are_activated() {
 #[test]
 fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     let id = id_of("Fixture Gain");
-    let mut p = soundcraft_vst3_host::instantiate_plugin(&id).unwrap();
+    let mut p = orion_vst3_host::instantiate_plugin(&id).unwrap();
     // Editor windows are hosted on macOS, Windows and X11 (Linux, BSDs); elsewhere the probe reports "unsupported".
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(p.editor_size(), Ok((320, 240)));
     } else {
         assert!(p.editor_size().is_err());
     }
-    let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
+    let mut ed = orion_dsp::Plugin::editor(&mut p).expect("editor handle");
     // The fixture "edits" Gain to 0.9 (normalized) when it gets the component handler.
     assert_eq!(ed.idle(), vec![("7".to_string(), 1.8)]);
     assert!(ed.idle().is_empty());
@@ -609,31 +609,31 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     }
     assert!(!ed.is_open());
     // The synth's controller has no view.
-    let synth = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
+    let synth = orion_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
     assert!(synth.editor_size().is_err());
     assert!(synth.editor_resize(640, 480).is_err());
 }
 
-fn block_of(p: &mut soundcraft_vst3_host::Vst3Plugin, sample: f32) -> f32 {
+fn block_of(p: &mut orion_vst3_host::Vst3Plugin, sample: f32) -> f32 {
     let mut io = vec![vec![sample; 64], vec![sample; 64]];
-    soundcraft_dsp::Plugin::process(p, &mut io, 64);
+    orion_dsp::Plugin::process(p, &mut io, 64);
     io[0][0]
 }
 
-fn block(p: &mut soundcraft_vst3_host::Vst3Plugin) -> f32 {
+fn block(p: &mut orion_vst3_host::Vst3Plugin) -> f32 {
     block_of(p, 1.0)
 }
 
-fn fixture_gain() -> soundcraft_vst3_host::Vst3Plugin {
-    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Gain")).unwrap();
-    soundcraft_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
+fn fixture_gain() -> orion_vst3_host::Vst3Plugin {
+    let mut p = orion_vst3_host::instantiate_plugin(&id_of("Fixture Gain")).unwrap();
+    orion_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
     p
 }
 
 #[test]
 fn reactivate_cycles_processing_and_activation_in_order_and_keeps_params() {
     let mut p = fixture_gain();
-    soundcraft_dsp::Plugin::set_param(&mut p, "7", 1.5);
+    orion_dsp::Plugin::set_param(&mut p, "7", 1.5);
     assert_eq!(block(&mut p), 1.5);
     let before = take_fixture_calls();
     assert!(before.contains(&"setProcessing(true)".to_string()), "the first block started processing: {before:?}");
@@ -643,7 +643,7 @@ fn reactivate_cycles_processing_and_activation_in_order_and_keeps_params() {
         ["setProcessing(false)", "setActive(false)", "setActive(true)", "setProcessing(true)"],
         "processing was on, so the four calls, in this order and nothing else"
     );
-    assert_eq!(soundcraft_dsp::Plugin::param(&p, "7"), Some(1.5), "parameters survive");
+    assert_eq!(orion_dsp::Plugin::param(&p, "7"), Some(1.5), "parameters survive");
     assert_eq!(block(&mut p), 1.5, "still processes afterwards");
     p.reactivate().unwrap();
 }
@@ -661,7 +661,7 @@ fn reactivate_right_after_prepare_never_stops_processing_that_never_started() {
 #[test]
 fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
     let mut p = fixture_gain();
-    soundcraft_dsp::Plugin::set_param(&mut p, "7", 1.5);
+    orion_dsp::Plugin::set_param(&mut p, "7", 1.5);
     assert_eq!(block(&mut p), 1.5, "this block consumed the queued value");
     set_fixture_activation_mode(false, true);
     p.reactivate().unwrap();
@@ -673,7 +673,7 @@ fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
 /// in meanwhile, so at their shared sample the controller point still wins.
 #[test]
 fn a_resent_host_value_does_not_beat_a_later_controller_point() {
-    use soundcraft_dsp::Plugin;
+    use orion_dsp::Plugin;
     let mut p = fixture_gain();
     assert!(Plugin::set_param(&mut p, "7", 2.0));
     Plugin::midi(&mut p, 0, [0xB0, 5, 32]);
@@ -696,7 +696,7 @@ fn reactivate_after_a_failed_activation_is_refused_without_calling_the_plugin() 
     assert!(p.reactivate().is_err(), "an inactive plugin is not reactivated");
     assert!(take_fixture_calls().is_empty(), "the retry did not send setProcessing(false) or anything else");
     // Preparing again starts it afresh, and reactivation works again.
-    soundcraft_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
+    orion_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
     p.reactivate().unwrap();
 }
 

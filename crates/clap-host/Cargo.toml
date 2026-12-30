@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-clap-host"
-description = "SoundCraft CLAP plugin host: scans, loads and runs third-party CLAP plugins behind the safe soundcraft-dsp Plugin trait (the only crate with unsafe code)"
+name = "orion-clap-host"
+description = "Orion-Studio CLAP plugin host: scans, loads and runs third-party CLAP plugins behind the safe orion-dsp Plugin trait (the only crate with unsafe code)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 craft-atomic.workspace = true
-soundcraft-dsp.workspace = true
+orion-dsp.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 log.workspace = true

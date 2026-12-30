@@ -4,11 +4,11 @@ use super::bad;
 use crate::{Engine, Result};
 
 use craft_audio::AudioBuffer;
-use serde_json::{Value, json};
 #[cfg(test)]
-use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
-use soundcraft_time::{Range, Samples};
+use orion_model::FileFormat;
+use orion_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
+use orion_time::{Range, Samples};
+use serde_json::{Value, json};
 
 /// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
 /// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
@@ -90,7 +90,7 @@ pub fn midi_settings_of_copy(edit: &EditState, t: TrackId, copy: TrackId, rate: 
     let offset = edit.values.get(&format!("midi.offset.{}", t.0)).map(|v| (format!("midi.offset.{}", copy.0), (v * rate).round()));
     let of_track = track_key("rtp", t, "");
     let properties = edit.values.iter().filter_map(|(k, v)| Some((track_key("rtp", copy, k.strip_prefix(&of_track)?), *v)));
-    let channel = edit.values.get(&soundcraft_mix::midi_channel_key(t)).map(|v| (soundcraft_mix::midi_channel_key(copy), *v));
+    let channel = edit.values.get(&orion_mix::midi_channel_key(t)).map(|v| (orion_mix::midi_channel_key(copy), *v));
     offset.into_iter().chain(channel).chain(properties).collect()
 }
 
@@ -180,7 +180,7 @@ pub fn set_clip_env(c: &mut Clip, mut pts: Vec<(Samples, f32)>) {
 /// Longest audio we render in one stretch: one hour at the session rate, and no more than
 /// `time_stretch` makes.
 fn max_render(s: &Session) -> Samples {
-    s.sample_rate.samples(3600.0).min(soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES as Samples)
+    s.sample_rate.samples(3600.0).min(orion_dsp::offline::MAX_OFFLINE_SAMPLES as Samples)
 }
 
 /// Render the audio a clip plays, time-stretched (pitch preserved) to `out_len` samples, into a new
@@ -216,15 +216,15 @@ pub(crate) fn render_stretched(
     }
     let a = usize::try_from(offset.max(0)).unwrap_or(0);
     let n = src_len as usize;
-    let mut ch = soundcraft_mix::source_span(&audio, a, n).map_err(|err| bad(cmd, err))?;
+    let mut ch = orion_mix::source_span(&audio, a, n).map_err(|err| bad(cmd, err))?;
     ch.iter_mut().for_each(|v| v.resize(n, 0.0));
     let sr = s.sample_rate;
     let want = usize::try_from(out_len).unwrap_or(0);
     // As the Elastic Audio of the clip's track says.
     let method = s.find_clip(c.id).and_then(|(t, _)| super::warp::track_method(s.track(t)?.elastic.as_deref()));
     let mut out = match method {
-        Some(method) => soundcraft_dsp::warp::warp(&ch, sr.hz(), &[(0, 0), (n, want)], method, None),
-        None => soundcraft_dsp::offline::time_stretch(&ch, ratio, sr.as_f64() as f32),
+        Some(method) => orion_dsp::warp::warp(&ch, sr.hz(), &[(0, 0), (n, want)], method, None),
+        None => orion_dsp::offline::time_stretch(&ch, ratio, sr.as_f64() as f32),
     };
     for o in &mut out {
         o.resize(want, 0.0);
@@ -245,7 +245,7 @@ pub fn keeps_crossfade(c: Range, was: Range, to: Range) -> bool {
 /// Replace clip `old` on track `t` with `new`, overwriting whatever `new` covers, except a clip that
 /// overlapped `old` across one edge that `new` does not reach past: the other half of a crossfade keeps
 /// its overlap and its fade, so processing a clip in place does not turn the crossfade into a dip.
-pub fn replace_clip(s: &mut Session, t: TrackId, old: soundcraft_model::ClipId, new: Clip) {
+pub fn replace_clip(s: &mut Session, t: TrackId, old: orion_model::ClipId, new: Clip) {
     let kept: Vec<Clip> = match s.track_mut(t).and_then(|tr| tr.playlist_mut()) {
         Some(pl) => {
             let was = pl.clips.iter().find(|c| c.id == old).map(Clip::range);
@@ -289,13 +289,13 @@ mod tests {
     fn stretches_are_no_longer_than_time_stretch_makes() {
         let mut s = Session::default();
         assert_eq!(max_render(&s), s.sample_rate.samples(3600.0));
-        s.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
-        assert_eq!(max_render(&s), soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES as Samples);
+        s.sample_rate = orion_time::SampleRate::new(96_000).unwrap();
+        assert_eq!(max_render(&s), orion_dsp::offline::MAX_OFFLINE_SAMPLES as Samples);
     }
 
     /// A stereo session with a one-frame source and one clip on it.
     fn stretched_clip(length: Samples, stretch: f64) -> (Session, Clip) {
-        use soundcraft_model::{ChannelFormat, TrackKind};
+        use orion_model::{ChannelFormat, TrackKind};
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Long"));
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5]; 2] };

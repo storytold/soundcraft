@@ -1,5 +1,5 @@
 //! Autosave and crash recovery for an engine with no window: the desktop app keeps its own
-//! [`Autosaver`] and recovery question, `soundcraft-cli mcp` this one. The `session.recovery.*`
+//! [`Autosaver`] and recovery question, `orion-cli mcp` this one. The `session.recovery.*`
 //! commands work with both, on the same folders.
 
 use crate::autosave::{self, AGENT_FOLDER, Autosaver, Leftover, PlanKept};
@@ -18,7 +18,7 @@ const RETRY: Duration = Duration::from_secs(2);
 /// What autosaves an engine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Keeper {
-    /// Nothing (`soundcraft-cli run`).
+    /// Nothing (`orion-cli run`).
     #[default]
     Nothing,
     /// [`keep_changes`], after every command.

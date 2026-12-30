@@ -1,10 +1,10 @@
 //! The track of a group: an aux its members play into, so that the group has one fader, inserts and sends of its own.
 
-use soundcraft_model::{BusId, ChannelFormat, GroupId, Route, Session, Track, TrackId, TrackKind};
+use orion_model::{BusId, ChannelFormat, GroupId, Route, Session, Track, TrackId, TrackKind};
 
 /// Which track is a group's: session content, by group id.
 fn key(group: GroupId) -> String {
-    format!("{}{}", soundcraft_mix::GROUP_TRACK, group.0)
+    format!("{}{}", orion_mix::GROUP_TRACK, group.0)
 }
 
 /// The track `group` plays through.
@@ -140,7 +140,7 @@ mod tests {
     fn soloing_the_group_s_track_lets_its_members_through() {
         let (mut e, ids) = session();
         let made = e.execute("track.group", &json!({"tracks": [ids[0].0, ids[1].0], "track": true})).unwrap();
-        let mutes = |e: &Engine, t: TrackId| soundcraft_mix::solo_mutes(e.session(), e.session().track(t).unwrap());
+        let mutes = |e: &Engine, t: TrackId| orion_mix::solo_mutes(e.session(), e.session().track(t).unwrap());
         e.execute("mix.solo", &json!({"tracks": [made["track"]], "value": true})).unwrap();
         assert_eq!(ids.iter().map(|t| mutes(&e, *t)).collect::<Vec<_>>(), [false, false, true]);
         e.execute("mix.solo", &json!({"tracks": [made["track"]], "value": false})).unwrap();

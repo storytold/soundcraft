@@ -7,7 +7,7 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
-use soundcraft_ui_egui::{Services, SoundApp};
+use orion_ui_egui::{Services, SoundApp};
 use std::time::{Duration, Instant};
 
 /// The window open on a folder with a folder and three files, over the default audio device, or
@@ -20,21 +20,20 @@ fn workspace(seconds: usize) -> (Harness<'static, SoundApp>, tempfile::TempDir) 
     std::fs::write(dir.path().join("Bass.wav"), &wav).unwrap();
     std::fs::write(dir.path().join("Keys.wav"), &wav).unwrap();
     std::fs::write(dir.path().join("Song.mid"), b"MThd").unwrap();
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let session = std::sync::Arc::new(app.engine.session().clone());
-    app.set_player(Some(soundcraft_playback::Player::new(session)));
+    app.set_player(Some(orion_playback::Player::new(session)));
     app.player_mut().unwrap().silent = false;
     app.ui.show_workspace = true;
     app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     until(&mut h, |h| h.query_by_label("Reading the folder…").is_none() && h.query_by_label("Bass.wav").is_some());
     (h, dir)
@@ -238,7 +237,7 @@ fn the_list_is_searched_and_sorted_by_what_the_files_say() {
 /// Another file under the pointer at the second click of a double-click would be imported instead.
 #[test]
 fn the_list_stays_in_order_when_the_person_goes_on_after_a_script() {
-    use soundcraft_engine::file_access::{self, AutomationRoots};
+    use orion_engine::file_access::{self, AutomationRoots};
     let (mut h, dir) = workspace(4);
     let short = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.0; 8_000]] };
     let wav = craft_audio::encode(&short, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
@@ -277,7 +276,7 @@ fn the_list_stays_in_order_when_the_person_goes_on_after_a_script() {
 #[cfg(unix)]
 #[test]
 fn files_an_agent_could_not_read_find_their_place_when_the_person_goes_on() {
-    use soundcraft_engine::file_access::{self, AutomationRoots};
+    use orion_engine::file_access::{self, AutomationRoots};
     let (mut h, dir) = workspace(1);
     let elsewhere = tempfile::tempdir().unwrap();
     let long = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.0; 24_000]] };

@@ -1,22 +1,21 @@
 use egui::accesskit::Role;
 use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_dsp::ParamInfo;
+use orion_model::TrackId;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_dsp::ParamInfo;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -83,12 +82,12 @@ fn window_sliders(h: &Harness<'_, SoundApp>, window: Id) -> Vec<Rect> {
 
 /// The plug-in's parameters that its window shows as sliders, in order.
 fn slider_params(plugin: &str) -> Vec<&'static ParamInfo> {
-    soundcraft_dsp::plugin_info(plugin).unwrap().params.iter().filter(|p| p.choices.is_empty()).collect()
+    orion_dsp::plugin_info(plugin).unwrap().params.iter().filter(|p| p.choices.is_empty()).collect()
 }
 
 fn insert_param(h: &Harness<'_, SoundApp>, track: TrackId, slot: usize, p: &ParamInfo) -> f64 {
     let tr = h.state().engine.session().track(track).unwrap();
-    let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.as_ref() } else { tr.mixer.inserts[slot].as_ref() };
+    let ins = if slot == orion_mix::INSTRUMENT_SLOT { tr.instrument.as_ref() } else { tr.mixer.inserts[slot].as_ref() };
     f64::from(ins.unwrap().params.get(p.id).copied().unwrap_or(p.default))
 }
 
@@ -100,7 +99,7 @@ fn app_window(h: &mut Harness<'_, SoundApp>, track: TrackId, slot: usize) {
 
 #[test]
 fn plugin_window_sliders_move_a_tenth_as_far_with_ctrl_held() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.ui.plugin_windows = vec![(kick, 0)];
     let mut h = harness(app);
@@ -124,7 +123,7 @@ fn plugin_window_sliders_move_a_tenth_as_far_with_ctrl_held() {
 
 #[test]
 fn the_control_key_alone_also_gives_a_fine_drag_on_a_plugin_slider() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.ui.plugin_windows = vec![(kick, 0)];
     let mut h = harness(app);
@@ -161,7 +160,7 @@ fn toggle_ctrl_during_a_drag(h: &mut Harness<'_, SoundApp>, what: &str, rail: Re
 
 #[test]
 fn pressing_and_releasing_ctrl_during_a_drag_keeps_the_value_of_a_logarithmic_slider() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.ui.plugin_windows = vec![(kick, 1)];
     let mut h = harness(app);
@@ -175,16 +174,16 @@ fn pressing_and_releasing_ctrl_during_a_drag_keeps_the_value_of_a_logarithmic_sl
 
 #[test]
 fn pressing_and_releasing_ctrl_during_a_drag_keeps_a_whole_number_slider_whole() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     app.run("mix.instrument", json!({"track": keys.0, "plugin": "sampler"})).unwrap();
-    app.ui.plugin_windows = vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)];
+    app.ui.plugin_windows = vec![(keys, orion_mix::INSTRUMENT_SLOT)];
     let mut h = harness(app);
-    let rails = window_sliders(&h, Id::unique(("plugin", keys.0, soundcraft_mix::INSTRUMENT_SLOT)));
+    let rails = window_sliders(&h, Id::unique(("plugin", keys.0, orion_mix::INSTRUMENT_SLOT)));
     let root = slider_params("sampler")[0];
     assert_eq!(root.id, "root_note");
     let read = move |h: &Harness<'_, SoundApp>| {
-        let v = insert_param(h, keys, soundcraft_mix::INSTRUMENT_SLOT, root);
+        let v = insert_param(h, keys, orion_mix::INSTRUMENT_SLOT, root);
         assert_eq!(v.fract(), 0.0, "Root Note is {v} during a drag");
         v
     };
@@ -194,7 +193,7 @@ fn pressing_and_releasing_ctrl_during_a_drag_keeps_a_whole_number_slider_whole()
 
 #[test]
 fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_moves_the_value() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let attack = slider_params("compressor")[2];
     assert_eq!(attack.id, "attack");
@@ -218,7 +217,7 @@ fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_moves_the_value() {
 
 #[test]
 fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_with_a_value_box_moves_the_value() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
     let attack = slider_params("compressor")[2];
@@ -243,17 +242,17 @@ fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_with_a_value_box_moves_the_v
 
 #[test]
 fn whole_number_instrument_sliders_move_a_tenth_as_far_and_stay_whole() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     app.run("mix.instrument", json!({"track": keys.0, "plugin": "sampler"})).unwrap();
-    app.ui.plugin_windows = vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)];
+    app.ui.plugin_windows = vec![(keys, orion_mix::INSTRUMENT_SLOT)];
     let mut h = harness(app);
-    let rails = window_sliders(&h, Id::unique(("plugin", keys.0, soundcraft_mix::INSTRUMENT_SLOT)));
+    let rails = window_sliders(&h, Id::unique(("plugin", keys.0, orion_mix::INSTRUMENT_SLOT)));
     let root = slider_params("sampler")[0];
     assert_eq!(root.id, "root_note");
     // Each read during the drags checks that the instrument was sent a whole number.
     let read = move |h: &Harness<'_, SoundApp>| {
-        let v = insert_param(h, keys, soundcraft_mix::INSTRUMENT_SLOT, root);
+        let v = insert_param(h, keys, orion_mix::INSTRUMENT_SLOT, root);
         assert_eq!(v.fract(), 0.0, "Root Note is {v} during a drag");
         v
     };
@@ -262,7 +261,7 @@ fn whole_number_instrument_sliders_move_a_tenth_as_far_and_stay_whole() {
 
 #[test]
 fn clip_effects_sliders_move_a_tenth_as_far_with_ctrl_held() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let s = app.engine.session();
     let clip = s.track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
@@ -290,7 +289,7 @@ fn clip_effects_sliders_move_a_tenth_as_far_with_ctrl_held() {
 
 #[test]
 fn clip_effects_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let s = app.engine.session();
     let clip = s.track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
@@ -307,7 +306,7 @@ fn clip_effects_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
 
 #[test]
 fn clip_effects_log_taper_sliders_use_a_logarithmic_rail() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let s = app.engine.session();
     let clip = s.track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
@@ -330,7 +329,7 @@ fn fallback_audiosuite_sliders_move_a_tenth_as_far_with_ctrl_held() {
     for (process, label, id) in
         [("normalize", "Peak dB", "target_db"), ("time_stretch", "Length ratio", "ratio"), ("pitch_shift", "Semitones", "semitones")]
     {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.ui.audiosuite = Some(process.into());
         let mut h = harness(app);
         let read = |h: &Harness<'_, SoundApp>| {
@@ -344,7 +343,7 @@ fn fallback_audiosuite_sliders_move_a_tenth_as_far_with_ctrl_held() {
 
 #[test]
 fn audiosuite_parameter_sliders_move_a_tenth_as_far_with_ctrl_held() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.audiosuite = Some("compressor".into());
     let mut h = harness(app);
     for (label, id) in [("Threshold", "threshold"), ("Knee", "knee")] {
@@ -359,7 +358,7 @@ fn audiosuite_parameter_sliders_move_a_tenth_as_far_with_ctrl_held() {
 
 #[test]
 fn audiosuite_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.audiosuite = Some("compressor".into());
     let mut h = harness(app);
     for (label, id) in [("Threshold", "threshold"), ("Knee", "knee")] {
@@ -380,7 +379,7 @@ fn audiosuite_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
 fn a_slider_follows_the_plugins_own_curve() {
     use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
     use egui_kittest::kittest::NodeT as _;
-    use soundcraft_dsp::{ParamInfo, Taper, Unit};
+    use orion_dsp::{ParamInfo, Taper, Unit};
     let points: Vec<f32> = (0..=128).map(|i| 5000.0 * (i as f32 / 128.0).powi(3)).collect();
     let taper = Taper::Curve(Box::leak(points.into_boxed_slice()));
     let p = ParamInfo { id: "1", name: "Time", min: 0.0, max: 5000.0, default: 0.0, unit: Unit::Ms, taper, choices: &[], automatable: true };
@@ -389,7 +388,7 @@ fn a_slider_follows_the_plugins_own_curve() {
     let counted = changes.clone();
     let mut h = Harness::builder().with_size(egui::vec2(400.0, 100.0)).build_ui_state(
         move |ui, value: &mut f64| {
-            let r = soundcraft_ui_egui::widgets::FineSlider::new(value, 0.0..=5000.0).text("Time").curve(&shown).integer().show(ui);
+            let r = orion_ui_egui::widgets::FineSlider::new(value, 0.0..=5000.0).text("Time").curve(&shown).integer().show(ui);
             counted.set(counted.get() + u32::from(r.changed()));
         },
         40.0,
@@ -435,14 +434,14 @@ fn a_slider_follows_the_plugins_own_curve() {
 #[test]
 fn a_curve_overrides_a_logarithmic_rail_and_a_value_box() {
     use egui::accesskit::Role;
-    use soundcraft_dsp::{ParamInfo, Taper, Unit};
+    use orion_dsp::{ParamInfo, Taper, Unit};
     let points: Vec<f32> = (0..=128).map(|i| 20.0 + 5000.0 * (i as f32 / 128.0).powi(3)).collect();
     let taper = Taper::Curve(Box::leak(points.into_boxed_slice()));
     let p = ParamInfo { id: "1", name: "Time", min: 20.0, max: 5020.0, default: 20.0, unit: Unit::Ms, taper, choices: &[], automatable: true };
     let shown = p.clone();
     let mut h = Harness::builder().with_size(egui::vec2(400.0, 100.0)).build_ui_state(
         move |ui, value: &mut f64| {
-            soundcraft_ui_egui::widgets::FineSlider::new(value, 20.0..=5020.0).text("Time").curve(&shown).logarithmic(true).show_value(true).show(ui);
+            orion_ui_egui::widgets::FineSlider::new(value, 20.0..=5020.0).text("Time").curve(&shown).logarithmic(true).show_value(true).show(ui);
         },
         40.0,
     );

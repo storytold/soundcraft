@@ -2,10 +2,10 @@
 # Exercise the stable AppImage entry point with sibling binaries, without packaging.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/soundcraft launcher.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/orion-studio launcher.XXXXXX")"
 cleanup() {
-  rm -f "$tmp/stderr" "$tmp/AppDir with spaces/AppRun" "$tmp/AppDir with spaces/usr/bin/soundcraft" \
-    "$tmp/AppDir with spaces/usr/bin/soundcraft-cli"
+  rm -f "$tmp/stderr" "$tmp/AppDir with spaces/AppRun" "$tmp/AppDir with spaces/usr/bin/orion-studio" \
+    "$tmp/AppDir with spaces/usr/bin/orion-cli"
   rmdir "$tmp/AppDir with spaces/usr/bin" "$tmp/AppDir with spaces/usr" \
     "$tmp/AppDir with spaces" "$tmp"
 }
@@ -14,19 +14,19 @@ app="$tmp/AppDir with spaces"
 mkdir -p "$app/usr/bin"
 cp "$here/stable-apprun.sh" "$app/AppRun"
 chmod +x "$app/AppRun"
-cat > "$app/usr/bin/soundcraft" <<'STUB'
+cat > "$app/usr/bin/orion-studio" <<'STUB'
 #!/bin/sh
 printf 'gui\n%s\n' "$PWD"
 printf '<%s>\n' "$@"
 STUB
-cat > "$app/usr/bin/soundcraft-cli" <<'STUB'
+cat > "$app/usr/bin/orion-cli" <<'STUB'
 #!/bin/sh
 printf 'cli\n%s\nargc=%s\n' "$PWD" "$#"
 printf '<%s>\n' "$@"
 printf 'diagnostic\n' >&2
 exit 23
 STUB
-chmod +x "$app/usr/bin/soundcraft" "$app/usr/bin/soundcraft-cli"
+chmod +x "$app/usr/bin/orion-studio" "$app/usr/bin/orion-cli"
 actual="$("$app/AppRun" 'file with spaces' --cli)"
 expected="$(printf 'gui\n%s\n<file with spaces>\n<--cli>' "$PWD")"
 [[ "$actual" == "$expected" ]]

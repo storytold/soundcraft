@@ -6,8 +6,8 @@
 use super::key::KeyIn;
 use super::send_automation::{Clock, SignalAge};
 use super::strip::{PluginSlot, apply_params_at};
-use soundcraft_model::{AutomationLane, Insert, Track};
-use soundcraft_time::Samples;
+use orion_model::{AutomationLane, Insert, Track};
+use orion_time::Samples;
 
 /// Longest stretch of the timeline that shares one value of a moving lane.
 pub(crate) const PARAM_STEP: usize = 64;
@@ -119,7 +119,7 @@ pub(crate) fn run_plugin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{AutoParam, AutomationPoint};
+    use orion_model::{AutoParam, AutomationPoint};
 
     fn lane(points: &[(Samples, f32)]) -> AutomationLane {
         let mut l = AutomationLane::new(AutoParam::Volume);

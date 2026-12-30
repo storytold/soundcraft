@@ -1,11 +1,11 @@
-//! `Vst3Plugin`: a loaded VST3 instance behind the safe `soundcraft_dsp::Plugin` trait.
+//! `Vst3Plugin`: a loaded VST3 instance behind the safe `orion_dsp::Plugin` trait.
 
 use crate::Vst3Error;
 use crate::ffi::{
     AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Hosted, Instance, MidiMap, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput,
 };
-use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, ProgramList, Transport, Unit};
+use orion_dsp::plugin_activity::{Action, note};
+use orion_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, ProgramList, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +20,7 @@ const MAX_CHANNELS: usize = 64;
 /// An `unsynced` slot with no value waiting (a NaN pattern, which `set_param` never stores).
 const SYNCED: u64 = u64::MAX;
 
-/// How a SoundCraft parameter value maps to the VST3 normalized value.
+/// How a Orion-Studio parameter value maps to the VST3 normalized value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mapping {
     /// Toggle/choice index `0..=steps` ↔ `index / steps`.
@@ -747,7 +747,7 @@ impl Plugin for Vst3Plugin {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         let pi = self.info.params.get(i)?;
         // Identity-mapped parameters are the ones whose real units exist only in the plugin's
-        // text. Other mappings already have accurate SoundCraft ranges and formatting.
+        // text. Other mappings already have accurate Orion-Studio ranges and formatting.
         if !matches!(self.maps.get(i)?, Mapping::Plain) || pi.min != 0.0 || pi.max != 1.0 {
             return None;
         }
@@ -957,7 +957,7 @@ impl Plugin for Vst3Plugin {
         Some(Box::new(editor))
     }
 
-    fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
+    fn state_reader(&mut self) -> Option<Box<dyn orion_dsp::PluginStateReader>> {
         let (link, ids, unsynced) = (self.inst.state_link(), self.ids.clone(), Arc::clone(&self.unsynced));
         let name = self.info.name;
         Some(Box::new(move || {
@@ -1055,7 +1055,7 @@ struct Vst3Editor {
     link: Arc<EditorLink>,
     host: ComWrapper<HostContext>,
     info: &'static PluginInfo,
-    /// Position of each SoundCraft param id in `info.params` (looked up once per row and frame).
+    /// Position of each Orion-Studio param id in `info.params` (looked up once per row and frame).
     index: HashMap<&'static str, usize>,
     /// The plugin's own unit label of each param (same order as `ids`).
     units: Vec<String>,
@@ -1135,7 +1135,7 @@ impl PluginEditor for Vst3Editor {
         self.link.picture_asked()
     }
 
-    fn picture(&mut self) -> Option<soundcraft_dsp::WindowPicture> {
+    fn picture(&mut self) -> Option<orion_dsp::WindowPicture> {
         self.link.picture()
     }
 

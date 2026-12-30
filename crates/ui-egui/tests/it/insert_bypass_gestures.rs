@@ -5,8 +5,8 @@ use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 const CMD: Modifiers = Modifiers::COMMAND;
 const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
@@ -20,7 +20,7 @@ fn harness(one: &[usize], two: &[usize], bypassed: &[usize]) -> Harness<'static,
 }
 
 fn harness_sized(one: &[usize], two: &[usize], bypassed: &[usize], size: egui::Vec2) -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     for (name, slots) in [("One", one), ("Two", two)] {
         engine.execute("track.new", &json!({"name": name})).unwrap();
         for &slot in slots {
@@ -34,7 +34,7 @@ fn harness_sized(one: &[usize], two: &[usize], bypassed: &[usize], size: egui::V
     app.ui.window = MainWindow::Mix;
     let mut h =
         // Steps at a frame rate, not kittest's quarter second: the live region holds an announcement that long.
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_step_dt(1.0 / 60.0).with_size(size).build_ui_state(
+        Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_step_dt(1.0 / 60.0).with_size(size).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -297,7 +297,7 @@ fn scope_clicks_reach_the_same_slot_on_every_or_the_selected_tracks() {
 #[test]
 fn enter_on_a_focused_slot_bypasses_and_the_slot_reports_it() {
     let mut h = harness(&[0, 1], &[], &[]);
-    let gain = soundcraft_dsp::plugins().iter().find(|p| p.id == "gain").unwrap().short_name;
+    let gain = orion_dsp::plugins().iter().find(|p| p.id == "gain").unwrap().short_name;
     let value = |h: &Harness<SoundApp>, l| h.get_by_role_and_label(Role::Button, l).value().unwrap_or_default();
     assert_eq!(value(&h, "Insert A for One"), format!("{gain}, active"));
     h.get_by_label("Insert A for One").focus();
@@ -338,7 +338,7 @@ fn a_mouse_bypass_reports_in_the_interface_language() {
     h.run_steps(2);
     // The report is the chosen language's text for its English key, so it follows whatever the
     // catalog holds for that key (English until a translation lands).
-    use soundcraft_ui_egui::localization::{self, Arg, Language};
+    use orion_ui_egui::localization::{self, Arg, Language};
     assert_eq!(h.state().ui.language, Language::PortugueseBrazil);
     let expected = {
         let _language = localization::enter(Language::PortugueseBrazil);
@@ -421,8 +421,8 @@ fn slots_scrolled_out_of_view_during_a_drag_are_not_reached() {
 fn a_drag_across_the_instrument_sections_copy_of_an_insert_reaches_it() {
     let mut h = harness(&[0], &[], &[]);
     let one = h.state().engine.session().tracks[0].id;
-    let mut insert = soundcraft_model::Insert::new("sampler");
-    for p in soundcraft_dsp::plugin_info("sampler").map_or(&[][..], |i| i.params) {
+    let mut insert = orion_model::Insert::new("sampler");
+    for p in orion_dsp::plugin_info("sampler").map_or(&[][..], |i| i.params) {
         insert.params.insert(p.id.to_string(), p.default);
     }
     // As a session loaded from a file can hold one: `mix.insert` refuses an instrument for an insert.

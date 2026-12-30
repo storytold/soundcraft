@@ -8,7 +8,7 @@ use crate::localization::text;
 use crate::theme::{Tokens, mono};
 use crate::widgets::{FineSlider, icon_button};
 use egui::{Align2, Color32, FontId, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
-use soundcraft_dsp::spectral::{Fill, Selection};
+use orion_dsp::spectral::{Fill, Selection};
 
 const SIDE_W: f32 = 216.0;
 const HZ_W: f32 = 44.0;
@@ -18,7 +18,7 @@ const BAR_H: f32 = 16.0;
 const COLUMN: f32 = 2.0;
 
 pub(crate) fn viewport() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("soundcraft.spectral")
+    egui::ViewportId::from_hash_of("orion-studio.spectral")
 }
 
 /// Whether the keys are this window's in every pass: where windows are shown inside the main one.
@@ -338,7 +338,7 @@ fn state_line(app: &mut SoundApp, ui: &mut Ui) {
     } else if doc.outdated {
         ui.colored_label(Tokens::current().accent, text("The clip was changed in the session meanwhile."));
         if ui.button(text("Load It Again")).clicked() {
-            let done = app.load_spectral(app.spectral.doc.as_ref().map_or(soundcraft_model::ClipId(0), |d| d.clip));
+            let done = app.load_spectral(app.spectral.doc.as_ref().map_or(orion_model::ClipId(0), |d| d.clip));
             app.tell_spectral(done);
         }
         return;
@@ -349,13 +349,13 @@ fn state_line(app: &mut SoundApp, ui: &mut Ui) {
     } else {
         ui.label(text("Wheel: move · Ctrl+wheel: zoom in time · Alt+wheel: zoom in frequencies · right drag: move the picture"));
     }
-    let picture: Option<Rect> = ui.ctx().data(|d| d.get_temp(egui::Id::unique("soundcraft-spectrum")));
+    let picture: Option<Rect> = ui.ctx().data(|d| d.get_temp(egui::Id::unique("orion-spectrum")));
     let over = picture.zip(ui.ctx().pointer_hover_pos()).filter(|(r, p)| r.contains(*p));
     if let Some((r, p)) = over {
         let spot = doc.view.spot(r, p);
         let level = doc.picture.level(spot.at, spot.hz).map_or(String::new(), |db| format!("  ·  {db:.0} dB"));
         let note = (12.0 * (spot.hz / 440.0).log2() + 69.0).round().clamp(0.0, 127.0) as u8;
-        let line = format!("{}  ·  {:.0} Hz  ·  {}{level}", clock(begins + spot.at), spot.hz, soundcraft_midi::note_name(note));
+        let line = format!("{}  ·  {:.0} Hz  ·  {}{level}", clock(begins + spot.at), spot.hz, orion_midi::note_name(note));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(egui::RichText::new(line).font(mono(12.0))));
     }
 }
@@ -366,7 +366,7 @@ fn spectrum(app: &mut SoundApp, ui: &mut Ui) {
     if r.width() < 40.0 || r.height() < 40.0 {
         return;
     }
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-spectrum"), r));
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("orion-spectrum"), r));
     let resp = ui.interact(r, ui.scope_id().with("spectrum"), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, text("Spectrum")));
     pointer::handle(app, ui, r, &resp);

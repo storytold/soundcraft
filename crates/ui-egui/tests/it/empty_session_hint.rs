@@ -5,13 +5,13 @@
 use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
-use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
+use orion_engine::Engine;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(engine: Engine) -> Harness<'static, SoundApp> {
     let app = SoundApp::new(engine, None, Services::default());
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -138,7 +138,7 @@ fn beside_the_hint_a_double_click_still_opens_new_tracks() {
 
 #[test]
 fn a_session_with_tracks_shows_no_hint() {
-    let h = harness(soundcraft_engine::demo::demo_engine());
+    let h = harness(orion_engine::demo::demo_engine());
     assert!(h.query_by_role_and_label(Role::Button, STARTS[2]).is_none(), "the demo session shows no start hint");
 }
 

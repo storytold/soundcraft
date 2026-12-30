@@ -1,10 +1,10 @@
 //! The menu bar's submenus whose entries change while the app runs, File › Open Recent and
 //! Track › Instrument, as data for a host that draws its own menu bar: the macOS system menu
-//! (`apps/soundcraft/src/native_menu.rs`). The egui menu bar draws the same submenus itself
+//! (`apps/orion-studio/src/native_menu.rs`). The egui menu bar draws the same submenus itself
 //! (`menus::menu_bar`); both act through the same commands.
 use crate::SoundApp;
 use crate::localization::text;
-use soundcraft_model::TrackId;
+use orion_model::TrackId;
 
 /// The submenus, each shown right after the menu leaf at `after`, in the order [`submenus`]
 /// returns them.
@@ -120,18 +120,18 @@ pub fn run(app: &mut SoundApp, action: &Action) {
         Action::EditInstrument { track, .. } => {
             let instrument = app.engine.session().track(*track).and_then(|t| t.instrument.as_ref());
             if instrument.is_some_and(|i| can_edit_instrument(&i.plugin)) {
-                app.show_plugin_window((*track, soundcraft_mix::INSTRUMENT_SLOT), false);
+                app.show_plugin_window((*track, orion_mix::INSTRUMENT_SLOT), false);
             }
         }
         // The scan runs in helper processes while the window keeps drawing; the submenu shows how
         // far it got and lists the plugins once it is done, like the in-window menus (#2632).
         Action::ScanClap => {
             app.menu_scans.clap = true;
-            soundcraft_clap_host::scan_in_background();
+            orion_clap_host::scan_in_background();
         }
         Action::ScanVst3 => {
             app.menu_scans.vst3 = true;
-            soundcraft_vst3_host::scan_in_background();
+            orion_vst3_host::scan_in_background();
         }
     }
 }
@@ -152,11 +152,11 @@ pub(crate) struct MenuScans {
 pub(crate) fn follow_scans(app: &mut SoundApp, ctx: &egui::Context) {
     let scans = &mut app.menu_scans;
     let mut stopped = false;
-    if scans.clap && !soundcraft_clap_host::scan_running() {
+    if scans.clap && !orion_clap_host::scan_running() {
         scans.clap = false;
         stopped = true;
     }
-    if scans.vst3 && !soundcraft_vst3_host::scan_running() {
+    if scans.vst3 && !orion_vst3_host::scan_running() {
         scans.vst3 = false;
         stopped = true;
     }
@@ -180,7 +180,7 @@ fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>,
 
 /// The native menu exposes parameter editing for built-in instruments only.
 fn can_edit_instrument(id: &str) -> bool {
-    !soundcraft_mix::is_third_party(id) && crate::mix_window::plugin_info(id).is_some()
+    !orion_mix::is_third_party(id) && crate::mix_window::plugin_info(id).is_some()
 }
 
 /// Track › Instrument for the selected instrument track, or MIDI track: its instrument's name (and, for a
@@ -213,33 +213,32 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
         checked: current.as_deref() == Some(id),
         action: Some(Action::SetInstrument { document, track, plugin: id.to_string() }),
     };
-    let built_in = soundcraft_engine::pack::built_ins().filter(|p| p.is_instrument).map(|p| pick(p.id, p.name)).collect();
+    let built_in = orion_engine::pack::built_ins().filter(|p| p.is_instrument).map(|p| pick(p.id, p.name)).collect();
     out.push(Entry::submenu(text("Built-in"), built_in));
     // CLAP and VST3 scans load every plugin binary, so they run only when asked; Audio Units are
     // listed without creating instances, as the egui menu does.
-    let clap = soundcraft_clap_host::cached()
+    let clap = orion_clap_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let clap_scan = before_scan(
-        app.menu_scans.clap && soundcraft_clap_host::scan_running(),
-        soundcraft_clap_host::scan_progress,
-        soundcraft_clap_host::scans_in_process(),
+        app.menu_scans.clap && orion_clap_host::scan_running(),
+        orion_clap_host::scan_progress,
+        orion_clap_host::scans_in_process(),
         text("Scan CLAP"),
         Action::ScanClap,
     );
     out.push(hosted(text("CLAP"), clap, clap_scan, text("No CLAP plugins found"), &pick));
-    let vst3 = soundcraft_vst3_host::cached()
+    let vst3 = orion_vst3_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let vst3_scan = before_scan(
-        app.menu_scans.vst3 && soundcraft_vst3_host::scan_running(),
-        soundcraft_vst3_host::scan_progress,
-        soundcraft_vst3_host::scans_in_process(),
+        app.menu_scans.vst3 && orion_vst3_host::scan_running(),
+        orion_vst3_host::scan_progress,
+        orion_vst3_host::scans_in_process(),
         text("Scan VST3"),
         Action::ScanVst3,
     );
     out.push(hosted(text("VST3"), vst3, vst3_scan, text("No VST3 plugins found"), &pick));
     if cfg!(target_os = "macos") {
-        let au =
-            soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect();
+        let au = orion_au_host::scan().into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect();
         out.push(hosted(text("Audio Units"), Some(au), Vec::new(), text("No Audio Units found"), &pick));
     }
     (true, out)
@@ -287,7 +286,7 @@ mod tests {
     use serde_json::json;
 
     fn app() -> SoundApp {
-        SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
+        SoundApp::new(orion_engine::Engine::default(), None, Services::default())
     }
 
     /// The entries that set an instrument, anywhere in `entries`.
@@ -363,9 +362,9 @@ mod tests {
         let mut app = app();
         let midi = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [midi]})).unwrap();
-        let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        let instrument = orion_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
         // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
-        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(orion_model::Insert::new(instrument.id));
         let [_, Contents { enabled, entries, .. }] = submenus(&mut app);
         assert!(enabled);
         assert!(picks(&entries).is_empty());
@@ -384,8 +383,8 @@ mod tests {
         let other = app.run("track.new", json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [midi]})).unwrap();
         app.run("mix.instrument", json!({"track": midi, "plugin": "sampler"})).unwrap();
-        let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
-        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+        let instrument = orion_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        app.engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(orion_model::Insert::new(instrument.id));
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let pick = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).expect("the own instrument's menu picks");
         app.run("mix.instrument_transfer", json!({"track": midi, "to_track": other})).unwrap();
@@ -483,7 +482,7 @@ mod tests {
                 _ => None,
             })
             .expect("built-in instrument has Edit Parameters");
-        let id = soundcraft_model::TrackId(track);
+        let id = orion_model::TrackId(track);
         app.engine.session_mut().track_mut(id).unwrap().instrument.as_mut().unwrap().plugin = "clap:not.installed".into();
         let windows = app.ui.plugin_windows.clone();
         let reusable = app.ui.reusable_plugin_window;

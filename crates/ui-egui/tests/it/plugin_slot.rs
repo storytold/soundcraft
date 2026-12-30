@@ -4,11 +4,11 @@ use crate::plugin_browser::{app, harness, unique_effect};
 use egui::Event;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::plugin_browser::Target;
+use orion_ui_egui::plugin_slot::{Group, View};
 use serde_json::json;
-use soundcraft_ui_egui::plugin_browser::Target;
-use soundcraft_ui_egui::plugin_slot::{Group, View};
 
-fn voice(h: &egui_kittest::Harness<'_, soundcraft_ui_egui::SoundApp>) -> soundcraft_model::TrackId {
+fn voice(h: &egui_kittest::Harness<'_, orion_ui_egui::SoundApp>) -> orion_model::TrackId {
     h.state().engine.session().tracks.iter().find(|t| t.name == "Voice").unwrap().id
 }
 
@@ -89,7 +89,7 @@ fn a_slot_filled_while_the_panel_was_open_is_not_replaced() {
     // Filled from elsewhere (the quick menu, an agent) while the panel waits.
     h.state_mut().run("mix.insert", json!({"plugin": first, "slot": 0})).unwrap();
     h.run_steps(2);
-    let other = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != first).unwrap();
+    let other = orion_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != first).unwrap();
     h.event(Event::Text(other.name.into()));
     h.run_steps(3);
     crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
@@ -109,7 +109,7 @@ fn an_insert_from_the_panel_leaves_the_browser_aimed_where_it_was() {
     h.run_steps(3);
     h.state_mut().run("ui.plugin_slot", json!({"slot": 1})).unwrap();
     h.run_steps(4);
-    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    let name = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
     h.event(Event::Text(name.into()));
     h.run_steps(3);
     crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
@@ -138,8 +138,8 @@ fn opening_the_browser_from_the_window_menu_forgets_an_old_slot() {
 fn grid_view_keeps_preset_matches_to_pick() {
     let dir = std::env::temp_dir().join(format!("sc-slot-grid-presets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
-    let folder = dir.join(soundcraft_ui_egui::preset_folder_name(p.id));
+    let p = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let folder = dir.join(orion_ui_egui::preset_folder_name(p.id));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("Zebra Vox.json"), b"{}").unwrap();
     let mut a = app(true);
@@ -174,8 +174,8 @@ fn full_browser_does_not_aim_at_a_slot_filled_meanwhile() {
 #[test]
 fn an_empty_slot_brings_the_docked_panel_from_behind_clips_aimed_at_it() {
     use craft_behavior::dock::PanelState;
-    use soundcraft_ui_egui::docking::Panel;
-    let state = |h: &egui_kittest::Harness<'_, soundcraft_ui_egui::SoundApp>, p: Panel| h.state().ui.docking.layout().panel_state(&p);
+    use orion_ui_egui::docking::Panel;
+    let state = |h: &egui_kittest::Harness<'_, orion_ui_egui::SoundApp>, p: Panel| h.state().ui.docking.layout().panel_state(&p);
     let mut h = harness(app(true));
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(4);
@@ -191,7 +191,7 @@ fn an_empty_slot_brings_the_docked_panel_from_behind_clips_aimed_at_it() {
     h.run_steps(4);
     assert_eq!(state(&h, Panel::PluginSlot), PanelState::Front);
     assert_eq!(h.state().plugin_slot.slot, Some((voice(&h), 2)));
-    assert_eq!(h.ctx.memory(|m| m.focused()), Some(soundcraft_ui_egui::plugin_slot::search_id()));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(orion_ui_egui::plugin_slot::search_id()));
 }
 
 #[test]
@@ -216,16 +216,16 @@ fn with_no_slot_aimed_at_the_docked_panel_says_so_and_inserts_on_the_first_free_
 }
 
 /// A user preset folder holding `name` for each of `plugins`, and an app that reads it.
-fn with_presets(tag: &str, plugins: &[&str], name: &str) -> (soundcraft_ui_egui::SoundApp, std::path::PathBuf) {
+fn with_presets(tag: &str, plugins: &[&str], name: &str) -> (orion_ui_egui::SoundApp, std::path::PathBuf) {
     with_preset_body(tag, plugins, name, b"{\"params\": {}}")
 }
 
 /// As [`with_presets`], each preset file holding `body`.
-fn with_preset_body(tag: &str, plugins: &[&str], name: &str, body: &[u8]) -> (soundcraft_ui_egui::SoundApp, std::path::PathBuf) {
+fn with_preset_body(tag: &str, plugins: &[&str], name: &str, body: &[u8]) -> (orion_ui_egui::SoundApp, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("sc-slot-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for p in plugins {
-        let folder = dir.join(soundcraft_ui_egui::preset_folder_name(p));
+        let folder = dir.join(orion_ui_egui::preset_folder_name(p));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(format!("{name}.json")), body).unwrap();
     }
@@ -236,7 +236,7 @@ fn with_preset_body(tag: &str, plugins: &[&str], name: &str, body: &[u8]) -> (so
 
 #[test]
 fn a_grid_preset_line_inserts_by_keyboard() {
-    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let p = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let (a, dir) = with_presets("grid-keys", &[p.id], "Zebra Vox");
     let mut h = harness(a);
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
@@ -277,7 +277,7 @@ fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
     // Filled from elsewhere (the quick menu, an agent) while the browser waits.
     h.state_mut().run("mix.insert", json!({"plugin": first, "slot": 0})).unwrap();
     h.run_steps(2);
-    let other = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != first).unwrap();
+    let other = orion_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != first).unwrap();
     h.event(Event::Text(other.name.into()));
     h.run_steps(3);
     crate::plugin_browser::press(&mut h, egui::Key::ArrowDown);
@@ -303,7 +303,7 @@ fn a_new_session_forgets_both_pickers_slots() {
 
 #[test]
 fn a_preset_file_with_no_settings_is_not_reported_as_loaded() {
-    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let p = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let (a, dir) = with_preset_body("no-params", &[p.id], "Zebra Vox", b"{}");
     let mut h = harness(a);
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
@@ -356,7 +356,7 @@ fn insert_turns_off_when_the_search_no_longer_lists_the_selection() {
 /// Only the items in view are laid out, in the list and in the grid; the rest is scrolled to.
 #[test]
 fn only_the_items_in_view_are_laid_out() {
-    let total = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).count();
+    let total = orion_dsp::plugins().iter().filter(|p| !p.is_instrument).count();
     let mut h = harness(app(true));
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(4);

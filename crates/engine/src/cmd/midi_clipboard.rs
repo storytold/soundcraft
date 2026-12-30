@@ -7,9 +7,9 @@
 use super::midi_range::{in_force, played_before};
 use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
+use orion_midi::{CtrlEvent, CtrlKind, MAX_EVENTS, Note, Sequence};
+use orion_model::{ClipContent, ClipId};
 use serde_json::{Value, json};
-use soundcraft_midi::{CtrlEvent, CtrlKind, MAX_EVENTS, Note, Sequence};
-use soundcraft_model::{ClipContent, ClipId};
 use std::collections::BTreeSet;
 
 /// What was last copied from a MIDI clip, starting at tick 0.
@@ -311,7 +311,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
 
     /// A clip holding one note per `(start, pitch)`, each 100 ticks long.
     fn clip_with(notes: &[(i64, u8)]) -> (Engine, u64) {
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn a_paste_too_far_along_is_refused() {
         let mut e = Engine::default();
-        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, Some("Keys"));
+        let t = e.session_mut().add_track(orion_model::TrackKind::Instrument, orion_model::ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0})).unwrap();
         e.execute("midi.notes_copy", &json!({"clip": clip, "indices": [0]})).unwrap();
@@ -498,7 +498,7 @@ mod tests {
         let ctrl = |tick, value| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value };
         let seq = seq_mut(&mut e, &params, "test").unwrap();
         seq.ctrls = vec![ctrl(20, 127), ctrl(80, 0)];
-        seq.sysex = vec![soundcraft_midi::SysExEvent { tick: 60, status: 0xF0, data: vec![0xF7] }];
+        seq.sysex = vec![orion_midi::SysExEvent { tick: 60, status: 0xF0, data: vec![0xF7] }];
         e.execute("midi.range_cut", &json!({"clip": clip, "start_ticks": 50, "end_ticks": 100})).unwrap();
         assert_eq!(e.note_clipboard.ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>(), [(0, 127), (30, 0)]);
         assert_eq!(seq_mut(&mut e, &params, "test").unwrap().sysex.len(), 1);

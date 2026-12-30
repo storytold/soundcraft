@@ -46,13 +46,8 @@ impl Command {
 /// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`, or a menu item not available yet) are left out.
 fn commands() -> Vec<Command> {
     let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
-    let engine = soundcraft_engine::command_specs().iter().map(|c| Command {
-        id: c.id,
-        label: c.label,
-        path: c.menu.to_vec(),
-        shortcut: c.shortcut,
-        ui: false,
-    });
+    let engine =
+        orion_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut, ui: false });
     let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command {
         id,
         label,
@@ -71,7 +66,7 @@ fn commands() -> Vec<Command> {
 }
 
 /// Every command as the runtime's app catalog, so the palette shows each one's chord and runs it when picked. The
-/// keys stay SoundCraft's own (`Dispatch::App`): the runtime's key stage runs none of them. A chord SoundCraft shows
+/// keys stay Orion-Studio's own (`Dispatch::App`): the runtime's key stage runs none of them. A chord Orion-Studio shows
 /// nothing for on this system (a Mac-only Control chord) is left out. `None` if the runtime refuses the catalog (an id
 /// listed twice); the palette then lists the commands but cannot run them. `mac` is the platform egui reports at run
 /// time (`ctx.os()`), so a Mac browser gets the Mac chords like `shortcuts.rs` does; one catalog is kept per platform.

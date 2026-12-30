@@ -53,7 +53,7 @@ pub(crate) fn key_name(tonic: &str, minor: bool) -> String {
 /// The form's rows. Labels and units are English keys, shown in the interface language.
 fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
     let text = |s: &str| crate::localization::text(s).to_owned();
-    // A typed `+3` is the number 3, as in SoundCraft's own fields, not 3 added to the shown value.
+    // A typed `+3` is the number 3, as in Orion-Studio's own fields, not 3 added to the shown value.
     let absolute = |decimals: usize| craft_behavior::NumberCodec::new(reader.clone().leading_plus_absolute(true), decimals);
     match d {
         Dialog::Number { cmd, key, value, suffix, .. } => {
@@ -76,13 +76,13 @@ fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
             ]
         }
         Dialog::KeyChange { key, .. } => {
-            let names = |minor: bool| soundcraft_engine::score::KEY_NAMES.iter().map(move |(a, b)| (if minor { *b } else { *a }, minor));
+            let names = |minor: bool| orion_engine::score::KEY_NAMES.iter().map(move |(a, b)| (if minor { *b } else { *a }, minor));
             let options = names(false).chain(names(true));
             let options = options.map(|(tonic, minor)| (format!("{tonic} {}", if minor { "minor" } else { "major" }), key_name(tonic, minor).into()));
             vec![Param::new("key", text("Key"), ParamKind::choice(options.collect(), Some(key.clone())))]
         }
         Dialog::RenumberBars { bar, to } => {
-            let (low, high) = soundcraft_engine::cmd::BAR_NUMBERS.into_inner();
+            let (low, high) = orion_engine::cmd::BAR_NUMBERS.into_inner();
             // The bar's number now can be any the session gave it.
             let row = |id: &'static str, name: &str, value: i64, (low, high): (i64, i64)| {
                 Param::new(id, text(name), ParamKind::number(Some(low as f64), Some(high as f64), value as f64, 1.0, 0))
@@ -96,7 +96,7 @@ fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
             ]
         }
         Dialog::Fades { shape } => {
-            let options = soundcraft_model::FadeShape::ALL.iter().map(|s| (s.label().to_lowercase(), text(s.label()).into())).collect();
+            let options = orion_model::FadeShape::ALL.iter().map(|s| (s.label().to_lowercase(), text(s.label()).into())).collect();
             vec![Param::new("shape", text("Shape"), ParamKind::radio(options, Some(shape.clone())))]
         }
         // The range `clip.elastic_properties` keeps its ratio in, with the decimals a frame rate change needs (25/24).
@@ -197,10 +197,10 @@ pub(super) fn show(ui: &mut egui::Ui, d: &mut Dialog, title: &str) -> Outcome {
         .opened(Bind::bound(&mut open))
         .radios(RadioLayout::Column)
         .field_refusals(refusals(d))
-        // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
+        // Orion-Studio's own words, so the footer follows its interface language rather than craft-ui's catalog.
         .ok_label(crate::localization::text("OK").to_owned().into())
         .cancel_label(crate::localization::text("Cancel").to_owned().into())
-        // Alt does not turn Cancel into Reset: SoundCraft's dialogs never had it, and Alt-click must still cancel.
+        // Alt does not turn Cancel into Reset: Orion-Studio's dialogs never had it, and Alt-click must still cancel.
         .alt_resets(false)
         .show(ui);
     store(d, &values);

@@ -3,12 +3,12 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::ClipContent;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_model::ClipContent;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let track = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].clone();
     for (k, pitch) in [72, 74, 76, 77].into_iter().enumerate() {
         app.run("score.note_add", json!({"track": track, "pitch": pitch, "at_ticks": k * 960, "length_ticks": 960})).unwrap();
@@ -18,7 +18,7 @@ fn harness() -> Harness<'static, SoundApp> {
     app.run("window.score", json!({"value": true})).unwrap();
     app.ui.window = MainWindow::Edit;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1500.0, 1000.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(

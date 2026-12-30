@@ -6,10 +6,10 @@ pub mod export;
 #[cfg(any(unix, windows))]
 mod linked;
 use crate::{Engine, EngineError, Result};
+use orion_interchange::{Imported, Plan, build_session};
+use orion_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use orion_time::MAX_POSITION;
 use serde_json::{Value, json};
-use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
-use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -58,7 +58,7 @@ pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option
         .collect();
     let warnings = [offline, built.report.warnings].concat();
     Ok(json!({"plan": plan, "name": s.name, "sample_rate": s.sample_rate.hz(), "frame_rate": s.frame_rate.label(),
-        "timecode_start": s.timecode_start, "start_timecode": s.format_position(0, soundcraft_time::TimeFormat::Timecode),
+        "timecode_start": s.timecode_start, "start_timecode": s.format_position(0, orion_time::TimeFormat::Timecode),
         "sources": s.sources.len(), "linked": linked, "tracks": tracks, "warnings": warnings}))
 }
 
@@ -99,7 +99,7 @@ pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> 
 /// with `decode` and merges them into a copy of the destination.
 fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built: Imported, decode: Decode) -> Result<(Session, Value)> {
     let mut incoming = built.session;
-    let empty = destination.tracks.iter().all(|t| t.kind == soundcraft_model::TrackKind::Master) && destination.sources.is_empty();
+    let empty = destination.tracks.iter().all(|t| t.kind == orion_model::TrackKind::Master) && destination.sources.is_empty();
     if !empty && incoming.sample_rate != destination.sample_rate {
         return Err(bad("sample rates differ; sample-rate conversion is not implemented"));
     }
@@ -165,7 +165,7 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         if name.chars().nth(MAX_NAME_CHARS).is_some() {
             // Its number makes it too long, and cut back it would be the taken name again.
             let mut base = track.name.clone();
-            soundcraft_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
+            orion_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
             name = unique(&base);
         }
         taken.insert(name.clone());
@@ -302,7 +302,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
             let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
             if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
-                || soundcraft_model::FileFormat::of(&info) != soundcraft_model::FileFormat::Wav
+                || orion_model::FileFormat::of(&info) != orion_model::FileFormat::Wav
             {
                 return Err(bad(format!("media changed since analysis: {}", src.path)));
             }

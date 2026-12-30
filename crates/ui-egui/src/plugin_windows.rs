@@ -6,10 +6,10 @@
 //! the rules live in one place. A hosted plugin's own editor can take the same route later.
 
 use crate::SoundApp;
+use orion_model::TrackId;
 use serde_json::{Value, json};
-use soundcraft_model::TrackId;
 
-/// A plugin window's slot: (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`).
+/// A plugin window's slot: (track, insert index or `orion_mix::INSTRUMENT_SLOT`).
 pub type Slot = (TrackId, usize);
 
 /// What an open plugin window does when another insert is clicked.
@@ -220,7 +220,7 @@ impl SoundApp {
         if !self.player_behind() {
             return false;
         }
-        let specs = soundcraft_mix::instance_specs(self.engine.session());
+        let specs = orion_mix::instance_specs(self.engine.session());
         let spec = specs.iter().find(|s| (s.track, s.slot) == at);
         let spec = spec.map(|s| (s.id.as_str(), s.ch, self.engine.state_generation(at.0, at.1), s.keyed));
         !p.holds_instance(at.0, at.1, spec)
@@ -318,9 +318,9 @@ impl SoundApp {
     /// "Vox · Insert A": the track and slot a window shows, as its title starts.
     pub(crate) fn slot_place(&self, at: Slot) -> String {
         let track = self.engine.session().track(at.0).map(|t| t.name.clone()).unwrap_or_default();
-        let slot = if at.1 == soundcraft_mix::INSTRUMENT_SLOT {
+        let slot = if at.1 == orion_mix::INSTRUMENT_SLOT {
             crate::localization::text("Instrument").to_string()
-        } else if at.1 == soundcraft_model::PREAMP_SLOT {
+        } else if at.1 == orion_model::PREAMP_SLOT {
             crate::localization::text("Preamp").to_string()
         } else {
             crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(at.1 as u8)))
@@ -400,7 +400,7 @@ pub(crate) fn slot_drawn(app: &mut SoundApp, at: Slot, resp: &egui::Response) {
 
 /// The `slot` parameter for a slot: its insert index, or "instrument".
 pub(crate) fn slot_value(slot: usize) -> Value {
-    if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
+    if slot == orion_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
 }
 
 /// The params doc of `window.plugin`, `window.plugin_close` and `window.plugin_keep`.
@@ -476,13 +476,13 @@ fn reply(app: &SoundApp, at: Slot, role: Option<Role>) -> Value {
 /// `track` (id or name) and `slot`: an insert index from 0, its letter ("a" for the first), or
 /// "instrument" for an instrument track's instrument.
 fn slot_arg(app: &SoundApp, id: &str, p: &Value) -> Result<Slot, String> {
-    let track = soundcraft_engine::cmd::track_param(&app.engine, id, p, "track")
+    let track = orion_engine::cmd::track_param(&app.engine, id, p, "track")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{id}: `track` (id or name) required"))?;
     let slot = match p.get("slot") {
         Some(Value::Number(n)) => n.as_u64().and_then(|n| usize::try_from(n).ok()),
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("instrument") => Some(soundcraft_mix::INSTRUMENT_SLOT),
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("preamp") => Some(soundcraft_model::PREAMP_SLOT),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("instrument") => Some(orion_mix::INSTRUMENT_SLOT),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("preamp") => Some(orion_model::PREAMP_SLOT),
         Some(Value::String(s)) => match s.as_bytes() {
             [c] if c.is_ascii_alphabetic() => Some(usize::from(c.to_ascii_lowercase() - b'a')),
             _ => s.parse().ok(),
@@ -496,6 +496,6 @@ fn slot_arg(app: &SoundApp, id: &str, p: &Value) -> Result<Slot, String> {
 /// The plugin `at` holds, if any.
 pub(crate) fn slot_plugin(app: &SoundApp, at: Slot) -> Option<String> {
     let t = app.engine.session().track(at.0)?;
-    let ins = if at.1 == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(at.1)?.as_ref() };
+    let ins = if at.1 == orion_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(at.1)?.as_ref() };
     ins.map(|i| i.plugin.clone())
 }

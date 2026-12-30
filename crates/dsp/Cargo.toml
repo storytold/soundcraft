@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-dsp"
-description = "SoundCraft DSP: realtime plugins (EQ, dynamics, reverb, delay, modulation, instruments), meters, loudness, and offline AudioSuite-style processing"
+name = "orion-dsp"
+description = "Orion-Studio DSP: realtime plugins (EQ, dynamics, reverb, delay, modulation, instruments), meters, loudness, and offline AudioSuite-style processing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,8 +15,8 @@ rustfft.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-soundcraft-guitar.workspace = true
-soundcraft-valvra.workspace = true
+orion-guitar.workspace = true
+orion-valvra.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -1,6 +1,6 @@
 use super::{Arc, Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
-use soundcraft_engine::Engine;
-use soundcraft_model::ZoomState;
+use orion_engine::Engine;
+use orion_model::ZoomState;
 
 pub const HEADER_W: f32 = 136.0;
 
@@ -47,15 +47,15 @@ pub(super) const METER_W: f32 = 8.0;
 
 /// The width of a track header's meter for `channels` channels.
 pub fn meter_width(channels: usize) -> f32 {
-    let n = channels.clamp(1, soundcraft_mix::MAX_CHANNELS) as f32;
+    let n = channels.clamp(1, orion_mix::MAX_CHANNELS) as f32;
     (2.0 + 2.5 * n + (n - 1.0)).max(METER_W)
 }
 
 /// How many bars a track's header meter has: its own channels, or the main output's for the
 /// master fader (as on its Mix window strip).
 pub fn meter_channels(s: &Session, t: &Track) -> usize {
-    let format = if t.kind == soundcraft_model::TrackKind::Master { s.main_format() } else { t.format };
-    format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS)
+    let format = if t.kind == orion_model::TrackKind::Master { s.main_format() } else { t.format };
+    format.channels().clamp(1, orion_mix::MAX_CHANNELS)
 }
 
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
@@ -201,7 +201,7 @@ pub fn x_of(s: &Session, tl: Rect, at: Samples) -> f32 {
 }
 
 pub fn sample_at(s: &Session, tl: Rect, x: f32) -> Samples {
-    s.edit.zoom.scroll + soundcraft_time::to_samples(f64::from(x - tl.min.x) * s.edit.zoom.samples_per_px)
+    s.edit.zoom.scroll + orion_time::to_samples(f64::from(x - tl.min.x) * s.edit.zoom.samples_per_px)
 }
 
 pub const LANE_H: f32 = 46.0;
@@ -259,7 +259,7 @@ pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
 
 fn playlist_lanes_h(t: &Track) -> f32 {
     if t.view == "playlists" {
-        t.playlists.iter().filter(|p| !soundcraft_engine::layers::is_layers(p)).count().saturating_sub(1) as f32 * LANE_H
+        t.playlists.iter().filter(|p| !orion_engine::layers::is_layers(p)).count().saturating_sub(1) as f32 * LANE_H
     } else {
         0.0
     }

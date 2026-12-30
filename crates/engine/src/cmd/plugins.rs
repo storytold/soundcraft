@@ -144,12 +144,12 @@ const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
 /// Reads the system's list of Audio Units again and counts what the scan took in: every unit with `all` or when no
 /// list had been made yet, otherwise the units that weren't listed before. Listing loads no plugin.
 fn audio_units_taken_in(all: bool) -> usize {
-    let known: std::collections::HashSet<String> = if all || soundcraft_au_host::listings() == 0 {
+    let known: std::collections::HashSet<String> = if all || orion_au_host::listings() == 0 {
         std::collections::HashSet::new()
     } else {
-        soundcraft_au_host::scan().into_iter().map(|d| d.id).collect()
+        orion_au_host::scan().into_iter().map(|d| d.id).collect()
     };
-    soundcraft_au_host::rescan().iter().filter(|d| !known.contains(&d.id)).count()
+    orion_au_host::rescan().iter().filter(|d| !known.contains(&d.id)).count()
 }
 
 /// Does this build have the format's plugins? Audio Units are macOS only, and the web build hosts no CLAP or VST3.
@@ -244,8 +244,8 @@ fn settings(e: &mut Engine, _p: &Value) -> Result<Value> {
         .into_iter()
         .map(|f| {
             let standard = match f {
-                Format::Clap => soundcraft_clap_host::search_dirs().0,
-                Format::Vst3 => soundcraft_vst3_host::search_dirs().0,
+                Format::Clap => orion_clap_host::search_dirs().0,
+                Format::Vst3 => orion_vst3_host::search_dirs().0,
                 _ => Vec::new(),
             };
             let path = |p: &std::path::PathBuf| p.display().to_string();
@@ -317,8 +317,8 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
         // A standard folder is searched already, unchecked, as a fixed location; saved as the user's, it would read
         // as one of theirs that the roots confine, which it isn't.
         let standard = match format {
-            Format::Clap => soundcraft_clap_host::search_dirs().0,
-            _ => soundcraft_vst3_host::search_dirs().0,
+            Format::Clap => orion_clap_host::search_dirs().0,
+            _ => orion_vst3_host::search_dirs().0,
         };
         if names_a_standard_folder(std::path::Path::new(&absolute), &standard) {
             return Err(bad(id, format!("`{given}` is a standard {} folder, searched already", format.id())));
@@ -339,8 +339,8 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
     // a removed one's leave the list now, which needs no reads.
     if !add {
         match format {
-            Format::Clap => soundcraft_clap_host::forget_unsearched(),
-            _ => soundcraft_vst3_host::forget_unsearched(),
+            Format::Clap => orion_clap_host::forget_unsearched(),
+            _ => orion_vst3_host::forget_unsearched(),
         }
         e.plugin_marks.touch();
     }
@@ -388,7 +388,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         // Named as plugins.list shows it, which turns a name that isn't valid text into its lossy spelling: two files
         // that share one spelling can't be told apart by it, so the call is refused rather than taking the first.
         let mut named: Vec<(Format, std::path::PathBuf)> =
-            [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())]
+            [(Format::Clap, orion_clap_host::scan_failures()), (Format::Vst3, orion_vst3_host::scan_failures())]
                 .into_iter()
                 .filter(|(f, _)| policy.format_on(*f))
                 .flat_map(|(f, list)| list.into_iter().filter(|(path, _)| path.display().to_string() == file).map(move |(path, _)| (f, path)))
@@ -414,8 +414,8 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         // The host's own path, not the listed text (a file name that isn't valid text reads back as another one).
         let path = match entry.format {
-            Format::Clap => soundcraft_clap_host::cached().and_then(|l| l.into_iter().find(|d| d.id == plugin)).map(|d| d.path),
-            Format::Vst3 => soundcraft_vst3_host::cached().and_then(|l| l.into_iter().find(|d| d.id == plugin)).map(|d| d.path),
+            Format::Clap => orion_clap_host::cached().and_then(|l| l.into_iter().find(|d| d.id == plugin)).map(|d| d.path),
+            Format::Vst3 => orion_vst3_host::cached().and_then(|l| l.into_iter().find(|d| d.id == plugin)).map(|d| d.path),
             _ => None,
         }
         .ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
@@ -441,11 +441,11 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     let mode = if all { ScanMode::All } else { ScanMode::New };
     let mut took = PluginScanResult { mode, scanned: units, ..Default::default() };
     if clap_on {
-        let read = soundcraft_clap_host::scan_reporting(all);
+        let read = orion_clap_host::scan_reporting(all);
         took.add(read.files, read.plugins, read.failures);
     }
     if vst3_on {
-        let read = soundcraft_vst3_host::scan_reporting(all);
+        let read = orion_vst3_host::scan_reporting(all);
         took.add(read.files, read.plugins, read.failures);
     }
     // Of this scan's files, not every failure on record (plugins.list failures): the ones an earlier scan found and
@@ -510,8 +510,8 @@ fn scanned_formats(marks: &plugin_catalog::SavedMarks) -> Vec<Format> {
 /// it ends. `formats`: the hosts the command would wait for, whose scans the plugin menus start without the engine.
 pub(super) fn not_while_scanning(e: &mut Engine, id: &str, formats: &[Format]) -> Result<()> {
     let scanning = |f: &Format| match f {
-        Format::Clap => soundcraft_clap_host::scan_running(),
-        Format::Vst3 => soundcraft_vst3_host::scan_running(),
+        Format::Clap => orion_clap_host::scan_running(),
+        Format::Vst3 => orion_vst3_host::scan_running(),
         _ => false,
     };
     if e.plugin_scan_status().running || formats.iter().any(scanning) {
@@ -555,8 +555,8 @@ fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {
 /// Read one plugin file again: how many plugins it holds, or why it couldn't be loaded.
 fn rescan_one(format: Format, path: &std::path::Path) -> std::result::Result<usize, String> {
     match format {
-        Format::Clap => soundcraft_clap_host::rescan_file(path).map_err(|e| e.to_string()),
-        _ => soundcraft_vst3_host::rescan_file(path).map_err(|e| e.to_string()),
+        Format::Clap => orion_clap_host::rescan_file(path).map_err(|e| e.to_string()),
+        _ => orion_vst3_host::rescan_file(path).map_err(|e| e.to_string()),
     }
 }
 
@@ -581,7 +581,7 @@ fn in_hidden_folder(hidden: &[(Format, std::path::PathBuf)], format: Format, pat
 /// The files the switched-on hosts couldn't load, leaving out those in the `hidden` folders.
 fn failures(marks: &plugin_catalog::SavedMarks, hidden: &[(Format, std::path::PathBuf)]) -> Vec<Value> {
     let mut out = Vec::new();
-    for (format, list) in [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())] {
+    for (format, list) in [(Format::Clap, orion_clap_host::scan_failures()), (Format::Vst3, orion_vst3_host::scan_failures())] {
         if marks.format_on(format) {
             out.extend(
                 list.into_iter()
@@ -1520,7 +1520,7 @@ mod tests {
 
     #[test]
     fn inserted_plugins_are_listed_as_recent_newest_first_and_kept_per_user() {
-        use soundcraft_model::{ChannelFormat, Session, TrackKind};
+        use orion_model::{ChannelFormat, Session, TrackKind};
         let dir = settings_dir("recent");
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
@@ -1540,7 +1540,7 @@ mod tests {
 
     #[test]
     fn a_recent_insert_that_could_not_be_saved_stays_listed_after_a_later_save() {
-        use soundcraft_model::{ChannelFormat, Session, TrackKind};
+        use orion_model::{ChannelFormat, Session, TrackKind};
         let dir = settings_dir("recent-unsaved");
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
@@ -1725,8 +1725,8 @@ mod tests {
     fn an_insert_says_when_its_recent_entry_couldnt_be_saved() {
         let dir = settings_dir("recent-note");
         std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), "{not json").unwrap();
-        let mut s = soundcraft_model::Session::default();
-        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Tone"));
+        let mut s = orion_model::Session::default();
+        let t = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, Some("Tone"));
         s.edit.selected_tracks = vec![t];
         let mut e = Engine::new(s);
         e.set_settings_dir(&dir);
@@ -1816,7 +1816,7 @@ mod tests {
     #[test]
     fn the_plugins_active_at_the_last_crash_are_refused_under_automation_roots() {
         use crate::file_access::{AutomationRoots, confine};
-        use soundcraft_dsp::plugin_activity::{Action, Note};
+        use orion_dsp::plugin_activity::{Action, Note};
         let agent = settings_dir("last-crash-agent");
         let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
         let mut e =
@@ -1876,8 +1876,8 @@ mod tests {
         let agent = settings_dir("recent-confined-agent");
         std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), r#"{"recent": ["room_reverb"]}"#).unwrap();
         let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
-        let mut s = soundcraft_model::Session::default();
-        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Tone"));
+        let mut s = orion_model::Session::default();
+        let t = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, Some("Tone"));
         s.edit.selected_tracks = vec![t];
         let mut e = Engine::new(s);
         e.set_settings_dir(&dir);
@@ -2146,7 +2146,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// Apple's own Audio Units ship with every Mac. A scan reads the system's list again (so a unit installed while
-    /// SoundCraft runs is found) and a plain list answers from the list already made. Other tests in this binary scan
+    /// Orion-Studio runs is found) and a plain list answers from the list already made. Other tests in this binary scan
     /// too, so the count is only ever compared with what it was before.
     #[cfg(target_os = "macos")]
     #[test]
@@ -2159,9 +2159,9 @@ mod tests {
         // A plain list that read the system's list again would count each time. Another test can count in between, but
         // not every time: one plain list without a count is enough.
         let kept = (0..100).any(|_| {
-            let listed = soundcraft_au_host::listings();
+            let listed = orion_au_host::listings();
             units(&mut e, json!({"format": "au"}));
-            soundcraft_au_host::listings() == listed
+            orion_au_host::listings() == listed
         });
         assert!(kept, "a plain list answers from the list already made");
 
@@ -2169,16 +2169,16 @@ mod tests {
         for format in ["clap", "vst3"] {
             e.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
         }
-        let listed = soundcraft_au_host::listings();
+        let listed = orion_au_host::listings();
         let all = e.execute("plugins.scan", &json!({"mode": "all"})).unwrap();
-        assert!(soundcraft_au_host::listings() > listed, "plugins.scan reads the system's list again");
+        assert!(orion_au_host::listings() > listed, "plugins.scan reads the system's list again");
         assert_eq!(all["scanned"], json!(first), "mode all counts every unit: {all}");
         assert_eq!(e.execute("plugins.scan", &json!({})).unwrap()["scanned"], json!(0), "and a scan for new ones none: all were listed");
 
-        let listed = soundcraft_au_host::listings();
+        let listed = orion_au_host::listings();
         let before = e.plugin_marks.changes();
         assert_eq!(units(&mut e, json!({"format": "au", "scan": true})), first, "nothing was installed in between");
-        assert!(soundcraft_au_host::listings() > listed, "a scanning list reads it again too");
+        assert!(orion_au_host::listings() > listed, "a scanning list reads it again too");
         assert!(e.plugin_marks.changes() > before, "and open windows are told");
 
         // With the format switched off nothing of it is read.

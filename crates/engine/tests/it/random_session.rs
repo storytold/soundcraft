@@ -2,12 +2,12 @@
 //! Save, reopen, Undo and Redo.
 //!
 //! Every run comes from its seed. A failure names the seed and the shortest list of commands that still
-//! shows it. `SOUNDCRAFT_RANDOM_SEEDS=100..200 SOUNDCRAFT_RANDOM_STEPS=300` tries others.
+//! shows it. `ORION_RANDOM_SEEDS=100..200 ORION_RANDOM_STEPS=300` tries others.
 
+use orion_engine::{Engine, EngineError, io};
+use orion_model::{ClipContent, Session, TrackKind};
+use orion_time::Range;
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, EngineError, io};
-use soundcraft_model::{ClipContent, Session, TrackKind};
-use soundcraft_time::Range;
 use std::sync::Arc;
 
 mod takes;
@@ -553,7 +553,7 @@ const KEEPS_ALL: &[&str] = &[
 ];
 
 /// The stretches where there are clips.
-fn stretches(clips: &[soundcraft_model::Clip]) -> Vec<Range> {
+fn stretches(clips: &[orion_model::Clip]) -> Vec<Range> {
     let mut clips: Vec<Range> = clips.iter().map(|c| c.range()).collect();
     clips.sort_by_key(|r| r.start);
     let mut all: Vec<Range> = Vec::new();
@@ -584,7 +584,7 @@ fn hole(before: &Session, now: &Session) -> Option<String> {
 /// What the first `most` samples sound like.
 fn render(s: &Session, most: i64) -> Vec<Vec<f32>> {
     let end = s.tracks.iter().flat_map(|t| t.clips()).map(|c| c.start + c.length).max().unwrap_or(0).clamp(48_000, most);
-    soundcraft_mix::render_range(s, Range::new(0, end), 512)
+    orion_mix::render_range(s, Range::new(0, end), 512)
 }
 
 fn heard(a: &[Vec<f32>], b: &[Vec<f32>]) -> Option<String> {
@@ -635,7 +635,7 @@ fn play(steps: &[Step], saved: Option<&str>, sound: Option<i64>) -> Result<Vec<S
 }
 
 fn play_steps(steps: &[Step], saved: Option<&str>, sound: Option<i64>, log: &std::cell::RefCell<Vec<String>>) -> Result<Vec<String>, Fault> {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     if let Some(path) = saved {
         // The demo's recordings, played from the files of a saved song.
         e = Engine::default();
@@ -810,14 +810,13 @@ fn shorten(mut steps: Vec<Step>, mut fault: Fault, saved: Option<&str>, sound: O
 #[test]
 fn random_sessions_survive_save_undo_and_redo() {
     let var = |name: &str| std::env::var(name).ok();
-    let seeds =
-        var("SOUNDCRAFT_RANDOM_SEEDS").and_then(|v| v.split_once("..").and_then(|(a, b)| Some(a.parse().ok()?..b.parse().ok()?))).unwrap_or(0..4);
+    let seeds = var("ORION_RANDOM_SEEDS").and_then(|v| v.split_once("..").and_then(|(a, b)| Some(a.parse().ok()?..b.parse().ok()?))).unwrap_or(0..4);
     // The first seconds are enough for the short run.
-    let most = if var("SOUNDCRAFT_RANDOM_SEEDS").is_some() { 1_440_000 } else { 96_000 };
-    let steps = var("SOUNDCRAFT_RANDOM_STEPS").and_then(|v| v.parse().ok()).unwrap_or(60);
+    let most = if var("ORION_RANDOM_SEEDS").is_some() { 1_440_000 } else { 96_000 };
+    let steps = var("ORION_RANDOM_STEPS").and_then(|v| v.parse().ok()).unwrap_or(60);
     let dir = tempfile::tempdir().unwrap();
     let demo = dir.path().join("Demo").join("Demo.scraft").to_string_lossy().into_owned();
-    io::save_session(&mut soundcraft_engine::demo::demo_engine(), &demo).unwrap();
+    io::save_session(&mut orion_engine::demo::demo_engine(), &demo).unwrap();
     let mut faults = 0;
     for seed in seeds {
         let mut dice = Dice(seed);

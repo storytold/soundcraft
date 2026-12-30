@@ -2,8 +2,8 @@
 
 use craft_audio::peaks::Peaks;
 use egui::{Color32, Mesh, Painter, Rect, Shape, Stroke, pos2, vec2};
-use soundcraft_model::{Clip, Session, SourceAudio};
-use soundcraft_time::Samples;
+use orion_model::{Clip, Session, SourceAudio};
+use orion_time::Samples;
 use std::sync::Arc;
 
 mod detail;
@@ -20,7 +20,7 @@ pub struct Canvas<'a> {
 
 /// Draw a clip's audio across `body`, one band per channel, `channels` of them at most.
 pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usize, body: Rect, wave: Color32) {
-    if let Some(st) = soundcraft_mix::streamed(audio) {
+    if let Some(st) = orion_mix::streamed(audio) {
         streamed(canvas, clip, &st, channels, body, wave);
         return;
     }
@@ -31,7 +31,7 @@ pub fn draw(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, channels: usiz
 
 /// How many channel bands [`draw`] splits `audio` into.
 pub fn lanes(audio: &SourceAudio) -> usize {
-    soundcraft_mix::streamed(audio).map_or(audio.peaks.len(), |st| st.channels())
+    orion_mix::streamed(audio).map_or(audio.peaks.len(), |st| st.channels())
 }
 
 /// Columns to sum up: how many, how far apart they start and how far each reaches into the next.
@@ -140,7 +140,7 @@ impl Timing {
 
 /// Draw audio played from disk: from the detail read for the part on screen where there is some,
 /// else from the overview.
-fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAudio>, channels: usize, body: Rect, wave: Color32) {
+fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<orion_mix::StreamedAudio>, channels: usize, body: Rect, wave: Color32) {
     let Canvas { painter, s, tl } = canvas;
     let Some(g) = Grid::new(painter, s, tl, body) else { return };
     let timing = Timing::of(clip);
@@ -150,7 +150,7 @@ fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAu
     let overviews = st.overview().iter().zip(st.power());
     for (ch, ((ranges, power), band)) in overviews.zip(bands(body, channels.min(st.channels()).max(1))).enumerate() {
         let Some(g) = Grid::new(painter, s, tl, band) else { continue };
-        let runs = Runs { ranges, power, len: soundcraft_mix::OVERVIEW_FRAMES, frames: st.frames() };
+        let runs = Runs { ranges, power, len: orion_mix::OVERVIEW_FRAMES, frames: st.frames() };
         streamed_channel(canvas, clip, &g, ch, runs, &detail, wave);
     }
 }
@@ -420,14 +420,14 @@ impl Grid {
 mod tests {
     use super::{Grid, Runs};
     use egui::{Painter, Rect, pos2};
-    use soundcraft_mix::OVERVIEW_FRAMES;
+    use orion_mix::OVERVIEW_FRAMES;
 
     /// A clip a selection covers in part is painted in parts, each through its own clip rect. Each
     /// part's columns reach past it, so an outline at the part's edge is shaped by its
     /// true neighbour, as when the clip is painted whole; they never reach past the clip itself.
     #[test]
     fn a_part_of_a_waveform_sees_the_columns_beside_it() {
-        let s = soundcraft_model::Session::default();
+        let s = orion_model::Session::default();
         let ctx = egui::Context::default();
         let (tl, band) = (Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0)), Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 50.0)));
         let span = |clip: Rect| {
@@ -444,7 +444,7 @@ mod tests {
     /// it to, is the outline the whole clip paints there.
     #[test]
     fn a_part_of_an_outlined_waveform_keeps_the_whole_outline_at_its_edge() {
-        let s = soundcraft_model::Session::default();
+        let s = orion_model::Session::default();
         let ctx = egui::Context::default();
         let (tl, band) = (Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0)), Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 50.0)));
         let grid = |clip: Rect| Grid::new(&Painter::new(ctx.clone(), egui::LayerId::background(), clip), &s, tl, band).unwrap();

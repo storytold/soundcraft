@@ -2,13 +2,13 @@
 //! solo of its own, and hits written together.
 //!
 //! They are kept in the session's edit settings: numbers in `values`, a name as a flag `drum.<track>.name.<pitch>=<name>`,
-//! and the mutes and solos as words of 32 pitches, which playback reads ([`soundcraft_mix::silenced_pitches`]).
+//! and the mutes and solos as words of 32 pitches, which playback reads ([`orion_mix::silenced_pitches`]).
 
 use super::{CommandSpec, always, bad, clip_id, str_param, track_param};
 use crate::{Engine, Result, cmd};
+use orion_midi::Note;
+use orion_model::{ClipContent, Session, TrackId};
 use serde_json::{Value, json};
-use soundcraft_midi::Note;
-use soundcraft_model::{ClipContent, Session, TrackId};
 
 /// The rows of a track with no notes yet: a basic General MIDI kit.
 const KIT: [u8; 12] = [36, 37, 38, 39, 41, 42, 44, 45, 46, 49, 50, 51];
@@ -176,7 +176,7 @@ fn hits_add(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
 
     #[test]
     fn a_drum_keeps_its_name_and_settings_and_undo_takes_them_back() {
@@ -195,16 +195,16 @@ mod tests {
         assert_eq!(rows.len(), KIT.len());
         assert!(rows.is_sorted_by(|a, b| a.pitch > b.pitch));
         assert_eq!(rows.last().and_then(|r| r.name.as_deref()), Some("Kick = big"));
-        assert_eq!(soundcraft_mix::silenced_pitches(e.session(), t), 1 << 36);
+        assert_eq!(orion_mix::silenced_pitches(e.session(), t), 1 << 36);
         e.execute("midi.drum_row", &json!({"track": t.0, "pitch": 38, "solo": true})).unwrap();
-        assert_eq!(soundcraft_mix::silenced_pitches(e.session(), t), !(1 << 38));
+        assert_eq!(orion_mix::silenced_pitches(e.session(), t), !(1 << 38));
         e.execute("edit.undo", &json!({})).unwrap();
         e.execute("midi.drum_row", &json!({"track": t.0, "pitch": 36, "name": "", "mute": false})).unwrap();
         assert_eq!(
             midi_drum_rows(e.session(), t, &[]).last(),
             Some(&Drum { pitch: 36, name: None, velocity: 120, grid: 480, mute: false, solo: false })
         );
-        assert_eq!(soundcraft_mix::silenced_pitches(e.session(), t), 0);
+        assert_eq!(orion_mix::silenced_pitches(e.session(), t), 0);
         // Hidden, unless it has notes.
         e.execute("midi.drum_row", &json!({"track": t.0, "pitch": 36, "shown": false})).unwrap();
         assert!(midi_drum_rows(e.session(), t, &[]).iter().all(|r| r.pitch != 36));

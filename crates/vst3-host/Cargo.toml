@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-vst3-host"
-description = "SoundCraft VST3 plugin host: scans, loads and runs third-party VST3 plugins behind the safe soundcraft-dsp Plugin trait (an isolated unsafe FFI crate)"
+name = "orion-vst3-host"
+description = "Orion-Studio VST3 plugin host: scans, loads and runs third-party VST3 plugins behind the safe orion-dsp Plugin trait (an isolated unsafe FFI crate)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 craft-atomic.workspace = true
-soundcraft-dsp.workspace = true
+orion-dsp.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 log.workspace = true

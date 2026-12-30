@@ -1,8 +1,8 @@
-//! `AuPlugin`: a loaded Audio Unit behind the safe `soundcraft_dsp::Plugin` trait.
+//! `AuPlugin`: a loaded Audio Unit behind the safe `orion_dsp::Plugin` trait.
 
 use crate::ffi::{Instance, StateLink};
-use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use orion_dsp::plugin_activity::{Action, note};
+use orion_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
@@ -302,7 +302,7 @@ impl Plugin for AuPlugin {
         Some(Box::new(AuEditor { link: self.inst.state_link(), info: self.info, ids: self.ids.clone(), windowed }))
     }
 
-    fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
+    fn state_reader(&mut self) -> Option<Box<dyn orion_dsp::PluginStateReader>> {
         let link = self.inst.state_link();
         let name = self.info.name;
         Some(Box::new(move || {

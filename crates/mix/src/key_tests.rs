@@ -2,7 +2,7 @@
 
 use super::*;
 use craft_audio::AudioBuffer;
-use soundcraft_model::{Clip, ClipId, Insert, SendSlot, SourceId};
+use orion_model::{Clip, ClipId, Insert, SendSlot, SourceId};
 use std::sync::Arc;
 
 const RATE: usize = 48_000;
@@ -12,7 +12,7 @@ fn track(s: &mut Session, name: &str, wave: impl Fn(usize) -> f32) -> TrackId {
     let data: Vec<f32> = (0..RATE).map(wave).collect();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
     let id = SourceId(s.alloc());
-    s.pool.insert(id, Arc::new(soundcraft_model::SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![data] })));
+    s.pool.insert(id, Arc::new(orion_model::SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![data] })));
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(ClipId(id.0 + 10_000), name, id, 0, 0, RATE as i64));
     s.track_mut(t).unwrap().mixer.output = Route::Main;
     t
@@ -318,7 +318,7 @@ fn an_aux_with_delay_keeps_the_key_and_the_mix_in_time() {
         for (t, wave) in [(pad, 0.5), (ids[1], 0.9)] {
             let source = s.track(t).unwrap().clips()[0].source().unwrap();
             let data = (0..RATE).map(|i| if t == pad { wave } else { flat(i) }).collect();
-            s.pool.insert(source, Arc::new(soundcraft_model::SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![data] })));
+            s.pool.insert(source, Arc::new(orion_model::SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![data] })));
         }
         gate(&mut s, pad, KeySource::Bus(k));
         let other = track(&mut s, "Click", click);
@@ -391,7 +391,7 @@ fn a_solo_silences_the_source_but_not_the_sidechain() {
     // The pad itself, soloed, is still opened by them; muted hits don't open it.
     let source = s.track(pad).unwrap().clips()[0].source().unwrap();
     let data = (0..RATE).map(sine(0.5)).collect();
-    s.pool.insert(source, Arc::new(soundcraft_model::SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![data] })));
+    s.pool.insert(source, Arc::new(orion_model::SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![data] })));
     assert_gated(&play(&s), "soloed");
     s.track_mut(key).unwrap().mixer.mute = true;
     assert!(peak(&play(&s), 0.05, 0.95) < 1e-3, "a mute is a mute");

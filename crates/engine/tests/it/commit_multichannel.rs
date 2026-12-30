@@ -1,9 +1,9 @@
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
+use orion_engine::{Engine, io};
+use orion_model::FileFormat;
+use orion_model::{ChannelFormat, Clip, ClipContent, Insert, Route, SendSlot, Session, TrackId, TrackKind};
+use orion_time::{Range, SampleRate};
 use serde_json::json;
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::FileFormat;
-use soundcraft_model::{ChannelFormat, Clip, ClipContent, Insert, Route, SendSlot, Session, TrackId, TrackKind};
-use soundcraft_time::{Range, SampleRate};
 use std::sync::Arc;
 
 const SIGNAL_FRAMES: usize = 128;
@@ -48,7 +48,7 @@ fn assert_audio_eq(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
 
 #[test]
 fn commit_keeps_every_renderable_exact_format_and_processed_channel_order() {
-    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() <= soundcraft_mix::MAX_CHANNELS) {
+    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() <= orion_mix::MAX_CHANNELS) {
         let (mut e, track, signal) = fixture(format);
         let committed = commit(&mut e, track);
         assert_eq!(e.session().track(committed).unwrap().format, format, "{}", format.label());
@@ -80,21 +80,21 @@ fn commit_preserves_bus_and_send_audio_after_undo_reopen_and_wav_export() {
         tr.mixer.sends[0] = Some(send);
         let mixer = tr.mixer.clone();
         let range = Range::new(0, SIGNAL_FRAMES as i64);
-        let before = soundcraft_mix::render_range(e.session(), range, 64);
+        let before = orion_mix::render_range(e.session(), range, 64);
         let committed = commit(&mut e, track);
         let tr = e.session().track(committed).unwrap();
         assert_eq!(tr.mixer.output, mixer.output);
         assert_eq!(tr.mixer.sends, mixer.sends);
         assert_eq!(tr.mixer.volume_db, mixer.volume_db);
         assert!(tr.mixer.inserts.iter().all(Option::is_none), "processing is baked once");
-        assert_audio_eq(&soundcraft_mix::render_range(e.session(), range, 64), &before);
+        assert_audio_eq(&orion_mix::render_range(e.session(), range, 64), &before);
         assert!(e.undo());
         assert!(e.session().track(committed).is_none());
         assert!(!e.session().track(track).unwrap().inactive);
-        assert_audio_eq(&soundcraft_mix::render_range(e.session(), range, 64), &before);
+        assert_audio_eq(&orion_mix::render_range(e.session(), range, 64), &before);
         assert!(e.redo());
 
-        let dir = std::env::temp_dir().join(format!("soundcraft-commit-layout-{}-{}", std::process::id(), format.channels()));
+        let dir = std::env::temp_dir().join(format!("orion-commit-layout-{}-{}", std::process::id(), format.channels()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Commit.scraft").to_string_lossy().into_owned();
         io::save_session(&mut e, &path).unwrap();
@@ -102,7 +102,7 @@ fn commit_preserves_bus_and_send_audio_after_undo_reopen_and_wav_export() {
         assert!(io::open_session(&mut reopened, &path).unwrap().is_empty());
         assert_eq!(reopened.session().track(committed).unwrap().format, format);
         assert_audio_eq(&committed_audio(&reopened, committed).channels, &committed_audio(&e, committed).channels);
-        assert_audio_eq(&soundcraft_mix::render_range(reopened.session(), range, 64), &before);
+        assert_audio_eq(&orion_mix::render_range(reopened.session(), range, 64), &before);
 
         let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
         let wav_path = dir.join("mix.wav");
@@ -121,9 +121,9 @@ fn commit_preserves_bus_and_send_audio_after_undo_reopen_and_wav_export() {
 #[test]
 fn oversized_or_overflowing_commit_rolls_back_all_selected_tracks() {
     for (format, length) in [
-        (ChannelFormat::Mono, (soundcraft_mix::MAX_RENDER_SAMPLES / 2 + 1) as i64),
-        (ChannelFormat::Surround51, (soundcraft_mix::MAX_RENDER_SAMPLES / 6 + 1) as i64),
-        (ChannelFormat::Ambisonics(3), (soundcraft_mix::MAX_RENDER_SAMPLES / 16 + 1) as i64),
+        (ChannelFormat::Mono, (orion_mix::MAX_RENDER_SAMPLES / 2 + 1) as i64),
+        (ChannelFormat::Surround51, (orion_mix::MAX_RENDER_SAMPLES / 6 + 1) as i64),
+        (ChannelFormat::Ambisonics(3), (orion_mix::MAX_RENDER_SAMPLES / 16 + 1) as i64),
         (ChannelFormat::Surround51, i64::MAX),
     ] {
         let (mut e, first, _) = fixture(format);
@@ -145,7 +145,7 @@ fn oversized_or_overflowing_commit_rolls_back_all_selected_tracks() {
 
 #[test]
 fn commit_rejects_formats_wider_than_the_renderer_without_replacing_tracks() {
-    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() > soundcraft_mix::MAX_CHANNELS) {
+    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() > orion_mix::MAX_CHANNELS) {
         let (mut e, track, _) = fixture(format);
         let before = e.session_arc();
         let result = e.execute("track.commit", &json!({"tracks": [track.0]}));
@@ -164,13 +164,13 @@ fn commit_of_a_vca_member_keeps_following_its_active_vca() {
         let vca = e.session_mut().add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
         e.session_mut().track_mut(track).unwrap().mixer.vca = Some(vca.0);
         let range = Range::new(0, SIGNAL_FRAMES as i64);
-        let free = soundcraft_mix::render_range(e.session(), range, 64);
+        let free = orion_mix::render_range(e.session(), range, 64);
         let master = e.session_mut().track_mut(vca).unwrap();
         (master.mixer.volume_db, master.mixer.mute) = (db, mute);
-        let before = soundcraft_mix::render_range(e.session(), range, 64);
+        let before = orion_mix::render_range(e.session(), range, 64);
         assert_ne!(before, free, "the VCA at {db} dB, muted: {mute}, changes the mix");
         let committed = commit(&mut e, track);
         assert_eq!(e.session().track(committed).unwrap().mixer.vca, Some(vca.0));
-        assert_audio_eq(&soundcraft_mix::render_range(e.session(), range, 64), &before);
+        assert_audio_eq(&orion_mix::render_range(e.session(), range, 64), &before);
     }
 }

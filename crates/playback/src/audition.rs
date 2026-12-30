@@ -1,4 +1,4 @@
-//! Notes the editor auditions on one track's instrument ([`soundcraft_mix::Audition`]), on their
+//! Notes the editor auditions on one track's instrument ([`orion_mix::Audition`]), on their
 //! way from the UI thread to the audio callback.
 //!
 //! The queue has a fixed size and the callback takes what is in it without locking or
@@ -6,8 +6,8 @@
 //! queue says so ([`AuditionQueue::take_lost`]) and the engine releases every auditioned note
 //! after the ones it got.
 
-use soundcraft_mix::{Audition, AuditionEvent};
-use soundcraft_model::TrackId;
+use orion_mix::{Audition, AuditionEvent};
+use orion_model::TrackId;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 

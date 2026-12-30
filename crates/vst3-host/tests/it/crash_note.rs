@@ -1,18 +1,18 @@
 //! A plugin that takes its process down is named by the next one, with what it was doing.
 
 use crate::common::fixture_dir;
-use soundcraft_dsp::plugin_activity::{self, Action, Note};
+use orion_dsp::plugin_activity::{self, Action, Note};
 use std::path::Path;
 
-const DIR: &str = "SOUNDCRAFT_TEST_CRASH_NOTE_DIR";
+const DIR: &str = "ORION_TEST_CRASH_NOTE_DIR";
 
 /// The process that crashes: this test binary again, running only this test with `DIR` set.
 #[test]
 fn uses_the_plugin_when_started_as_the_process_that_crashes() {
     let Some(dir) = std::env::var_os(DIR) else { return };
-    let gain = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").unwrap().id;
+    let gain = orion_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").unwrap().id;
     plugin_activity::start(Path::new(&dir)).unwrap();
-    let mut p = soundcraft_vst3_host::instantiate(&gain).unwrap();
+    let mut p = orion_vst3_host::instantiate(&gain).unwrap();
     let state = p.save_state().unwrap();
     assert!(p.load_state(&state));
     p.prepare(96_000.0, 256, 1);

@@ -1,5 +1,5 @@
 [package]
-name = "soundcraft-ltc"
+name = "orion-ltc"
 description = "Linear Timecode (SMPTE 12M) audio encoding and decoding"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-soundcraft-time.workspace = true
+orion-time.workspace = true
 
 [lints]
 workspace = true

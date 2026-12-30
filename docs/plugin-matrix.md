@@ -4,16 +4,16 @@
 
 The tests load the small CLAP and VST3 plugins in this repository. Real plugins break in ways those
 can't: a licence window, a thread of their own, many plugins in one file, settings that don't come
-back. `cargo xtask plugins` runs every plugin installed on a computer through `soundcraft-cli` and
+back. `cargo xtask plugins` runs every plugin installed on a computer through `orion-cli` and
 writes what happened as a table. It isn't part of CI: most plugins need a licence.
 
 ```sh
 cargo xtask plugins                       # everything, into target/plugin-matrix/results.md
 cargo xtask plugins --only reverb         # plugins with that in the name, the maker or the id
-cargo xtask plugins --cli <soundcraft-cli> --out <folder> --timeout 30
+cargo xtask plugins --cli <orion-cli> --out <folder> --timeout 30
 ```
 
-It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin takes a few seconds.
+It builds an optimized `orion-cli` first unless `--cli` names one. A plugin takes a few seconds.
 
 - **Each step is a process of its own with a time limit** (60 seconds, `--timeout`). A plugin that
   crashes, hangs or waits for an answer in a window ends its own row and nothing else. Nothing is
@@ -26,7 +26,7 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   The plugins are real code, and the first scan loads every installed plugin file, `--only` too, with
   your account's permissions: the time limit stops the wait, not what a plugin already did. Run it on
   a computer whose plugins you trust.
-- **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
+- **Plugin folders you added in Orion-Studio aren't searched**, since your settings aren't read: name them
   in `CLAP_PATH` or `VST3_PATH`. A relative folder there is made absolute first, so on Linux and macOS
   one can't be used from a folder whose path has a `:` in it: name it from the root.
 - **Folders and the plugins' own messages are left out of the table**, but it does list what is
@@ -51,7 +51,7 @@ A row worth a look is repeated at the end, under "To look at".
 
 ## Not covered yet
 
-- A plugin's own saved state. `soundcraft-cli` saves the values of its settings; the app also saves
+- A plugin's own saved state. `orion-cli` saves the values of its settings; the app also saves
   what the plugin hands it, such as a loaded sample.
 - Broken numbers: the mixer takes out a plugin that puts out NaN or infinity, and a bounce doesn't
   say so. The effect then shows as `unchanged` and the instrument as `silent`.
@@ -63,7 +63,7 @@ A row worth a look is repeated at the end, under "To look at".
 
 One of each: macOS on Apple silicon and on Intel (both with the signed build), Windows x64, Linux on
 X11 and on Wayland. The signed build is the one inside the app, since the command's own isn't signed: on macOS add
-`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`. On each, by kind and not by brand:
+`--cli /Applications/Orion-Studio.app/Contents/MacOS/orion-cli`. On each, by kind and not by brand:
 
 1. an open-source plugin that ships as CLAP and VST3 (and AU on macOS);
 2. a free effect and a free instrument;
@@ -83,20 +83,20 @@ hand where the command can't run:
 | | | | | | | | | | |
 
 The plugins this repository builds for its tests, on Windows x64 (`CLAP_PATH` and `VST3_PATH` naming the
-folders they were copied to, and `--only soundcraft`). The four that don't load have more inputs than
-SoundCraft takes, on purpose:
+folders they were copied to, and `--only orion-studio`). The four that don't load have more inputs than
+Orion-Studio takes, on purpose:
 
 | Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left |
 |---|---|---|---|---|---|---|---|---|---|
-| Fixture Echo | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | none |
-| Fixture Gain | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | none |
-| Fixture Gain | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | heard | same | none |
-| Fixture Synth | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | heard | same | – |
-| Fixture Synth | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | – |
-| Fixture Wide 16x64 | SoundCraft tests | 1.0.0 | clap | yes | yes | yes | not heard | same | can't tell |
-| Fixture Wide 16x64 | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell |
-| Fixture Wide 17 ports | SoundCraft tests | 1.0.0 | clap | no: clap:org.soundcraft.test.wide17ports: CLAP processing: 17 audio input ports (at most 16 supported) | – | – | – | – | – |
-| Fixture Wide 32 buses | SoundCraft tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell |
-| Fixture Wide 65 buses | SoundCraft tests | 1.2.3 | vst3 | no: vst3:041D0A5C111122223333444455556666: VST3 processing: 65 audio input buses (at most 64 supported) | – | – | – | – | – |
-| Fixture Wide 65 channels | SoundCraft tests | 1.0.0 | clap | no: clap:org.soundcraft.test.wide65ch: CLAP processing: audio input port 0 has 65 channels (at most 64 supported) | – | – | – | – | – |
-| Fixture Wide 65 channels | SoundCraft tests | 1.2.3 | vst3 | no: vst3:051D0A5C111122223333444455556666: VST3 processing: audio input bus 0 has 65 channels (at most 64 supported) | – | – | – | – | – |
+| Fixture Echo | Orion-Studio tests | 1.2.3 | vst3 | yes | yes | yes | none | same | none |
+| Fixture Gain | Orion-Studio tests | 1.0.0 | clap | yes | yes | yes | heard | same | none |
+| Fixture Gain | Orion-Studio tests | 1.2.3 | vst3 | yes | yes | yes | heard | same | none |
+| Fixture Synth | Orion-Studio tests | 1.0.0 | clap | yes | yes | yes | heard | same | – |
+| Fixture Synth | Orion-Studio tests | 1.2.3 | vst3 | yes | yes | yes | none | same | – |
+| Fixture Wide 16x64 | Orion-Studio tests | 1.0.0 | clap | yes | yes | yes | not heard | same | can't tell |
+| Fixture Wide 16x64 | Orion-Studio tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell |
+| Fixture Wide 17 ports | Orion-Studio tests | 1.0.0 | clap | no: clap:org.orion-studio.test.wide17ports: CLAP processing: 17 audio input ports (at most 16 supported) | – | – | – | – | – |
+| Fixture Wide 32 buses | Orion-Studio tests | 1.2.3 | vst3 | yes | yes | yes | none | same | can't tell |
+| Fixture Wide 65 buses | Orion-Studio tests | 1.2.3 | vst3 | no: vst3:041D0A5C111122223333444455556666: VST3 processing: 65 audio input buses (at most 64 supported) | – | – | – | – | – |
+| Fixture Wide 65 channels | Orion-Studio tests | 1.0.0 | clap | no: clap:org.orion-studio.test.wide65ch: CLAP processing: audio input port 0 has 65 channels (at most 64 supported) | – | – | – | – | – |
+| Fixture Wide 65 channels | Orion-Studio tests | 1.2.3 | vst3 | no: vst3:051D0A5C111122223333444455556666: VST3 processing: audio input bus 0 has 65 channels (at most 64 supported) | – | – | – | – | – |

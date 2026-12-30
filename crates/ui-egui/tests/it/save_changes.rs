@@ -1,12 +1,12 @@
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{Services, SoundApp, dialogs, menus};
 use serde_json::json;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp, dialogs, menus};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
+    Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -107,7 +107,7 @@ fn document_command_status_clears_only_when_the_replacement_commits() {
 fn localized_duplicate_track_rename_status_clears_on_committed_new() {
     let mut h = harness();
     let track = h.state().engine.session().track_by_name("Kick").unwrap().id;
-    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::Spanish;
+    h.state_mut().ui.language = orion_ui_egui::localization::Language::Spanish;
     h.state_mut().dialogs.open_rename_track(track, "Kick");
     steps(&mut h);
     h.event(egui::Event::Text("Keys".into()));
@@ -130,7 +130,7 @@ fn localized_duplicate_track_rename_status_clears_on_committed_new() {
 fn localized_empty_clip_rename_status_clears_on_committed_new() {
     let mut h = harness();
     let clip = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
-    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::Spanish;
+    h.state_mut().ui.language = orion_ui_egui::localization::Language::Spanish;
     h.state_mut().dialogs.open_rename_clip(clip, "");
     steps(&mut h);
     h.key_press(egui::Key::Enter);
@@ -166,7 +166,7 @@ fn replacement_preserves_a_newer_device_warning_or_explicit_status() {
 
 #[test]
 fn save_in_the_question_saves_before_closing() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-save-changes-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-save-changes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("Song.scraft").to_string_lossy().into_owned();
 
@@ -196,7 +196,7 @@ fn save_in_the_question_saves_before_closing() {
 
 #[test]
 fn dont_save_lets_open_session_replace_the_modified_one() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-save-changes-open-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-save-changes-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("Song.scraft").to_string_lossy().into_owned();
 
@@ -237,7 +237,7 @@ fn enter_on_a_focused_cancel_neither_saves_nor_closes() {
 
 /// A session the browser read: an empty one, so opening it is easy to see.
 fn session_bytes() -> Vec<u8> {
-    soundcraft_engine::Engine::default().session().to_json().unwrap().into_bytes()
+    orion_engine::Engine::default().session().to_json().unwrap().into_bytes()
 }
 
 fn open_bytes(h: &mut Harness<'_, SoundApp>) {
@@ -271,7 +271,7 @@ fn a_session_read_in_the_browser_asks_before_replacing_a_modified_one() {
 
 #[test]
 fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-save-changes-bytes-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-save-changes-bytes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("Song.scraft").to_string_lossy().into_owned();
 
@@ -324,8 +324,8 @@ fn close_and_quit_keep_a_song_whose_save_failed() {
         let quit = leave == "app.quit";
         assert_eq!(h.state().quit_requested, quit, "{leave}: a save that worked lets it go");
         assert!(quit || h.state().engine.session().tracks.is_empty(), "{leave}: the song is closed");
-        let mut e = soundcraft_engine::Engine::default();
-        soundcraft_engine::io::open_session(&mut e, &path).unwrap();
+        let mut e = orion_engine::Engine::default();
+        orion_engine::io::open_session(&mut e, &path).unwrap();
         let s = e.session();
         assert!(s.sources.iter().all(|src| s.pool.get(src.id).is_some()), "{leave}: all audio is in the saved song");
     }

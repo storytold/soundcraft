@@ -1,8 +1,8 @@
 //! Options > Monitor Input on Record-Enabled Tracks, reached headless through its command.
+use orion_engine::{Engine, io};
+use orion_mix::MixEngine;
+use orion_model::{ChannelFormat, Route, TrackKind};
 use serde_json::json;
-use soundcraft_engine::{Engine, io};
-use soundcraft_mix::MixEngine;
-use soundcraft_model::{ChannelFormat, Route, TrackKind};
 
 /// Output of one stopped block for a session whose only track is record-enabled on In 1.
 fn stopped_block(e: &Engine) -> f32 {
@@ -62,10 +62,10 @@ fn a_session_saved_with_the_option_on_opens_with_it_off() {
     track.mixer.input = Route::Hardware("In 1".into());
     e.execute("options.monitor_record_enabled_input", &json!({"value": true})).unwrap();
     assert!(stopped_block(&e) > 0.1, "on before saving");
-    let path = std::env::temp_dir().join(format!("soundcraft-armed-input-option-{}.scraft", std::process::id()));
+    let path = std::env::temp_dir().join(format!("orion-armed-input-option-{}.scraft", std::process::id()));
     io::save_session(&mut e, &path.to_string_lossy()).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains(soundcraft_mix::MONITOR_ARMED_INPUT), "the file says the option is on");
+    assert!(saved.contains(orion_mix::MONITOR_ARMED_INPUT), "the file says the option is on");
     let mut reopened = Engine::default();
     io::open_session(&mut reopened, &path).unwrap();
     std::fs::remove_file(&path).unwrap();

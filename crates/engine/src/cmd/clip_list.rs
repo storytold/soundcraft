@@ -2,8 +2,8 @@
 use super::{CommandSpec, bad, bool_or};
 
 use crate::{Engine, Result, cmd};
+use orion_model::{ClipId, SourceId};
 use serde_json::{Value, json};
-use soundcraft_model::{ClipId, SourceId};
 use std::collections::BTreeSet;
 
 const CLEAR: &str = "clip.clear";
@@ -89,7 +89,7 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::FileFormat;
+    use orion_model::FileFormat;
 
     fn kick(e: &Engine) -> (SourceId, Vec<ClipId>) {
         let s = e.session();
@@ -146,7 +146,7 @@ mod tests {
     fn a_file_that_a_plugin_plays_stays_unless_it_is_taken_from_there_too() {
         let mut e = crate::demo::demo_engine();
         let (f, clips) = kick(&e);
-        let playing = |plugin| Some(soundcraft_model::Insert { sample: Some(f), ..soundcraft_model::Insert::new(plugin) });
+        let playing = |plugin| Some(orion_model::Insert { sample: Some(f), ..orion_model::Insert::new(plugin) });
         let keys = e.session().track_by_name("Keys").unwrap().id;
         let t = e.session_mut().track_mut(keys).unwrap();
         (t.instrument, t.mixer.inserts[0]) = (playing("sampler"), playing("ir_reverb"));

@@ -7,7 +7,7 @@ use super::{
     Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
     STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
-use soundcraft_dsp::plugin_activity::{Action, note};
+use orion_dsp::plugin_activity::{Action, note};
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
 
@@ -317,7 +317,7 @@ impl EditorLink {
         }
     }
 
-    /// The component state plus the controller state, in SoundCraft's container (see
+    /// The component state plus the controller state, in Orion-Studio's container (see
     /// `STATE_MAGIC`). `None` when the component refuses `getState` or the instance is gone.
     pub fn save_state(&self) -> Option<Vec<u8>> {
         let g = self.lock();
@@ -358,7 +358,7 @@ impl EditorLink {
         }
     }
 
-    /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.
+    /// Hides the editor's window while Orion-Studio asks something, or shows it again. Main thread only.
     pub fn set_aside(&self, aside: bool) {
         let g = self.lock();
         if !g.closing
@@ -375,7 +375,7 @@ impl EditorLink {
     }
 
     /// What the open window shows. Main thread only.
-    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+    pub fn picture(&self) -> Option<orion_dsp::WindowPicture> {
         let g = self.lock();
         if g.closing { None } else { g.window.as_ref()?.picture() }
     }
@@ -410,7 +410,7 @@ impl EditorLink {
 
     /// Delivers queued `component ↔ controller` messages (#1358), on the main thread only:
     /// `IConnectionPoint::notify` is a UI-thread call in the VST3 interface contract, offline
-    /// rendering included. SoundCraft's offline renders are driven on the main thread, where
+    /// rendering included. Orion-Studio's offline renders are driven on the main thread, where
     /// this runs between blocks; called from any other thread the messages stay queued for the
     /// next main-thread `idle` rather than breaking the plugin's thread contract.
     pub fn deliver_conn(&self) {
@@ -478,7 +478,7 @@ impl EditorLink {
     }
 
     /// The plugin's programs. Main thread only (`None` elsewhere, and once the instance is gone).
-    pub fn program_lists(&self) -> Option<Arc<[soundcraft_dsp::ProgramList]>> {
+    pub fn program_lists(&self) -> Option<Arc<[orion_dsp::ProgramList]>> {
         if !window::on_main_thread() {
             return None;
         }

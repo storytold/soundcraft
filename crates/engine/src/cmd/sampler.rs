@@ -7,8 +7,8 @@
 use super::{CommandSpec, bad, has_selection, str_param, tracks_required};
 
 use crate::{Engine, EngineError, Result, cmd};
+use orion_model::{Insert, TrackId, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_model::{Insert, TrackId, TrackKind};
 use std::path::Path;
 
 const SAMPLER: &str = "sampler";
@@ -50,7 +50,7 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "mix.sampler_load";
     let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?.to_string();
     let t = instrument_track(e, id, p)?;
-    let info = soundcraft_dsp::plugin_info(SAMPLER).ok_or_else(|| bad(id, "the sampler is not available"))?;
+    let info = orion_dsp::plugin_info(SAMPLER).ok_or_else(|| bad(id, "the sampler is not available"))?;
     // Validate the parameters before touching the session.
     let mut values = Vec::new();
     if let Some(v) = p.get("params") {
@@ -74,7 +74,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
     if !hosts_sampler(e, t) {
         return Err(bad(id, "only instrument and MIDI tracks have a sampler"));
     }
-    let info = soundcraft_dsp::plugin_info(SAMPLER).ok_or_else(|| bad(id, "the sampler is not available"))?;
+    let info = orion_dsp::plugin_info(SAMPLER).ok_or_else(|| bad(id, "the sampler is not available"))?;
     let ext = Path::new(name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
     let (file, buf) = craft_audio::decode(bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if buf.frames() == 0 || buf.num_channels() == 0 {
@@ -87,7 +87,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for a sample (ten minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
-    let src = crate::io::add_source(s, name, buf, path, soundcraft_model::FileFormat::of(&file));
+    let src = crate::io::add_source(s, name, buf, path, orion_model::FileFormat::of(&file));
     let (frames, rate, stem) = s.source(src).map_or((0, 0, String::new()), |x| (x.frames, x.sample_rate, x.name.clone()));
     let tr = s.track_mut(t).ok_or_else(|| bad(id, "no track"))?;
     let keep = tr.instrument.as_ref().is_some_and(|i| i.plugin == SAMPLER);
@@ -106,7 +106,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
     }
     if !keep {
         // What the plugin it replaced still has to say about its state isn't the Sampler's.
-        e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
+        e.replace_plugin_state(t, orion_mix::INSTRUMENT_SLOT);
     }
     super::track_more::remember_file_audio(e, src, own);
     Ok(json!({"track": t, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
@@ -125,10 +125,10 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use crate::Engine;
     use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
+    use orion_midi::{Note, Sequence};
+    use orion_model::{Clip, TrackId};
+    use orion_time::{Range, TICKS_PER_QUARTER};
     use serde_json::json;
-    use soundcraft_midi::{Note, Sequence};
-    use soundcraft_model::{Clip, TrackId};
-    use soundcraft_time::{Range, TICKS_PER_QUARTER};
     use std::path::PathBuf;
 
     /// A scratch folder for one test.
@@ -166,7 +166,7 @@ mod tests {
     }
 
     fn render(e: &Engine, secs: i64) -> Vec<Vec<f32>> {
-        soundcraft_mix::render_range(e.session(), Range::new(0, 48_000 * secs), 512)
+        orion_mix::render_range(e.session(), Range::new(0, 48_000 * secs), 512)
     }
 
     fn peak(x: &[f32]) -> f32 {
@@ -369,7 +369,7 @@ mod tests {
         let preset = d.join("seq.json").to_string_lossy().into_owned();
         let at = |rate: u32, wav: &std::path::Path| {
             let mut e = Engine::default();
-            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.session_mut().sample_rate = orion_time::SampleRate::new(rate).unwrap();
             e.execute("track.new", &json!({"kind": "midi"})).unwrap();
             let t = e.session().tracks.last().unwrap().id;
             e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
@@ -416,7 +416,7 @@ mod tests {
 
         let imported = || {
             let mut e = Engine::default();
-            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+            e.session_mut().sample_rate = orion_time::SampleRate::new(44_100).unwrap();
             e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
             e
         };
@@ -450,7 +450,7 @@ mod tests {
         crate::io::load_sampler_bytes(&mut a, t, "tone.wav", &std::fs::read(&wav).unwrap()).unwrap();
         a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
         let mut b = Engine::default();
-        b.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+        b.session_mut().sample_rate = orion_time::SampleRate::new(44_100).unwrap();
         let u = instrument_track(&mut b);
         let src = b.execute("mix.sampler_load", &json!({"track": u.0, "path": wav.to_string_lossy()})).unwrap()["source"].as_u64();
         let fresh = instrument_track(&mut b);
@@ -514,7 +514,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// A sample's file edited outside SoundCraft after a session loaded it, to other audio of the
+    /// A sample's file edited outside Orion-Studio after a session loaded it, to other audio of the
     /// same length, no longer speaks for the audio that session plays: neither when the preset is
     /// saved nor when it is loaded at another rate.
     #[test]
@@ -524,7 +524,7 @@ mod tests {
         let preset = d.join("seq.json").to_string_lossy().into_owned();
         let at = |rate: u32| {
             let mut e = Engine::default();
-            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.session_mut().sample_rate = orion_time::SampleRate::new(rate).unwrap();
             e.execute("track.new", &json!({"kind": "midi"})).unwrap();
             let t = e.session().tracks.last().unwrap().id;
             e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
@@ -564,7 +564,7 @@ mod tests {
         let preset = d.join("seq.json").to_string_lossy().into_owned();
         let at = |rate: u32| {
             let mut e = Engine::default();
-            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.session_mut().sample_rate = orion_time::SampleRate::new(rate).unwrap();
             e.execute("track.new", &json!({"kind": "midi"})).unwrap();
             let t = e.session().tracks.last().unwrap().id;
             e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
@@ -595,9 +595,9 @@ mod tests {
         let mut e = Engine::default();
         let t = instrument_track(&mut e);
         let steps = e.undo_history().len();
-        let slot_generation = e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT);
+        let slot_generation = e.state_generation(t, orion_mix::INSTRUMENT_SLOT);
         let r = crate::io::load_sampler_bytes(&mut e, t, "dropped.wav", &bytes).unwrap();
-        assert_ne!(e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT), slot_generation, "the slot is given another state");
+        assert_ne!(e.state_generation(t, orion_mix::INSTRUMENT_SLOT), slot_generation, "the slot is given another state");
         assert_eq!(r["name"], "dropped");
         assert_eq!(r["frames"], 24_000);
         assert_eq!(e.undo_label(), Some("Load Sampler Sample"));
@@ -605,7 +605,7 @@ mod tests {
         let src = e.session().sources.first().cloned().unwrap();
         assert!(src.unsaved, "written into Audio Files on the next save");
         assert!(e.undo());
-        assert_eq!(e.state_generation(t, soundcraft_mix::INSTRUMENT_SLOT), slot_generation, "Undo brings back the generation of its document");
+        assert_eq!(e.state_generation(t, orion_mix::INSTRUMENT_SLOT), slot_generation, "Undo brings back the generation of its document");
         assert!(e.session().sources.is_empty());
         assert_eq!(e.session().track(t).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"));
         assert!(crate::io::load_sampler_bytes(&mut e, t, "junk.wav", b"not audio").is_err());
@@ -744,7 +744,7 @@ mod tests {
         let t = instrument_track(&mut e);
         add_notes(&mut e, t, &[(60, 0, 1)]);
         let r = e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
-        let src = soundcraft_model::SourceId(r["source"].as_u64().unwrap());
+        let src = orion_model::SourceId(r["source"].as_u64().unwrap());
         e.session_mut().pool.remove(src);
         assert_eq!(peak(&render(&e, 1)[0]), 0.0);
         let _ = std::fs::remove_dir_all(d);

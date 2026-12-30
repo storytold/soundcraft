@@ -1,11 +1,11 @@
 //! Heal must preserve rendered material and refuse clip semantics it cannot combine.
 
 use craft_audio::AudioBuffer;
+use orion_engine::{Engine, edit, io};
+use orion_model::FileFormat;
+use orion_model::{ChannelFormat, Clip, ClipContent, ClipId, Fade, FadeShape, Playlist, Session, SourceId, TrackId, TrackKind};
+use orion_time::Range;
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, edit, io};
-use soundcraft_model::FileFormat;
-use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, Fade, FadeShape, Playlist, Session, SourceId, TrackId, TrackKind};
-use soundcraft_time::Range;
 use std::sync::Arc;
 
 fn fixture(format: ChannelFormat) -> (Session, TrackId, SourceId, Vec<ClipId>) {
@@ -30,7 +30,7 @@ fn fixture(format: ChannelFormat) -> (Session, TrackId, SourceId, Vec<ClipId>) {
 }
 
 fn render(e: &Engine, track: TrackId) -> Vec<Vec<f32>> {
-    soundcraft_mix::render_clips(e.session(), track, Range::new(0, 384))
+    orion_mix::render_clips(e.session(), track, Range::new(0, 384))
 }
 
 fn assert_noop(e: &mut Engine, track: TrackId, params: Value, reason: Option<&str>) {
@@ -221,7 +221,7 @@ fn heal_keeps_the_outer_fades_of_split_clips() {
     clip.fade_in = Fade { len: 43, shape: FadeShape::EqualPower, curvature: 0.0 };
     clip.fade_out = Fade { len: 37, shape: FadeShape::Linear, curvature: 0.0 };
     s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip.clone()];
-    let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+    let unsplit = orion_mix::render_clips(&s, track, Range::new(0, 384));
     assert_eq!(edit::separate_at(&mut s, track, 121), 1);
     assert_eq!(edit::separate_at(&mut s, track, 227), 1);
     let mut e = Engine::new(s);
@@ -252,7 +252,7 @@ fn heal_of_a_stretched_split_gives_back_the_clip_before_the_split() {
     let mut clip = Clip::audio(id, "Stretched", source, 5, 10, 301);
     clip.stretch = 1.5;
     s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip.clone()];
-    let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+    let unsplit = orion_mix::render_clips(&s, track, Range::new(0, 384));
     // 101 timeline samples is 67.33 source samples: the split rounds the right clip's offset.
     assert_eq!(edit::separate_at(&mut s, track, 111), 1);
     assert_eq!(s.track(track).unwrap().clips().len(), 2);
@@ -273,7 +273,7 @@ fn heal_of_a_stretched_clip_split_twice_gives_back_the_clip_before_the_splits() 
         let mut clip = Clip::audio(id, "Stretched", source, 0, 10, 300);
         clip.stretch = 1.5;
         s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
-        let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+        let unsplit = orion_mix::render_clips(&s, track, Range::new(0, 384));
         for at in splits {
             assert_eq!(edit::separate_at(&mut s, track, at), 1);
         }
@@ -307,7 +307,7 @@ fn heal_of_a_stretched_clip_split_left_of_an_earlier_split_gives_back_the_clip()
     let mut clip = Clip::audio(id, "Stretched", source, 0, 0, 30);
     clip.stretch = 3.0;
     s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
-    let unsplit = soundcraft_mix::render_clips(&s, track, Range::new(0, 384));
+    let unsplit = orion_mix::render_clips(&s, track, Range::new(0, 384));
     for at in [12, 2, 4, 6, 8, 10] {
         assert_eq!(edit::separate_at(&mut s, track, at), 1);
     }
@@ -340,7 +340,7 @@ fn assert_heals_all_but_the_last_piece(s: Session, track: TrackId, root: ClipId)
     let stored = e.session().to_json().unwrap();
     let clips = e.session().track(track).unwrap().clips().to_vec();
     let last = clips.last().unwrap().clone();
-    let under_last = soundcraft_mix::render_clips(e.session(), track, last.range());
+    let under_last = orion_mix::render_clips(e.session(), track, last.range());
     let history = e.undo_history().len();
     let result = e.execute("edit.heal", &json!({"start": 0, "end": 15})).unwrap();
     assert_eq!(result["healed"], clips.len() - 2, "{result}");
@@ -349,7 +349,7 @@ fn assert_heals_all_but_the_last_piece(s: Session, track: TrackId, root: ClipId)
     assert_eq!(after.len(), 2);
     assert_eq!(after[0].id, root);
     assert_eq!(after[1], last);
-    assert_eq!(soundcraft_mix::render_clips(e.session(), track, last.range()), under_last);
+    assert_eq!(orion_mix::render_clips(e.session(), track, last.range()), under_last);
     assert_eq!(e.undo_history().len(), history + 1);
     assert!(e.undo());
     assert_eq!(e.session().to_json().unwrap(), stored);
@@ -362,7 +362,7 @@ fn heal_of_stretched_splits_in_any_order_gives_back_the_clip() {
         let (s, track, id) = stretched_pieces(&order);
         let unsplit = {
             let (s, ..) = stretched_pieces(&[]);
-            soundcraft_mix::render_clips(&s, track, Range::new(0, 384))
+            orion_mix::render_clips(&s, track, Range::new(0, 384))
         };
         let mut e = Engine::new(s);
         assert_eq!(e.execute("edit.heal", &json!({"start": 0, "end": 15})).unwrap(), json!({"healed": 3, "skipped": []}), "{order:?}");
@@ -440,7 +440,7 @@ fn heal_refuses_every_known_per_id_reference_on_either_side() {
                     s.edit.values.insert(format!("elastic.{}.src", id.0), 999.0);
                 }
                 "midi" => {
-                    s.midi_originals.insert(id.0, soundcraft_midi::Sequence::default());
+                    s.midi_originals.insert(id.0, orion_midi::Sequence::default());
                 }
                 key => {
                     s.edit.values.insert(format!("clip.{key}.{}", id.0), 120.0);
@@ -501,7 +501,7 @@ fn heal_refuses_noncontinuous_sources_malformed_clips_and_duplicate_ids() {
         (|c| c.length = 0, "invalid_clip"),
         (|c| c.length = -1, "invalid_clip"),
         (|c| c.start = -1, "invalid_clip"),
-        (|c| c.content = ClipContent::Midi { sequence: soundcraft_midi::Sequence::default() }, "unsupported_content"),
+        (|c| c.content = ClipContent::Midi { sequence: orion_midi::Sequence::default() }, "unsupported_content"),
         (|c| c.content = ClipContent::Video { source: SourceId(999), offset: 0 }, "unsupported_content"),
     ];
     for &(change, reason) in changes {
@@ -604,7 +604,7 @@ fn heal_preserves_headroom_pcm_and_render_across_undo_redo() {
     let (mut s, track, source, ids) = fixture(ChannelFormat::Stereo);
     let buffer = AudioBuffer { sample_rate: 48_000, channels: vec![[1.25, -2.5, -0.0, 0.25].repeat(96), [-2.5, 1.25, -0.0, -0.25].repeat(96)] };
     let pcm_bits: Vec<Vec<_>> = buffer.channels.iter().map(|ch| ch.iter().map(|x| x.to_bits()).collect()).collect();
-    let data = Arc::new(soundcraft_model::SourceAudio::new(buffer));
+    let data = Arc::new(orion_model::SourceAudio::new(buffer));
     s.pool.insert(source, Arc::clone(&data));
     s.edit.selected_clips = ids.clone();
     let mut e = Engine::new(s);

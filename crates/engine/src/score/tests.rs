@@ -1,6 +1,6 @@
 use super::*;
-use soundcraft_midi::Note;
-use soundcraft_model::Clip;
+use orion_midi::Note;
+use orion_model::Clip;
 
 const SETUP: ScoreSetup =
     ScoreSetup { title: String::new(), composer: String::new(), bars_per_system: 0, show_track_names: true, finest: 16, triplets: true };
@@ -11,7 +11,7 @@ fn session(name: &str, notes: &[(u8, i64, i64)]) -> Session {
     e.execute("track.new", &serde_json::json!({"kind": "midi", "name": name})).unwrap();
     let mut s = e.session().clone();
     let notes = notes.iter().map(|&(pitch, start, length)| Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start, length }).collect();
-    let q = soundcraft_midi::Sequence { notes, ..Default::default() };
+    let q = orion_midi::Sequence { notes, ..Default::default() };
     let id = s.new_clip_id();
     let length = s.tempo.tick_to_samples(960 * 64, s.sample_rate);
     let t = s.tracks[0].id;
@@ -231,10 +231,10 @@ fn sheet() {
     let t = std::time::Instant::now();
     let xml = musicxml(&layout(&long, &[], &SETUP), &SETUP);
     println!("long notation {:?}", t.elapsed());
-    let mut engraver = soundcraft_engrave::Engraver::new().unwrap();
+    let mut engraver = orion_engrave::Engraver::new().unwrap();
     for _ in 0..2 {
         let t = std::time::Instant::now();
-        let pages = engraver.load(&xml, &soundcraft_engrave::Paper::A4).unwrap();
+        let pages = engraver.load(&xml, &orion_engrave::Paper::A4).unwrap();
         println!("layout of {pages} pages {:?}", t.elapsed());
         let t = std::time::Instant::now();
         let page = engraver.page(1).unwrap();
@@ -243,5 +243,5 @@ fn sheet() {
         page.draw(1000).unwrap();
         println!("drawn {:?}", t.elapsed());
     }
-    std::fs::write("/tmp/long.pdf", soundcraft_engrave::pdf(&engraver.pages(&xml, &soundcraft_engrave::Paper::A4).unwrap())).unwrap();
+    std::fs::write("/tmp/long.pdf", orion_engrave::pdf(&engraver.pages(&xml, &orion_engrave::Paper::A4).unwrap())).unwrap();
 }

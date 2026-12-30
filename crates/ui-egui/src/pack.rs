@@ -1,10 +1,10 @@
-//! The plug-ins that stand in for the built-in effects ([`soundcraft_engine::pack`]) in the menus.
+//! The plug-ins that stand in for the built-in effects ([`orion_engine::pack`]) in the menus.
 
 use crate::SoundApp;
 use crate::localization::text;
+use orion_engine::pack::{Installed, Kind, MENUS, PackPlugin};
+use orion_model::TrackKind;
 use serde_json::json;
-use soundcraft_engine::pack::{Installed, Kind, MENUS, PackPlugin};
-use soundcraft_model::TrackKind;
 
 /// Their menus, for the insert (`instruments` false) or instrument picker. The one chosen.
 pub(crate) fn menus(ui: &mut egui::Ui, wanted: impl Fn(Kind) -> bool) -> Option<&'static PackPlugin> {
@@ -30,9 +30,9 @@ pub(crate) fn some_menus(ui: &mut egui::Ui, wanted: impl Fn(&str, &[PackPlugin])
 /// RELAY, under the menus: it plays the track through outboard hardware, so it goes on the selected track.
 pub(crate) fn relay(ui: &mut egui::Ui) -> Option<&'static PackPlugin> {
     const RELAY: PackPlugin = PackPlugin {
-        name: soundcraft_dsp::plugins::relay::INFO.name,
+        name: orion_dsp::plugins::relay::INFO.name,
         kind: Kind::Analyzer,
-        found: soundcraft_engine::pack::Found::BuiltIn(soundcraft_dsp::plugins::relay::ID),
+        found: orion_engine::pack::Found::BuiltIn(orion_dsp::plugins::relay::ID),
         home: "",
     };
     ui.separator();
@@ -93,7 +93,7 @@ fn insert(app: &mut SoundApp, id: &str) -> Result<(), String> {
 
 fn play(app: &mut SoundApp, p: &PackPlugin, id: &str) -> Result<(), String> {
     let s = app.engine.session();
-    let on = |t: &&soundcraft_model::Track| t.kind == TrackKind::Instrument && s.edit.selected_tracks.contains(&t.id);
+    let on = |t: &&orion_model::Track| t.kind == TrackKind::Instrument && s.edit.selected_tracks.contains(&t.id);
     let track = match s.tracks.iter().find(on).map(|t| t.id.0) {
         Some(t) => t,
         None => {
@@ -102,6 +102,6 @@ fn play(app: &mut SoundApp, p: &PackPlugin, id: &str) -> Result<(), String> {
         }
     };
     app.run("mix.instrument", json!({"track": track, "plugin": id}))?;
-    app.defer_open((soundcraft_model::TrackId(track), soundcraft_mix::INSTRUMENT_SLOT), true, false);
+    app.defer_open((orion_model::TrackId(track), orion_mix::INSTRUMENT_SLOT), true, false);
     Ok(())
 }

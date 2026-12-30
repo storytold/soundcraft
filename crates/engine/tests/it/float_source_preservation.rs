@@ -1,8 +1,8 @@
 use craft_audio::AudioBuffer;
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::FileFormat;
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
-use soundcraft_time::SampleRate;
+use orion_engine::{Engine, io};
+use orion_model::FileFormat;
+use orion_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+use orion_time::SampleRate;
 
 fn generated_source() -> (Engine, SourceId, AudioBuffer) {
     let values = [1.25, -2.5, 0.0, -0.0, 3.75, -4.125, f32::from_bits(1), f32::from_bits(0x8000_0001)];
@@ -35,7 +35,7 @@ struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Scratch(dir)
     }

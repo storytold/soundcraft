@@ -2,7 +2,7 @@
 //! the graph, between the levels in and out. Every control edits its parameter as a row of the parameter list does.
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
-use soundcraft_dsp::{EqBand, ParamInfo, PluginInfo, PluginView};
+use orion_dsp::{EqBand, ParamInfo, PluginInfo, PluginView};
 
 use super::plugins::{ParamAt, edit_param};
 use super::{SoundApp, Tokens, Ui, bold, regular};

@@ -6,8 +6,8 @@ use super::word as tr;
 use super::{Cx, View, set, wave};
 use crate::SoundApp;
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_dsp::plugins::daft_mug::{BANDS, EqBand, EqType, band_of, pad_param, response_db};
 use serde_json::json;
-use soundcraft_dsp::plugins::daft_mug::{BANDS, EqBand, EqType, band_of, pad_param, response_db};
 
 const LOW: f32 = 20.0;
 const HIGH: f32 = 20_000.0;
@@ -198,16 +198,16 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut View, (b, band)
 }
 
 /// What the pad sounds like now, behind the curve; louder as it goes up, so that music looks level.
-fn spectrum(p: &egui::Painter, r: Rect, live: &soundcraft_dsp::plugins::daft_mug::Live, rate: f32, x: &impl Fn(f32) -> f32) {
+fn spectrum(p: &egui::Painter, r: Rect, live: &orion_dsp::plugins::daft_mug::Live, rate: f32, x: &impl Fn(f32) -> f32) {
     let (samples, _) = live.recent();
     if live.pad_silent(&samples) {
         return;
     }
     let size = samples.len();
-    let db = soundcraft_dsp::spectrum::magnitude_db(&samples, size);
+    let db = orion_dsp::spectrum::magnitude_db(&samples, size);
     let mut line: Vec<egui::Pos2> = Vec::new();
     for (k, level) in db.iter().enumerate().skip(1) {
-        let hz = soundcraft_dsp::spectrum::bin_hz(k, size, rate);
+        let hz = orion_dsp::spectrum::bin_hz(k, size, rate);
         let at = x(hz);
         if at > r.right() {
             break;

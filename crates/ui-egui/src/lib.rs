@@ -1,16 +1,16 @@
-//! SoundCraft's egui user interface.
+//! Orion-Studio's egui user interface.
 //!
-//! The UI is a thin shell over [`soundcraft_engine::Engine`]: it draws engine state and acts by
+//! The UI is a thin shell over [`orion_engine::Engine`]: it draws engine state and acts by
 //! executing commands. It can be replaced without touching anything below it.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-/// SoundCraft as craft-update knows it, with its 128 px icon and accent colour: the update
+/// Orion-Studio as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png")),
+    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/io.github.declic29.orion-studio.png")),
     accent: Some([0x1f, 0xa5, 0xc9]),
-    ..craft_update::suite::SOUNDCRAFT
+    ..craft_update::app::App::new("orion-studio", "Orion-Studio", "Recording, editing and mixing audio", app_update::REPOSITORY)
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,20 +80,18 @@ pub mod toolbar;
 mod track_color;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod transcribe;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod unmix;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
 pub mod widgets;
 mod window_style;
 
+use orion_engine::{Engine, TransportRequest};
+use orion_model::TrackId;
+use orion_playback::record::Trouble;
+use orion_playback::{OutputTrouble, Player};
+use orion_time::{Range, Samples};
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, TransportRequest};
-use soundcraft_model::TrackId;
-use soundcraft_playback::record::Trouble;
-use soundcraft_playback::{OutputTrouble, Player};
-use soundcraft_time::{Range, Samples};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 
@@ -130,7 +128,7 @@ pub use services::Services;
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
-pub(crate) use soundcraft_engine::RECORD_OFFSET_LIMIT;
+pub(crate) use orion_engine::RECORD_OFFSET_LIMIT;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -291,13 +289,13 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
-    /// Setup › Preferences, those of [`soundcraft_engine::prefs`].
-    pub prefs: soundcraft_engine::prefs::Prefs,
+    /// Setup › Preferences, those of [`orion_engine::prefs`].
+    pub prefs: orion_engine::prefs::Prefs,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
-    pub media_catalog: soundcraft_engine::managed::Settings,
+    pub media_catalog: orion_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
-    pub audio: soundcraft_playback::AudioConfig,
+    pub audio: orion_playback::AudioConfig,
     /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
@@ -352,7 +350,7 @@ pub struct UiState {
     pub language_from_system: Option<bool>,
     /// Appearance (`ui.theme`): dark by default, light or follow the system on request.
     pub theme: theme::ThemeMode,
-    /// The user's own colours over SoundCraft's theme (`ui.theme.color`, Window › UI Customization).
+    /// The user's own colours over Orion-Studio's theme (`ui.theme.color`, Window › UI Customization).
     pub custom_look: look::CustomLook,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
@@ -485,10 +483,10 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
-            prefs: soundcraft_engine::prefs::Prefs::default(),
+            prefs: orion_engine::prefs::Prefs::default(),
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
-            audio: soundcraft_playback::AudioConfig::default(),
+            audio: orion_playback::AudioConfig::default(),
             record_offset: 0,
             asio_hint_off: false,
             mix_separate: false,
@@ -548,20 +546,20 @@ pub fn fit_window_to_screen(ctx: &egui::Context) {
 
 /// Ballistic meter display state per strip, one level and peak hold per channel. Channels 0 and 1
 /// are the stereo pair (a mono strip repeats channel 0 in 1); a surround or immersive strip fills
-/// as many as it has, up to [`soundcraft_mix::MAX_CHANNELS`].
+/// as many as it has, up to [`orion_mix::MAX_CHANNELS`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeterDisplay {
-    pub level: [f32; soundcraft_mix::MAX_CHANNELS],
-    pub hold: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub level: [f32; orion_mix::MAX_CHANNELS],
+    pub hold: [f32; orion_mix::MAX_CHANNELS],
     /// Seconds since each channel's peak hold was last set.
-    pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub hold_age: [f32; orion_mix::MAX_CHANNELS],
     pub clip: bool,
     /// Seconds since the last clipped sample.
     pub clip_age: f32,
     /// The highest peak of any channel since the clip lights were cleared.
     pub max: f32,
     pub gr: f32,
-    /// [`soundcraft_mix::PluginFailures::count`] as last seen.
+    /// [`orion_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
 }
 
@@ -578,20 +576,20 @@ impl MeterDisplay {
 #[derive(Default)]
 pub(crate) struct WritePass {
     /// Lanes being written now, by track and lane id, with the curve they had before.
-    pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
+    pub(crate) writing: std::collections::HashMap<(TrackId, String), orion_model::AutomationLane>,
     /// Each track's fader and send levels when the pass started: what a lane with no points played.
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
-    pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    pub(crate) began: std::collections::HashMap<(TrackId, String), orion_time::Samples>,
     /// Where the newest point of each lane being written sits. The player's copy of the lane ends there, also when the
     /// track's sound has become more or less late since.
-    pub(crate) newest: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    pub(crate) newest: std::collections::HashMap<(TrackId, String), orion_time::Samples>,
     /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
     pub(crate) held_over_wrap: bool,
     /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
     /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
     /// returns to that same curve.
-    pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    pub(crate) returning: Vec<((TrackId, String), orion_model::AutomationLane, orion_time::Samples)>,
     /// Each send slot's `Engine::send_generation` as the pass last saw a send in it: a different one is another send.
     pub(crate) send_gens: std::collections::HashMap<(TrackId, usize), u64>,
     /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
@@ -605,10 +603,10 @@ pub(crate) struct WritePass {
 /// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
 #[derive(Default)]
 pub(crate) struct SendPass {
-    pub(crate) writing: Option<soundcraft_model::AutomationLane>,
+    pub(crate) writing: Option<orion_model::AutomationLane>,
     pub(crate) level: Option<f32>,
-    pub(crate) began: Option<soundcraft_time::Samples>,
-    pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    pub(crate) began: Option<orion_time::Samples>,
+    pub(crate) returning: Vec<(orion_model::AutomationLane, orion_time::Samples)>,
     pub(crate) touched: bool,
 }
 
@@ -632,7 +630,7 @@ pub enum Gesture {
         /// Tracks a Shift-press drag keeps selected besides the rows it spans.
         kept: Vec<TrackId>,
         /// A range a Shift-press inside the selection keeps: the drag only grows it.
-        hold: Option<soundcraft_time::Range>,
+        hold: Option<orion_time::Range>,
     },
     /// A range dragged out on an alternate playlist's lane, which the main playlist takes on release.
     Comp {
@@ -640,7 +638,7 @@ pub enum Gesture {
         /// The main playlist's index, and the take's index and clips, as the drag began: a command may change them.
         main: usize,
         playlist: usize,
-        clips: Vec<soundcraft_model::ClipId>,
+        clips: Vec<orion_model::ClipId>,
         /// Where the press was on the screen, until the pointer has gone too far to the side of it for a click.
         from_x: Option<f32>,
         /// Where the press was in the song. That near to it there is no range.
@@ -652,23 +650,23 @@ pub enum Gesture {
     /// A block on a closed folder's lane, or one of its edges.
     Block(edit_window::BlockDrag),
     TrimStart {
-        clip: soundcraft_model::ClipId,
+        clip: orion_model::ClipId,
         track: TrackId,
         to: Samples,
     },
     TrimEnd {
-        clip: soundcraft_model::ClipId,
+        clip: orion_model::ClipId,
         track: TrackId,
         to: Samples,
     },
     Fade {
-        clip: soundcraft_model::ClipId,
+        clip: orion_model::ClipId,
         track: TrackId,
         fade_in: bool,
         to: Samples,
     },
     FadeCurve {
-        clip: soundcraft_model::ClipId,
+        clip: orion_model::ClipId,
         fade_in: bool,
         curvature: f32,
         anchor: (f32, f32),
@@ -686,7 +684,7 @@ pub enum Gesture {
         slot: usize,
     },
     ClipGain {
-        clip: soundcraft_model::ClipId,
+        clip: orion_model::ClipId,
         track: TrackId,
         pos: f32,
         anchor: (f32, f32),
@@ -701,7 +699,7 @@ pub enum Gesture {
     /// `anchor`; until then the point keeps its time.
     Breakpoint {
         track: TrackId,
-        param: soundcraft_model::AutoParam,
+        param: orion_model::AutoParam,
         at: Samples,
         start: f32,
         anchor: egui::Pos2,
@@ -709,7 +707,7 @@ pub enum Gesture {
     },
     /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
     GainPoint {
-        clip: soundcraft_model::ClipId,
+        clip: orion_model::ClipId,
         track: TrackId,
         at: Samples,
         start_db: f32,
@@ -718,7 +716,7 @@ pub enum Gesture {
         slid: bool,
     },
     GainLine {
-        clip: soundcraft_model::ClipId,
+        clip: orion_model::ClipId,
         track: TrackId,
         start_db: f32,
         anchor_y: f32,
@@ -758,7 +756,7 @@ pub(crate) struct QueuedInstrumentParam {
 /// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
 pub(crate) struct DeferredOpen {
     pub(crate) key: (TrackId, usize),
-    /// Whether the SoundCraft window opens (a kept one when `kept`), or only the plugin's own
+    /// Whether the Orion-Studio window opens (a kept one when `kept`), or only the plugin's own
     /// editor, which was open without a window.
     pub(crate) window: bool,
     pub(crate) kept: bool,
@@ -815,7 +813,7 @@ pub struct SoundApp {
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
     player: Option<Player>,
     /// Input capture, opened on first record.
-    pub recorder: Option<soundcraft_playback::record::Recorder>,
+    pub recorder: Option<orion_playback::record::Recorder>,
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
@@ -867,28 +865,28 @@ pub struct SoundApp {
     /// No frame has looked for the output device's answer yet: the status line may hold notices
     /// from before the first frame.
     before_first_frame: bool,
-    /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
+    /// What Orion-Studio measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub(crate) score: score_editor::ScoreEditor,
-    pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
+    pub midi_inputs: Option<orion_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
     /// MIDI played during the current record pass.
-    midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
+    midi_take: Vec<orion_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
     /// What the current pass has recorded so far, as the Edit window draws it.
     midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
-    midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
+    midi_take_inputs: Vec<orion_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
-    take_plan: Option<soundcraft_engine::io::Recording>,
+    take_plan: Option<orion_engine::io::Recording>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
@@ -920,19 +918,19 @@ pub struct SoundApp {
     /// Where the takes of a session never saved go without an autosave folder: made once per run, under the temporary folder.
     fallback_take_dir: Option<std::path::PathBuf>,
     /// Writes the open session's autosaves in the background, once there is something to write.
-    autosaver: Option<soundcraft_engine::autosave::Autosaver>,
+    autosaver: Option<orion_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
     /// The open session is work `session.recovery.open` brought back, not saved since.
     pub(crate) recovered_by_command: bool,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
-    pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
+    pub leftovers: Vec<orion_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
-    pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    pub plugin_crash_notices: Vec<orion_dsp::plugin_activity::Note>,
     /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
     /// plugin and crash again. A session being opened or asked about goes first, and drops them if it opens.
     /// Each with the roots it was given with, as in `Opening::after`.
-    pub open_after_crash_notice: Vec<(std::path::PathBuf, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
+    pub open_after_crash_notice: Vec<(std::path::PathBuf, Option<std::sync::Arc<orion_engine::file_access::AutomationRoots>>)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
     /// Screen readers were told that autosave fails, and no autosave has worked since.
@@ -947,7 +945,7 @@ pub struct SoundApp {
     pub main_meter: MeterDisplay,
     /// Reused meter snapshot, taken from the player at an adaptive rate by `logic`: the highest
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
-    pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
+    pub(crate) meter_snapshot: orion_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
     /// these so Read automation takes control again.
@@ -980,7 +978,7 @@ pub struct SoundApp {
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells
     /// the user Undo brings them back, which holds only while that move is still the next Undo.
-    song_start_warning_doc: Option<std::sync::Arc<soundcraft_model::Session>>,
+    song_start_warning_doc: Option<std::sync::Arc<orion_model::Session>>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
     /// it has a row or strip for, and a replaced session drops both.
@@ -1056,7 +1054,7 @@ pub struct SoundApp {
     control_rx: Option<Receiver<ControlRequest>>,
     /// The folders of the agent whose queued input is still being applied: what that input runs is
     /// the agent's, and stays inside them ([`SoundApp::ui`]).
-    agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    agent_input_roots: Option<std::sync::Arc<orion_engine::file_access::AutomationRoots>>,
     /// A `--control` request is running.
     remote_request: bool,
     /// Gestures whose reply waits for their events to be applied by a UI pass, in request order.
@@ -1121,7 +1119,7 @@ pub struct SoundApp {
     pub(crate) docks: docking::LiveDocks,
     /// The framework dialogs (update check and prompt); they run once per pass after the app's own UI.
     pub framework_dialogs: craft_ui::dialog::DialogHost,
-    /// Who SoundCraft is to the framework's components.
+    /// Who Orion-Studio is to the framework's components.
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// The language `framework_host` has its words in.
     pub(crate) framework_language: localization::Language,
@@ -1167,7 +1165,7 @@ pub struct SoundApp {
     history_moves: Vec<app::HistoryMove>,
     /// The turn of a plugin's knob that its newest undo step holds.
     plugin_turn: Option<app::PluginTurn>,
-    /// The instrument last set in its own panel in SoundCraft, with the undo step that edit is in.
+    /// The instrument last set in its own panel in Orion-Studio, with the undo step that edit is in.
     instrument_panel_step: Option<(TrackId, u64)>,
     /// Source controls updated by the panel since the last editor poll.
     panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
@@ -1206,16 +1204,15 @@ pub struct SoundApp {
     /// Movies for the Video window and Video track (decoded in the background).
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
-    pub bounce: Option<soundcraft_engine::io::Bounce>,
+    pub bounce: Option<orion_engine::io::Bounce>,
     /// The outboard hardware inserts' part of the app.
     pub relay: relay::RelayApp,
     /// The search for the shortest buffer, and the ASIO drivers installed.
     pub audio_advice: audio_advice::AudioAdvice,
     /// The plugin being tried on the selected clips.
     pub suite: Option<suite::Suite>,
-    /// The clip being unmixed to tracks.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub unmix: unmix::Unmix,
+    /// Where the networks that transcribe are kept: beside the settings.
+    pub models_folder: Option<std::path::PathBuf>,
     /// The clip whose words are being written down.
     #[cfg(not(target_arch = "wasm32"))]
     pub transcriber: transcribe::Transcriber,
@@ -1241,11 +1238,11 @@ pub struct SoundApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) aaf_export: aaf_export::AafExport,
     /// The ADM file being exported.
-    pub(crate) adm: Option<soundcraft_engine::io::adm::AdmExport>,
+    pub(crate) adm: Option<orion_engine::io::adm::AdmExport>,
     /// Timecode being followed, and the MIDI beat clock being sent.
     pub(crate) sync: app::Sync,
     /// The notes ARA plugins find in their track's clips, while View › Clip › ARA Note Overlay is on.
-    pub(crate) ara_notes: HashMap<TrackId, soundcraft_dsp::ara::AraNotes>,
+    pub(crate) ara_notes: HashMap<TrackId, orion_dsp::ara::AraNotes>,
     /// The Audio Editor and the clip in it.
     #[cfg(not(target_arch = "wasm32"))]
     pub audio_editor: audio_editor::AudioEditor,
@@ -1266,7 +1263,7 @@ pub struct SoundApp {
     #[cfg(test)]
     _palette_lock: theme::TestPaletteGuard,
     #[cfg(test)]
-    captured_states_for_test: Option<soundcraft_playback::PluginStates>,
+    captured_states_for_test: Option<orion_playback::PluginStates>,
     #[cfg(test)]
     captured_generation_for_test: Option<(TrackId, usize, u64)>,
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
@@ -1278,8 +1275,7 @@ pub struct SoundApp {
 }
 
 #[cfg(test)]
-type EditorPollFixture =
-    Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<soundcraft_playback::EditorEdit>, soundcraft_playback::PluginStates, Vec<TrackId>)>;
+type EditorPollFixture = Box<dyn FnMut(&mut Vec<(TrackId, usize)>) -> (Vec<orion_playback::EditorEdit>, orion_playback::PluginStates, Vec<TrackId>)>;
 
 #[cfg(test)]
 mod tests;

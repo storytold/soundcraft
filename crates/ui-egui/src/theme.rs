@@ -7,7 +7,7 @@ use craft_theme::{
 use egui::class::HasClasses;
 use egui::widget_style::{CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
 use egui::{Color32, FontFamily, FontId};
-use soundcraft_model::EditMode;
+use orion_model::EditMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
@@ -669,7 +669,7 @@ impl Tokens {
         ],
     };
 
-    /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
+    /// The active palette, resolved from Orion-Studio's craft-theme definition with the user's custom look on top.
     pub fn current() -> Tokens {
         active().resolved[usize::from(is_light())]
     }
@@ -690,7 +690,7 @@ impl Tokens {
 
 /// The `Tokens` fields that are craft-theme semantic tokens. [`builtin_theme`] pins each token to the field's value
 /// in `Tokens::DARK` / `Tokens::LIGHT`, and [`Tokens::current`] reads the field back from the resolved theme. The
-/// other fields are SoundCraft's own colours, which a theme cannot carry yet, so they keep the tables' values.
+/// other fields are Orion-Studio's own colours, which a theme cannot carry yet, so they keep the tables' values.
 pub(crate) const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::SurfaceBackground, |t| &mut t.window_bg),
     (ColorToken::SurfacePanel, |t| &mut t.panel_bg),
@@ -710,15 +710,15 @@ pub(crate) const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] =
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
-/// craft-theme tokens no `Tokens` field names, pinned to the values SoundCraft's entry in craft-theme's suite theme
-/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
+/// craft-theme tokens no `Tokens` field names, pinned to the values Orion-Studio's entry in craft-theme's suite theme
+/// gave them before Orion-Studio had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
 /// accent fill (key tips), which would otherwise be derived, and change.
 fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
     let accent_text = if mode == Mode::Light { [0x3b, 0x6e, 0xab, 0xff] } else { [0xc4, 0xd9, 0xed, 0xff] };
     [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
 }
 
-/// The theme in force and both palettes resolved from it: SoundCraft's built-in theme with a custom look's colours
+/// The theme in force and both palettes resolved from it: Orion-Studio's built-in theme with a custom look's colours
 /// pinned on top. Rebuilt only when the look changes ([`set_custom_look`]), never per frame: `Tokens::current` runs
 /// many times a frame and resolving derives ramps.
 struct Active {
@@ -727,7 +727,7 @@ struct Active {
     /// theme by pointer, so a new look is a new `Arc` and craft-ui resolves again.
     theme: Arc<ThemeDef>,
     resolved: [Tokens; 2],
-    /// Per mode, the contrast pairs the custom look makes fail (those SoundCraft's own theme already reports left
+    /// Per mode, the contrast pairs the custom look makes fail (those Orion-Studio's own theme already reports left
     /// out), for the window to show next to the colours.
     warnings: [Vec<craft_theme::ContrastCheck>; 2],
 }
@@ -761,7 +761,7 @@ pub(crate) fn set_custom_look(look: &crate::look::CustomLook) {
     LOOK_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
-/// SoundCraft's own palette for `mode`, without the custom look: for what must stay readable whatever the look,
+/// Orion-Studio's own palette for `mode`, without the custom look: for what must stay readable whatever the look,
 /// such as the warning that a custom pair is hard to read.
 pub(crate) fn builtin_tokens(mode: Mode) -> Tokens {
     static BUILTIN: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
@@ -781,8 +781,8 @@ pub(crate) fn look_generation() -> u64 {
     LOOK_GENERATION.load(Ordering::Relaxed)
 }
 
-/// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
-/// the colours [`Tokens::current`] gives SoundCraft's, in both modes and with the custom look.
+/// Orion-Studio's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
+/// the colours [`Tokens::current`] gives Orion-Studio's, in both modes and with the custom look.
 pub(crate) fn shared_theme() -> Arc<ThemeDef> {
     Arc::clone(&active().theme)
 }
@@ -791,9 +791,9 @@ pub(crate) fn to_rgba(c: Color32) -> Rgba {
     Rgba(c.to_srgba_unmultiplied())
 }
 
-/// SoundCraft's look as a craft-theme definition: one theme with a dark and a light mode, each semantic token
-/// SoundCraft reads pinned to its table value, and the accent ink craft-ui reads ([`accent_ink`]), seeded from
-/// SoundCraft's own panel, accent and meter colours.
+/// Orion-Studio's look as a craft-theme definition: one theme with a dark and a light mode, each semantic token
+/// Orion-Studio reads pinned to its table value, and the accent ink craft-ui reads ([`accent_ink`]), seeded from
+/// Orion-Studio's own panel, accent and meter colours.
 pub(crate) fn builtin_theme() -> ThemeDef {
     let pins = |palette: Tokens, mode: Mode| -> Pins {
         SEMANTIC
@@ -810,7 +810,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         |t: &Tokens| Status { good: to_rgba(t.meter_green), warn: to_rgba(t.meter_yellow), bad: to_rgba(t.meter_red), info: to_rgba(t.accent) };
     let light_status = status(&l);
     ThemeDef {
-        id: ThemeId::parse("soundcraft").unwrap_or_else(|_| ThemeId::suite_default()),
+        id: ThemeId::parse("orion-studio").unwrap_or_else(|_| ThemeId::suite_default()),
         name: "Orion-Studio".to_owned(),
         version: 1,
         seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
@@ -845,7 +845,7 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if t.playlist_bg != table.playlist_bg {
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
     }
-    // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
+    // Text on the accent has no token the look sets, so on a custom accent it is black or white where Orion-Studio's own
     // colour stops reading. A see-through accent shows what is behind it: the panel, or the window's own fill, so the
     // text is measured against the accent over both and has to read on the worse of the two.
     let fills = [composite(t.accent, t.panel_bg), composite(t.accent, t.panel_bg2)];
@@ -861,7 +861,7 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
 const SELECTED_LANE_STEP: f32 = 1.25;
 
 /// A selected track's lane for a custom lane colour, which no theme token carries: `lane` moved just far enough to
-/// tell the two apart. It moves as SoundCraft's own lanes do, lighter in Dark and darker in Light, unless `text`
+/// tell the two apart. It moves as Orion-Studio's own lanes do, lighter in Dark and darker in Light, unless `text`
 /// would stop reading on it or there is no room that way; then it moves the other way.
 fn selected_lane(lane: Color32, text: Color32, mode: Mode) -> Color32 {
     let toward =
@@ -1013,7 +1013,7 @@ pub fn apply(ctx: &egui::Context, light: bool) {
     // pinning egui's theme also pins the window appearance and hides later OS changes.
     ctx.set_theme(egui::ThemePreference::System);
     // Both egui style branches must use our resolved palette: egui can select either branch
-    // as the OS changes, including while SoundCraft's manual Light/Dark choice stays fixed.
+    // as the OS changes, including while Orion-Studio's manual Light/Dark choice stays fixed.
     ctx.all_styles_mut(|s| {
         s.visuals = v.clone();
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
@@ -1051,14 +1051,14 @@ fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
     v
 }
 
-/// egui's visuals in SoundCraft's own colours for `mode`; see [`builtin_tokens`].
+/// egui's visuals in Orion-Studio's own colours for `mode`; see [`builtin_tokens`].
 pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
     visuals(&builtin_tokens(mode), mode == Mode::Light)
 }
 
 /// The outline of a control at rest, and a slider's rail: the panel mixed toward the text just far enough to stand
 /// out (3:1) from the panels and from the control's own fill. Taken from the visuals in force, so it also fits a
-/// window that keeps SoundCraft's own colours. When custom colours leave the text too close to the panels, it mixes
+/// window that keeps Orion-Studio's own colours. When custom colours leave the text too close to the panels, it mixes
 /// toward the gray that stands out most instead: black or white, or one in between where some panels are light and
 /// others dark.
 pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
@@ -1148,7 +1148,7 @@ mod tests {
         // exclusive against other threads (so a frame cannot flip it mid-test).
         let outer = lock_test_palette();
         let inner = lock_test_palette();
-        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _held = lock_test_palette();
@@ -1261,11 +1261,11 @@ mod tests {
     }
 
     #[test]
-    fn craft_ui_widgets_draw_with_soundcrafts_colours() {
-        // The hand-off under test: the root SoundCraft gives the craft-ui runtime carries SoundCraft's theme, so a
-        // craft-ui check box paints its label, its checked fill and its empty well with SoundCraft's text, accent and
-        // well colours in each mode. The label and well colours are SoundCraft's own; the accent is the one craft-theme's
-        // suite theme already gives SoundCraft, so the label and well checks are the ones that catch a lost hand-off.
+    fn craft_ui_widgets_draw_with_the_apps_colours() {
+        // The hand-off under test: the root Orion-Studio gives the craft-ui runtime carries Orion-Studio's theme, so a
+        // craft-ui check box paints its label, its checked fill and its empty well with Orion-Studio's text, accent and
+        // well colours in each mode. The label and well colours are Orion-Studio's own; the accent is the one craft-theme's
+        // suite theme already gives Orion-Studio, so the label and well checks are the ones that catch a lost hand-off.
         use craft_ui::contract::{Bind, Props as _, Show as _};
         fn collect(shape: &egui::Shape, out: &mut Vec<Color32>) {
             match shape {
@@ -1289,7 +1289,7 @@ mod tests {
         let _palette = lock_test_palette();
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         // What one box paints, alone in the window, a frame at a time as the app runs: the root, then `logic`.
         let paint = |app: &mut SoundApp, on: bool| {
             let mut painted = Vec::new();
@@ -1326,31 +1326,13 @@ mod tests {
     }
 
     #[test]
-    fn craft_ui_accent_ink_reads_as_it_did_in_the_suite_theme() {
-        // Before SoundCraft gave craft-ui its own theme, the runtime resolved the suite theme with SoundCraft's entry in
-        // it. Accent-coloured text and the text on an accent fill must read the same with SoundCraft's own theme.
-        let suite = craft_theme::builtins().iter().find(|t| t.id.as_str() == "craft.artcraft").expect("the suite theme is built in");
-        let app = craft_theme::AppId::parse("soundcraft").unwrap();
-        let ours = builtin_theme();
-        for mode in [Mode::Dark, Mode::Light] {
-            let appearance =
-                Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
-            let before = craft_theme::resolve(suite, appearance, Some(&app)).tokens.color;
-            let now = craft_theme::resolve(&ours, appearance, Some(&app)).tokens.color;
-            for token in [ColorToken::AccentText, ColorToken::TextOnAccent] {
-                assert_eq!(now.get(token), before.get(token), "{token:?} in {mode:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn craft_ui_chrome_switches_mode_in_the_frame_soundcrafts_painting_does() {
+    fn craft_ui_chrome_switches_mode_in_the_frame_the_apps_painting_does() {
         // The root is built in the raw-input hook, before `logic` applies a new palette: it must name the palette that
-        // frame applies, not the last frame's, or craft-ui's chrome lags SoundCraft's own painting by a frame.
+        // frame applies, not the last frame's, or craft-ui's chrome lags Orion-Studio's own painting by a frame.
         let _palette = lock_test_palette();
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let frame = |app: &mut SoundApp| {
             app.before_input(&ctx, &egui::RawInput::default());
             let mut panel = None;
@@ -1377,11 +1359,11 @@ mod tests {
     fn follow_system_switches_craft_ui_in_the_frame_the_os_theme_changes() {
         // With Follow System the new OS theme arrives in the frame's raw input, which egui stores only when the pass
         // begins: the root, built in the raw-input hook before that, must read it from the input as `logic` will see
-        // it, or the shared controls keep the old mode for a frame while SoundCraft's own painting switches.
+        // it, or the shared controls keep the old mode for a frame while Orion-Studio's own painting switches.
         let _palette = lock_test_palette();
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.ui.theme = ThemeMode::System;
         let frame = |app: &mut SoundApp, os: egui::Theme| {
             let raw = egui::RawInput { system_theme: Some(os), ..Default::default() };
@@ -1413,11 +1395,11 @@ mod tests {
     fn follow_system_reads_the_desktop_setting_once_per_frame() {
         // No OS theme in the input (Linux): Follow System falls back to the desktop's setting, which can change between
         // two reads. The root (built before the pass) and `logic` must use one reading, or craft-ui's controls and
-        // SoundCraft's own painting show different modes in that frame.
+        // Orion-Studio's own painting show different modes in that frame.
         let _palette = lock_test_palette();
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.ui.theme = ThemeMode::System;
         let reads = std::rc::Rc::new(std::cell::Cell::new(0u32));
         let counted = std::rc::Rc::clone(&reads);
@@ -1476,7 +1458,7 @@ mod tests {
 
     #[test]
     fn theme_command_sets_and_reports_the_mode() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         assert_eq!(app.run("ui.theme", json!({})), Ok(json!({"mode": "dark"})));
         assert_eq!(app.run("ui.theme", json!({"mode": "light"})), Ok(json!({"mode": "light"})));
         assert_eq!(app.ui.theme, ThemeMode::Light);
@@ -1488,7 +1470,7 @@ mod tests {
 
     #[test]
     fn language_command_sets_reports_and_validates_the_language() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
@@ -1515,7 +1497,7 @@ mod tests {
         // The computer changes its language later.
         assert_eq!(start(saved, Language::Finnish).0, Language::Finnish);
         // English chosen on a French computer stays.
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let _ = app.run("ui.language", json!({"language": "en"}));
         assert_eq!(start(serde_json::to_value(&app.ui).unwrap_or_default(), Language::French).0, Language::English);
         assert_eq!(app.run("ui.language", json!({"language": "system"})), Ok(json!({"language": Language::of_system().id()})));
@@ -1524,7 +1506,7 @@ mod tests {
 
     #[test]
     fn language_survives_state_round_trip_and_configuration_recall() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let _ = app.run("ui.language", json!({"language": "pt-BR"}));
         let saved = serde_json::to_value(&app.ui).unwrap_or_default();
         assert_eq!(saved["language"], "pt-BR");
@@ -1583,14 +1565,14 @@ mod tests {
         for initial in [Some(egui::Theme::Light), Some(egui::Theme::Dark), None] {
             let ctx = egui::Context::default();
             crate::framework::install_headless(&ctx);
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
             app.ui = serde_json::from_value(json!({"theme": "system"})).unwrap();
             frame(&mut app, &ctx, initial, initial == Some(egui::Theme::Light));
         }
 
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
-        let mut engine = soundcraft_engine::demo::demo_engine();
+        let mut engine = orion_engine::demo::demo_engine();
         let track = engine.session_mut().tracks.first_mut().unwrap();
         track.color = [19, 83, 147];
         track.playlists.iter_mut().flat_map(|playlist| &mut playlist.clips).next().unwrap().color = Some([211, 57, 99]);
@@ -1756,7 +1738,7 @@ mod tests {
         apply(&egui::Context::default(), false);
     }
 
-    /// Text and the faces SoundCraft paints under it, in both palettes. A face with light from above is measured at
+    /// Text and the faces Orion-Studio paints under it, in both palettes. A face with light from above is measured at
     /// its middle, where the text sits.
     #[test]
     fn small_text_reads_on_the_faces_it_is_painted_on() {

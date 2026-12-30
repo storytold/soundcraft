@@ -3,16 +3,16 @@
 use egui::accesskit::{Role, Toggled};
 use egui::{Event, Key, Modifiers, Rect, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 type AppHarness = Harness<'static, SoundApp>;
 
 const SWITCH: &str = "Quantize MIDI as it is recorded";
 
 fn harness(width: f32) -> AppHarness {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -97,7 +97,7 @@ fn the_menu_sets_the_grid_and_stays_open_until_a_click_outside() {
     assert!(h.query_by_label("1/64").is_none(), "the list is closed");
     assert!(h.query_by_label(SWITCH).is_some(), "the menu is still open");
     // And recording uses it: a third of a quarter note.
-    assert_eq!(value(&h, "grid_ticks") as i64, soundcraft_time::TICKS_PER_QUARTER / 3);
+    assert_eq!(value(&h, "grid_ticks") as i64, orion_time::TICKS_PER_QUARTER / 3);
 
     click_at(&mut h, egui::pos2(1000.0, 700.0));
     assert!(h.query_by_label(SWITCH).is_none(), "a click elsewhere closes the menu");
@@ -186,8 +186,7 @@ fn escape_closes_the_grid_list_then_the_menu_wherever_the_focus_is() {
 fn a_dialog_or_the_mix_window_closes_the_menu() {
     let mut h = harness(2000.0);
     // Strip Silence floats beside the session, so it is no reason to close the menu.
-    h.state_mut().dialogs.open =
-        Some(soundcraft_ui_egui::dialogs::Dialog::StripSilence { threshold: -40.0, min_ms: 100.0, pre_ms: 0.0, post_ms: 0.0 });
+    h.state_mut().dialogs.open = Some(orion_ui_egui::dialogs::Dialog::StripSilence { threshold: -40.0, min_ms: 100.0, pre_ms: 0.0, post_ms: 0.0 });
     h.run_steps(4);
     click(&mut h, "1/16, Input Quantize settings");
     assert!(h.query_by_label(SWITCH).is_some());
@@ -201,7 +200,7 @@ fn a_dialog_or_the_mix_window_closes_the_menu() {
     click(&mut h, "1/16, Input Quantize settings");
     assert!(h.query_by_label(SWITCH).is_some());
     let edit = h.state().ui.window;
-    h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Mix;
+    h.state_mut().ui.window = orion_ui_egui::MainWindow::Mix;
     h.run_steps(4);
     h.state_mut().ui.window = edit;
     h.run_steps(4);

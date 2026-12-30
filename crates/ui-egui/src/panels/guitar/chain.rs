@@ -5,7 +5,7 @@ use super::{
     Align2, Color32, Cx, DIM, Effect, INK, KINDS, Node, PANEL, Rect, Sense, SoundApp, Stroke, StrokeKind, Ui, View, bold, colour, json, pos2,
     rounded_vgradient, run, show_focus, tr, vec2, white, within, word,
 };
-use soundcraft_dsp::plugins::guitar::catalog::effects;
+use orion_dsp::plugins::guitar::catalog::effects;
 
 const CARD: egui::Vec2 = vec2(104.0, 156.0);
 const STEP: f32 = CARD.x + 14.0;

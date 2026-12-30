@@ -1,6 +1,6 @@
 id: args-os
 valid:
-  - let code = soundcraft_cli::run(std::env::args_os().skip(1), &mut out, &mut err);
+  - let code = orion_cli::run(std::env::args_os().skip(1), &mut out, &mut err);
   - "let args: Vec<OsString> = env::args_os().collect();"
   - |
     use std::env::args_os;

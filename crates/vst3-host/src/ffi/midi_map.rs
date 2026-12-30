@@ -1,5 +1,5 @@
 use super::{Arc, ComPtr, IComponentTrait, IEditControllerTrait, IMidiMappingTrait, MAX_PARAMS, PITCH_BEND, ok, read_c16, sv};
-use soundcraft_dsp::ProgramList;
+use orion_dsp::ProgramList;
 use std::collections::HashMap;
 use vst3::Steinberg::Vst::{INoteExpressionControllerTrait, INoteExpressionPhysicalUIMappingTrait, IUnitInfoTrait};
 

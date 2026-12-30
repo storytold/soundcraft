@@ -1,4 +1,4 @@
-use soundcraft_dsp::offline::detect_transients;
+use orion_dsp::offline::detect_transients;
 use std::f32::consts::TAU;
 
 const SR: f32 = 48_000.0;

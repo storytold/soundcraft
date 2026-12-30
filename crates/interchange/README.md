@@ -1,6 +1,6 @@
 # Interchange core
 
-Pure Rust Plan → Session constructor, originally developed in vhhr7/soundcraft_helper.
+Pure Rust Plan → Session constructor, originally developed in vhhr7/orion_helper.
 Rational endpoints are converted to samples independently; sources retain complete media
 bounds and clips retain source offsets. No processes, UI or filesystem access.
 

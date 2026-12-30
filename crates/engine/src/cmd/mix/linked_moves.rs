@@ -1,6 +1,6 @@
 //! Relative moves of linked mixer controls that run into the end of their range.
 
-use soundcraft_model::TrackId;
+use orion_model::TrackId;
 
 /// A control a mix group moves by the same amount on every member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

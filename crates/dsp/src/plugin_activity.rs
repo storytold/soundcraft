@@ -263,7 +263,7 @@ mod tests {
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("soundcraft-activity-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-activity-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

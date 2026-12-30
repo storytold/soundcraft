@@ -1,23 +1,23 @@
-//! Test-only CLAP plugins for soundcraft-clap-host: a gain effect and a "DC synth".
+//! Test-only CLAP plugins for orion-clap-host: a gain effect and a "DC synth".
 //!
-//! - `org.soundcraft.test.gain`: stereo in/out, param 7 "Gain" (0..2, default 1), param 3 "Mode"
+//! - `org.orion-studio.test.gain`: stereo in/out, param 7 "Gain" (0..2, default 1), param 3 "Mode"
 //!   (stepped enum A/B/C), hidden param 9, latency 3 samples. Mode C needs 16: like LSP, the
 //!   plugin finds that out in `process`, asks for `on_main_thread`, from there for a second
 //!   `on_main_thread`, and from that one for a restart; it reports 16 once activated again.
-//! - `org.soundcraft.test.synth`: instrument, stereo out, CLAP note port; outputs a constant equal
+//! - `org.orion-studio.test.synth`: instrument, stereo out, CLAP note port; outputs a constant equal
 //!   to the velocity of the held note (0 when none), switching at the event's sample offset. A
 //!   MIDI CC 7 (volume) sets the constant to its value / 127. Automatable param 12 "Volume"
 //!   (0..2, default 1) scales the output. `reset` leaves the note sounding.
 //!   No fixture activates at a sample rate above 768 kHz.
 //!
-//! - `org.soundcraft.test.wide16`, `.wide49ports`, `.wide65ports`, `.wide65ch`: effects advertising
+//! - `org.orion-studio.test.wide16`, `.wide49ports`, `.wide65ports`, `.wide65ch`: effects advertising
 //!   wide layouts (16 ports of 64 channels, 49 and 65 ports of 2 channels, one port of 65 channels per direction).
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
-//! - `org.soundcraft.test.mono_in`: the gain with a mono input port and a stereo output port.
-//! - `org.soundcraft.test.key_in`: the gain with a mono sidechain input as its first port, which it adds to the output.
-//! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
+//! - `org.orion-studio.test.mono_in`: the gain with a mono input port and a stereo output port.
+//! - `org.orion-studio.test.key_in`: the gain with a mono sidechain input as its first port, which it adds to the output.
+//! - `org.orion-studio.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
 //!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
 //!
 //! The gain plugin also implements `clap.state` (gain and mode as two little-endian f64s) and a
@@ -58,7 +58,7 @@ const fn wide_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descri
         clap_version: CLAP_VERSION,
         id: id.as_ptr(),
         name: name.as_ptr(),
-        vendor: c"SoundCraft tests".as_ptr(),
+        vendor: c"Orion-Studio tests".as_ptr(),
         url: std::ptr::null(),
         manual_url: std::ptr::null(),
         support_url: std::ptr::null(),
@@ -68,20 +68,20 @@ const fn wide_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descri
     }
 }
 
-static WIDE16_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide16", c"Fixture Wide 16x64");
-static WIDE49_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide49ports", c"Fixture Wide 49 ports");
-static WIDE65P_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ports", c"Fixture Wide 65 ports");
-static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ch", c"Fixture Wide 65 channels");
+static WIDE16_DESC: clap_plugin_descriptor = wide_desc(c"org.orion-studio.test.wide16", c"Fixture Wide 16x64");
+static WIDE49_DESC: clap_plugin_descriptor = wide_desc(c"org.orion-studio.test.wide49ports", c"Fixture Wide 49 ports");
+static WIDE65P_DESC: clap_plugin_descriptor = wide_desc(c"org.orion-studio.test.wide65ports", c"Fixture Wide 65 ports");
+static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.orion-studio.test.wide65ch", c"Fixture Wide 65 channels");
 
-static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.mono_in", c"Fixture Mono In");
+static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.orion-studio.test.mono_in", c"Fixture Mono In");
 
-static KEY_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.key_in", c"Fixture Key In");
+static KEY_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.orion-studio.test.key_in", c"Fixture Key In");
 
 static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
-    id: c"org.soundcraft.test.gain".as_ptr(),
+    id: c"org.orion-studio.test.gain".as_ptr(),
     name: c"Fixture Gain".as_ptr(),
-    vendor: c"SoundCraft tests".as_ptr(),
+    vendor: c"Orion-Studio tests".as_ptr(),
     url: c"".as_ptr(),
     manual_url: c"".as_ptr(),
     support_url: c"".as_ptr(),
@@ -92,9 +92,9 @@ static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
 
 static SYNTH_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
-    id: c"org.soundcraft.test.synth".as_ptr(),
+    id: c"org.orion-studio.test.synth".as_ptr(),
     name: c"Fixture Synth".as_ptr(),
-    vendor: c"SoundCraft tests".as_ptr(),
+    vendor: c"Orion-Studio tests".as_ptr(),
     url: std::ptr::null(),
     manual_url: std::ptr::null(),
     support_url: std::ptr::null(),
@@ -106,15 +106,15 @@ static SYNTH_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
 /// Gain and synth fixtures that tell the host their start values in the first block after loading,
 /// like plugins that announce their parameters. Changing "Mode" also moves their gain, reported too.
 static REPORTER_DESC: clap_plugin_descriptor =
-    clap_plugin_descriptor { id: c"org.soundcraft.test.reporter".as_ptr(), name: c"Fixture Reporter".as_ptr(), ..GAIN_DESC };
+    clap_plugin_descriptor { id: c"org.orion-studio.test.reporter".as_ptr(), name: c"Fixture Reporter".as_ptr(), ..GAIN_DESC };
 static REPORTER_SYNTH_DESC: clap_plugin_descriptor =
-    clap_plugin_descriptor { id: c"org.soundcraft.test.reporter-synth".as_ptr(), name: c"Fixture Reporter Synth".as_ptr(), ..SYNTH_DESC };
+    clap_plugin_descriptor { id: c"org.orion-studio.test.reporter-synth".as_ptr(), name: c"Fixture Reporter Synth".as_ptr(), ..SYNTH_DESC };
 const fn menu_isolation_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descriptor {
     clap_plugin_descriptor {
         clap_version: CLAP_VERSION,
         id: id.as_ptr(),
         name: name.as_ptr(),
-        vendor: c"SoundCraft tests".as_ptr(),
+        vendor: c"Orion-Studio tests".as_ptr(),
         url: std::ptr::null(),
         manual_url: std::ptr::null(),
         support_url: std::ptr::null(),
@@ -125,9 +125,9 @@ const fn menu_isolation_desc(id: &'static CStr, name: &'static CStr) -> clap_plu
 }
 
 static MENU_ISOLATION_A_DESC: clap_plugin_descriptor =
-    menu_isolation_desc(c"org.soundcraft.test.menu_isolation_a", c"Fixture Menu Search Isolation Synth A");
+    menu_isolation_desc(c"org.orion-studio.test.menu_isolation_a", c"Fixture Menu Search Isolation Synth A");
 static MENU_ISOLATION_B_DESC: clap_plugin_descriptor =
-    menu_isolation_desc(c"org.soundcraft.test.menu_isolation_b", c"Fixture Menu Search Isolation Synth B");
+    menu_isolation_desc(c"org.orion-studio.test.menu_isolation_b", c"Fixture Menu Search Isolation Synth B");
 
 struct Fx {
     plugin: clap_plugin,
@@ -762,30 +762,30 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
 
 unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) };
-    let reporter = id == c"org.soundcraft.test.reporter" || id == c"org.soundcraft.test.reporter-synth";
-    let (desc, synth, wide) = if id == c"org.soundcraft.test.gain" {
+    let reporter = id == c"org.orion-studio.test.reporter" || id == c"org.orion-studio.test.reporter-synth";
+    let (desc, synth, wide) = if id == c"org.orion-studio.test.gain" {
         (&GAIN_DESC as *const _, false, None)
-    } else if id == c"org.soundcraft.test.synth" {
+    } else if id == c"org.orion-studio.test.synth" {
         (&SYNTH_DESC as *const _, true, None)
-    } else if id == c"org.soundcraft.test.reporter" {
+    } else if id == c"org.orion-studio.test.reporter" {
         (&REPORTER_DESC as *const _, false, None)
-    } else if id == c"org.soundcraft.test.reporter-synth" {
+    } else if id == c"org.orion-studio.test.reporter-synth" {
         (&REPORTER_SYNTH_DESC as *const _, true, None)
-    } else if id == c"org.soundcraft.test.menu_isolation_a" {
+    } else if id == c"org.orion-studio.test.menu_isolation_a" {
         (&MENU_ISOLATION_A_DESC as *const _, true, None)
-    } else if id == c"org.soundcraft.test.menu_isolation_b" {
+    } else if id == c"org.orion-studio.test.menu_isolation_b" {
         (&MENU_ISOLATION_B_DESC as *const _, true, None)
-    } else if id == c"org.soundcraft.test.wide16" {
+    } else if id == c"org.orion-studio.test.wide16" {
         (&WIDE16_DESC as *const _, false, Some((16, 64)))
-    } else if id == c"org.soundcraft.test.wide49ports" {
+    } else if id == c"org.orion-studio.test.wide49ports" {
         (&WIDE49_DESC as *const _, false, Some((49, 2)))
-    } else if id == c"org.soundcraft.test.wide65ports" {
+    } else if id == c"org.orion-studio.test.wide65ports" {
         (&WIDE65P_DESC as *const _, false, Some((65, 2)))
-    } else if id == c"org.soundcraft.test.wide65ch" {
+    } else if id == c"org.orion-studio.test.wide65ch" {
         (&WIDE65_DESC as *const _, false, Some((1, 65)))
-    } else if id == c"org.soundcraft.test.mono_in" {
+    } else if id == c"org.orion-studio.test.mono_in" {
         (&MONO_IN_DESC as *const _, false, None)
-    } else if id == c"org.soundcraft.test.key_in" {
+    } else if id == c"org.orion-studio.test.key_in" {
         (&KEY_IN_DESC as *const _, false, None)
     } else {
         return std::ptr::null();
@@ -807,8 +807,8 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         },
         host,
         synth,
-        mono_in: id == c"org.soundcraft.test.mono_in",
-        key_in: id == c"org.soundcraft.test.key_in",
+        mono_in: id == c"org.orion-studio.test.mono_in",
+        key_in: id == c"org.orion-studio.test.key_in",
         wide,
         gain: 1.0,
         mode: 0.0,

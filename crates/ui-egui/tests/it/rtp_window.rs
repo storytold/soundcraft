@@ -1,8 +1,8 @@
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 fn press(h: &mut Harness<'_, SoundApp>, pos: Pos2, pressed: bool) {
     h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
@@ -14,22 +14,21 @@ fn press(h: &mut Harness<'_, SoundApp>, pos: Pos2, pressed: bool) {
 /// (stale) defaults — and the form never showed the target's own values.
 #[test]
 fn editing_rtp_velocity_leaves_the_other_properties_alone() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.engine.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
     let t = app.engine.session().tracks.last().unwrap().id;
     app.engine.execute("event.midi_rtp", &json!({"track": t.0, "transpose": 7, "duration": 50.0})).unwrap();
     app.run("edit.select", json!({"tracks": [t.0], "exact": true})).unwrap();
     menus::invoke_menu(&mut app, "window.rtp", "Event > MIDI Real-Time Properties");
 
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     assert!(h.state().ui.show_rtp, "the window did not open");
     let rtp = |h: &Harness<'_, SoundApp>, key: &str, d: f64| h.state().engine.session().edit.value(&format!("rtp.{}.{key}", t.0), d);

@@ -1,5 +1,5 @@
 [package]
-name = "soundcraft-guitar"
+name = "orion-guitar"
 description = "The amplifiers, pedals and cabinets of the guitar rig"
 version.workspace = true
 edition.workspace = true

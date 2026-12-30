@@ -4,12 +4,12 @@ use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 /// A stereo audio track, a master and a VCA, with both send sections and the I/O shown.
 fn harness(window: MainWindow) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for (name, kind) in [("Vox", "audio"), ("Main", "master"), ("Lead", "vca")] {
         app.run("track.new", json!({"name": name, "kind": kind, "format": "stereo"})).unwrap();
         app.run("track.height", json!({"tracks": [name], "height": "large"})).unwrap();
@@ -17,14 +17,13 @@ fn harness(window: MainWindow) -> Harness<'static, SoundApp> {
     app.run("view.edit_io", json!({})).unwrap();
     app.ui.mix_views = ["sends_ae", "sends_fj", "io"].map(String::from).to_vec();
     app.ui.window = window;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(6);
     h
 }

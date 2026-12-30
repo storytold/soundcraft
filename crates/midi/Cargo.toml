@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-midi"
-description = "SoundCraft MIDI: note/controller sequences, Standard MIDI File import/export, MIDI editing operations, GM names"
+name = "orion-midi"
+description = "Orion-Studio MIDI: note/controller sequences, Standard MIDI File import/export, MIDI editing operations, GM names"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

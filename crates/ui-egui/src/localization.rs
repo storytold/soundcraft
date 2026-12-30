@@ -131,7 +131,7 @@ impl Language {
 /// than a thousand, so they are put together from their parts.
 fn pad_parameter(source: &str) -> Option<&'static str> {
     static ALL: std::sync::LazyLock<std::collections::HashMap<&'static str, String>> = std::sync::LazyLock::new(|| {
-        let names = soundcraft_dsp::plugins::daft_mug::INFO.params.iter().map(|p| p.name);
+        let names = orion_dsp::plugins::daft_mug::INFO.params.iter().map(|p| p.name);
         let translated = names.filter_map(|name| {
             let what = name.strip_prefix("Pad ")?.get(3..)?;
             let (band, last) = match what.strip_prefix("EQ ").and_then(|w| w.split_once(' ')) {
@@ -556,7 +556,7 @@ mod tests {
     /// The refusal the engine really gives, so a change of its wording is noticed here.
     #[test]
     fn a_command_refused_during_a_pass_says_what_to_do_without_its_id() {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.transport.recording = true;
         let refused = engine.execute("track.new", &serde_json::json!({})).unwrap_err().to_string();
         assert!(refused.contains("track.new"), "scripts are told which command it was: {refused}");

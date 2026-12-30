@@ -4,20 +4,19 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
-use soundcraft_ui_egui::{Services, SoundApp};
+use orion_ui_egui::{Services, SoundApp};
 
 type AppHarness = Harness<'static, SoundApp>;
 
 fn harness() -> AppHarness {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     // Cmd+Ctrl+S is Search's key on macOS only; off macOS Ctrl+S saves.
     h.ctx.set_os(egui::os::OperatingSystem::Mac);
     h.run_steps(5);

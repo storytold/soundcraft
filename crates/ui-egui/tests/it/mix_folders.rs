@@ -8,8 +8,8 @@ use egui::epaint::{RectShape, Shape};
 use egui::{Color32, Key, Rect, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const RHYTHM: [u8; 3] = [60, 120, 220];
 const DRUMS: [u8; 3] = [230, 170, 40];
@@ -25,7 +25,7 @@ fn mix_sized(height: f32) -> Harness<'static, SoundApp> {
 
 /// The mix above at `ppp` pixels to the point.
 fn mix_at(height: f32, ppp: f32) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Snare", "Bass", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
     }
@@ -44,7 +44,7 @@ fn harness_at(mut app: SoundApp, height: f32, ppp: f32) -> Harness<'static, Soun
     app.run("window.mix", json!({})).unwrap();
     app.engine.session_mut().edit.selected_tracks.clear();
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, height))
         .with_pixels_per_point(ppp)
         .build_ui_state(
@@ -159,7 +159,7 @@ fn frame_round(h: &Harness<'_, SoundApp>, enclosed: &[&str]) -> RectShape {
 /// the widest control, spans all but the strip's margins, so it is counted.
 fn controls(h: &Harness<'_, SoundApp>) -> Vec<Rect> {
     let mix_left = h.get_all_by_role(Role::Slider).map(|n| n.rect().min.x).fold(f32::INFINITY, f32::min) - 4.0;
-    let strip_w = soundcraft_ui_egui::mix_window::strip_width(h.state().ui.narrow_mix);
+    let strip_w = orion_ui_egui::mix_window::strip_width(h.state().ui.narrow_mix);
     h.root()
         .children_recursive()
         .filter(|n| n.accesskit_node().role() != Role::Group)
@@ -280,7 +280,7 @@ fn a_track_between_a_folders_members_splits_its_frame_into_two_frames() {
 /// the right lines share the inner one. The track outside the folders keeps a plain strip's width.
 #[test]
 fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Solo"})).unwrap();
     app.run("track.new", json!({"name": "Leaf"})).unwrap();
     let names = ["F1", "F2", "F3", "F4", "F5", "F6"];
@@ -321,7 +321,7 @@ fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
                 assert!(inside >= want, "{what}: a nested outline's {side} line is {inside} pt in from its parent's, under {want} pt");
             }
         }
-        let plain = soundcraft_ui_egui::mix_window::strip_width(narrow);
+        let plain = orion_ui_egui::mix_window::strip_width(narrow);
         assert!((column(&h, "Solo").width() - plain).abs() < 0.5, "{what}: a strip outside the folders is {} pt wide", column(&h, "Solo").width());
         assert_frames_clear_controls(&h, what);
     }
@@ -330,7 +330,7 @@ fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
 /// A session of `Solo`, `depth` folders nested in one another round `Leaf`, and `Tail` after them, or with `depth` 0
 /// the same strips as plain tracks of the same names, so the two Mixes have the same strips in the same order.
 fn nested(depth: usize, folders: bool) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let names: Vec<String> = (1..=depth).map(|k| format!("F{k}")).collect();
     if folders {
         for name in ["Solo", "Leaf", "Tail"] {

@@ -41,7 +41,7 @@ impl Row {
         let id = v["id"].as_str()?.to_string();
         let (name, vendor, category) = (s("name"), s("vendor"), s("category"));
         // Our own plugins are listed in the interface's language, and found by either name.
-        let shown = if soundcraft_mix::is_third_party(&id) { name.clone() } else { crate::localization::text(&name).to_string() };
+        let shown = if orion_mix::is_third_party(&id) { name.clone() } else { crate::localization::text(&name).to_string() };
         let haystack = format!("{name}\n{shown}\n{vendor}\n{}", category_label(&category)).to_lowercase();
         let name = shown;
         Some(Self {
@@ -184,7 +184,7 @@ struct FormatSettings {
 type HostsPublished = (u64, u64);
 
 fn hosts_published() -> HostsPublished {
-    (soundcraft_clap_host::published_version(), soundcraft_vst3_host::published_version())
+    (orion_clap_host::published_version(), orion_vst3_host::published_version())
 }
 
 /// The window's state. Not saved.
@@ -225,7 +225,7 @@ pub struct PluginManager {
     /// The engine's count of catalog changes when the list was last read: when it moves, a command from elsewhere
     /// (an agent, a script) changed something, and the list is read again.
     changes_read: u64,
-    /// What the CLAP and VST3 hosts had published ([`soundcraft_clap_host::published_version`]) when the list was last
+    /// What the CLAP and VST3 hosts had published ([`orion_clap_host::published_version`]) when the list was last
     /// read: when it moves, a scan run elsewhere (the insert menus' background scan, a script's rescan) published
     /// again, and the list is read again, though no `plugins.*` command was involved.
     hosts_read: HostsPublished,
@@ -307,7 +307,7 @@ pub(crate) const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins is
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {
-    egui::Id::unique("soundcraft-plugin-manager-search")
+    egui::Id::unique("orion-plugin-manager-search")
 }
 
 pub(crate) fn format_label(format: &str) -> &'static str {
@@ -414,7 +414,7 @@ fn refresh(app: &mut SoundApp) {
     }
     // Read under other read roots than now (an agent's, another agent's, or none): the marks and settings it found may
     // not be the ones in reach.
-    let roots = soundcraft_engine::file_access::current();
+    let roots = orion_engine::file_access::current();
     let same_roots = match (&app.plugin_manager.read_roots, &roots) {
         (None, None) => true,
         (Some(was), Some(now)) => now.read_folders().eq(was.iter().map(std::path::PathBuf::as_path)),
@@ -475,7 +475,7 @@ fn refresh(app: &mut SoundApp) {
 /// The window's contents.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Narrower than its toolbar and columns (docked at the side), the window scrolls sideways rather than clip them.
-    egui::ScrollArea::horizontal().id_salt("soundcraft-plugin-manager-across").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::horizontal().id_salt("orion-plugin-manager-across").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_min_width(MIN_WIDTH);
         let mark = ui.ctx().pass_mark();
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| body(app, ui));
@@ -717,7 +717,7 @@ const MIN_WIDTH: f32 = 880.0;
 fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut Vec<Ask>) {
     let TableView { shown, new_here, sort, descending } = *view;
     let builder = egui_extras::TableBuilder::new(ui)
-        .id_salt("soundcraft-plugin-manager-table")
+        .id_salt("orion-plugin-manager-table")
         .striped(true)
         .auto_shrink([false, false])
         .max_scroll_height(height.max(80.0))
@@ -809,7 +809,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     let name = crate::localized_format!("Hide {plugin}", plugin = r.name);
                     // Keyed by the plugin, not the row: a reread that moves rows never gives focus to another plugin's box.
                     // The id is set whole (not salted with the cell's, which carries the row number).
-                    let id = egui::Id::unique(("soundcraft-plugin-manager-hide", &r.id));
+                    let id = egui::Id::unique(("orion-plugin-manager-hide", &r.id));
                     let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.checkbox(&mut hidden, "")).inner;
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, hidden, &name));
                     into_view(&resp);
@@ -829,7 +829,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         ("Rescan", json!({"plugin": r.id}))
                     };
                     let name = crate::localized_format!("{action} {plugin}", action = crate::localization::text(label), plugin = r.name);
-                    let id = egui::Id::unique(("soundcraft-plugin-manager-scan", &r.id));
+                    let id = egui::Id::unique(("orion-plugin-manager-scan", &r.id));
                     let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.small_button(crate::localization::text(label))).inner;
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
                     into_view(&resp);
@@ -951,9 +951,9 @@ mod tests {
     #[test]
     fn a_running_scan_shows_its_progress_and_isnt_started_twice() {
         use egui_kittest::kittest::{NodeT, Queryable};
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         // Drawn without the app's own frame, which would take the engine's word that nothing runs.
-        app.plugin_browser.scan = soundcraft_engine::plugin_scan::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
+        app.plugin_browser.scan = orion_engine::plugin_scan::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
         let mut h = egui_kittest::Harness::builder()
             .with_context_setup(|ctx| {
                 crate::framework::install_headless(ctx);
@@ -996,11 +996,11 @@ mod tests {
     /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
     #[test]
     fn a_read_under_an_agents_roots_is_read_again_outside_them() {
-        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        use orion_engine::file_access::{AutomationRoots, confine};
         let dir = std::env::temp_dir().join(format!("sc-manager-scoped-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         confine(Some(&roots), || super::refresh(&mut app));
         let agents = app.plugin_manager.reads;
         super::refresh(&mut app);
@@ -1015,16 +1015,16 @@ mod tests {
     /// outside the roots isn't shown under roots that leave the file out, and roots that reach it show it again.
     #[test]
     fn other_roots_read_the_list_again() {
-        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        use orion_engine::file_access::{AutomationRoots, confine};
         let base = std::env::temp_dir().join(format!("sc-manager-two-roots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (settings, elsewhere) = (base.join("settings"), base.join("agent"));
         std::fs::create_dir_all(&settings).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::write(settings.join(soundcraft_engine::plugin_catalog::PREFS_FILE), r#"{"hidden": ["compressor"]}"#).unwrap();
+        std::fs::write(settings.join(orion_engine::plugin_catalog::PREFS_FILE), r#"{"hidden": ["compressor"]}"#).unwrap();
         let away = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
         let reaching = AutomationRoots::new(&[settings.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.engine.set_settings_dir(&settings);
         let hidden = |app: &crate::SoundApp| app.plugin_manager.rows.iter().any(|r| r.id == "compressor" && r.hidden);
         super::refresh(&mut app);
@@ -1047,7 +1047,7 @@ mod tests {
 
     /// The window open on the Hidden chip, with nothing hidden: the live region says no plugin matches.
     fn showing_no_hidden_plugins() -> (crate::SoundApp, egui::Context) {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
         app.plugin_manager.opened();

@@ -3,8 +3,8 @@
 //! MCP left users stuck (#282: `midi.new_clip` had no UI path, so an empty instrument track could
 //! never get a MIDI clip).
 
-use soundcraft_engine::{catalog, cmd::command_specs};
-use soundcraft_ui_egui::menus::{self, MenuNode, NOT_IMPLEMENTED};
+use orion_engine::{catalog, cmd::command_specs};
+use orion_ui_egui::menus::{self, MenuNode, NOT_IMPLEMENTED};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -66,7 +66,7 @@ fn menu_commands() -> HashSet<String> {
 fn every_command_has_a_ui_path() {
     let src = ui_source();
     let in_menus = menu_commands();
-    let app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
+    let app = orion_ui_egui::SoundApp::new(orion_engine::Engine::default(), None, orion_ui_egui::Services::default());
     let mut unreached = Vec::new();
     let mut stale = Vec::new();
     for c in command_specs() {
@@ -112,7 +112,7 @@ fn every_ruler_can_be_shown_and_hidden_from_the_view_menu() {
     }
     let mut paths = Vec::new();
     leaves(&menus::tree(), &mut paths);
-    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
+    let mut app = orion_ui_egui::SoundApp::new(orion_engine::Engine::default(), None, orion_ui_egui::Services::default());
     app.run("view.ruler_all", serde_json::json!({})).unwrap();
     let mut left = app.engine.session().edit.rulers.clone();
     for path in &paths {
@@ -172,7 +172,7 @@ fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
     let id = menus::command_for_path(path, &menus::ui_aliases());
     assert_eq!(id.as_deref(), Some("clip.remove_sync_point"));
 
-    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let mut app = orion_ui_egui::SoundApp::new(orion_engine::demo::demo_engine(), None, orion_ui_egui::Services::default());
     app.engine.execute("edit.select", &serde_json::json!({"tracks": ["Kick"], "start": {"seconds": 12.0}})).unwrap();
     assert!(!menus::item_state(&app, path, id.as_deref()).0, "the selected Kick clip has no sync point yet");
     app.engine.execute("clip.identify_sync_point", &serde_json::json!({})).unwrap();
@@ -191,7 +191,7 @@ fn monitor_input_on_record_enabled_tracks_follows_low_latency_monitoring_and_sho
     let path = &options.children[at + 1].path;
     assert_eq!(menus::command_for_path(path, &menus::ui_aliases()).as_deref(), Some(id));
 
-    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let mut app = orion_ui_egui::SoundApp::new(orion_engine::demo::demo_engine(), None, orion_ui_egui::Services::default());
     let (enabled, checked) = menus::item_state(&app, path, Some(id));
     assert!(enabled);
     assert!(!checked, "off by default");

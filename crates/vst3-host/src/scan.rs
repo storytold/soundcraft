@@ -1,7 +1,7 @@
 //! Finding VST3 plugins on disk (safe, pure `std::fs`), resolving bundles to their binaries and
-//! mapping VST3 sub-categories to SoundCraft categories.
+//! mapping VST3 sub-categories to Orion-Studio categories.
 
-use soundcraft_dsp::Category;
+use orion_dsp::Category;
 use std::path::{Path, PathBuf};
 
 /// Directory recursion limit while scanning (vendors nest folders, never deeply).
@@ -251,7 +251,7 @@ pub fn split_sub_categories(s: &str) -> Vec<String> {
     s.split('|').map(str::trim).filter(|t| !t.is_empty()).take(32).map(str::to_string).collect()
 }
 
-/// Maps VST3 sub-categories (`Fx|EQ`, `Instrument|Synth`, …) to a SoundCraft insert-menu category.
+/// Maps VST3 sub-categories (`Fx|EQ`, `Instrument|Synth`, …) to a Orion-Studio insert-menu category.
 pub fn category_from_sub_categories<S: AsRef<str>>(subs: &[S]) -> Category {
     let has = |names: &[&str]| subs.iter().any(|f| names.iter().any(|n| f.as_ref().eq_ignore_ascii_case(n)));
     if is_instrument(subs) {
@@ -309,7 +309,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-scan-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-scan-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -386,7 +386,7 @@ mod tests {
     fn only_the_harness_switch_leaves_out_the_system_folders() {
         let extra = std::env::join_paths(["/opt/vst-a", "/opt/vst-b"]).unwrap();
         let env = |k: &str| match k {
-            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
+            "ORION_NO_SYSTEM_PLUGINS" => Some("1".into()),
             "HOME" => Some("/home/u".into()),
             "VST3_PATH" => Some(extra.clone()),
             _ => None,
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn macos_paths_cover_documented_locations_in_order() {
-        let exe = PathBuf::from("/Applications/Orion-Studio.app/Contents/MacOS/soundcraft");
+        let exe = PathBuf::from("/Applications/Orion-Studio.app/Contents/MacOS/orion-studio");
         let global_and_app = vec![
             PathBuf::from("/Library/Audio/Plug-Ins/VST3"),
             PathBuf::from("/Network/Library/Audio/Plug-Ins/VST3"),
@@ -416,7 +416,7 @@ mod tests {
     fn macos_paths_without_a_bundle_keep_only_standard_directories() {
         let globals = vec![PathBuf::from("/Library/Audio/Plug-Ins/VST3"), PathBuf::from("/Network/Library/Audio/Plug-Ins/VST3")];
         assert_eq!(search_paths(Os::MacOs, None, None, None, None, None), globals);
-        for exe in ["/usr/local/bin/soundcraft", "/tmp/MacOS/soundcraft", "/tmp/Contents/bin/soundcraft"] {
+        for exe in ["/usr/local/bin/orion-studio", "/tmp/MacOS/orion-studio", "/tmp/Contents/bin/orion-studio"] {
             assert_eq!(search_paths(Os::MacOs, None, None, None, None, Some(exe.into())), globals);
         }
         let mut with_home = vec![PathBuf::from("/Users/u/Library/Audio/Plug-Ins/VST3")];
@@ -432,7 +432,7 @@ mod tests {
             Some("D:/Program Files/Common Files".into()),
             Some("D:/Program Files (x86)/Common Files".into()),
             Some("C:/Users/u/AppData/Local".into()),
-            Some("D:/Orion-Studio/soundcraft.exe".into()),
+            Some("D:/Orion-Studio/orion-studio.exe".into()),
         );
         assert_eq!(
             paths,
@@ -449,7 +449,7 @@ mod tests {
     fn windows_paths_handle_missing_values_and_shared_common_directory() {
         assert!(search_paths(Os::Windows, None, None, None, None, None).is_empty());
         assert_eq!(
-            search_paths(Os::Windows, None, None, None, None, Some("C:/Orion-Studio/soundcraft.exe".into())),
+            search_paths(Os::Windows, None, None, None, None, Some("C:/Orion-Studio/orion-studio.exe".into())),
             vec![PathBuf::from("C:/Orion-Studio/VST3")]
         );
         let common = PathBuf::from("C:/Program Files (x86)/Common Files");
@@ -467,7 +467,7 @@ mod tests {
                 ("COMMONPROGRAMFILES(X86)", "C:/Program Files (x86)/Common Files".into()),
                 ("LOCALAPPDATA", "C:/Users/u/AppData/Local".into()),
             ]),
-            Some("C:/Orion-Studio/soundcraft.exe".into()),
+            Some("C:/Orion-Studio/orion-studio.exe".into()),
         );
         assert_eq!(
             paths,
@@ -493,7 +493,7 @@ mod tests {
         let paths = default_search_paths_with(
             Os::Unix,
             env_from(vec![("HOME", "/home/u".into()), ("VST3_PATH", vst3_path)]),
-            Some("/opt/Orion-Studio/soundcraft".into()),
+            Some("/opt/Orion-Studio/orion-studio".into()),
         );
         assert_eq!(
             paths,
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn unix_paths_cover_documented_locations_in_order() {
-        let exe = PathBuf::from("/opt/Orion-Studio/soundcraft");
+        let exe = PathBuf::from("/opt/Orion-Studio/orion-studio");
         let globals = vec![
             PathBuf::from("/usr/lib64/vst3"),
             PathBuf::from("/usr/lib/vst3"),

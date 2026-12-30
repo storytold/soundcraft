@@ -1,5 +1,5 @@
 [package]
-name = "soundcraft-valvra"
+name = "orion-valvra"
 description = "The tube, transformer and tape models of Valvra, for the preamp of each mixer strip"
 version.workspace = true
 edition.workspace = true

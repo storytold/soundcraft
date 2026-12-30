@@ -1,8 +1,8 @@
 //! Clicking the toolbar's Sub counter offers the time formats, as the Main counter does (#1374).
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, vec2};
-use soundcraft_time::TimeFormat;
-use soundcraft_ui_egui::{Services, SoundApp};
+use orion_time::TimeFormat;
+use orion_ui_egui::{Services, SoundApp};
 
 struct Rig {
     ctx: egui::Context,
@@ -12,12 +12,9 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let mut r = Rig {
-            ctx: egui::Context::default(),
-            app: SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()),
-            shapes: Vec::new(),
-        };
-        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        let mut r =
+            Rig { ctx: egui::Context::default(), app: SoundApp::new(orion_engine::Engine::default(), None, Services::default()), shapes: Vec::new() };
+        orion_ui_egui::framework::install_headless(&r.ctx);
         r.frames(4);
         r
     }

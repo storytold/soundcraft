@@ -4,13 +4,13 @@ use egui::accesskit::{Action, Role, Toggled};
 use egui::{Key, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -152,7 +152,7 @@ fn tab_passes_what_only_the_pointer_works() {
     }
     assert!(!silent_stop_at(&h, pos2(800.0, 350.0)), "a track's lane");
 
-    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "setup.preferences", "Setup > Preferences...");
+    orion_ui_egui::menus::invoke_menu(h.state_mut(), "setup.preferences", "Setup > Preferences...");
     h.run_steps(4);
     assert!(h.query_by_role_and_label(Role::Window, "Orion-Studio Preferences").is_some());
     assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Preferences");
@@ -176,7 +176,7 @@ fn with_plugin_window(plugin: &str) -> (Harness<'static, SoundApp>, u64, usize) 
         .session()
         .tracks
         .iter()
-        .filter(|t| t.clips().iter().any(soundcraft_model::Clip::is_audio))
+        .filter(|t| t.clips().iter().any(orion_model::Clip::is_audio))
         .find_map(|t| Some((t.id.0, t.mixer.inserts.iter().position(Option::is_none)?)))
         .expect("a free insert slot");
     h.state_mut().run("mix.insert", json!({"track": track, "slot": slot, "plugin": plugin})).unwrap();
@@ -193,13 +193,13 @@ fn a_plugin_setting_says_the_value_drawn_beside_it() {
         h.state_mut().run("mix.insert_param", json!({"track": track, "slot": slot, "param": param, "value": x})).unwrap();
         h.run_steps(3);
     };
-    let info = soundcraft_dsp::plugin_info("channel_strip").unwrap();
-    let switch = info.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Toggle).expect("an on/off setting");
+    let info = orion_dsp::plugin_info("channel_strip").unwrap();
+    let switch = info.params.iter().find(|p| p.unit == orion_dsp::Unit::Toggle).expect("an on/off setting");
     for x in [0.0, 1.0] {
         set(&mut h, switch.id, x);
         assert_eq!(value(&h, Role::Slider, switch.name), switch.format(x));
     }
-    let level = info.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).expect("a level");
+    let level = info.params.iter().find(|p| p.unit == orion_dsp::Unit::Db).expect("a level");
     set(&mut h, level.id, level.min);
     // The decimal separator is the system's: a comma on a Dutch Mac.
     assert_eq!(value(&h, Role::Slider, level.name).replace(',', "."), level.format(level.min), "with its unit");
@@ -255,7 +255,7 @@ fn a_clip_effect_says_its_value_with_its_unit() {
     h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
     h.state_mut().run("window.clip_effects", json!({"value": true})).unwrap();
     h.run_steps(4);
-    let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
+    let threshold = orion_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == orion_dsp::Unit::Db).unwrap();
     assert_eq!(value(&h, Role::Slider, threshold.name), threshold.format(threshold.default));
     // The gain below them says its decibels the way the compressor's decibel values do.
     assert_eq!(value(&h, Role::Slider, "Clip effects gain (dB)"), "0.0 dB");

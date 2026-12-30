@@ -1,5 +1,5 @@
 //! The control and automation launch options, as clap types, so each flag and its environment
-//! variable are declared once for `soundcraft-cli` and the desktop app. A flag wins over its
+//! variable are declared once for `orion-cli` and the desktop app. A flag wins over its
 //! variable.
 //!
 //! Parse with [`blank_env_is_unset`] applied to the arguments, so an empty variable counts as unset,
@@ -16,14 +16,14 @@ use clap::{Arg, ArgMatches, Args, Command};
 
 use crate::ControlTarget;
 
-/// The running app a client calls (`soundcraft-cli app`).
+/// The running app a client calls (`orion-cli app`).
 #[derive(Args)]
 pub struct ControlClientArgs {
     /// The app's control port or host:port
-    #[arg(long, value_name = "P", env = "SOUNDCRAFT_CONTROL_PORT", default_value = "7979", value_parser = control_target)]
+    #[arg(long, value_name = "P", env = "ORION_CONTROL_PORT", default_value = "7979", value_parser = control_target)]
     pub port: ControlTarget,
-    /// The file the app keeps its control token in (it prints it as SOUNDCRAFT_CONTROL_TOKEN_FILE=
-    /// when it starts) [default: $SOUNDCRAFT_CONTROL_TOKEN_FILE, else the app's settings or temp
+    /// The file the app keeps its control token in (it prints it as ORION_CONTROL_TOKEN_FILE=
+    /// when it starts) [default: $ORION_CONTROL_TOKEN_FILE, else the app's settings or temp
     /// folder]
     #[arg(long, value_name = "FILE")]
     pub token_file: Option<std::path::PathBuf>,
@@ -36,12 +36,12 @@ pub struct ControlServerArgs {
     /// Start the localhost JSON-lines control server on this port (0 picks a free port and prints
     /// it)
     // allow_negative_numbers makes `--control -1` a bad port rather than an unexpected argument.
-    #[arg(long, value_name = "PORT", env = "SOUNDCRAFT_CONTROL_PORT", value_parser = control_target, allow_negative_numbers = true)]
+    #[arg(long, value_name = "PORT", env = "ORION_CONTROL_PORT", value_parser = control_target, allow_negative_numbers = true)]
     pub control: Option<ControlTarget>,
 }
 
-/// A [`ControlTarget`], for clap's `value_parser`: `soundcraft-cli app --port`,
-/// `soundcraft --control`, and SOUNDCRAFT_CONTROL_PORT, which may carry spaces.
+/// A [`ControlTarget`], for clap's `value_parser`: `orion-cli app --port`,
+/// `orion-studio --control`, and ORION_CONTROL_PORT, which may carry spaces.
 pub fn control_target(s: &str) -> Result<ControlTarget, NotATarget> {
     let (host, port) = host_and_port(s.trim())?;
     Ok(ControlTarget { host: host.map(str::to_owned), port })
@@ -72,7 +72,7 @@ pub fn long_version() -> &'static str {
     LONG.get_or_init(|| format!("{} ({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH))
 }
 
-/// For `Command::mut_args`: an empty or blank variable counts as unset, so `SOUNDCRAFT_CONTROL_PORT=`
+/// For `Command::mut_args`: an empty or blank variable counts as unset, so `ORION_CONTROL_PORT=`
 /// turns a fallback off without `unset`. clap would pass the empty value to the parser.
 pub fn blank_env_is_unset(arg: Arg) -> Arg {
     let blank = arg.get_env().and_then(std::env::var_os).is_some_and(|v| v.to_str().is_some_and(|v| v.trim().is_empty()));
@@ -156,7 +156,7 @@ mod tests {
 
     /// A command with one port flag backed by a variable no test sets.
     fn port_command() -> Command {
-        Command::new("t").arg(Arg::new("port").long("port").env("SOUNDCRAFT_TEST_UNSET_PORT").value_parser(control_target))
+        Command::new("t").arg(Arg::new("port").long("port").env("ORION_TEST_UNSET_PORT").value_parser(control_target))
     }
 
     #[test]
@@ -168,13 +168,13 @@ mod tests {
         let e = cmd.try_get_matches_from_mut(["t", "--port=x"]).unwrap_err();
         // As the error from the variable would read: the flag is not among the arguments.
         let var = name_env_vars(e, &cmd, &[]);
-        assert_eq!(var.get(ContextKind::InvalidArg), Some(&ContextValue::String("SOUNDCRAFT_TEST_UNSET_PORT".into())));
+        assert_eq!(var.get(ContextKind::InvalidArg), Some(&ContextValue::String("ORION_TEST_UNSET_PORT".into())));
     }
 
     #[test]
     fn blank_env_is_unset_keeps_an_unset_variable() {
-        let arg = blank_env_is_unset(Arg::new("port").env("SOUNDCRAFT_TEST_UNSET_PORT"));
-        assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new("SOUNDCRAFT_TEST_UNSET_PORT")));
+        let arg = blank_env_is_unset(Arg::new("port").env("ORION_TEST_UNSET_PORT"));
+        assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new("ORION_TEST_UNSET_PORT")));
     }
 
     #[test]

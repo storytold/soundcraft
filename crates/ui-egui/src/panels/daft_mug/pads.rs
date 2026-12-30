@@ -6,8 +6,8 @@ use super::{Cx, Page, View, choose, library, pad_command, turn_to};
 use crate::SoundApp;
 use crate::panels::midi_editor::audition;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_dsp::plugins::daft_mug::PADS;
 use serde_json::json;
-use soundcraft_dsp::plugins::daft_mug::PADS;
 
 const GAP: f32 = 14.0;
 pub(super) const VELOCITY: u8 = 100;
@@ -15,7 +15,7 @@ pub(super) const VELOCITY: u8 = 100;
 /// A pad dragged onto another.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Dragged {
-    track: soundcraft_model::TrackId,
+    track: orion_model::TrackId,
     pad: usize,
 }
 
@@ -181,7 +181,7 @@ fn paint(app: &SoundApp, ui: &Ui, cx: &Cx<'_>, view: &View, pad: usize, r: Rect,
     } else {
         style::fit(p, middle, egui::Align::Center, tr("Empty\ndrop a file or click\nthe folder icon"), style::font(13.0), DIM, 4);
     }
-    let note = soundcraft_midi::note_name(note_of(cx, pad));
+    let note = orion_midi::note_name(note_of(cx, pad));
     p.text(body.max - vec2(14.0, 15.0), Align2::RIGHT_CENTER, note, style::font(12.0), DIM);
     if let Some(at) = place.filter(|_| voices > 0) {
         let bar = Rect::from_min_max(pos2(body.left() + 14.0, body.bottom() - 7.0), pos2(body.right() - 14.0, body.bottom() - 4.0));
@@ -306,7 +306,7 @@ fn menu(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut View, pad: usiz
 
 /// The pad's colour, out of those the pads have.
 fn colours(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, pad: usize) {
-    let own = soundcraft_mix::pads::Pads::default();
+    let own = orion_mix::pads::Pads::default();
     ui.horizontal_wrapped(|ui| {
         ui.set_max_width(8.0 * 30.0);
         for i in 0..PADS {

@@ -7,11 +7,11 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::regular;
 use egui::{Align2, Color32, Rect, Stroke, Ui, pos2, vec2};
+use orion_engine::cmd::{MidiEditorTool, midi_reference_tracks};
+use orion_midi::Note;
+use orion_model::{Clip, ClipContent, ClipId, Session, TrackId};
+use orion_time::Range;
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::{MidiEditorTool, midi_reference_tracks};
-use soundcraft_midi::Note;
-use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
-use soundcraft_time::Range;
 use std::collections::BTreeMap;
 
 /// The most clips shown at once.

@@ -3,20 +3,20 @@
 
 use egui::{Shape, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_model::{Insert, TrackHeight};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{Insert, TrackHeight};
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 #[test]
 fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     for (name, kind) in [("Keys", "instrument"), ("Seq", "midi"), ("Vox", "audio"), ("Synth", "audio"), ("Verb", "aux")] {
         engine.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
     }
     let synth = engine.session().tracks.iter().find(|t| t.name == "Synth").unwrap().id;
-    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    let instrument = orion_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
     // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
-    engine.session_mut().track_mut(synth).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+    engine.session_mut().track_mut(synth).unwrap().mixer.inserts[0] = Some(orion_model::Insert::new(instrument.id));
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
@@ -24,7 +24,7 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     app.run("view.mix_section", json!({"section": "inserts"})).unwrap();
     assert!(!app.ui.mix_views.iter().any(|v| v == "inserts"));
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -51,16 +51,16 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
 /// A filled instrument slot's name starts with the plugin name it shows, then says whose it is.
 #[test]
 fn instrument_slot_is_named_by_the_plugin_it_shows() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
     let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
     engine.execute("mix.instrument", &json!({"track": seq.0, "plugin": "subtractive_synth"})).unwrap();
-    let shown = soundcraft_dsp::plugin_info("subtractive_synth").unwrap().short_name;
+    let shown = orion_dsp::plugin_info("subtractive_synth").unwrap().short_name;
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -83,7 +83,7 @@ fn an_instrument_slot_opens_its_menu_from_the_keyboard() {
     // The menu lists the built-in instruments under this entry.
     let search = "Built-in";
     for key in [(egui::Modifiers::SHIFT, egui::Key::F10), (egui::Modifiers::NONE, egui::Key::Menu)] {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
         let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
         // A built-in instrument: a click opens its plugin window, so its menu is a right-click or a key away.
@@ -92,12 +92,12 @@ fn an_instrument_slot_opens_its_menu_from_the_keyboard() {
         app.run("window.mix", json!({})).unwrap();
         app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
         let mut h = egui_kittest::Harness::builder()
-            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .with_context_setup(orion_ui_egui::framework::install_headless)
             .with_size(vec2(1600.0, 1000.0))
             .build_ui_state(
                 |ui, app: &mut SoundApp| {
                     app.logic(ui.ctx());
-                    soundcraft_ui_egui::mix_window::show(app, ui);
+                    orion_ui_egui::mix_window::show(app, ui);
                 },
                 app,
             );
@@ -133,7 +133,7 @@ fn an_instrument_slot_opens_its_menu_from_the_keyboard() {
 
 /// `window` with an instrument track that plays `plugin`, and the pointer resting on the slot, which has to show `name`.
 fn pointing_at_slot(window: MainWindow, plugin: &str, name: &str) -> egui_kittest::Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
     let keys = &mut engine.session_mut().tracks[0];
     keys.instrument = Some(Insert::new(plugin));
@@ -142,7 +142,7 @@ fn pointing_at_slot(window: MainWindow, plugin: &str, name: &str) -> egui_kittes
     app.ui.window = window;
     app.ui.mix_views.push("instruments".into());
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -163,7 +163,7 @@ fn text(shape: &Shape) -> String {
     if let Shape::Text(t) = shape { t.galley.text().to_string() } else { String::new() }
 }
 
-const NOT_INSTALLED: &str = "clap:org.soundcraft.test.not-installed";
+const NOT_INSTALLED: &str = "clap:org.orion-studio.test.not-installed";
 
 /// Its id stands for its name, as in an insert's slot. An empty slot would say that the session has lost it.
 #[test]
@@ -191,18 +191,18 @@ fn the_hover_text_of_an_instruments_slot_names_it_in_full() {
 #[test]
 fn a_missing_sample_warning_is_shown_and_announced_in_the_mix_window() {
     use egui_kittest::kittest::NodeT;
-    use soundcraft_ui_egui::dialogs::Dialog;
+    use orion_ui_egui::dialogs::Dialog;
 
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("missing-sample-{}.json", std::process::id()));
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     for name in ["Seq", "Dest"] {
         engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
     }
-    let id = |e: &soundcraft_engine::Engine, n: &str| e.session().tracks.iter().find(|t| t.name == n).unwrap().id;
+    let id = |e: &orion_engine::Engine, n: &str| e.session().tracks.iter().find(|t| t.name == n).unwrap().id;
     let (seq, dest) = (id(&engine, "Seq"), id(&engine, "Dest"));
     engine.execute("mix.instrument", &json!({"track": seq.0, "plugin": "sampler"})).unwrap();
     // A sample this session doesn't hold, so loading the preset can't find it.
-    engine.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(soundcraft_model::SourceId(9_999));
+    engine.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(orion_model::SourceId(9_999));
     engine.execute("track.save_preset", &json!({"path": path.to_string_lossy(), "track": seq.0})).unwrap();
     engine.execute("edit.select", &json!({"tracks": [dest.0]})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
@@ -211,7 +211,7 @@ fn a_missing_sample_warning_is_shown_and_announced_in_the_mix_window() {
     let Some(Dialog::PathPrompt { path: field, .. }) = app.dialogs.open.as_mut() else { panic!("Load Track Preset asks for a path") };
     *field = path.to_string_lossy().into_owned();
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -237,15 +237,13 @@ fn a_missing_sample_warning_is_shown_and_announced_in_the_mix_window() {
 /// A long status (a long file name) wraps in a narrow Mix window rather than running off its edge.
 #[test]
 fn a_long_status_wraps_in_a_narrow_mix_window() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("window.mix", json!({})).unwrap();
     let name = "a very long sample file name that a narrow window can't show on one line".repeat(3);
     app.ui.say(format!("The sampler's sample isn't in this session: load {name}.wav again"));
     let width = 480.0;
-    let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
-        .with_size(vec2(width, 600.0))
-        .build_ui_state(
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 600.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -270,7 +268,7 @@ fn a_long_status_wraps_in_a_narrow_mix_window() {
 /// window at most, so the strips stay in view; all of it is still in its accessible text.
 #[test]
 fn a_status_of_many_lines_keeps_the_mix_window_in_view() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap();
     app.run("window.mix", json!({})).unwrap();
     let name = (1..=40).map(|i| format!("part {i}")).collect::<Vec<_>>().join("\n");
@@ -278,7 +276,7 @@ fn a_status_of_many_lines_keeps_the_mix_window_in_view() {
     app.ui.say(warning.clone());
     let height = 320.0;
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(480.0, height))
         .build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -307,15 +305,15 @@ fn a_status_of_many_lines_keeps_the_mix_window_in_view() {
 /// in the status and its live region, rather than look like a whole save.
 #[test]
 fn saving_a_preset_without_its_samples_audio_says_so() {
-    use soundcraft_ui_egui::dialogs::Dialog;
+    use orion_ui_egui::dialogs::Dialog;
 
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("incomplete-sample-{}.json", std::process::id()));
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
     let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
     engine.execute("mix.instrument", &json!({"track": seq.0, "plugin": "sampler"})).unwrap();
     // A sample with no audio here, as when its file couldn't be read.
-    engine.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(soundcraft_model::SourceId(9_999));
+    engine.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(orion_model::SourceId(9_999));
     engine.execute("edit.select", &json!({"tracks": [seq.0]})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.mix", json!({})).unwrap();
@@ -323,7 +321,7 @@ fn saving_a_preset_without_its_samples_audio_says_so() {
     let Some(Dialog::PathPrompt { path: field, .. }) = app.dialogs.open.as_mut() else { panic!("Save Track Preset asks for a path") };
     *field = path.to_string_lossy().into_owned();
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {

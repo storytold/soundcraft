@@ -1,16 +1,16 @@
-# SoundCraft — the desktop app (`soundcraft`) and the CLI/MCP server (`soundcraft-cli`), built from this
+# Orion-Studio — the desktop app (`orion-studio`) and the CLI/MCP server (`orion-cli`), built from this
 # repository:
 #
-#   nix build          # → ./result/bin/soundcraft, ./result/bin/soundcraft-cli
+#   nix build          # → ./result/bin/orion-studio, ./result/bin/orion-cli
 #
 # Kept in step with the release workflow (.github/workflows/release.yml) and packaging/:
 #   * `Cargo.lock` drives the dependencies (`cargoLock`), so there is no vendorHash to bump. The git
 #     sources (craft-libs, egui, winit, ...) are fetched at the revision it pins
 #     (`allowBuiltinFetchGit`);
 #   * the desktop file, hicolor icons, MIME types and AppStream metadata are the same files the
-#     .deb/.rpm ship (packaging/linux/), so `apt` and NixOS users see one identical SoundCraft;
+#     .deb/.rpm ship (packaging/linux/), so `apt` and NixOS users see one identical Orion-Studio;
 #   * `doCheck` is off: the test suite needs corpora and a GPU the Nix sandbox cannot provide
-#     (`cargo xtask ci` is the gate). `pkgs.soundcraft.overrideAttrs { doCheck = true; }` runs it.
+#     (`cargo xtask ci` is the gate). `pkgs.orion-studio.overrideAttrs { doCheck = true; }` runs it.
 #
 # Everything in the product is pure Rust, so this needs no build system beyond cargo plus the
 # libraries winit/wgpu `dlopen` at run time (see `runtimeLibs`).
@@ -65,7 +65,7 @@ let
   isLinux = stdenv.hostPlatform.isLinux;
 
   # AppStream id: also the desktop file name, and the icon name in share/icons/hicolor.
-  appId = "ai.storyteller.soundcraft";
+  appId = "io.github.declic29.orion-studio";
 
   # Libraries the binaries open at run time with dlopen(): nothing links them, so no RPATH points at
   # them. winit loads libwayland-client, libxkbcommon(-x11) and the X11 libraries; wgpu loads the
@@ -84,15 +84,15 @@ let
     dbus
   ];
 
-  # The two native binaries. The wasm app (apps/soundcraft-web) is built by `cargo xtask`, not here.
+  # The two native binaries. The wasm app (apps/orion-web) is built by `cargo xtask`, not here.
   binaries = [
-    "soundcraft"
-    "soundcraft-cli"
+    "orion-studio"
+    "orion-cli"
   ];
 
 in
 rustPlatform.buildRustPackage {
-  pname = "soundcraft";
+  pname = "orion-studio";
   inherit version;
 
   src = lib.cleanSourceWith {
@@ -121,9 +121,9 @@ rustPlatform.buildRustPackage {
   cargoBuildFlags = [
     "--locked"
     "-p"
-    "soundcraft"
+    "orion-studio"
     "-p"
-    "soundcraft-cli"
+    "orion-cli"
   ];
 
   doCheck = false;
@@ -140,11 +140,11 @@ rustPlatform.buildRustPackage {
     mv Cargo.lock.new Cargo.lock
   '';
 
-  # soundcraft-cli's man pages and shell completions, written by the example the .deb/.rpm use. A separate
+  # orion-cli's man pages and shell completions, written by the example the .deb/.rpm use. A separate
   # cargo run, so its dev-dependencies' features are not unified into the binaries.
   postBuild = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
     cargo run --release --locked --offline --target ${stdenv.hostPlatform.rust.rustcTargetSpec} \
-      -p soundcraft-cli --example man-and-completions -- "$NIX_BUILD_TOP/cli-docs"
+      -p orion-cli --example man-and-completions -- "$NIX_BUILD_TOP/cli-docs"
   '';
 
   strictDeps = true;
@@ -189,14 +189,14 @@ rustPlatform.buildRustPackage {
 
     if [ -d "$NIX_BUILD_TOP/cli-docs" ]; then
       installManPage "$NIX_BUILD_TOP"/cli-docs/*.1
-      installShellCompletion --cmd soundcraft-cli \
-        --bash "$NIX_BUILD_TOP/cli-docs/soundcraft-cli.bash" \
-        --zsh "$NIX_BUILD_TOP/cli-docs/_soundcraft-cli" \
-        --fish "$NIX_BUILD_TOP/cli-docs/soundcraft-cli.fish"
+      installShellCompletion --cmd orion-cli \
+        --bash "$NIX_BUILD_TOP/cli-docs/orion-cli.bash" \
+        --zsh "$NIX_BUILD_TOP/cli-docs/_orion-cli" \
+        --fish "$NIX_BUILD_TOP/cli-docs/orion-cli.fish"
     fi
 
     # Licences for everything embedded in the binaries.
-    doc=$out/share/doc/soundcraft
+    doc=$out/share/doc/orion-studio
     for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md assets/*/OFL*.txt assets/*/LICENSE-*.txt; do
       if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
     done
@@ -221,11 +221,11 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "Digital audio workstation";
     longDescription = ''
-      SoundCraft is a digital audio workstation: multi-track recording, editing, mixing and
-      plug-ins. It ships with soundcraft-cli, a headless renderer, command runner and MCP server for
+      Orion-Studio is a digital audio workstation: multi-track recording, editing, mixing and
+      plug-ins. It ships with orion-cli, a headless renderer, command runner and MCP server for
       AI agents.
     '';
-    homepage = "https://getartcraft.com/apps/soundcraft";
+    homepage = "https://getartcraft.com/apps/orion-studio";
     license = with lib.licenses; [
       mit
       asl20
@@ -234,6 +234,6 @@ rustPlatform.buildRustPackage {
     sourceProvenance = with lib.sourceTypes; [ fromSource ];
     platforms = lib.platforms.linux;
     # `nix run` and the desktop entry both start the GUI.
-    mainProgram = "soundcraft";
+    mainProgram = "orion-studio";
   };
 }

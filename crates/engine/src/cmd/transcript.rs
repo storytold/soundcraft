@@ -1,11 +1,11 @@
-//! The words of recordings, written down by `soundcraft-transcribe` (which the app runs off the UI thread). They belong to the
+//! The words of recordings, written down by `orion-transcribe` (which the app runs off the UI thread). They belong to the
 //! sound file, not to a clip: every clip that plays the same part shows them, wherever it is cut, moved or copied to.
 
 use super::{CommandSpec, bad};
 use crate::{Engine, Result, cmd};
+use orion_model::{Clip, ClipContent, ClipId, Session, SourceId};
+use orion_time::{Range, Samples};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId};
-use soundcraft_time::{Range, Samples};
 use std::fmt::Write as _;
 
 /// Words of the file `source`, from `start` to `end` in its samples.
@@ -222,7 +222,7 @@ fn export(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
 
     fn session() -> (Engine, ClipId) {
         let mut e = Engine::default();
@@ -230,7 +230,7 @@ mod tests {
         let rate = s.sample_rate.hz();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
         let buf = AudioBuffer { sample_rate: rate, channels: vec![vec![0.1; rate as usize * 20]] };
-        let source = crate::io::add_source(s, "vox.wav", buf, None, soundcraft_model::FileFormat::Wav);
+        let source = crate::io::add_source(s, "vox.wav", buf, None, orion_model::FileFormat::Wav);
         let id = s.new_clip_id();
         let hz = i64::from(rate);
         crate::edit::place_clip(s, t, Clip::audio(id, "Vox", source, hz, hz * 4, hz * 10));

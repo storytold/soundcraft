@@ -1,11 +1,11 @@
 //! A send's level automation is read at every sample, like the volume of its track: a curve sounds the same in
 //! playback, whatever the size of the blocks, and in a bounce. A send's fader that is moved during playback ramps.
 use craft_audio::AudioBuffer;
-use soundcraft_mix::{LFE_LOWPASS_KEY, MixEngine, render_range};
-use soundcraft_model::{
+use orion_mix::{LFE_LOWPASS_KEY, MixEngine, render_range};
+use orion_model::{
     AutoParam, AutomationMode, AutomationPoint, ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, SurroundPan, TrackId, TrackKind,
 };
-use soundcraft_time::Range;
+use orion_time::Range;
 use std::sync::Arc;
 
 const LEN: i64 = 4096;
@@ -162,7 +162,7 @@ fn has_level(what: &str, heard: &[Vec<f32>], unity: &[Vec<f32>], db: impl Fn(usi
     assert!(unity.iter().flatten().any(|x| x.abs() > 0.05), "{what}: the send is heard");
     for (c, (heard, unity)) in heard.iter().zip(unity).enumerate() {
         for (i, (heard, unity)) in heard.iter().zip(unity).enumerate() {
-            let want = unity * soundcraft_dsp::db_to_gain(db(i));
+            let want = unity * orion_dsp::db_to_gain(db(i));
             assert!((heard - want).abs() < 1e-4, "{what}, channel {c}, sample {i}: {heard}, not {want}");
         }
     }

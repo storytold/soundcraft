@@ -5,9 +5,9 @@ use super::input::place_insertion;
 use super::layout::{sample_at, x_of};
 use super::tracks::FolderPreview;
 use super::{Gesture, Pos2, Rect, Samples, Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, pos2, rgb};
-use soundcraft_engine::cmd::folder_block as engine;
-use soundcraft_model::ClipId;
-use soundcraft_time::Range;
+use orion_engine::cmd::folder_block as engine;
+use orion_model::ClipId;
+use orion_time::Range;
 
 /// How near a block's edge a press takes the edge, as on a clip.
 const EDGE: f32 = 6.0;
@@ -211,7 +211,7 @@ pub(super) fn release(app: &mut SoundApp, drag: &BlockDrag) {
     if drag.part != Part::Body {
         let spot = Spot::trim_block(drag.folder, drag.block.clone(), drag.part == Part::Start, drag.edge().saturating_add(drag.by), s);
         spot_or_run(app, Some(spot));
-    } else if s.edit.edit_mode == soundcraft_model::EditMode::Spot {
+    } else if s.edit.edit_mode == orion_model::EditMode::Spot {
         if let Some(why) = engine::move_refusal(s, &drag.block) {
             refuse_drop(app, crate::localization::error_text(why));
             return;
@@ -233,7 +233,7 @@ mod tests {
     /// letting go drops it.
     #[test]
     fn a_block_held_past_the_edge_is_drawn_where_it_would_land() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         app.run("track.move_to_new_folder", json!({"tracks": ["Kick", "Snare", "Hats"], "name": "Drums"})).unwrap();
         app.run("track.folder_toggle", json!({"track": "Drums", "open": false})).unwrap();
         app.run("window.edit", json!({})).unwrap();

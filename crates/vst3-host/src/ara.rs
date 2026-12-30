@@ -12,8 +12,8 @@ use crate::ffi::ara_host::{Bound, Document, Role, collect_documents, lanes};
 use crate::plugin::Vst3Plugin;
 use crate::registry;
 use archive::{is_ara_state, view_state};
-use soundcraft_dsp::ara::{AraNotes, AraRenderer, AraRequest, AraTrack};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, PluginStateReader, Transport};
+use orion_dsp::ara::{AraNotes, AraRenderer, AraRequest, AraTrack};
+use orion_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, PluginStateReader, Transport};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -377,7 +377,7 @@ impl PluginEditor for AraEditor {
         asked
     }
 
-    fn picture(&mut self) -> Option<soundcraft_dsp::WindowPicture> {
+    fn picture(&mut self) -> Option<orion_dsp::WindowPicture> {
         let mut out = None;
         self.with_view(|v| out = v.editor.picture());
         out

@@ -13,5 +13,5 @@ fail-fast = false
 # craft-libs#10525, which makes the file without PowerShell.
 [[profile.platform.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(soundcraft-automation) & test(/^control_token::tests::/)'
+filter = 'package(orion-automation) & test(/^control_token::tests::/)'
 retries = 2

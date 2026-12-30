@@ -5,8 +5,8 @@ use super::word as tr;
 use super::{Cx, Page, View, sound, turn_to};
 use crate::SoundApp;
 use egui::{Align2, Rect, Ui, pos2, vec2};
+use orion_dsp::plugins::daft_mug::INFO;
 use serde_json::json;
-use soundcraft_dsp::plugins::daft_mug::INFO;
 
 /// The way back to the pads, and the page's title. The room under them.
 pub(super) fn top(ui: &Ui, cx: &Cx<'_>, view: &mut View, r: Rect, title: &str) -> Rect {

@@ -1,5 +1,5 @@
 use super::*;
-use soundcraft_model::{ChannelFormat, Source, SourceId, TrackKind};
+use orion_model::{ChannelFormat, Source, SourceId, TrackKind};
 
 fn session_with_clip() -> (Session, TrackId) {
     let mut s = Session::default();
@@ -11,7 +11,7 @@ fn session_with_clip() -> (Session, TrackId) {
         channels: 1,
         frames: 10_000,
         sample_rate: 48_000,
-        format: soundcraft_model::FileFormat::Wav,
+        format: orion_model::FileFormat::Wav,
         media_identity: None,
         original_media_identity: None,
         reference: Default::default(),
@@ -34,7 +34,7 @@ fn converted_files(frames: usize) -> impl Iterator<Item = (Session, SourceId, u3
     [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (22_050, 96_000)].into_iter().map(move |(from, to)| {
         let mut s = Session { sample_rate: SampleRate::new(to).unwrap(), ..Session::default() };
         let audio = craft_audio::AudioBuffer { sample_rate: from, channels: vec![vec![0.5; frames]] };
-        let file = crate::io::add_source(&mut s, "a", audio, None, soundcraft_model::FileFormat::Wav);
+        let file = crate::io::add_source(&mut s, "a", audio, None, orion_model::FileFormat::Wav);
         (s, file, from)
     })
 }
@@ -126,7 +126,7 @@ fn the_pieces_of_a_clip_go_on_in_its_file_at_another_sample_rate() {
 fn clips_of_less_than_a_sample_do_not_overlap_their_neighbour_at_another_sample_rate() {
     let mut s = Session { sample_rate: SampleRate::new(48_000).unwrap(), ..Session::default() };
     let audio = craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.5; 1_000]] };
-    let file = crate::io::add_source(&mut s, "a", audio, None, soundcraft_model::FileFormat::Wav);
+    let file = crate::io::add_source(&mut s, "a", audio, None, orion_model::FileFormat::Wav);
     for lengths in [vec![1, 1, 1, 1], vec![1, 5, 1, 7, 1, 1], vec![3, 1, 1, 1, 9], vec![1, 1]] {
         for first in 0..4 {
             let mut at = first;

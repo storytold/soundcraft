@@ -1,6 +1,6 @@
 //! Automation lanes and modes.
 
-use crate::soundcraft_time::Samples;
+use crate::orion_time::Samples;
 
 /// Automation modes (per track).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]

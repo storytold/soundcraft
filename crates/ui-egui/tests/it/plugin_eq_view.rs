@@ -7,9 +7,9 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::TrackId;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
 
 const SLOT: usize = 4;
@@ -21,13 +21,13 @@ fn harness() -> (Harness<'static, SoundApp>, TrackId) {
 
 /// [`harness`] with `step` seconds between frames.
 fn harness_at(step: f32) -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let track = app.engine.session().tracks[0].id;
     app.engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "eq_7band"})).unwrap();
     app.ui.plugin_windows = vec![(track, SLOT)];
     let mut h = Harness::builder()
         .with_step_dt(step)
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -45,7 +45,7 @@ fn harness_at(step: f32) -> (Harness<'static, SoundApp>, TrackId) {
 fn params(h: &Harness<'_, SoundApp>, track: TrackId) -> BTreeMap<&'static str, f32> {
     let session = h.state().engine.session();
     let insert = session.track(track).and_then(|t| t.mixer.inserts[SLOT].clone()).unwrap();
-    let info = soundcraft_dsp::plugin_info("eq_7band").unwrap();
+    let info = orion_dsp::plugin_info("eq_7band").unwrap();
     info.params.iter().map(|p| (p.id, insert.params.get(p.id).copied().unwrap_or(p.default))).collect()
 }
 
@@ -134,7 +134,7 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
             assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
         }
         assert_eq!(h.state().engine.undo_history().len(), steps + 1);
-        let insertion = soundcraft_time::Range::point(12_345);
+        let insertion = orion_time::Range::point(12_345);
         h.state_mut().engine.session_mut().edit.selection = insertion;
         h.state_mut().engine.execute("view.waveform_zoom", &json!({"value": 3.0})).unwrap();
         h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": 512.0})).unwrap();
@@ -327,7 +327,7 @@ fn a_drag_let_go_where_it_began_keeps_an_edit_made_during_it() {
 #[test]
 fn a_drag_held_at_a_bands_end_adds_no_undo_step() {
     let (mut h, track) = harness();
-    let end = soundcraft_dsp::plugin_info("eq_7band").and_then(|info| info.param("hpf_freq")).unwrap().max;
+    let end = orion_dsp::plugin_info("eq_7band").and_then(|info| info.param("hpf_freq")).unwrap().max;
     h.state_mut()
         .engine
         .execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"hpf_freq": end, "high_shelf_freq": 16000.0}}))
@@ -680,7 +680,7 @@ fn a_focused_band_shows_a_ring_on_the_graph() {
 #[test]
 fn every_parameter_is_on_show_low_cut_on_the_left_and_high_cut_on_the_right() {
     let (mut h, track) = harness();
-    let info = soundcraft_dsp::plugin_info("eq_7band").unwrap();
+    let info = orion_dsp::plugin_info("eq_7band").unwrap();
     for notch in [false, true] {
         let types = json!({"hpf_type": f32::from(notch), "lpf_type": f32::from(notch)});
         h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": types})).unwrap();
@@ -691,7 +691,7 @@ fn every_parameter_is_on_show_low_cut_on_the_left_and_high_cut_on_the_right() {
             let hidden = if notch { ["hpf_slope", "lpf_slope"] } else { ["hpf_q", "lpf_q"] };
             if hidden.contains(&p.id) {
                 assert!(h.query_all_by(|n| n.label().is_some_and(|l| l.contains(p.name))).next().is_none(), "{} has no effect now", p.name);
-            } else if p.unit == soundcraft_dsp::Unit::Toggle {
+            } else if p.unit == orion_dsp::Unit::Toggle {
                 controls.push((p.name.to_string(), h.get_by_role_and_label(Role::CheckBox, p.name).rect()));
             } else if p.choices.is_empty() {
                 controls.push((p.name.to_string(), h.get_by_role_and_label(Role::Slider, p.name).rect()));

@@ -6,26 +6,25 @@ use egui::os::OperatingSystem;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use orion_engine::file_access::AutomationRoots;
+use orion_ui_egui::control::AgentScope;
+use orion_ui_egui::{ControlRequest, Services, SoundApp, keymap, windows};
 use serde_json::json;
-use soundcraft_engine::file_access::AutomationRoots;
-use soundcraft_ui_egui::control::AgentScope;
-use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, keymap, windows};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
 
 fn demo() -> SoundApp {
-    SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default())
+    SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default())
 }
 
 fn press(h: &mut Harness<'_, SoundApp>, mods: Modifiers, key: Key) {
@@ -55,7 +54,7 @@ fn keys_taken_from_another_command_run_the_new_one_only() {
     assert_eq!(r["replaced"], "session.save", "the command that had the keys is named");
     assert_eq!(app.run("ui.shortcut", json!({"command": "session.save"})).unwrap()["shortcut"], json!(null), "and shows none now");
     let mut h = harness(app);
-    let (mods, key) = soundcraft_ui_egui::shortcuts::parse(save).unwrap();
+    let (mods, key) = orion_ui_egui::shortcuts::parse(save).unwrap();
     press(&mut h, mods, key);
     assert!(h.state().ui.show_shortcuts, "the keys open the window");
     assert!(h.state().dialogs.open.is_none(), "and Save did not run: it would ask where to save the demo");
@@ -96,7 +95,7 @@ fn a_letter_given_to_a_command_types_into_the_list_that_has_the_keyboard_focus()
 fn a_cleared_shortcut_runs_nothing() {
     let mut app = demo();
     let mix = keymap::default_of("window.mix").unwrap();
-    let (mods, key) = soundcraft_ui_egui::shortcuts::parse(mix).unwrap();
+    let (mods, key) = orion_ui_egui::shortcuts::parse(mix).unwrap();
     let mut h = harness(demo());
     let before = h.state().ui.window;
     press(&mut h, mods, key);
@@ -169,8 +168,7 @@ fn set_field(h: &mut Harness<'_, SoundApp>, field: &str, value: &str) {
 
 /// The name of the cell that shows a command's shortcut and, chosen, waits for a new one.
 fn cell(h: &Harness<'_, SoundApp>, id: &str) -> String {
-    let keys =
-        h.state().ui.shortcuts.shortcut_of(id).map_or_else(|| "None".to_owned(), |s| soundcraft_ui_egui::shortcuts::display_shortcut(&s, false));
+    let keys = h.state().ui.shortcuts.shortcut_of(id).map_or_else(|| "None".to_owned(), |s| orion_ui_egui::shortcuts::display_shortcut(&s, false));
     format!("{}: {keys}", keymap::label_of(id))
 }
 
@@ -220,7 +218,7 @@ fn escape_leaves_the_shortcut_as_it_was() {
 #[test]
 fn keys_another_command_has_are_taken_only_when_the_person_says_so() {
     let save = keymap::default_of("session.save").unwrap();
-    let (mods, key) = soundcraft_ui_egui::shortcuts::parse(save).unwrap();
+    let (mods, key) = orion_ui_egui::shortcuts::parse(save).unwrap();
     for (answer, taken) in [("Undo Changes", false), ("Take It", true)] {
         let mut h = dialog(demo(), "window.shortcuts");
         edit(&mut h, "window.shortcuts");
@@ -383,8 +381,8 @@ fn ok_keeps_the_shortcuts_the_ui_state_was_set_to_while_the_dialog_was_open() {
 fn a_command_that_only_opens_a_dialog_opens_it_from_the_keys_it_was_given() {
     for id in ["ui.clip_gain_dialog", "ui.new_tracks_dialog", "ui.bounce_dialog"] {
         let mut app = demo();
-        let audio = |t: &soundcraft_model::Track| {
-            t.playlist().and_then(|p| p.clips.first()).filter(|c| matches!(c.content, soundcraft_model::ClipContent::Audio { .. })).map(|c| c.id)
+        let audio = |t: &orion_model::Track| {
+            t.playlist().and_then(|p| p.clips.first()).filter(|c| matches!(c.content, orion_model::ClipContent::Audio { .. })).map(|c| c.id)
         };
         let clip = app.engine.session().tracks.iter().find_map(audio).unwrap();
         app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
@@ -410,7 +408,7 @@ fn zoom_toggle_from_other_keys_zooms_as_its_menu_item_does() {
         if by_keys {
             press(&mut h, CMD_ALT, Key::K);
         } else {
-            soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "");
+            orion_ui_egui::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "");
             h.run_steps(3);
         }
         assert!(h.state().engine.session().edit.zoom_toggle.is_some());
@@ -457,9 +455,7 @@ fn a_cleared_track_height_shortcut_runs_nothing_off_macos_either() {
             let keys =
                 [true, false].map(|pressed| egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: ctrl });
             let events = [egui::Event::ModifiersChanged(ctrl)].into_iter().chain(keys).collect();
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(app, ui.ctx()))
-                .textures_delta
-                .clear();
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| orion_ui_egui::shortcuts::handle(app, ui.ctx())).textures_delta.clear();
         };
         let track = app.engine.session().tracks[0].id;
         app.run("edit.select", json!({"tracks": [track]})).unwrap();
@@ -486,9 +482,7 @@ fn an_older_clipboard_chord_can_be_given_away_on_windows() {
     let keys =
         [true, false].map(|pressed| egui::Event::Key { key: Key::Insert, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT });
     let events = [egui::Event::ModifiersChanged(Modifiers::SHIFT)].into_iter().chain(keys).collect();
-    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
-        .textures_delta
-        .clear();
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| orion_ui_egui::shortcuts::handle(&mut app, ui.ctx())).textures_delta.clear();
     assert!(app.ui.show_shortcuts, "Shift+Insert opens the window it was given to");
     assert!(!app.engine.can_undo(), "and pastes nothing");
 }
@@ -561,7 +555,7 @@ fn the_ctrl_arrows_are_taken_from_the_command_that_has_them_off_macos() {
 #[test]
 fn ctrl_arrows_taken_in_the_dialog_go_back_when_their_command_is_reset() {
     for (os, id) in [OperatingSystem::Windows, OperatingSystem::Nix].into_iter().flat_map(|os| CTRL_ARROWS.map(|id| (os, id))) {
-        let (default, key) = soundcraft_ui_egui::shortcuts::parse(keymap::default_of(id).unwrap()).unwrap();
+        let (default, key) = orion_ui_egui::shortcuts::parse(keymap::default_of(id).unwrap()).unwrap();
         // Without `ctrl`, which the dialog's field reads as a key of its own in a test that runs on a Mac.
         let mods = Modifiers { command: true, ctrl: false, ..default };
         let mut h = harness(demo());
@@ -586,7 +580,7 @@ fn ctrl_arrows_taken_in_the_dialog_go_back_when_their_command_is_reset() {
 fn host_press(ctx: &egui::Context, app: &mut SoundApp, key: Key, physical: Key, modifiers: Modifiers) {
     let keys = [true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(physical), pressed, repeat: false, modifiers });
     let events = [egui::Event::ModifiersChanged(modifiers)].into_iter().chain(keys).collect();
-    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(app, ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| orion_ui_egui::shortcuts::handle(app, ui.ctx())).textures_delta.clear();
 }
 
 /// Some commands run by a second key too, or by their own as the platform spells it. A command without its shortcut has
@@ -677,9 +671,7 @@ fn holding_shifted_punctuation_given_to_a_zoom_repeats_it() {
         let key =
             egui::Event::Key { key: Key::Questionmark, physical_key: Some(Key::Slash), pressed: true, repeat: false, modifiers: Modifiers::SHIFT };
         let events = vec![egui::Event::ModifiersChanged(Modifiers::SHIFT), key];
-        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
-            .textures_delta
-            .clear();
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| orion_ui_egui::shortcuts::handle(&mut app, ui.ctx())).textures_delta.clear();
         let now = app.engine.session().edit.zoom.samples_per_px;
         assert!(now < last, "the {press} press zooms in");
         last = now;
@@ -701,7 +693,7 @@ fn the_bracket_key_that_types_plus_runs_the_command_that_has_it() {
             let modifiers = Modifiers::COMMAND;
             let key = egui::Event::Key { key: Key::Plus, physical_key: Some(Key::CloseBracket), pressed: true, repeat: false, modifiers };
             let events = vec![egui::Event::ModifiersChanged(modifiers), key];
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| soundcraft_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| orion_ui_egui::shortcuts::handle(&mut app, ui.ctx()))
                 .textures_delta
                 .clear();
         }
@@ -977,7 +969,7 @@ fn keys_that_copy_given_to_another_command_do_not_copy_selected_text() {
             // One pass over a label; whether it sent text to the clipboard.
             let copied = |events: Vec<egui::Event>| {
                 let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                    soundcraft_ui_egui::shortcuts::clipboard_keys(ui.ctx(), &[]);
+                    orion_ui_egui::shortcuts::clipboard_keys(ui.ctx(), &[]);
                     ui.label("selected label text");
                 });
                 out.textures_delta.clear();

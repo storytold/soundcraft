@@ -2,12 +2,12 @@
 
 use super::{CommandSpec, always, bad, clip_id, str_param};
 use crate::{Engine, Result, cmd};
+use orion_midi::feel::{GROOVE_STEPS, GROOVES, Groove, Humanize, humanize};
+use orion_midi::harmony::{Key, SCALES};
+use orion_midi::{Note, Sequence, is_muted, set_muted};
+use orion_model::{ClipContent, ClipId, Session};
+use orion_time::TICKS_PER_QUARTER;
 use serde_json::{Value, json};
-use soundcraft_midi::feel::{GROOVE_STEPS, GROOVES, Groove, Humanize, humanize};
-use soundcraft_midi::harmony::{Key, SCALES};
-use soundcraft_midi::{Note, Sequence, is_muted, set_muted};
-use soundcraft_model::{ClipContent, ClipId, Session};
-use soundcraft_time::TICKS_PER_QUARTER;
 
 pub(crate) const ROOT_KEY: &str = "midi.editor_scale.root";
 pub(crate) const SCALE_KEY: &str = "midi.editor_scale.scale";
@@ -325,7 +325,7 @@ fn groove_take(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
 
     fn clip(notes: &[(u8, i64)]) -> (Engine, u64) {
         let mut e = Engine::default();
@@ -370,8 +370,8 @@ mod tests {
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "ticks": 960})).unwrap();
         e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "release_velocity": 9})).unwrap();
         let n = notes(&e, clip)[1];
-        assert_eq!((n.pitch, is_muted(&n), soundcraft_midi::release_velocity(&n)), (60, true, 9));
-        let file = soundcraft_midi::read_smf(&crate::io::export_midi(&e, None).unwrap()).unwrap();
+        assert_eq!((n.pitch, is_muted(&n), orion_midi::release_velocity(&n)), (60, true, 9));
+        let file = orion_midi::read_smf(&crate::io::export_midi(&e, None).unwrap()).unwrap();
         let out: Vec<u8> = file.tracks.iter().flat_map(|t| t.sequence.notes.iter().map(|n| n.pitch)).collect();
         assert_eq!(out, [64]);
         assert_eq!(e.execute("midi.notes_mute", &json!({"clip": clip, "indices": [1]})).unwrap()["muted"], false);

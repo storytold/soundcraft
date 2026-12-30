@@ -3,13 +3,13 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for (name, db) in [("A", 0.0), ("B", -6.0), ("C", -12.0), ("D", -3.0)] {
         app.run("track.new", json!({"name": name})).unwrap();
         app.run("mix.volume", json!({"tracks": [name], "db": db})).unwrap();
@@ -17,7 +17,7 @@ fn harness() -> Harness<'static, SoundApp> {
     app.ui.window = MainWindow::Mix;
     let mut h = Harness::builder()
         .with_step_dt(0.02)
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1200.0, 900.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {

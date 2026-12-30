@@ -1,8 +1,8 @@
 use super::*;
 use craft_audio::AudioBuffer;
-use soundcraft_dsp::Plugin;
-use soundcraft_model::{ChannelFormat, Clip, INSTRUMENT_AUTO_SLOT, Route, SourceAudio, SourceId, TrackKind};
-use soundcraft_time::Range;
+use orion_dsp::Plugin;
+use orion_model::{ChannelFormat, Clip, INSTRUMENT_AUTO_SLOT, Route, SourceAudio, SourceId, TrackKind};
+use orion_time::Range;
 use std::sync::Arc;
 
 fn rms_db(before: &[f32], after: &[f32]) -> f32 {
@@ -28,7 +28,7 @@ fn tone_session(points: &[(i64, f32)]) -> (Engine, TrackId) {
 }
 
 fn rendered(s: &Session) -> Vec<f32> {
-    soundcraft_mix::render_range(s, Range::new(0, 8192), 1024).into_iter().next().unwrap_or_default()
+    orion_mix::render_range(s, Range::new(0, 8192), 1024).into_iter().next().unwrap_or_default()
 }
 
 fn convert(e: &mut Engine, t: TrackId, start: i64, end: i64) {
@@ -352,7 +352,7 @@ fn retargeting_a_send_keeps_its_settings() {
     e.execute("mix.send", &json!({"track": "Gtr", "slot": 0, "bus": "Delay"})).unwrap();
     let sl = e.session().tracks[0].mixer.sends[0].clone().unwrap();
     let delay = e.session().busses.iter().find(|b| b.name == "Delay").unwrap().id;
-    assert_eq!(sl.target, soundcraft_model::Route::Bus(delay));
+    assert_eq!(sl.target, orion_model::Route::Bus(delay));
     assert_eq!((sl.level_db, sl.pan, sl.mute, sl.pre_fader), (-9.0, 0.5, true, true));
 }
 
@@ -367,7 +367,7 @@ fn a_new_bus_refuses_names_routing_reads_as_built_in_routes() {
     assert_eq!(serde_json::to_value(e.session()).unwrap(), before, "a refused name changes nothing");
     e.execute("mix.new_bus", &json!({"name": "Main 2"})).unwrap();
     let bus = e.session().bus_by_name("Main 2").unwrap().id;
-    assert_eq!(super::super::track::parse_route(e.session(), "Main 2"), soundcraft_model::Route::Bus(bus));
+    assert_eq!(super::super::track::parse_route(e.session(), "Main 2"), orion_model::Route::Bus(bus));
 }
 
 #[test]
@@ -452,14 +452,8 @@ fn clear_with_unknown_param_keeps_lanes() {
 
 #[test]
 fn removing_an_automation_point_keeps_other_points_and_is_undoable() {
-    let (mut e, t) = tone_session(&[
-        (-soundcraft_time::MAX_POSITION, -30.0),
-        (-1, -24.0),
-        (0, -18.0),
-        (10, -12.0),
-        (20, -6.0),
-        (soundcraft_time::MAX_POSITION, -3.0),
-    ]);
+    let (mut e, t) =
+        tone_session(&[(-orion_time::MAX_POSITION, -30.0), (-1, -24.0), (0, -18.0), (10, -12.0), (20, -6.0), (orion_time::MAX_POSITION, -3.0)]);
     let points = |e: &Engine| {
         e.session()
             .track(t)
@@ -490,23 +484,23 @@ fn removing_an_automation_point_keeps_other_points_and_is_undoable() {
     e.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(points(&e), without_negative);
 
-    let without_min = without_negative.iter().copied().filter(|(at, _)| *at != -soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
-    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": -soundcraft_time::MAX_POSITION})).unwrap();
+    let without_min = without_negative.iter().copied().filter(|(at, _)| *at != -orion_time::MAX_POSITION).collect::<Vec<_>>();
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": -orion_time::MAX_POSITION})).unwrap();
     assert_eq!(points(&e), without_min, "the negative position limit is removed exactly");
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(points(&e), without_negative);
     e.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(points(&e), without_min);
 
-    let after_max = soundcraft_time::MAX_POSITION + 1;
+    let after_max = orion_time::MAX_POSITION + 1;
     let before_missing = e.session_arc();
     let missing = e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": after_max})).unwrap();
     assert_eq!(missing["removed"], 0, "an absent out-of-range position does not redirect to MAX_POSITION");
     assert!(std::sync::Arc::ptr_eq(&before_missing, &e.session_arc()), "a missing point leaves the document unchanged");
     assert_eq!(points(&e), without_min);
 
-    let without_last = without_min.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
-    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": soundcraft_time::MAX_POSITION})).unwrap();
+    let without_last = without_min.iter().copied().filter(|(at, _)| *at != orion_time::MAX_POSITION).collect::<Vec<_>>();
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": orion_time::MAX_POSITION})).unwrap();
     assert_eq!(points(&e), without_last, "the point at MAX_POSITION is removed without affecting its neighbors");
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(points(&e), without_min, "undo restores the last possible point and its value");
@@ -857,7 +851,7 @@ fn instrument_automation_lanes_take_the_stored_value() {
     e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
     let t = e.session().tracks[0].id;
     e.execute("mix.instrument_param", &json!({"track": t.0, "param": "cutoff", "value": 800})).unwrap();
-    let param = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+    let param = orion_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
     let tr = e.session().track(t).unwrap();
     assert_eq!(current_value(tr, &param), 800.0);
     e.execute("automation.set_point", &json!({"tracks": [t.0], "param": "plugin:instrument:cutoff", "at": 0, "value": 300})).unwrap();
@@ -879,7 +873,7 @@ fn an_instrument_lane_without_an_instrument_or_parameter_is_refused() {
         assert!(err.to_string().contains("no_such_param is not a parameter"), "{cmd}: {err}");
         e.execute(cmd, &p(synth, "plugin:instrument:cutoff")).unwrap();
     }
-    let param = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+    let param = orion_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
     assert!(e.session().track(audio).and_then(|tr| tr.lane(&param)).is_none(), "a refused lane is not written");
 }
 
@@ -905,10 +899,10 @@ fn a_lane_written_on_an_unstored_instrument_parameter_starts_from_its_default() 
     if let Some(ins) = e.session_mut().track_mut(t).and_then(|tr| tr.instrument.as_mut()) {
         ins.params.clear();
     }
-    let default = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).map(|p| p.default).unwrap();
+    let default = orion_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).map(|p| p.default).unwrap();
     e.execute("automation.write_range", &json!({"tracks": [t.0], "param": "plugin:instrument:cutoff", "start": 48_000, "end": 96_000, "value": 300}))
         .unwrap();
-    let param = soundcraft_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
+    let param = orion_model::parse_auto_param("plugin:instrument:cutoff").unwrap();
     let lane = e.session().track(t).and_then(|tr| tr.lane(&param)).cloned().unwrap();
     assert_eq!(lane.value_at(0, f32::NAN), default, "before the range: the default, not 0");
     assert_eq!(lane.value_at(72_000, f32::NAN), 300.0);
@@ -959,7 +953,7 @@ fn bad_parameter_text_includes_examples() {
     e.execute("track.new", &json!({})).unwrap();
     let t = e.session().tracks[0].id.0;
     e.execute("mix.insert", &json!({"track": t, "slot": 0, "plugin": "gain"})).unwrap();
-    let gain = soundcraft_dsp::plugin_info("gain").unwrap().param("gain").unwrap();
+    let gain = orion_dsp::plugin_info("gain").unwrap().param("gain").unwrap();
     let examples = format!("{}, {}, {}", gain.format(gain.min), gain.format(gain.default), gain.format(gain.max));
 
     let err = e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "gain", "value": "loud"})).unwrap_err().to_string();
@@ -1025,14 +1019,14 @@ fn apple_au_parameter_text_round_trips() {
     let rate = e.session().sample_rate.as_f64() as f32;
     let insert = e.session().tracks[0].mixer.inserts[0].clone().expect("inserted");
     let state = insert.state_bytes();
-    let mut probe = soundcraft_mix::create_instance(id, state.as_deref(), rate, 512, 2).expect("Apple Delay instantiates");
+    let mut probe = orion_mix::create_instance(id, state.as_deref(), rate, 512, 2).expect("Apple Delay instantiates");
     for (pid, value) in &insert.params {
         probe.plugin.set_param(pid, *value);
     }
     let info = probe.plugin.info();
     let mut fallback = None;
     let mut chosen = None;
-    for param in info.params.iter().filter(|param| !matches!(param.unit, soundcraft_dsp::Unit::Toggle | soundcraft_dsp::Unit::Choice)) {
+    for param in info.params.iter().filter(|param| !matches!(param.unit, orion_dsp::Unit::Toggle | orion_dsp::Unit::Choice)) {
         let current = insert.params.get(param.id).copied().unwrap_or(param.default);
         let span = (param.max - param.min).abs();
         let mid = param.min + span / 2.0;
@@ -1159,8 +1153,8 @@ fn a_display_that_changes_unit_takes_the_numbers_between_its_ends() {
 struct GarbageParsesAsZero;
 
 impl Plugin for GarbageParsesAsZero {
-    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
-        &soundcraft_dsp::plugins::utility::GAIN_INFO
+    fn info(&self) -> &'static orion_dsp::PluginInfo {
+        &orion_dsp::plugins::utility::GAIN_INFO
     }
     fn prepare(&mut self, _sample_rate: f32, _max_block: usize, _channels: usize) {}
     fn reset(&mut self) {}
@@ -1234,7 +1228,7 @@ impl crate::LivePlugins for RefusingLive {
 
 #[test]
 fn text_the_live_instance_refuses_does_not_load_a_temporary_plugin() {
-    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let gain = orion_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let mut live = RefusingLive::default();
     let insert = Insert::new("clap:not.installed");
     let mut resolver = ParameterValueResolver::new(
@@ -1260,7 +1254,7 @@ fn text_the_live_instance_refuses_does_not_load_a_temporary_plugin() {
 /// instance is refused with an error that says why, instead of loading the plugin.
 #[test]
 fn without_temporary_plugins_text_for_a_plugin_that_is_not_running_is_refused() {
-    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let gain = orion_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let sources = crate::PluginSources { live: None, temporary: false };
     // An Audio Unit reads text on any thread, so this reaches the temporary-instance step on a
     // test thread too (CLAP and VST3 stop at the main-thread check first).
@@ -1283,8 +1277,8 @@ fn without_temporary_plugins_text_for_a_plugin_that_is_not_running_is_refused() 
 struct HzThenKhz;
 
 impl Plugin for HzThenKhz {
-    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
-        soundcraft_dsp::plugin_info("subtractive_synth").unwrap()
+    fn info(&self) -> &'static orion_dsp::PluginInfo {
+        orion_dsp::plugin_info("subtractive_synth").unwrap()
     }
     fn prepare(&mut self, _sample_rate: f32, _max_block: usize, _channels: usize) {}
     fn reset(&mut self) {}
@@ -1309,7 +1303,7 @@ impl Plugin for HzThenKhz {
 
 #[test]
 fn a_number_is_accepted_when_the_plugin_shows_it_in_another_unit() {
-    let info = soundcraft_dsp::plugin_info("subtractive_synth").unwrap();
+    let info = orion_dsp::plugin_info("subtractive_synth").unwrap();
     let cutoff = info.param("cutoff").unwrap();
     assert!(cutoff.min < 500.0 && cutoff.max > 5000.0, "the range spans both units");
     let mut resolver = ParameterValueResolver::with_instance("mix.insert_param", &Insert::new(info.id), 48_000.0, Box::new(HzThenKhz));
@@ -1324,7 +1318,7 @@ fn a_number_is_accepted_when_the_plugin_shows_it_in_another_unit() {
 
 #[test]
 fn a_plugin_that_parses_garbage_as_zero_is_rejected() {
-    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let gain = orion_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let mut resolver = ParameterValueResolver::with_instance("mix.insert_param", &Insert::new("gain"), 48_000.0, Box::new(GarbageParsesAsZero));
 
     let zero = resolver.resolve(gain, &json!("0")).unwrap();
@@ -1353,7 +1347,7 @@ fn a_plugin_that_parses_garbage_as_zero_is_rejected() {
 /// where editors are hosted. The error says so instead of calling the text "not a value".
 #[test]
 fn hosted_text_off_the_main_thread_says_the_main_thread_is_needed() {
-    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let gain = orion_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     for id in ["vst3:00112233445566778899AABBCCDDEEFF", "clap:com.example.gain"] {
         let mut resolver = ParameterValueResolver::with_instance("mix.insert_param", &Insert::new(id), 48_000.0, Box::new(GarbageParsesAsZero));
         let r = resolver.resolve(gain, &json!("29"));
@@ -1372,8 +1366,8 @@ fn hosted_text_off_the_main_thread_says_the_main_thread_is_needed() {
 struct NoisyDisplay;
 
 impl Plugin for NoisyDisplay {
-    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
-        &soundcraft_dsp::plugins::utility::GAIN_INFO
+    fn info(&self) -> &'static orion_dsp::PluginInfo {
+        &orion_dsp::plugins::utility::GAIN_INFO
     }
     fn prepare(&mut self, _sample_rate: f32, _max_block: usize, _channels: usize) {}
     fn reset(&mut self) {}
@@ -1391,7 +1385,7 @@ impl Plugin for NoisyDisplay {
 
 #[test]
 fn plugin_display_text_in_an_error_is_bounded_and_has_no_control_characters() {
-    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let gain = orion_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let mut resolver = ParameterValueResolver::with_instance("mix.insert_param", &Insert::new("gain"), 48_000.0, Box::new(NoisyDisplay));
     let err = resolver.resolve(gain, &json!("loud")).unwrap_err().to_string();
     assert!(err.contains("examples"), "{err}");
@@ -1401,7 +1395,7 @@ fn plugin_display_text_in_an_error_is_bounded_and_has_no_control_characters() {
 
 #[test]
 fn text_for_a_built_in_never_loads_a_temporary_instance() {
-    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let gain = orion_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let mut resolver = ParameterValueResolver::new(
         "mix.insert_param",
         Insert::new("gain"),
@@ -1422,7 +1416,7 @@ fn a_built_in_reads_back_the_text_its_display_shows() {
     // Every built-in parameter: the text `display` shows for min, default and max resolves to
     // that value again, within the display's precision. So text means the displayed units for
     // built-ins as it does for hosted plugins, and error examples are valid input.
-    for info in soundcraft_dsp::plugins() {
+    for info in orion_dsp::plugins() {
         let mut resolver = ParameterValueResolver::new(
             "mix.insert_param",
             Insert::new(info.id),
@@ -1440,7 +1434,7 @@ fn a_built_in_reads_back_the_text_its_display_shows() {
         }
         assert!(!resolver.tried_instance, "{}: a built-in reads its own display", info.id);
     }
-    let gain = soundcraft_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
+    let gain = orion_dsp::plugin_info("gain").and_then(|info| info.param("gain")).unwrap();
     let mut resolver = ParameterValueResolver::new(
         "mix.insert_param",
         Insert::new("gain"),
@@ -1453,8 +1447,7 @@ fn a_built_in_reads_back_the_text_its_display_shows() {
     assert_eq!(resolver.resolve(gain, &json!("-3 db")).unwrap(), -3.0, "units ignore case");
     let err = resolver.resolve(gain, &json!("-3 ms")).unwrap_err().to_string();
     assert!(err.contains("not a value of Gain (gain)"), "another unit's suffix is refused: {err}");
-    let hz =
-        soundcraft_dsp::plugins().iter().flat_map(|info| info.params.iter()).find(|p| p.unit == soundcraft_dsp::Unit::Hz && p.max >= 2000.0).unwrap();
+    let hz = orion_dsp::plugins().iter().flat_map(|info| info.params.iter()).find(|p| p.unit == orion_dsp::Unit::Hz && p.max >= 2000.0).unwrap();
     assert_eq!(resolver.resolve(hz, &json!("1.2 kHz")).unwrap(), 1200.0, "kHz is scaled, not read as 1.2 Hz");
 }
 
@@ -1467,7 +1460,7 @@ fn apple_au_garbage_parameter_text_is_rejected() {
     let param = info
         .params
         .iter()
-        .find(|param| !matches!(param.unit, soundcraft_dsp::Unit::Toggle | soundcraft_dsp::Unit::Choice))
+        .find(|param| !matches!(param.unit, orion_dsp::Unit::Toggle | orion_dsp::Unit::Choice))
         .expect("Apple Delay has continuous parameters");
     let mut e = Engine::default();
     e.execute("track.new", &json!({})).unwrap();
@@ -1489,7 +1482,7 @@ fn apple_au_garbage_parameter_text_is_rejected() {
 fn a_hosted_instruments_parameters_are_set_by_numeric_id() {
     let id = "au:aumu:dls :appl";
     let pi = super::super::clap::plugin_info(id)
-        .and_then(|i| i.params.iter().find(|p| p.unit != soundcraft_dsp::Unit::Choice))
+        .and_then(|i| i.params.iter().find(|p| p.unit != orion_dsp::Unit::Choice))
         .expect("Apple DLS ships with macOS and reports parameters");
     let n: u32 = pi.id.parse().unwrap();
     let mut e = Engine::default();
@@ -1640,12 +1633,12 @@ fn a_view_by_parameter_name_shows_the_lane_that_is_written() {
     e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
     let t = e.session().tracks[0].id;
     e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "eq_7band"})).unwrap();
-    let synth = soundcraft_dsp::plugin_info("subtractive_synth").unwrap().params.iter().find(|p| !p.name.eq_ignore_ascii_case(p.id)).unwrap();
+    let synth = orion_dsp::plugin_info("subtractive_synth").unwrap().params.iter().find(|p| !p.name.eq_ignore_ascii_case(p.id)).unwrap();
     for view in ["plugin:a:MF Gain".to_string(), format!("plugin:instrument:{}", synth.name)] {
         e.execute("track.view", &json!({"track": t.0, "view": view})).unwrap();
         e.execute("automation.set_point", &json!({"track": t.0, "param": view, "at": 0, "value": 0.5})).unwrap();
         let tr = e.session().track(t).unwrap();
-        let shown = soundcraft_model::parse_auto_param(&tr.view).unwrap();
+        let shown = orion_model::parse_auto_param(&tr.view).unwrap();
         assert!(tr.lane(&shown).is_some_and(|l| !l.points.is_empty()), "{view} is shown as {}", tr.view);
     }
 
@@ -2039,7 +2032,7 @@ fn overlapping_groups(attributes: &[&str]) -> Engine {
     e
 }
 
-fn track<'a>(e: &'a Engine, name: &str) -> &'a soundcraft_model::Track {
+fn track<'a>(e: &'a Engine, name: &str) -> &'a orion_model::Track {
     e.session().track_by_name(name).unwrap()
 }
 
@@ -2256,14 +2249,13 @@ fn group_attribute_presets_round_trip_and_refuse_bad_files() {
     let err = e.execute("track.group_attributes_save_preset", &json!({"path": path("bad.json"), "attributes": ["warp"]})).unwrap_err().to_string();
     assert!(err.contains("warp"), "{err}");
     assert!(!dir.join("bad.json").exists(), "a refused preset writes nothing");
-    std::fs::write(dir.join("future.json"), r#"{"format":"soundcraft-group-attributes","version":1,"name":"F","attributes":["volume","warp"]}"#)
-        .unwrap();
+    std::fs::write(dir.join("future.json"), r#"{"format":"orion-group-attributes","version":1,"name":"F","attributes":["volume","warp"]}"#).unwrap();
     let err = e.execute("track.group_attributes_load_preset", &json!({"path": path("future.json")})).unwrap_err().to_string();
     assert!(err.contains("warp"), "a name this build can't link is named: {err}");
-    std::fs::write(dir.join("other.json"), r#"{"format":"soundcraft-plugin-preset"}"#).unwrap();
+    std::fs::write(dir.join("other.json"), r#"{"format":"orion-plugin-preset"}"#).unwrap();
     assert!(e.execute("track.group_attributes_load_preset", &json!({"path": path("other.json")})).is_err());
     for (version, why) in [("999", "newer"), ("0", "older than any"), ("null", "missing")] {
-        let text = format!(r#"{{"format":"soundcraft-group-attributes","version":{version},"name":"V","attributes":["volume"]}}"#);
+        let text = format!(r#"{{"format":"orion-group-attributes","version":{version},"name":"V","attributes":["volume"]}}"#);
         std::fs::write(dir.join("versioned.json"), text).unwrap();
         assert!(e.execute("track.group_attributes_load_preset", &json!({"path": path("versioned.json")})).is_err(), "a {why} version is refused");
     }
@@ -2290,7 +2282,7 @@ fn group_attribute_presets_round_trip_and_refuse_bad_files() {
     std::fs::write(dir.join("Vox_Lead.json"), [0xff, 0xfe, 0x00]).unwrap();
     assert!(save(&mut e, "Vox_Lead", &["mute"], false).is_err(), "an unreadable file is not written over");
     assert_eq!(std::fs::read(dir.join("Vox_Lead.json")).unwrap(), [0xff, 0xfe, 0x00]);
-    let newer = r#"{"format":"soundcraft-group-attributes","version":2,"name":"Vox_Lead","attributes":["volume"]}"#;
+    let newer = r#"{"format":"orion-group-attributes","version":2,"name":"Vox_Lead","attributes":["volume"]}"#;
     std::fs::write(dir.join("Vox_Lead.json"), newer).unwrap();
     assert!(save(&mut e, "Vox_Lead", &["mute"], false).is_err(), "a newer version under the same name is kept");
     assert_eq!(std::fs::read_to_string(dir.join("Vox_Lead.json")).unwrap(), newer);
@@ -2411,8 +2403,8 @@ fn two_compressors() -> (Engine, Insert, Insert) {
     e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0, "ratio": 8.0}})).unwrap();
     e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor", "params": {"threshold": -10.0, "ratio": 2.0}})).unwrap();
     e.execute("mix.insert_bypass", &json!({"track": "Gtr", "slot": "b", "value": true})).unwrap();
-    e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": soundcraft_model::b64::encode(b"SA")})).unwrap();
-    e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB")})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": orion_model::b64::encode(b"SA")})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": orion_model::b64::encode(b"SB")})).unwrap();
     let s = e.session_mut();
     let vox = s.track_by_name("Vox").unwrap().id;
     let gtr = s.track_by_name("Gtr").unwrap().id;
@@ -2507,7 +2499,7 @@ fn a_move_is_one_undo_step_for_both_tracks() {
 fn an_instrument_insert_only_goes_to_a_midi_track() {
     let mut e = many_track_session();
     e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
-    let synth_id = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let synth_id = orion_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
     let id = e.session().track_by_name("A").unwrap().id;
     e.session_mut().track_mut(id).unwrap().mixer.inserts[0] = Some(Insert::new(synth_id));
     let steps = e.undo_history().len();
@@ -2584,17 +2576,17 @@ fn a_state_read_back_is_told_from_a_state_given_on_purpose() {
     let state = |e: &Engine| e.session().track(gtr).unwrap().mixer.inserts[1].as_ref().unwrap().state_bytes();
     let g = e.state_generation(gtr, 1);
 
-    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB2"), "generation": g}));
+    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": orion_model::b64::encode(b"SB2"), "generation": g}));
     assert_eq!(r.unwrap()["stored"], true);
     assert_eq!((state(&e).as_deref(), e.state_generation(gtr, 1)), (Some(&b"SB2"[..]), g), "its own state read back");
 
     e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
-    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB2"), "generation": g}));
+    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": orion_model::b64::encode(b"SB2"), "generation": g}));
     assert_eq!(r.unwrap()["stored"], false);
     assert_eq!(state(&e).as_deref(), Some(&b"SA"[..]), "a read from the replaced instance does not undo the copy");
 
     let copied = e.state_generation(gtr, 1);
-    e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SA")})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": orion_model::b64::encode(b"SA")})).unwrap();
     assert_ne!(e.state_generation(gtr, 1), copied, "a caller's state is loaded even when the slot already stores those bytes");
 }
 
@@ -2772,7 +2764,7 @@ fn a_track_copied_without_its_inserts_or_sends_has_no_automation_for_them() {
     for param in ["plugin:a:gain", "volume", "plugin:255:trim"] {
         e.execute("automation.set_point", &json!({"track": vox.0, "param": param, "at": 100, "value": 0.5})).unwrap();
     }
-    let lanes = |t: &soundcraft_model::Track| t.automation.iter().map(|l| l.param.clone()).collect::<Vec<_>>();
+    let lanes = |t: &orion_model::Track| t.automation.iter().map(|l| l.param.clone()).collect::<Vec<_>>();
     let all = lanes(e.session().track(vox).unwrap());
     let of_a_send = |a: &AutoParam| matches!(a, AutoParam::SendLevel(_));
     let of_an_insert = |a: &AutoParam| matches!(a, AutoParam::Plugin { slot: 0, .. });
@@ -2790,7 +2782,7 @@ fn a_track_copied_without_its_inserts_or_sends_has_no_automation_for_them() {
 /// Vox sends to Reverb (bus "Verb", read by the Verb aux) at -6 dB, panned left, pre-fader, muted,
 /// with a level lane; Gtr has no sends.
 fn send_session() -> (Engine, TrackId, TrackId, TrackId) {
-    use soundcraft_model::Route;
+    use orion_model::Route;
     let mut s = Session::default();
     let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
     let gtr = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Gtr"));
@@ -2836,7 +2828,7 @@ fn copying_a_send_keeps_the_original_and_replaces_what_the_slot_held() {
 
 #[test]
 fn a_send_that_would_feed_its_track_back_into_itself_is_refused() {
-    use soundcraft_model::Route;
+    use orion_model::Route;
     let (mut e, vox, _, verb) = send_session();
     let bus = e.session().bus_by_name("Verb").unwrap().id;
     // The Verb aux reads the Verb bus: a send to it from Verb would loop.
@@ -2863,7 +2855,7 @@ fn a_send_that_would_feed_its_track_back_into_itself_is_refused() {
 /// send to that bus on it is no loop.
 #[test]
 fn a_track_that_reads_no_bus_does_not_loop() {
-    use soundcraft_model::Route;
+    use orion_model::Route;
     let (mut e, vox, gtr, _) = send_session();
     let bus = e.session().bus_by_name("Verb").unwrap().id;
     e.session_mut().track_mut(gtr).unwrap().mixer.input = Route::Bus(bus);
@@ -2875,7 +2867,7 @@ fn a_track_that_reads_no_bus_does_not_loop() {
 /// before anything changes (both sends, their lanes, the undo history), and `true` copies.
 #[test]
 fn a_malformed_copy_flag_leaves_both_sends_and_true_copies() {
-    use soundcraft_model::Route;
+    use orion_model::Route;
     let (mut e, vox, gtr, _) = send_session();
     let bus = e.session().bus_by_name("Verb").unwrap().id;
     let g = e.session_mut().track_mut(gtr).unwrap();
@@ -3170,7 +3162,7 @@ fn an_instrument_goes_in_no_insert_when_inserting_on_many() {
     // Inserts get no MIDI, so a synth there would silence even an instrument track.
     let mut e = many_track_session();
     e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
-    let synth = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let synth = orion_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
     let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 5, "plugin": synth})).unwrap();
     assert!(r["inserted"].as_array().unwrap().is_empty(), "{r}");
     let synth_reason = r["skipped"].as_array().unwrap().iter().find(|t| t["name"] == "Synth").map(|t| t["reason"].clone());
@@ -3391,7 +3383,7 @@ fn a_mono_aux_becomes_stereo_with_a_mono_in_stereo_out_plugin() {
     let pan = e.session().track(aux).unwrap().mixer.pan.clone();
     let r = e.execute("mix.insert", &json!({"track": aux, "plugin": "room_reverb"})).unwrap();
     assert_eq!((format(&e, aux), &r["widened"]), (ChannelFormat::Stereo, &json!(true)));
-    assert_eq!(e.session().track(aux).unwrap().mixer.pan, soundcraft_model::Mixer::new(ChannelFormat::Stereo).pan);
+    assert_eq!(e.session().track(aux).unwrap().mixer.pan, orion_model::Mixer::new(ChannelFormat::Stereo).pan);
     assert!(e.undo());
     let tr = e.session().track(aux).unwrap();
     assert_eq!((tr.format, &tr.mixer.pan), (ChannelFormat::Mono, &pan), "one undo takes back the width and the pan");
@@ -3468,9 +3460,9 @@ fn live_toggles_can_leave_mix_groups_out() {
     let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
     let all: Vec<u64> = ids.iter().map(|t| t.0).collect();
     e.execute("track.group", &json!({"tracks": all, "attributes": ["record", "input_monitor"]})).unwrap();
-    let on = |e: &Engine, f: fn(&soundcraft_model::Mixer) -> bool| ids.iter().map(|t| f(&e.session().track(*t).unwrap().mixer)).collect::<Vec<_>>();
+    let on = |e: &Engine, f: fn(&orion_model::Mixer) -> bool| ids.iter().map(|t| f(&e.session().track(*t).unwrap().mixer)).collect::<Vec<_>>();
     for cmd in ["mix.record_arm", "mix.input_monitor"] {
-        let f: fn(&soundcraft_model::Mixer) -> bool = if cmd == "mix.record_arm" { |m| m.record_arm } else { |m| m.input_monitor };
+        let f: fn(&orion_model::Mixer) -> bool = if cmd == "mix.record_arm" { |m| m.record_arm } else { |m| m.input_monitor };
         e.execute(cmd, &json!({"tracks": [ids[0].0, ids[1].0], "value": true, "follow_groups": false})).unwrap();
         assert_eq!(on(&e, f), [true, true, false], "{cmd}: only the listed tracks");
         e.execute(cmd, &json!({"tracks": [ids[0].0], "value": false})).unwrap();
@@ -3495,13 +3487,13 @@ fn key_session() -> (Engine, TrackId, TrackId) {
     (e, bass, kick)
 }
 
-fn key_of(e: &Engine, t: TrackId) -> Option<soundcraft_mix::KeySource> {
-    soundcraft_mix::key_source(e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap())
+fn key_of(e: &Engine, t: TrackId) -> Option<orion_mix::KeySource> {
+    orion_mix::key_source(e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap())
 }
 
 #[test]
 fn a_sidechain_is_set_cleared_undone_and_kept_by_presets_and_copies() {
-    use soundcraft_mix::KeySource;
+    use orion_mix::KeySource;
     let (mut e, bass, kick) = key_session();
     let r = e.execute("mix.insert_key", &json!({"track": "Bass", "slot": "a", "source_track": "Kick"})).unwrap();
     assert_eq!((&r["source"]["track"], &r["unheard"]), (&json!(kick.0), &json!([])));
@@ -3544,10 +3536,10 @@ fn a_sidechain_says_which_auxes_it_does_not_hear() {
     let bus = e.session().busses[0].id;
     let input = e.session_mut().add_bus("Verb In", ChannelFormat::Stereo);
     let verb = &mut e.session_mut().tracks.iter_mut().find(|t| t.name == "Verb").unwrap().mixer;
-    (verb.input, verb.output) = (soundcraft_model::Route::Bus(input), soundcraft_model::Route::Bus(bus));
+    (verb.input, verb.output) = (orion_model::Route::Bus(input), orion_model::Route::Bus(bus));
     let set = json!({"track": "Bass", "slot": 0, "source_bus": "Drums"});
     assert_eq!(e.execute("mix.insert_key", &set).unwrap()["unheard"], json!([]), "an aux is heard");
-    let send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(input));
+    let send = orion_model::SendSlot::new(orion_model::Route::Bus(input));
     e.session_mut().track_mut(bass).unwrap().mixer.sends[0] = Some(send);
     assert_eq!(e.execute("mix.insert_key", &set).unwrap()["unheard"], json!(["Verb"]), "but not one the track plays into");
 }
@@ -3556,7 +3548,7 @@ fn a_sidechain_says_which_auxes_it_does_not_hear() {
 /// an aux and a pre-fader send too, and with none of their sound.
 #[test]
 fn a_stem_is_ducked_as_in_the_mix() {
-    use soundcraft_model::{Route, SendSlot};
+    use orion_model::{Route, SendSlot};
     let dir = std::env::temp_dir().join(format!("sc-stem-key-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (mut e, bass, kick) = key_session();
@@ -3576,7 +3568,7 @@ fn a_stem_is_ducked_as_in_the_mix() {
     s.track_mut(kick).unwrap().mixer.sends[0] = Some(SendSlot { level_db: 0.0, pre_fader: true, ..SendSlot::new(Route::Bus(direct)) });
     e.execute("mix.insert_params", &json!({"track": bass.0, "slot": 0, "params": {"threshold": -40.0, "ratio": 20.0, "release": 20.0}})).unwrap();
     e.execute("mix.insert_key", &json!({"track": bass.0, "slot": 0, "source_bus": k.0})).unwrap();
-    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 48_000), 512);
+    let mix = orion_mix::render_range(e.session(), Range::new(0, 48_000), 512);
     let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(peak(&mix[0][36_000..]) < peak(&mix[0][5_000..20_000]) * 0.3, "ducked in the mix");
     e.execute("file.bounce_stems", &json!({"dir": dir.to_string_lossy(), "start": 0, "end": 48_000, "bit_depth": "32f"})).unwrap();
@@ -3589,7 +3581,7 @@ fn a_stem_is_ducked_as_in_the_mix() {
 
 #[test]
 fn a_sidechain_follows_its_tracks_into_another_session_and_through_a_commit() {
-    use soundcraft_mix::KeySource;
+    use orion_mix::KeySource;
     let dir = std::env::temp_dir().join(format!("sc-insert-key-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("donor.scraft").to_string_lossy().into_owned();
@@ -4035,7 +4027,7 @@ fn clip_gain_to_volume_leaves_a_plain_clip_gain_for_the_rest_also_on_muted_and_o
 
 #[test]
 fn clip_gain_to_volume_is_refused_while_the_track_does_not_play_its_volume_line() {
-    use soundcraft_model::AutomationMode;
+    use orion_model::AutomationMode;
     for command in CLIP_GAIN_TO_VOLUME {
         for (mode, plays) in
             [(AutomationMode::Off, false), (AutomationMode::Write, false), (AutomationMode::Read, true), (AutomationMode::Touch, true)]

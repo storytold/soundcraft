@@ -2,8 +2,8 @@
 //! our own. The plugin is set, and heard, where it sits; then its sound goes into the clips and it leaves the insert.
 use super::super::{CommandSpec, bad, clip_ids_param, has_selection, mix::track_slot};
 use crate::{Engine, Result, cmd};
+use orion_model::{Clip, ClipId, INSERT_SLOTS, Insert, Session, TrackId};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, INSERT_SLOTS, Insert, Session, TrackId};
 
 const ID: &str = "audiosuite.insert";
 
@@ -49,7 +49,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     let (on, slot) = track_slot(e, p, ID, INSERT_SLOTS)?;
     let insert = e.session().track(on).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::clone);
     let insert = insert.ok_or_else(|| bad(ID, "that insert is empty"))?;
-    if soundcraft_mix::hardware_inserts(e.session()).any(|(t, s, ..)| t == on && s == slot) {
+    if orion_mix::hardware_inserts(e.session()).any(|(t, s, ..)| t == on && s == slot) {
         return Err(bad(ID, "outboard hardware is recorded, not rendered"));
     }
     let name = crate::cmd::clap::plugin_info(&insert.plugin).map_or_else(|| insert.plugin.clone(), |i| i.name.to_string());
@@ -64,7 +64,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(ID, "select audio clips first"));
     }
     // Refuse before rendering anything: every result is kept for undo, so their total counts.
-    let mut budget = soundcraft_mix::MAX_RENDER_SAMPLES;
+    let mut budget = orion_mix::MAX_RENDER_SAMPLES;
     for (track, clip) in &clips {
         crate::io::refuse_missing_clip(e.session(), ID, clip)?;
         // The renderer works in stereo on a mono track, too.
@@ -79,7 +79,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         let session = alone(e.session(), track, clip.id, &insert, slot);
         let mut failed = false;
         let audio = crate::io::render_track_checked(&session, track, clip.range(), &clip.name, |s, t, range| {
-            let render = soundcraft_mix::render_track_pre_fader(s, t, range);
+            let render = orion_mix::render_track_pre_fader(s, t, range);
             failed = !render.failed.is_empty();
             render.audio
         })?;
@@ -106,7 +106,7 @@ mod tests {
 
     fn peak(e: &Engine, clip: u64) -> f32 {
         let (track, c) = e.session().find_clip(ClipId(clip)).unwrap();
-        let audio = soundcraft_mix::render_clips(e.session(), track, c.range());
+        let audio = orion_mix::render_clips(e.session(), track, c.range());
         audio.iter().flatten().fold(0.0, |m, x| m.max(x.abs()))
     }
 

@@ -1,8 +1,8 @@
 //! The Options settings and the tracks' MIDI settings an undo step keeps from each of its ends, so
 //! Undo and Redo move only the settings the step itself changed.
 
-use soundcraft_model::{EditState, Session, TrackId};
-use soundcraft_time::Samples;
+use orion_model::{EditState, Session, TrackId};
+use orion_time::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and which groups the Groups list shows.
@@ -13,7 +13,7 @@ const FLAGS: [&str; 14] = [
     "options.transport_online",
     "options.dynamic_transport",
     "options.marker_target_follows_first_selected_track",
-    soundcraft_mix::NO_MIDI_THRU,
+    orion_mix::NO_MIDI_THRU,
     crate::cmd::NO_QUICK_PUNCH,
     "options.auto_spot_clips",
     "options.edit_tool_mode_keyboard_lock",

@@ -5,9 +5,9 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::SurroundPan;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::SurroundPan;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const ACROSS: &str = "Surround pan left to right, Kick";
 const DEPTH: &str = "Surround pan back to front, Kick";
@@ -21,20 +21,19 @@ fn mix() -> Harness<'static, SoundApp> {
 
 /// The same, with the Mix window separate or not.
 fn mix_in(separate: bool) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("setup.main_format", json!({"format": "7.1.4"})).unwrap();
     app.run("mix.surround_pan", json!({"track": "Kick", "x": -0.12, "y": 1.0, "z": 0.5, "divergence": 0.0})).unwrap();
     app.run("window.mix", json!({})).unwrap();
     app.ui.mix_separate = separate;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }

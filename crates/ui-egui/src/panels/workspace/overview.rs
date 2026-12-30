@@ -166,7 +166,7 @@ impl Overview {
         let _ = std::thread::Builder::new().name("workspace-waveform".into()).spawn(move || {
             // A damaged file shows what of it could be read, also when it makes the decoder panic.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                soundcraft_engine::file_access::confine(roots.as_ref(), || read(&path, &shared, may_fetch, &ctx))
+                orion_engine::file_access::confine(roots.as_ref(), || read(&path, &shared, may_fetch, &ctx))
             }));
             shared.peaks().finish();
             drop(threads);

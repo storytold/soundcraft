@@ -1,6 +1,6 @@
 use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation, strip};
 use crate::automation::{Level, ever_opens, trim_level, volume_level};
-use soundcraft_model::SendSlot;
+use orion_model::SendSlot;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -41,14 +41,14 @@ pub fn hears_audio_input(s: &Session) -> bool {
     s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard) || plays_live_input(t)) || uses_hardware(s)
 }
 
-/// The hardware inserts ([`soundcraft_dsp::plugins::relay`]) of `s` that go somewhere and are in the signal path: track,
+/// The hardware inserts ([`orion_dsp::plugins::relay`]) of `s` that go somewhere and are in the signal path: track,
 /// slot, how wide the track is there and which channels of the audio device it uses.
-pub fn hardware_inserts(s: &Session) -> impl Iterator<Item = (soundcraft_model::TrackId, usize, usize, soundcraft_dsp::plugins::relay::Route)> + '_ {
+pub fn hardware_inserts(s: &Session) -> impl Iterator<Item = (orion_model::TrackId, usize, usize, orion_dsp::plugins::relay::Route)> + '_ {
     let main = crate::main_channels(s);
     s.tracks.iter().filter(|t| !t.inactive).flat_map(move |t| {
         t.mixer.inserts.iter().enumerate().filter_map(move |(i, ins)| {
-            let ins = ins.as_ref().filter(|ins| ins.plugin == soundcraft_dsp::plugins::relay::ID && ins.active && !ins.bypass)?;
-            let route = soundcraft_dsp::plugins::relay::Route::of(|id| ins.params.get(id).copied());
+            let ins = ins.as_ref().filter(|ins| ins.plugin == orion_dsp::plugins::relay::ID && ins.active && !ins.bypass)?;
+            let route = orion_dsp::plugins::relay::Route::of(|id| ins.params.get(id).copied());
             (route.send.is_some() || route.ret.is_some()).then(|| (t.id, i, crate::strip::strip_channels(t, main), route))
         })
     })
@@ -392,7 +392,7 @@ pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<Trac
     reached
 }
 
-/// Starts the name of the [`EditState`](soundcraft_model::EditState) value that holds the id of a group's own track, by
+/// Starts the name of the [`EditState`](orion_model::EditState) value that holds the id of a group's own track, by
 /// group id.
 pub const GROUP_TRACK: &str = "group.track.";
 
@@ -446,7 +446,7 @@ pub fn listen_mode(s: &Session) -> Option<Listen> {
     }
 }
 
-/// The [`EditState`](soundcraft_model::EditState) value with the level tracks are listened to at, in dB.
+/// The [`EditState`](orion_model::EditState) value with the level tracks are listened to at, in dB.
 pub const LISTEN_LEVEL: &str = "solo.listen_db";
 
 /// The solo mutes others: a track makes it ([`solo_source`]) and is heard in place. A soloed VCA with no members solos nothing.
@@ -510,8 +510,8 @@ fn muted_with_feeders(s: &Session, t: &Track, any_solo: bool, seen: &mut Vec<Tra
 #[allow(clippy::unwrap_used)]
 mod processing_order_tests {
     use super::*;
-    use soundcraft_model::ChannelFormat;
-    use soundcraft_model::SendSlot;
+    use orion_model::ChannelFormat;
+    use orion_model::SendSlot;
 
     #[test]
     fn acyclic_bus_joins_use_longest_depth_and_keep_session_order_for_ties() {

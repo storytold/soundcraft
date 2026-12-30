@@ -24,9 +24,9 @@ pub struct LiveSlot<'a> {
 pub trait LivePlugins: Send {
     /// Plugin id of the live instance in this slot (`None` when nothing is loaded there).
     fn plugin_id(&mut self, track: TrackId, slot: usize) -> Option<String>;
-    /// The plugin's own text for a value in SoundCraft units.
+    /// The plugin's own text for a value in Orion-Studio units.
     fn value_text(&mut self, at: LiveSlot<'_>, id: &str, value: f32) -> Option<String>;
-    /// Parses the plugin's own text into a value in SoundCraft units.
+    /// Parses the plugin's own text into a value in Orion-Studio units.
     fn value_from_text(&mut self, at: LiveSlot<'_>, id: &str, text: &str) -> Option<f32>;
     /// The parameter's current value on the live instance.
     fn value(&mut self, at: LiveSlot<'_>, id: &str) -> Option<f32>;

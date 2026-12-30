@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-mix"
-description = "SoundCraft mix engine: renders a session's tracks, plugins, sends, busses and automation to audio"
+name = "orion-mix"
+description = "Orion-Studio mix engine: renders a session's tracks, plugins, sends, busses and automation to audio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,14 +8,14 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-soundcraft-time.workspace = true
+orion-time.workspace = true
 craft-audio.workspace = true
-soundcraft-midi.workspace = true
-soundcraft-dsp.workspace = true
-soundcraft-clap-host.workspace = true
-soundcraft-vst3-host.workspace = true
-soundcraft-au-host.workspace = true
-soundcraft-model.workspace = true
+orion-midi.workspace = true
+orion-dsp.workspace = true
+orion-clap-host.workspace = true
+orion-vst3-host.workspace = true
+orion-au-host.workspace = true
+orion-model.workspace = true
 log.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

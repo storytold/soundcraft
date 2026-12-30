@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-ui-egui"
-description = "SoundCraft's egui user interface: Edit and Mix windows, transport, dialogs, control channel"
+name = "orion-ui-egui"
+description = "Orion-Studio's egui user interface: Edit and Mix windows, transport, dialogs, control channel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,21 +17,21 @@ craft-keymap.workspace = true
 craft-menu.workspace = true
 craft-theme.workspace = true
 craft-window.workspace = true
-soundcraft-time.workspace = true
+orion-time.workspace = true
 craft-audio = { workspace = true, features = ["ui"] }
 # Whether a control request started before its sender gave up on it (`control::Dispatch`), on every target.
 craft-automation = { workspace = true, features = ["ui"] }
-soundcraft-midi.workspace = true
-soundcraft-dsp.workspace = true
-soundcraft-clap-host.workspace = true
-soundcraft-vst3-host.workspace = true
-soundcraft-au-host.workspace = true
-soundcraft-model.workspace = true
-soundcraft-mix.workspace = true
-soundcraft-engine.workspace = true
-soundcraft-engrave.workspace = true
-soundcraft-playback.workspace = true
-soundcraft-video.workspace = true
+orion-midi.workspace = true
+orion-dsp.workspace = true
+orion-clap-host.workspace = true
+orion-vst3-host.workspace = true
+orion-au-host.workspace = true
+orion-model.workspace = true
+orion-mix.workspace = true
+orion-engine.workspace = true
+orion-engrave.workspace = true
+orion-playback.workspace = true
+orion-video.workspace = true
 # 0.37 makes the bundled faces opt-in; the app's own font loader starts from
 # `FontDefinitions::default()`, and kittest never supplies fonts to this root.
 # `experimental` makes the text field's style public (`theme::FieldStyle`).
@@ -52,8 +52,7 @@ zbus = "5"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The language the computer is set to, for the first start.
 sys-locale = "0.3"
-soundcraft-unmix.workspace = true
-soundcraft-transcribe.workspace = true
+orion-transcribe.workspace = true
 craft-update = { workspace = true }
 
 [[test]]

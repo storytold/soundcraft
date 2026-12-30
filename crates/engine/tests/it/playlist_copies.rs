@@ -1,9 +1,9 @@
 //! Copying or moving a selection to another playlist keeps its sound.
 
+use orion_engine::{Engine, io};
+use orion_model::{Clip, Fade, FadeShape, FileFormat, TrackId};
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::{Clip, Fade, FadeShape, FileFormat, TrackId};
-use soundcraft_time::Range;
 
 /// A on 0..1200 and B on 1000..3000, crossfaded over the 200 samples they share.
 fn crossfade() -> (Engine, TrackId) {
@@ -32,7 +32,7 @@ fn crossfade_of(len: i64) -> (Engine, TrackId) {
 fn sound(e: &Engine, t: TrackId, index: usize) -> Vec<Vec<f32>> {
     let mut s = e.session().clone();
     s.track_mut(t).unwrap().active_playlist = index;
-    soundcraft_mix::render_clips(&s, t, Range::new(0, 4000))
+    orion_mix::render_clips(&s, t, Range::new(0, 4000))
 }
 
 /// A second, empty playlist as the target, with the first one playing.
@@ -143,7 +143,7 @@ fn a_selection_that_starts_or_ends_inside_a_crossfade_keeps_its_level() {
                 let play = |e: &Engine, index: usize, by: i64| {
                     let mut s = e.session().clone();
                     s.track_mut(t).unwrap().active_playlist = index;
-                    soundcraft_mix::render_clips(&s, t, Range::new(start + by, end + by)).remove(0)
+                    orion_mix::render_clips(&s, t, Range::new(start + by, end + by)).remove(0)
                 };
                 let before = play(&e, 0, 0);
                 let (index, by) = copied(&mut e, how, start, end);
@@ -167,10 +167,10 @@ fn what_stays_on_the_track_after_duplicate_and_repeat_sounds_as_before() {
                 let clips = &mut e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips;
                 (clips[0].fade_out.shape, clips[1].fade_in.shape) = (shape, shape);
                 let total = Range::new(0, 6000);
-                let before = soundcraft_mix::render_clips(e.session(), t, total).remove(0);
+                let before = orion_mix::render_clips(e.session(), t, total).remove(0);
                 let params = json!({"tracks": [t], "start": start, "end": end, "count": 1});
                 e.execute(&format!("edit.{how}"), &params).unwrap();
-                let after = soundcraft_mix::render_clips(e.session(), t, total).remove(0);
+                let after = orion_mix::render_clips(e.session(), t, total).remove(0);
                 // The selection itself, and what lies after the copy.
                 let kept = (start..end).chain(end + (end - start)..total.end);
                 for i in kept {

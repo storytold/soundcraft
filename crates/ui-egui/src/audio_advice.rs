@@ -3,8 +3,8 @@
 
 use crate::SoundApp;
 use crate::localization::text;
-use soundcraft_playback::{AudioConfig, asio_drivers, devices::STANDARD_BUFFERS};
-use soundcraft_time::Range;
+use orion_playback::{AudioConfig, asio_drivers, devices::STANDARD_BUFFERS};
+use orion_time::Range;
 
 /// The share of each buffer kept busy besides the session: what is left for more tracks and plugins.
 const TO_SPARE: f32 = 0.4;
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn an_installed_asio_driver_is_told_of_only_while_windows_own_is_used() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         assert!(app.unused_asio().is_empty());
         app.audio_advice.drivers = Some(vec!["Onyx".into()]);
         assert_eq!(app.unused_asio(), ["Onyx"]);
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn a_search_without_a_device_changes_nothing() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         let before = app.ui.audio.clone();
         assert!(app.begin_buffer_search().is_err());
         assert_eq!((app.ui.audio.clone(), app.buffer_search()), (before, None));

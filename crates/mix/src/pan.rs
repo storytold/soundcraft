@@ -72,7 +72,7 @@ fn add_gain(m: &mut Matrix, s: usize, d: usize, g: f32) {
 
 /// Where channel `c` of the `strip` channels (1 or 2) of track `t` is placed in the room at `at`, as its panner says: x from
 /// left (-1) to right (1), y from the back (-1) to the front (1), z up to the ceiling (1), and how much of the room it fills.
-pub fn place_in_room(s: &soundcraft_model::Session, t: &soundcraft_model::Track, strip: usize, c: usize, at: soundcraft_time::Samples) -> [f32; 4] {
+pub fn place_in_room(s: &orion_model::Session, t: &orion_model::Track, strip: usize, c: usize, at: orion_time::Samples) -> [f32; 4] {
     let guide = crate::automation::pan_guide(s, t);
     match &crate::automation::guided_surround(t, guide, at) {
         Some(sp) => {
@@ -137,7 +137,7 @@ fn stereo_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
         }
         _ if src_amb => {
             for (d, az) in [(0usize, -30.0f32), (1, 30.0)] {
-                let g = soundcraft_dsp::pan::ambisonic_decode(az, 0.0, 2);
+                let g = orion_dsp::pan::ambisonic_decode(az, 0.0, 2);
                 for (c, gc) in g.iter().enumerate() {
                     add_gain(&mut m, c, d, *gc);
                 }
@@ -185,7 +185,7 @@ fn ambisonic_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
     let src_sp = l.src_fmt.speakers();
     let mut g = [0.0f32; MAX_CHANNELS];
     let mut enc = |m: &mut Matrix, s: usize, az: f32, el: f32, spread: f32| {
-        soundcraft_dsp::pan::ambisonic_encode(az, el, spread, &mut g);
+        orion_dsp::pan::ambisonic_encode(az, el, spread, &mut g);
         for (d, gd) in g.iter().enumerate().take(nd) {
             add_gain(m, s, d, *gd);
         }
@@ -194,7 +194,7 @@ fn ambisonic_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
         (1 | 2, Some(sp)) => {
             for s in 0..ns {
                 let p = surround_params(sp, spread_dx(ns, s));
-                enc(&mut m, s, soundcraft_dsp::pan::puck_azimuth(&[], p.x, p.y), p.z * 90.0, p.divergence);
+                enc(&mut m, s, orion_dsp::pan::puck_azimuth(&[], p.x, p.y), p.z * 90.0, p.divergence);
             }
         }
         (1, None) => enc(&mut m, 0, l.pan.stereo[0].clamp(-1.0, 1.0) * 30.0, 0.0, 0.0),
@@ -219,7 +219,7 @@ fn surround_into_layout(m: &mut Matrix, l: &Link<'_>, layout: &[SpeakerPos], sp:
     let dst_sp = l.dst_fmt.speakers();
     let mut g = [0.0f32; MAX_CHANNELS];
     for s in 0..ns {
-        soundcraft_dsp::pan::surround_gains(layout, &surround_params(sp, spread_dx(ns, s)), &mut g);
+        orion_dsp::pan::surround_gains(layout, &surround_params(sp, spread_dx(ns, s)), &mut g);
         for (d, gd) in g.iter().enumerate().take(nd) {
             add_gain(m, s, d, *gd);
         }
@@ -272,7 +272,7 @@ fn layout_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
                 if sp.is_lfe() {
                     continue;
                 }
-                let dec = soundcraft_dsp::pan::ambisonic_decode(sp.azimuth(), sp.elevation(), n_spk);
+                let dec = orion_dsp::pan::ambisonic_decode(sp.azimuth(), sp.elevation(), n_spk);
                 for (c, gc) in dec.iter().enumerate() {
                     add_gain(&mut m, c, d, *gc);
                 }
@@ -284,7 +284,7 @@ fn layout_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
                     add_gain(&mut m, s, d, 1.0);
                 } else if !sp.is_lfe() {
                     // (An LFE with no LFE in the destination is dropped.)
-                    soundcraft_dsp::pan::direction_gains(layout, sp.azimuth(), sp.elevation(), &mut g);
+                    orion_dsp::pan::direction_gains(layout, sp.azimuth(), sp.elevation(), &mut g);
                     for (d, gd) in g.iter().enumerate().take(nd) {
                         add_gain(&mut m, s, d, *gd);
                     }

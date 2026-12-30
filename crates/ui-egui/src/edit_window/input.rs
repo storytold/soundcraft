@@ -172,7 +172,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
         && let Some(p) = ui.ctx().pointer_interact_pos()
     {
-        let (s, source) = (app.engine.session(), soundcraft_model::SourceId(src.0));
+        let (s, source) = (app.engine.session(), orion_model::SourceId(src.0));
         if let Some(why) = ops::source_refusal(s, source, track.id) {
             refuse_drop(app, crate::localization::error_text(&why));
         } else {
@@ -183,14 +183,14 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     }
     // Outlined only where the file can land.
     if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
-        && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
+        && ops::source_refusal(app.engine.session(), orion_model::SourceId(src.0), track.id).is_none()
     {
         ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
     // A plugin dropped on the track's lane goes to the track, as on its header.
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Track(track.id));
     // Audio files dropped from outside onto an instrument track load its sampler.
-    if track.kind == soundcraft_model::TrackKind::Instrument {
+    if track.kind == orion_model::TrackKind::Instrument {
         crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), lane, track.id);
     }
     resp
@@ -766,15 +766,9 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         return;
     }
     // Only where there are neighbours to join it with.
-    let selected = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).len();
+    let selected = orion_engine::cmd::clip_ids_param(&app.engine, &json!({})).len();
     if selected > 1 && clip_in_selection(app.engine.session(), c) && ui.button(crate::localization::text("Fill Gaps and Crossfade")).clicked() {
         let _ = app.run("clip.fill_gaps", json!({}));
-        ui.close();
-        return;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Unmix to Tracks...")).clicked() {
-        app.open_unmix(Some(c));
         ui.close();
         return;
     }
@@ -797,7 +791,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
     // Each item shows its command's shortcut only when pressing it would do the same as clicking the item. With no
     // clip given, a shortcut acts on the selected clips or else the clips the edit selection touches.
-    let shortcut_clips = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}));
+    let shortcut_clips = orion_engine::cmd::clip_ids_param(&app.engine, &json!({}));
     let same_clips = in_selection || shortcut_clips == [c];
     for (label, cmd) in [
         ("Mute/Unmute", "edit.mute_clips"),
@@ -892,7 +886,7 @@ pub(super) fn clip_edit_items(s: &Session, clicked: ClipId) -> Vec<(&'static str
         items.push(("Heal Separation", "edit.heal"));
     }
     // Consolidate skips video tracks, and refuses a range that holds a locked clip on any other selected track.
-    let mut joined = tracks.iter().filter(|t| t.kind != soundcraft_model::TrackKind::Video);
+    let mut joined = tracks.iter().filter(|t| t.kind != orion_model::TrackKind::Video);
     if !r.is_empty() && joined.clone().any(|t| in_range(t) >= 2) && !joined.any(|t| ops::holds_locked(s, t.id, r)) {
         items.push(("Consolidate", "edit.consolidate"));
     }

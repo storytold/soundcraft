@@ -9,7 +9,7 @@
 //! the arrows move it, Page Up and Page Down turn its Q, Delete removes it, D makes it dynamic and S
 //! sweeps it.
 //!
-//! Not drawn here, because SoundCraft's CleanQ has no engine part for them yet: the analyser (its
+//! Not drawn here, because Orion-Studio's CleanQ has no engine part for them yet: the analyser (its
 //! Pre, Post and Hold buttons and the press on its trace), the auto gain's read-out and a dynamic
 //! band's live movement (no live value reaches the window).
 
@@ -19,9 +19,9 @@ mod graph;
 mod widgets;
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use orion_dsp::plugins::cleanq::{self as cq, dsp as q};
+use orion_model::{Insert, TrackId};
 use serde_json::{Map, Value, json};
-use soundcraft_dsp::plugins::cleanq::{self as cq, dsp as q};
-use soundcraft_model::{Insert, TrackId};
 
 use super::SoundApp;
 use crate::localization::text as tr;
@@ -571,7 +571,7 @@ fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Inse
     let s = app.engine.session();
     let sr = s.sample_rate.as_f64();
     // As playback prepares the insert: one channel on a mono track (not a mono instrument).
-    let mono = s.track(tid).is_some_and(|t| soundcraft_mix::strip_processing_format(t, soundcraft_mix::main_channels(s)).channels() == 1);
+    let mono = s.track(tid).is_some_and(|t| orion_mix::strip_processing_format(t, orion_mix::main_channels(s)).channels() == 1);
     let cx = Cx { tid, slot, ins, bands: bands_of(ins), geo: Geo { plot, range: f64::from(st.range) }, graph, sr, mono, c };
     if st.selected.is_some_and(|s| cx.band(s).is_none()) && st.drag.is_none() {
         st.selected = None;

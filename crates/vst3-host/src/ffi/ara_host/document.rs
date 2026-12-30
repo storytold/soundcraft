@@ -5,7 +5,7 @@ use super::api::{FALSE, Ref, TRUE};
 use super::c_string;
 use super::host::{Archive, Factory, HostSide, HostSource, lock};
 use crate::ara::archive::{Header, Stored, StoredClip};
-use soundcraft_dsp::ara::{AraClip, AraNote, AraRequest, AraSource, AraTrack};
+use orion_dsp::ara::{AraClip, AraNote, AraRequest, AraSource, AraTrack};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_void};
 use std::sync::atomic::Ordering;

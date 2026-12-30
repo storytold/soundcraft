@@ -1,6 +1,6 @@
+use orion_engine::Engine;
+use orion_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
 
 #[test]
 fn trim_to_selection_keeps_clips_sorted() {
@@ -19,7 +19,7 @@ fn trim_to_selection_keeps_clips_sorted() {
     assert_eq!(clips.iter().map(|c| (c.id, c.start, c.length)).collect::<Vec<_>>(), vec![(long, 0, 30), (short, 5, 5)]);
 }
 
-fn three_clip_session() -> (Session, soundcraft_model::TrackId, [soundcraft_model::ClipId; 3]) {
+fn three_clip_session() -> (Session, orion_model::TrackId, [orion_model::ClipId; 3]) {
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let ids = [session.new_clip_id(), session.new_clip_id(), session.new_clip_id()];
@@ -85,7 +85,7 @@ fn insertion_trims_still_trim_unlocked_clips_beside_both_lock_kinds() {
 }
 
 /// The clip gain of the clip at 0, at every tenth sample of its first 1,000.
-fn gains(e: &Engine, clip: soundcraft_model::ClipId) -> Vec<f32> {
+fn gains(e: &Engine, clip: orion_model::ClipId) -> Vec<f32> {
     let c = e.session().find_clip(clip).unwrap().1;
     (0..1_000).step_by(10).map(|at| c.env_db_at(at - c.start)).collect()
 }
@@ -94,12 +94,12 @@ fn gains(e: &Engine, clip: soundcraft_model::ClipId) -> Vec<f32> {
 fn a_start_pulled_back_out_brings_its_clip_gain_back() {
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    let audio = soundcraft_engine::io::add_source(
+    let audio = orion_engine::io::add_source(
         &mut session,
         "a.wav",
         craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
         None,
-        soundcraft_model::FileFormat::Wav,
+        orion_model::FileFormat::Wav,
     );
     let id = session.new_clip_id();
     let mut clip = Clip::audio(id, "a", audio, 0, 0, 1_000);
@@ -141,12 +141,12 @@ fn hidden_clip_gain_survives_a_paste_and_a_coalesce() {
     let build = || {
         let mut session = Session::default();
         let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        let audio = soundcraft_engine::io::add_source(
+        let audio = orion_engine::io::add_source(
             &mut session,
             "a.wav",
             craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
             None,
-            soundcraft_model::FileFormat::Wav,
+            orion_model::FileFormat::Wav,
         );
         let id = session.new_clip_id();
         let mut clip = Clip::audio(id, "a", audio, 0, 0, 1_000);
@@ -174,7 +174,7 @@ fn hidden_clip_gain_survives_a_paste_and_a_coalesce() {
     let (mut e, ..) = build();
     e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400})).unwrap();
     e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({"tracks": [track.0]})).unwrap();
-    let lane = e.session().track(track).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap();
+    let lane = e.session().track(track).unwrap().lane(&orion_model::AutoParam::Volume).unwrap();
     assert!(lane.points.iter().all(|p| p.at >= 400), "{:?}", lane.points);
 }
 
@@ -184,12 +184,12 @@ fn hidden_clip_gain_survives_a_paste_at_an_edge_and_a_duplicate_through_the_clip
     let build = || {
         let mut session = Session::default();
         let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        let audio = soundcraft_engine::io::add_source(
+        let audio = orion_engine::io::add_source(
             &mut session,
             "a.wav",
             craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
             None,
-            soundcraft_model::FileFormat::Wav,
+            orion_model::FileFormat::Wav,
         );
         let id = session.new_clip_id();
         let mut clip = Clip::audio(id, "a", audio, 0, 0, 1_000);
@@ -224,15 +224,15 @@ fn hidden_clip_gain_survives_a_paste_at_an_edge_and_a_duplicate_through_the_clip
 }
 
 /// One 1,000-sample mono clip at 0 with the given clip gain, in a session of its own.
-fn one_clip(env: Vec<(i64, f32)>, length: i64) -> (Engine, soundcraft_model::TrackId, soundcraft_model::ClipId) {
+fn one_clip(env: Vec<(i64, f32)>, length: i64) -> (Engine, orion_model::TrackId, orion_model::ClipId) {
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    let audio = soundcraft_engine::io::add_source(
+    let audio = orion_engine::io::add_source(
         &mut session,
         "a.wav",
         craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
         None,
-        soundcraft_model::FileFormat::Wav,
+        orion_model::FileFormat::Wav,
     );
     let id = session.new_clip_id();
     let mut clip = Clip::audio(id, "a", audio, 0, 0, length);
@@ -252,7 +252,7 @@ fn hidden_clip_gain_keeps_the_volume_under_it_and_the_curve_at_a_converted_or_pa
 
     // Coalesce Volume to Clip Gain: a dip between two hidden points goes into the clip gain with them.
     let (mut e, track, id) = one_clip(env.clone(), 1_000);
-    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&orion_model::AutoParam::Volume);
     for (at, db) in [(0, 0.0), (100, -20.0), (200, 0.0), (600, 0.0)] {
         lane.set_point(at, db);
     }
@@ -265,7 +265,7 @@ fn hidden_clip_gain_keeps_the_volume_under_it_and_the_curve_at_a_converted_or_pa
 
     // Convert Volume to Clip Gain over a selection that starts at the clip's start leaves the curve before it as it was.
     let (mut e, track, id) = one_clip(env, 1_000);
-    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&orion_model::AutoParam::Volume);
     lane.set_point(0, -6.0);
     lane.set_point(1_000, -6.0);
     e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400})).unwrap();
@@ -275,7 +275,7 @@ fn hidden_clip_gain_keeps_the_volume_under_it_and_the_curve_at_a_converted_or_pa
 
     // The same from a selection that reaches the clip's end leaves the curve past it as it was.
     let (mut e, track, id) = one_clip(vec![(0, -3.0), (200, -6.0), (600, 3.0), (1_000, -3.0)], 1_000);
-    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&orion_model::AutoParam::Volume);
     lane.set_point(0, -6.0);
     lane.set_point(1_000, -6.0);
     e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 400})).unwrap();

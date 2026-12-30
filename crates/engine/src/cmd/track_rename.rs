@@ -1,9 +1,9 @@
 //! Atomic, bounded batch track naming. Preview and Apply use the same planner.
 
 use super::{CommandSpec, Engine, Result, TrackId, Value, bad, tracks_required};
+use orion_model::{Route, TrackKind};
 use serde::Deserialize;
 use serde_json::json;
-use soundcraft_model::{Route, TrackKind};
 use std::collections::{HashMap, HashSet};
 
 const APPLY: &str = "track.batch_rename";
@@ -389,7 +389,7 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
+    use orion_model::{ChannelFormat, Route, Session, TrackKind};
     use std::sync::Arc;
 
     fn engine(names: &[&str]) -> Engine {
@@ -438,7 +438,7 @@ mod tests {
         let folder = e.session().tracks[0].id;
         let mut session = e.session().clone();
         session.tracks[1].folder = Some(folder);
-        session.tracks[1].mixer.output = Route::Bus(soundcraft_model::BusId(91));
+        session.tracks[1].mixer.output = Route::Bus(orion_model::BusId(91));
         session.tracks[1].mixer.vca = Some(37);
         session.tracks[0].comments = "unchanged".into();
         e = Engine::new(session.clone());
@@ -477,7 +477,7 @@ mod tests {
     fn batch_rename_requires_tracks_for_selection_but_accepts_explicit_targets() {
         let mut e = engine(&["Kick", "Snare"]);
         e.session_mut().edit.selected_tracks.clear();
-        e.session_mut().edit.selected_clips.push(soundcraft_model::ClipId(7));
+        e.session_mut().edit.selected_clips.push(orion_model::ClipId(7));
         let before = e.session_arc();
         let revision = e.revision;
         let params = json!({"add":{"prefix":"Drum "}});

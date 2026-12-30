@@ -63,25 +63,25 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 ## This repository
 <!-- craft-agents:end -->
 
-SoundCraft is an open-source, pure-Rust digital audio workstation (Pro Tools-class) for macOS, Windows, Linux, FreeBSD and the web (WASM). The audio callback never blocks, allocates in steady state, or panics.
+Orion-Studio is an open-source, pure-Rust digital audio workstation (Pro Tools-class) for macOS, Windows, Linux, FreeBSD and the web (WASM). The audio callback never blocks, allocates in steady state, or panics.
 
 ### Layout
 Layers, checked by `cargo xtask layers`; nothing below L6 depends on egui, eframe, winit or rfd.
 
 | Layer | Crate | Role |
 |---|---|---|
-| L0 | `soundcraft-time`, `soundcraft-midi`, `soundcraft-video` | Timebases, tempo, grid; Standard MIDI Files; video demux and decoding |
-| L1 | `soundcraft-dsp`, `soundcraft-clap-host`, `soundcraft-vst3-host`, `soundcraft-au-host` | Plugins, offline processing, meters, FFT; CLAP, VST3 and Audio Unit hosts |
-| L2 | `soundcraft-model` | The session document |
-| L3 | `soundcraft-mix`, `soundcraft-interchange` | Mix engine for playback and offline bounce; interchange plans |
-| L4 | `soundcraft-engine`, `soundcraft-playback` | Command registry, undo, editing, import/export; audio device I/O (cpal) |
-| L5 | `soundcraft-automation` | control-channel client |
-| L6 | `soundcraft-ui-egui` | The swappable UI |
+| L0 | `orion-time`, `orion-midi`, `orion-video` | Timebases, tempo, grid; Standard MIDI Files; video demux and decoding |
+| L1 | `orion-dsp`, `orion-clap-host`, `orion-vst3-host`, `orion-au-host` | Plugins, offline processing, meters, FFT; CLAP, VST3 and Audio Unit hosts |
+| L2 | `orion-model` | The session document |
+| L3 | `orion-mix`, `orion-interchange` | Mix engine for playback and offline bounce; interchange plans |
+| L4 | `orion-engine`, `orion-playback` | Command registry, undo, editing, import/export; audio device I/O (cpal) |
+| L5 | `orion-automation` | control-channel client |
+| L6 | `orion-ui-egui` | The swappable UI |
 
-- Audio formats, codecs and waveform peaks come from `craft-audio` in `storytold/craft-libs`; `soundcraft_model::FileFormat` maps them onto the session model.
+- Audio formats, codecs and waveform peaks come from `craft-audio` in `storytold/craft-libs`; `orion_model::FileFormat` maps them onto the session model.
 - Commands live in `crates/engine/src/cmd/*` (id, label, menu path, shortcut, params doc, `enabled`, `run`), each module with its own `specs()` registered in `crates/engine/src/cmd.rs`; UI-only commands in `crates/ui-egui/src/menus.rs` (`UI_COMMANDS`). Menus, shortcuts, CLI, control channel and MCP dispatch the same ids. Panels act through `engine.execute(id, params)`. Programmatic calls open no dialogs; `ui.menu.invoke` does.
 - Parity: `crates/engine/catalog/menus.txt` lists the reference menu leaves; `cargo xtask parity` writes `docs/parity-checklist.md`; a test enforces a floor that only rises.
-- Headless column ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): the parity report marks a leaf `headless: yes` only when the engine registry implements it (what `soundcraft-cli` and the MCP server load); the UI layer's `parity_with` extras never count. Other leaves take their `no`/`partial` value and `reach:` (`window`, `os`, `engine-gap`) from `HEADLESS` in `crates/engine/src/catalog.rs`, or read `unknown`. When a command lands, drop or narrow its mark; `headless_marks_are_current` fails on one that only hides a `yes`.
+- Headless column ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): the parity report marks a leaf `headless: yes` only when the engine registry implements it (what `orion-cli` and the MCP server load); the UI layer's `parity_with` extras never count. Other leaves take their `no`/`partial` value and `reach:` (`window`, `os`, `engine-gap`) from `HEADLESS` in `crates/engine/src/catalog.rs`, or read `unknown`. When a command lands, drop or narrow its mark; `headless_marks_are_current` fails on one that only hides a `yes`.
 - Progress docs: `ROADMAP.md`, `docs/gaps.md`, `docs/roadmap.md`, `docs/target-app-parity.md` and the per-area `docs/*-parity.md`. Real plugins, by hand before a release: `cargo xtask plugins` (`docs/plugin-matrix.md`). Songs from other programs: one page per try in `docs/exchange-tries/`, `cargo xtask exchange`. Releases: `docs/releasing.md` (push to `release`; `cargo xtask version [set X.Y.Z]`). Control protocol: `docs/control-protocol.md`.
 
 ### Checks
@@ -90,6 +90,6 @@ For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`
 ### Paths and conventions
 - `unsafe` is allowed only in `crates/clap-host`, `crates/vst3-host` and `crates/au-host`.
 - Attribution file: [`ATTRIBUTION.md`](ATTRIBUTION.md) (path, author, source, license per asset); `cargo xtask assets` checks it. Icons are drawn in code (`crates/ui-egui/src/icons.rs`); demo audio is synthesised (`crates/engine/src/demo.rs`).
-- Run: `cargo run --release -p soundcraft -- --demo --control 0` (the control port is printed); drive it with JSON lines (`engine.execute`, `ui.screenshot`; methods in `crates/ui-egui/src/control.rs`). Offscreen render: `cargo run -p soundcraft-ui-egui --example ui_shot -- out.png [script.jsonl]`. Headless: `soundcraft-cli run --demo --cmd '...' --bounce out.wav`; MCP: install the CLI (`cargo install --path apps/soundcraft-cli --locked`, or use the absolute path of `target/release/soundcraft-cli` after `cargo build --release -p soundcraft-cli`), then add it to your agent tool's MCP client config as a stdio server the client starts: command `soundcraft-cli` (or that absolute path), args `mcp --automation-read-root DIR --automation-write-root DIR [--demo]`; it runs headless, confined to those folders. For the open window instead, let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch) and register plain `mcp` ([`docs/mcp.md`](docs/mcp.md); `crates/automation/src/agents.rs`, `crates/ui-egui/src/agents.rs`).
+- Run: `cargo run --release -p orion-studio -- --demo --control 0` (the control port is printed); drive it with JSON lines (`engine.execute`, `ui.screenshot`; methods in `crates/ui-egui/src/control.rs`). Offscreen render: `cargo run -p orion-ui-egui --example ui_shot -- out.png [script.jsonl]`. Headless: `orion-cli run --demo --cmd '...' --bounce out.wav`; MCP: install the CLI (`cargo install --path apps/orion-cli --locked`, or use the absolute path of `target/release/orion-cli` after `cargo build --release -p orion-cli`), then add it to your agent tool's MCP client config as a stdio server the client starts: command `orion-cli` (or that absolute path), args `mcp --automation-read-root DIR --automation-write-root DIR [--demo]`; it runs headless, confined to those folders. For the open window instead, let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch) and register plain `mcp` ([`docs/mcp.md`](docs/mcp.md); `crates/automation/src/agents.rs`, `crates/ui-egui/src/agents.rs`).
 - Interface language: `Setup > Appearance > Language` or the `ui.language` command (English by default); catalogs are checked for placeholder parity and unique keys.
 - `plan/` is an optional gitignored notebook.

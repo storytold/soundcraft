@@ -69,7 +69,7 @@ pub struct MovieInfo {
     pub codec: String,
     /// Human-readable codec description (e.g. "H.264 High", "Apple ProRes 422 HQ").
     pub codec_detail: String,
-    /// True when SoundCraft can decode this picture (otherwise frame requests return `Err`).
+    /// True when Orion-Studio can decode this picture (otherwise frame requests return `Err`).
     pub decodable: bool,
     /// The file also has an audio track.
     pub has_audio: bool,

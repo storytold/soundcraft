@@ -21,7 +21,7 @@ pub struct BundleLimits {
     pub session_bytes: u64,
 }
 
-/// SoundCraft's current bundle defaults: 10,000 entries, 1 GiB expanded and 256 MiB per session.
+/// Orion-Studio's current bundle defaults: 10,000 entries, 1 GiB expanded and 256 MiB per session.
 pub const DEFAULT_BUNDLE_LIMITS: BundleLimits = BundleLimits { entries: 10_000, bytes: 1 << 30, session_bytes: MAX_SESSION_BYTES };
 
 /// Errors while reading or writing a session bundle.
@@ -40,7 +40,7 @@ pub enum BundleError {
 
 /// Write a session and its decoded audio as a deterministic `.scraftz` ZIP bundle.
 ///
-/// Audio entries use the same float WAV representation as SoundCraft's desktop bundle writer.
+/// Audio entries use the same float WAV representation as Orion-Studio's desktop bundle writer.
 /// The returned session has each included source's path rewritten to `Audio Files/<name>.wav`,
 /// its format set to `Wav`, and `unsaved` cleared.
 pub fn write_bundle(session: &Session, limits: BundleLimits) -> Result<(Vec<u8>, Session), BundleError> {
@@ -141,7 +141,7 @@ pub fn check_session_size(name: &str, len: u64, limit: u64, saving: bool) -> Res
     }
     let most = if limit >= 1 << 20 { format!("{} MiB", limit >> 20) } else { format!("{limit} bytes") };
     let message = if saving {
-        format!("{name} is too large to save: over {most}, more than SoundCraft opens")
+        format!("{name} is too large to save: over {most}, more than Orion-Studio opens")
     } else {
         format!("{name} is too large to open (over {most})")
     };
@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn session_size_is_checked_in_both_directions() {
         let too_big = check_session_size("a session", 11, 10, true).unwrap_err();
-        assert_eq!(too_big.to_string(), "a session is too large to save: over 10 bytes, more than SoundCraft opens");
+        assert_eq!(too_big.to_string(), "a session is too large to save: over 10 bytes, more than Orion-Studio opens");
         let too_big = check_session_size("a session", 11, 10, false).unwrap_err();
         assert_eq!(too_big.to_string(), "a session is too large to open (over 10 bytes)");
     }

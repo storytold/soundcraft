@@ -4,8 +4,8 @@ use crate::SoundApp;
 use crate::pref_hooks::{Act, act};
 use crate::theme::{ThemeMode, Tokens};
 use egui::{Key, Modifiers, RichText, Stroke, vec2};
+use orion_engine::prefs::{Kind, Prefs, pref};
 use serde_json::json;
-use soundcraft_engine::prefs::{Kind, Prefs, pref};
 use std::collections::BTreeMap;
 
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
@@ -238,7 +238,7 @@ impl PreferencesState {
 /// A control of the window.
 #[derive(Clone, Copy)]
 enum Control {
-    /// One of [`soundcraft_engine::prefs`], by its key.
+    /// One of [`orion_engine::prefs`], by its key.
     Pref(&'static str),
     /// A setting of the session, that a command and a menu also switch: the command, its flag and its name.
     Session(&'static str, &'static str, &'static str),
@@ -844,7 +844,7 @@ fn pref_ui(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, key: &
 }
 
 /// Whether a setting of the session is on.
-fn session_switch(edit: &soundcraft_model::EditState, name: &str) -> bool {
+fn session_switch(edit: &orion_model::EditState, name: &str) -> bool {
     match name {
         "insertion_follows_playback" => edit.insertion_follows_playback,
         "link_timeline_edit" => edit.link_timeline_edit,
@@ -852,7 +852,7 @@ fn session_switch(edit: &soundcraft_model::EditState, name: &str) -> bool {
         "delay_compensation" => edit.delay_compensation,
         "pre_fader_metering" => edit.pre_fader_metering,
         "mirrored_midi" => edit.mirrored_midi,
-        "options.midi_thru" => !edit.flag(soundcraft_mix::NO_MIDI_THRU),
+        "options.midi_thru" => !edit.flag(orion_mix::NO_MIDI_THRU),
         flag => edit.flag(flag),
     }
 }
@@ -922,7 +922,7 @@ mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
-    use soundcraft_engine::Engine;
+    use orion_engine::Engine;
 
     /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
     /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
@@ -954,7 +954,7 @@ mod tests {
             .flat_map(|section| section.controls)
             .filter_map(|control| if let Control::Pref(key) = control { Some(*key) } else { None })
             .collect();
-        let mut all: Vec<_> = soundcraft_engine::prefs::PREFS.iter().map(|p| p.key).collect();
+        let mut all: Vec<_> = orion_engine::prefs::PREFS.iter().map(|p| p.key).collect();
         keys.sort_unstable();
         all.sort_unstable();
         assert_eq!(keys, all);
@@ -1376,7 +1376,7 @@ mod tests {
 
     /// The application menu invokes the same Preferences command as Setup.
     #[test]
-    fn soundcraft_menu_opens_preferences_through_the_same_command() {
+    fn orion_menu_opens_preferences_through_the_same_command() {
         let app = SoundApp::new(Engine::default(), None, crate::Services::default());
         let mut harness =
             Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
@@ -1396,7 +1396,7 @@ mod tests {
 
     /// The in-window application menu visibly disables Preferences during playback.
     #[test]
-    fn soundcraft_menu_disables_preferences_during_playback() {
+    fn orion_menu_disables_preferences_during_playback() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.engine.transport.playing = true;
         let mut harness =

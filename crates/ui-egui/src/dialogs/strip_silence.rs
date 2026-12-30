@@ -1,7 +1,7 @@
 use super::{Arc, ClipId, Dialog, SoundApp, StripNames, Tokens, TrackId, Value, json, vec2};
 
 /// What Strip keeps on each track: the Strip Silence rectangles.
-pub type StripRects = Arc<Vec<(TrackId, Vec<soundcraft_time::Range>)>>;
+pub type StripRects = Arc<Vec<(TrackId, Vec<orion_time::Range>)>>;
 
 /// The Strip Silence values (threshold dB, min strip duration, clip start and end pads in ms) the
 /// window opens with: the ones it last had, or these defaults before its first use.
@@ -84,7 +84,7 @@ pub fn strip_silence_rectangles(app: &mut SoundApp, ctx: &egui::Context) -> Stri
     }
     let [threshold, min_ms, pre_ms, post_ms] = values;
     let params = json!({"threshold_db": threshold, "min_length_ms": min_ms, "pad_before_ms": pre_ms, "pad_after_ms": post_ms});
-    let Ok(scan) = soundcraft_engine::cmd::strip_silence_scan(&app.engine, &params) else {
+    let Ok(scan) = orion_engine::cmd::strip_silence_scan(&app.engine, &params) else {
         app.dialogs.strip_rectangles.shown = Some((key, Arc::default()));
         return Arc::default();
     };

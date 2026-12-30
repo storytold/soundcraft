@@ -1,5 +1,5 @@
 //! Valvra: the preamp of a mixer strip. Tubes, transformers and the circuit around them, by the models of
-//! <https://github.com/hwangtab/valvra> (GPL-3.0, crate `soundcraft-valvra`). The parameters are Valvra's.
+//! <https://github.com/hwangtab/valvra> (GPL-3.0, crate `orion-valvra`). The parameters are Valvra's.
 
 use crate::params::{Params, choice, lin, param_plumbing, toggle};
 use crate::util::{frames_in, sane_channels, sane_sr};
@@ -110,7 +110,7 @@ pub static PRESETS: [Preset; 13] = [
 /// The realism each mode is meant to have.
 pub const REALISM: [f32; 5] = [0.36, 0.31, 0.46, 0.26, 0.22];
 
-/// What it measured in the last block; see `soundcraft_valvra::Meters`.
+/// What it measured in the last block; see `orion_valvra::Meters`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Meters {
     pub input_db: f32,
@@ -197,7 +197,7 @@ impl Live {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn put(&self, m: &soundcraft_valvra::Meters, out: &[f32]) {
+    fn put(&self, m: &orion_valvra::Meters, out: &[f32]) {
         let all = [m.input_db, m.output_db, m.output_peak_db, m.sag_percent, m.warmup, m.thermal, m.reduction_db, m.field, m.magnetization, m.score];
         for (to, v) in self.meters.iter().zip(all) {
             to.store(v.to_bits(), Ordering::Relaxed);
@@ -216,7 +216,7 @@ pub struct Valvra {
     p: Params,
     /// One for each pair of channels.
     #[cfg(not(target_arch = "wasm32"))]
-    units: Vec<soundcraft_valvra::Valvra>,
+    units: Vec<orion_valvra::Valvra>,
     channels: usize,
     offline: bool,
     live: Arc<Live>,
@@ -267,7 +267,7 @@ impl Plugin for Valvra {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn latency(&self) -> usize {
-        self.units.first().map_or(0, soundcraft_valvra::Valvra::latency)
+        self.units.first().map_or(0, orion_valvra::Valvra::latency)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -281,7 +281,7 @@ impl Plugin for Valvra {
         let pairs = self.channels.div_ceil(2);
         self.units.truncate(pairs);
         while self.units.len() < pairs {
-            let Some(unit) = soundcraft_valvra::Valvra::new() else { break };
+            let Some(unit) = orion_valvra::Valvra::new() else { break };
             self.units.push(unit);
         }
         // Set before it is made ready, so that it starts as it is set.
@@ -302,7 +302,7 @@ impl Plugin for Valvra {
 
     fn reset(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.units.iter_mut().for_each(soundcraft_valvra::Valvra::reset);
+        self.units.iter_mut().for_each(orion_valvra::Valvra::reset);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -315,7 +315,7 @@ impl Plugin for Valvra {
         let ch = self.channels.min(io.len());
         let frames = frames_in(io, frames, ch);
         if self.live.warm_up.swap(false, Ordering::Relaxed) {
-            self.units.iter_mut().for_each(soundcraft_valvra::Valvra::warm_up);
+            self.units.iter_mut().for_each(orion_valvra::Valvra::warm_up);
         }
         for (pair, unit) in io[..ch].chunks_mut(2).zip(&mut self.units) {
             match pair {

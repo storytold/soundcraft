@@ -4,9 +4,9 @@ use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_pa
 
 use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag};
 use crate::{Engine, EngineError, Result, cmd};
+use orion_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
+use orion_time::{TimeFormat, Timecode};
 use serde_json::{Value, json};
-use soundcraft_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
-use soundcraft_time::{TimeFormat, Timecode};
 use std::path::Path;
 
 /// An Options toggle; an `unused` one as in `view_more.rs`.
@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
         option!("options.low_latency_monitoring", "Low Latency Monitoring", "options.low_latency_monitoring"),
         option!("options.mono_output", "Mono Output", "options.mono_output"),
         // Off by default: arming a track does not feed its input to the outputs (#42). The flag is
-        // `soundcraft_mix::MONITOR_ARMED_INPUT`.
+        // `orion_mix::MONITOR_ARMED_INPUT`.
         option!("options.monitor_record_enabled_input", "Monitor Input on Record-Enabled Tracks", "options.monitor_record_enabled_input"),
         cmd!(
             "options.prepare_dpe_tracks",
@@ -157,7 +157,7 @@ fn prepare_dpe(e: &mut Engine, p: &Value) -> Result<Value> {
     if end <= 0 {
         return Err(bad(id, "there is no audio to prepare"));
     }
-    let r = soundcraft_time::Range::new(0, end);
+    let r = orion_time::Range::new(0, end);
     if tracks.iter().any(|&t| crate::edit::holds_locked(e.session(), t, crate::io::bounded_to_track(e.session(), t, r))) {
         return Err(bad(id, crate::edit::LOCKED_IN_RANGE));
     }
@@ -293,7 +293,7 @@ fn io_state(s: &Session) -> Value {
 
 /// Disconnect every track input, output and send that used bus `bid`. Returns the send slots it emptied, for the caller
 /// to mark with [`Engine::replace_send`].
-fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, usize)> {
+fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(orion_model::TrackId, usize)> {
     let mut emptied = Vec::new();
     for t in &mut s.tracks {
         if t.mixer.input == Route::Bus(bid) {
@@ -319,7 +319,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(io_state(e.session()));
     }
     if action == "default_outputs" {
-        let channels = usize::try_from(i64_or(p, "channels", 0).clamp(0, soundcraft_mix::MAX_HARDWARE_CHANNELS as i64)).unwrap_or(0);
+        let channels = usize::try_from(i64_or(p, "channels", 0).clamp(0, orion_mix::MAX_HARDWARE_CHANNELS as i64)).unwrap_or(0);
         default_outputs(e.session_mut(), channels);
         return Ok(io_state(e.session()));
     }
@@ -543,10 +543,7 @@ fn check_name_free_of_outputs(s: &Session, name: &str) -> Result<()> {
 
 fn output_first_channel(first: i64, format: ChannelFormat) -> Result<u16> {
     let width = format.channels();
-    if first < 0
-        || first.saturating_add(width as i64) > soundcraft_mix::MAX_HARDWARE_CHANNELS as i64
-        || !(1..=soundcraft_mix::MAX_CHANNELS).contains(&width)
-    {
+    if first < 0 || first.saturating_add(width as i64) > orion_mix::MAX_HARDWARE_CHANNELS as i64 || !(1..=orion_mix::MAX_CHANNELS).contains(&width) {
         return Err(bad("setup.io", "output path is outside the supported channel range"));
     }
     Ok(first as u16)
@@ -583,7 +580,7 @@ fn current_timecode(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let at = s.edit.selection.start.max(0);
     let abs = tc.to_samples(s.frame_rate, s.sample_rate);
-    s.timecode_start = abs.saturating_sub(at).clamp(-soundcraft_time::MAX_POSITION, soundcraft_time::MAX_POSITION);
+    s.timecode_start = abs.saturating_sub(at).clamp(-orion_time::MAX_POSITION, orion_time::MAX_POSITION);
     Ok(json!({"timecode_start": s.timecode_start, "at": at}))
 }
 
@@ -600,7 +597,7 @@ fn current_feet_frames(e: &mut Engine, p: &Value) -> Result<Value> {
     let at = s.edit.selection.start.max(0);
     let frames_at = s.frame_rate.frames_at(at, s.sample_rate);
     let start = ft * 16 + fr - frames_at;
-    s.edit.values.insert(soundcraft_model::FEET_FRAMES_START.into(), start as f64);
+    s.edit.values.insert(orion_model::FEET_FRAMES_START.into(), start as f64);
     Ok(json!({"feet_frames_start": start}))
 }
 
@@ -625,7 +622,7 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(value) => {
             let denominator = value
                 .as_f64()
-                .filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value))
+                .filter(|value| orion_mix::CLICK_NOTE_DENOMINATORS.contains(value))
                 .ok_or_else(|| bad("setup.click_countoff", "`note_value` must be 1, 2, 4, 8, 16, 32, 64 or null"))?;
             Some(Some(denominator))
         }
@@ -697,7 +694,7 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         "normal_note": s.edit.value("click.normal_note", NORMAL_NOTE),
         "accent_velocity": s.edit.value("click.accent_velocity", ACCENT_VELOCITY),
         "normal_velocity": s.edit.value("click.normal_velocity", NORMAL_VELOCITY),
-        "note_value": s.edit.values.get("click.note_value").copied().filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value)),
+        "note_value": s.edit.values.get("click.note_value").copied().filter(|value| orion_mix::CLICK_NOTE_DENOMINATORS.contains(value)),
         "dotted": s.edit.flag("click.dotted"),
         "countoff": s.edit.countoff,
         "countoff_bars": s.edit.countoff_bars,
@@ -840,7 +837,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     crate::no_input::upgrade_legacy_inputs(&mut other);
     let names: Option<Vec<String>> =
         p.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
-    let picked: Vec<soundcraft_model::Track> = match &names {
+    let picked: Vec<orion_model::Track> = match &names {
         Some(ns) => {
             let mut v = Vec::new();
             for n in ns {
@@ -933,7 +930,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                     let scheme = other.auto_names.get(&k)?;
                     Some(*names.entry(k).or_insert_with(|| {
                         let (key, id) = (s.alloc(), crate::new_scheme_id(s));
-                        s.auto_names.insert(key, soundcraft_model::AutoName { id, ..scheme.clone() });
+                        s.auto_names.insert(key, orion_model::AutoName { id, ..scheme.clone() });
                         key
                     }))
                 });
@@ -967,9 +964,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             slot.target = import_output_route(s, &other, &track, target, &mut missing);
         }
         for ins in tr.mixer.inserts.iter_mut().flatten() {
-            if let Some(soundcraft_mix::KeySource::Bus(b)) = soundcraft_mix::key_source(ins) {
-                let bus = if let Route::Bus(b) = remap(s, &Route::Bus(b), &mut missing) { Some(soundcraft_mix::KeySource::Bus(b)) } else { None };
-                soundcraft_mix::set_key_source(ins, bus);
+            if let Some(orion_mix::KeySource::Bus(b)) = orion_mix::key_source(ins) {
+                let bus = if let Route::Bus(b) = remap(s, &Route::Bus(b), &mut missing) { Some(orion_mix::KeySource::Bus(b)) } else { None };
+                orion_mix::set_key_source(ins, bus);
             }
         }
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
@@ -984,8 +981,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
             // A sidechain on a track that stayed behind is dropped.
             for ins in tr.mixer.inserts.iter_mut().flatten() {
-                if let Some(soundcraft_mix::KeySource::Track(t)) = soundcraft_mix::key_source(ins) {
-                    soundcraft_mix::set_key_source(ins, here.get(&t.0).map(|t| soundcraft_mix::KeySource::Track(*t)));
+                if let Some(orion_mix::KeySource::Track(t)) = orion_mix::key_source(ins) {
+                    orion_mix::set_key_source(ins, here.get(&t.0).map(|t| orion_mix::KeySource::Track(*t)));
                 }
             }
         }
@@ -1002,7 +999,7 @@ fn import_movies(
     s: &mut Session,
     donor: &mut Session,
     path: &Path,
-    tracks: &[soundcraft_model::Track],
+    tracks: &[orion_model::Track],
 ) -> (std::collections::BTreeMap<u64, SourceId>, Vec<String>) {
     let shown: Vec<SourceId> =
         tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.video_source()))).collect();
@@ -1403,14 +1400,14 @@ mod tests {
         e.execute("edit.select", &json!({"start": 48_000})).unwrap();
         e.execute("setup.current_timecode", &json!({"timecode": "01:00:00:00"})).unwrap();
         let s = e.session();
-        let shown = s.format_position(48_000, soundcraft_time::TimeFormat::Timecode);
+        let shown = s.format_position(48_000, orion_time::TimeFormat::Timecode);
         assert_eq!(shown, "01:00:00:00");
     }
 
     /// Such a label would leave the insertion point reading another timecode than the one asked for.
     #[test]
     fn current_timecode_refuses_a_label_the_rate_does_not_have() {
-        use soundcraft_time::FrameRate;
+        use orion_time::FrameRate;
         for (rate, wrong, right) in [
             (FrameRate::Fps24, "01:00:00:24", "01:00:00:23"),
             (FrameRate::Fps24, "01:60:00:00", "01:59:00:00"),
@@ -1443,7 +1440,7 @@ mod tests {
 
     #[test]
     fn current_timecode_out_of_range_is_clamped() {
-        use soundcraft_time::MAX_POSITION;
+        use orion_time::MAX_POSITION;
         for tc in ["-9223372036854775807:00:00:00", "9999999:00:00:00"] {
             let mut e = Engine::default();
             e.execute("edit.select", &json!({"start": 48_000})).unwrap();
@@ -1499,7 +1496,7 @@ mod tests {
         assert_eq!(configured["note_value"].as_f64(), Some(4.0));
         assert_eq!(configured["dotted"], true);
         let saved = e.session().to_json().unwrap();
-        let mut restored = Engine::new(soundcraft_model::Session::from_json(&saved).unwrap());
+        let mut restored = Engine::new(orion_model::Session::from_json(&saved).unwrap());
         let readback = restored.execute("setup.click_countoff", &json!({})).unwrap();
         assert_eq!(readback["note_value"].as_f64(), Some(4.0));
         assert_eq!(readback["dotted"], true);
@@ -1530,11 +1527,11 @@ mod tests {
 
     #[test]
     fn click_countoff_reports_the_meter_fallback_for_an_unsupported_saved_note_value() {
-        let mut session = soundcraft_model::Session::default();
+        let mut session = orion_model::Session::default();
         session.edit.values.insert("click.note_value".into(), 3.0);
         session.edit.set_flag("click.dotted", true);
         let serialized = session.to_json().unwrap();
-        let mut e = Engine::new(soundcraft_model::Session::from_json(&serialized).unwrap());
+        let mut e = Engine::new(orion_model::Session::from_json(&serialized).unwrap());
         let before = e.session_arc();
         let revision = e.revision;
         let settings = e.execute("setup.click_countoff", &json!({})).unwrap();
@@ -1825,7 +1822,7 @@ mod tests {
         // The files named by the import, and by opening the session it went into, which is saved in a folder of its own.
         let named = |folder: &str, rate: u32| {
             let mut e = Engine::default();
-            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.session_mut().sample_rate = orion_time::SampleRate::new(rate).unwrap();
             let missing = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "take"]})).unwrap()["missing"].clone();
             let saved = dir.join(format!("{folder} {rate}/Song.scraft")).to_string_lossy().into_owned();
             crate::io::save_session(&mut e, &saved).unwrap();
@@ -1857,7 +1854,7 @@ mod tests {
         crate::io::save_session(&mut donor, &path).unwrap();
 
         let mut e = Engine::default();
-        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        e.session_mut().sample_rate = orion_time::SampleRate::new(96_000).unwrap();
         let reply = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
         assert_eq!(reply["missing"].as_array().unwrap().len(), 1, "{reply}");
         let saved = dir.join("Mix/Song.scraft").to_string_lossy().into_owned();
@@ -1894,7 +1891,7 @@ mod tests {
     /// points of a step in automation or clip gain stay a sample apart.
     #[test]
     fn import_session_data_keeps_every_time_of_a_session_at_another_sample_rate() {
-        use soundcraft_model::{AutoParam, Clip, FileFormat};
+        use orion_model::{AutoParam, Clip, FileFormat};
         let dir = std::env::temp_dir().join(format!("sc-import-rate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("donor.scraft").to_string_lossy().into_owned();
@@ -1931,7 +1928,7 @@ mod tests {
     /// The Original Time Stamp of a clip is the same timecode here, so Spot sends the clip where it was recorded.
     #[test]
     fn import_session_data_keeps_the_time_stamps_of_a_session_at_another_sample_rate() {
-        use soundcraft_time::{SampleRate, TimeFormat};
+        use orion_time::{SampleRate, TimeFormat};
         let dir = std::env::temp_dir().join(format!("sc-import-stamp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (from, to) in [(96_000, 48_000), (44_100, 48_000), (48_000, 96_000)] {
@@ -1940,9 +1937,9 @@ mod tests {
             let s = donor.session_mut();
             let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
             let audio = craft_audio::AudioBuffer { sample_rate: from, channels: vec![vec![0.5; 4_800]] };
-            let source = crate::io::add_source(s, "vox", audio, None, soundcraft_model::FileFormat::Wav);
+            let source = crate::io::add_source(s, "vox", audio, None, orion_model::FileFormat::Wav);
             s.sources[0].time_reference = 3_605 * u64::from(from);
-            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "vox", source, 0, 0, 4_800);
+            let clip = orion_model::Clip::audio(s.new_clip_id(), "vox", source, 0, 0, 4_800);
             s.track_mut(t).unwrap().playlist_mut().unwrap().clips = vec![clip];
             crate::io::save_session(&mut donor, &path).unwrap();
 
@@ -1966,8 +1963,8 @@ mod tests {
         let s = donor.session_mut();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
         let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.5; 16]] };
-        let source = crate::io::add_source(s, "vox", audio, None, soundcraft_model::FileFormat::Wav);
-        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "a", source, 0, 1, 16);
+        let source = crate::io::add_source(s, "vox", audio, None, orion_model::FileFormat::Wav);
+        let clip = orion_model::Clip::audio(s.new_clip_id(), "a", source, 0, 1, 16);
         crate::edit::place_clip(s, t, clip);
         crate::io::save_session(&mut donor, &path).unwrap();
 

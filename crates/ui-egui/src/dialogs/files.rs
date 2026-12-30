@@ -10,7 +10,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
 /// edit the session couldn't take (`unread`).
 pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value, unread: bool) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
-        || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
+        || orion_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
@@ -81,7 +81,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         return;
     }
     if !app.plugin_crash_notices.is_empty() {
-        app.open_after_crash_notice.push((path.to_path_buf(), soundcraft_engine::file_access::current()));
+        app.open_after_crash_notice.push((path.to_path_buf(), orion_engine::file_access::current()));
         return;
     }
     let p = match unicode(path) {
@@ -144,7 +144,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     app.settle_take_tail();
     let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
-    match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
+    match orion_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
             if keep_take {
@@ -182,7 +182,7 @@ pub fn takes_path(id: &str) -> bool {
 }
 
 fn path_key(id: &str) -> Option<&'static str> {
-    let spec = soundcraft_engine::command_specs().iter().find(|c| c.id == id)?;
+    let spec = orion_engine::command_specs().iter().find(|c| c.id == id)?;
     if spec.params.starts_with("{path?") && !matches!(id, "file.print_score" | "file.export_session_text") {
         None
     } else if spec.params.starts_with("{path") {
@@ -195,7 +195,7 @@ fn path_key(id: &str) -> Option<&'static str> {
 }
 
 pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
-    let spec = soundcraft_engine::command_specs().iter().find(|c| c.id == id)?;
+    let spec = orion_engine::command_specs().iter().find(|c| c.id == id)?;
     let key = path_key(id)?;
     let importing = id.contains("import") || id.contains("open");
     let ext = match id {
@@ -218,8 +218,8 @@ pub(super) fn path_dialog(id: &str, home: &str, name: &str) -> Option<Dialog> {
 pub(super) fn templates_folder(dir: &std::path::Path) -> Option<String> {
     // Before making it: a folder whose name isn't Unicode would be made and then not used.
     let text = dir.to_str()?.to_owned();
-    if !soundcraft_engine::io::folder_found(dir) {
-        soundcraft_engine::file_access::check_write(dir).ok()?;
+    if !orion_engine::io::folder_found(dir) {
+        orion_engine::file_access::check_write(dir).ok()?;
         std::fs::create_dir_all(dir).ok()?;
     }
     Some(text)

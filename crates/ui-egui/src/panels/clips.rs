@@ -22,7 +22,7 @@ struct ClipRows {
 /// For each clip whose name another clip also has: its number among the clips of that name, from 1, in track order.
 /// The list shows it after the name, so clips of one name tell apart; filtering keeps each clip's number.
 /// A number whose label another clip already has as its own name (`Kick (1)`) is skipped, so no two rows read the same.
-fn repeated_name_numbers(s: &soundcraft_model::Session) -> std::collections::HashMap<u64, usize> {
+fn repeated_name_numbers(s: &orion_model::Session) -> std::collections::HashMap<u64, usize> {
     let clips = || s.tracks.iter().flat_map(|tr| tr.clips().iter());
     let mut total: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for c in clips() {
@@ -57,7 +57,7 @@ fn row_name(name: &str, number: Option<usize>) -> String {
 }
 
 /// The rows whose shown name holds `needle` (lower case): a numbered clip matches by its number too.
-fn clip_rows(s: &soundcraft_model::Session, needle: &str, numbers: &std::collections::HashMap<u64, usize>) -> Vec<ClipRow> {
+fn clip_rows(s: &orion_model::Session, needle: &str, numbers: &std::collections::HashMap<u64, usize>) -> Vec<ClipRow> {
     let shown = |name: &str| needle.is_empty() || name.to_lowercase().contains(needle);
     // Whole files first (bold), then clips on tracks.
     let sources =
@@ -235,7 +235,7 @@ fn row_galleys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, Clip, Session, TrackKind};
+    use orion_model::{ChannelFormat, Clip, Session, TrackKind};
 
     #[test]
     fn clip_rows_list_every_clip_in_track_order_and_filter_by_name() {

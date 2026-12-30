@@ -22,7 +22,7 @@ fn heard(ui: &Ui, live: &Live) -> Option<f32> {
     let (x, rate) = live.heard();
     let part = x.get(x.len().saturating_sub(4096)..).unwrap_or_default();
     let loud = part.iter().fold(0.0f32, |a, v| a.max(v.abs())) > 0.003;
-    let hz = if loud { soundcraft_dsp::pitch_detect::yin(part, rate, 28.0, 1300.0, 0.15) } else { None };
+    let hz = if loud { orion_dsp::pitch_detect::yin(part, rate, 28.0, 1300.0, 0.15) } else { None };
     ui.data_mut(|d| d.insert_temp(id, (now, hz)));
     hz
 }

@@ -1,8 +1,8 @@
 //! What the preferences change, tried through the app's own commands.
 
+use orion_engine::Engine;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn app(prefs: &[(&str, f64)]) -> SoundApp {
     let mut app = SoundApp::new(Engine::default(), None, Services::default());
@@ -13,7 +13,7 @@ fn app(prefs: &[(&str, f64)]) -> SoundApp {
     app
 }
 
-fn track(app: &mut SoundApp, kind: &str) -> soundcraft_model::Track {
+fn track(app: &mut SoundApp, kind: &str) -> orion_model::Track {
     app.run("track.new", json!({"kind": kind})).unwrap();
     app.engine.session().tracks.last().unwrap().clone()
 }
@@ -94,7 +94,7 @@ fn backups_are_kept_beside_the_session_up_to_the_number_chosen() {
     let path = folder.join("Chanson.scraft");
     app.run("session.save_as", json!({"path": path.to_str().unwrap()})).unwrap();
     for _ in 0..4 {
-        soundcraft_ui_egui::pref_hooks::write_backup_for_test(&app);
+        orion_ui_egui::pref_hooks::write_backup_for_test(&app);
     }
     let mut names: Vec<_> =
         std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|n| n.contains("backup")).collect();
@@ -138,23 +138,16 @@ fn a_processed_clip_can_be_drawn_out_over_its_handles() {
         let id = track(&mut app, "audio").id;
         let sound: Vec<f32> = (0..rate * 4).map(|i| (i as f32 * 0.05).sin() * i as f32 / (rate * 4) as f32).collect();
         let s = app.engine.session_mut();
-        let source = soundcraft_model::SourceId(77);
+        let source = orion_model::SourceId(77);
         let buffer = craft_audio::AudioBuffer { sample_rate: rate as u32, channels: vec![sound.clone()] };
-        s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(buffer)));
+        s.pool.insert(source, std::sync::Arc::new(orion_model::SourceAudio::new(buffer)));
         let clip = 9_001;
-        s.track_mut(id).unwrap().playlists[0].clips.push(soundcraft_model::Clip::audio(
-            soundcraft_model::ClipId(clip),
-            "Take",
-            source,
-            rate,
-            rate * 2,
-            rate,
-        ));
+        s.track_mut(id).unwrap().playlists[0].clips.push(orion_model::Clip::audio(orion_model::ClipId(clip), "Take", source, rate, rate * 2, rate));
         if choice > 1.0 {
             // The louder sound after the clip doesn't count for its peak.
             app.run("audiosuite.process", json!({"process": "normalize", "params": {"target_db": 0.0}, "clips": [clip]})).unwrap();
             let c = &app.engine.session().track(id).unwrap().playlists[0].clips[0];
-            let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { panic!() };
+            let orion_model::ClipContent::Audio { source, offset } = c.content else { panic!() };
             let made = app.engine.session().pool.get(source).unwrap();
             let own = &made.channel(0).unwrap()[offset as usize..(offset + rate) as usize];
             assert!((own.iter().fold(0.0f32, |p, v| p.max(v.abs())) - 1.0).abs() < 1e-3);
@@ -163,7 +156,7 @@ fn a_processed_clip_can_be_drawn_out_over_its_handles() {
         app.run("audiosuite.process", json!({"process": "invert", "clips": [clip]})).unwrap();
         let s = app.engine.session();
         let c = &s.track(id).unwrap().playlists[0].clips[0];
-        let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { panic!() };
+        let orion_model::ClipContent::Audio { source, offset } = c.content else { panic!() };
         assert_eq!((c.start, c.length), (rate * 2, rate), "the clip stays where it was");
         let made = s.pool.get(source).unwrap();
         let data = made.channel(0).unwrap();

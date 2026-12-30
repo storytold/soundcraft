@@ -6,9 +6,9 @@
 
 use crate::midi::PoolSample;
 use crate::strip::Strip;
-use soundcraft_dsp::SampleSource;
-use soundcraft_dsp::plugins::daft_mug::{INFO, PADS};
-use soundcraft_model::{Insert, Session, SourceAudio, SourceId, TrackId};
+use orion_dsp::SampleSource;
+use orion_dsp::plugins::daft_mug::{INFO, PADS};
+use orion_model::{Insert, Session, SourceAudio, SourceId, TrackId};
 use std::sync::Arc;
 
 const HEAD: &str = "daft_mug 1";

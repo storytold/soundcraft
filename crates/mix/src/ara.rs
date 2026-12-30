@@ -4,8 +4,8 @@
 
 use super::strip::{Block, Strip, apply_params};
 use super::{ClipContent, Session, SourceAudio, TICKS_PER_QUARTER, Track, TrackKind};
-use soundcraft_dsp::Transport;
-use soundcraft_dsp::ara::{AraAudio, AraClip, AraMeter, AraSource, AraTempo, AraTrack};
+use orion_dsp::Transport;
+use orion_dsp::ara::{AraAudio, AraClip, AraMeter, AraSource, AraTempo, AraTrack};
 use std::sync::Arc;
 
 /// The insert an ARA plugin works as one on: the first, where nothing comes between it and the clips.
@@ -44,7 +44,7 @@ impl AraAudio for Recording {
 
 /// What an ARA plugin is told about track `t` of `s`.
 pub fn ara_track(s: &Session, t: &Track) -> AraTrack {
-    let clip = |c: &soundcraft_model::Clip| {
+    let clip = |c: &orion_model::Clip| {
         let ClipContent::Audio { source, offset } = c.content else { return None };
         let audio = Arc::new(Recording(Arc::clone(s.pool.get(source)?)));
         let name = s.sources.iter().find(|x| x.id == source).map(|x| x.name.clone()).unwrap_or_default();
@@ -87,7 +87,7 @@ fn tempo_map(s: &Session) -> (Vec<AraTempo>, Vec<AraMeter>) {
         tempo.push(AraTempo { seconds, quarters: at as f64 / quarter });
         (tick, bpm) = (at, next);
     }
-    let meter = |at: i64, m: &soundcraft_time::MeterEvent| AraMeter {
+    let meter = |at: i64, m: &orion_time::MeterEvent| AraMeter {
         quarters: at as f64 / quarter,
         numerator: i32::try_from(m.numerator).unwrap_or(4),
         denominator: i32::try_from(m.denominator).unwrap_or(4),
@@ -136,9 +136,9 @@ mod tests {
     use super::{ARA_SLOT, ara_track, takes_ara};
     use crate::{MixEngine, PreparedInstance};
     use craft_audio::AudioBuffer;
-    use soundcraft_dsp::ara::AraRenderer;
-    use soundcraft_dsp::{Plugin, PluginInfo, Transport};
-    use soundcraft_model::{ChannelFormat, Clip, Insert, Session, SourceAudio, SourceId, TrackKind};
+    use orion_dsp::ara::AraRenderer;
+    use orion_dsp::{Plugin, PluginInfo, Transport};
+    use orion_model::{ChannelFormat, Clip, Insert, Session, SourceAudio, SourceId, TrackKind};
 
     /// Plays each clip it was given at a steady level: its id over ten.
     struct Fake {
@@ -207,7 +207,7 @@ mod tests {
     }
 
     fn render(s: &Session, clips: &[u64], level: f32) -> Vec<f32> {
-        let mut plugin = Fake { inner: soundcraft_dsp::create("gain").unwrap(), clips: clips.to_vec(), out: Vec::new(), playing: false, level };
+        let mut plugin = Fake { inner: orion_dsp::create("gain").unwrap(), clips: clips.to_vec(), out: Vec::new(), playing: false, level };
         plugin.prepare(48_000.0, 2000, 2);
         let mut eng = MixEngine::new(48_000.0, 2000);
         eng.set_external_instances(true);

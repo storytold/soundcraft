@@ -6,13 +6,13 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::{Insert, TrackId, b64};
+use orion_ui_egui::{InsertDrag, MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{Insert, TrackId, b64};
-use soundcraft_ui_egui::{InsertDrag, MainWindow, Services, SoundApp};
 
 /// Vox has a compressor on A, Gtr another one on B with different settings.
 fn mix() -> Harness<'static, SoundApp> {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "mono"})).unwrap();
     e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
     e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
@@ -20,7 +20,7 @@ fn mix() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(e, None, Services::default());
     app.ui.window = MainWindow::Mix;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_step_dt(1.0 / 60.0)
         .with_size(egui::vec2(1600.0, 1000.0))
         .build_ui_state(
@@ -190,16 +190,16 @@ fn stored(app: &SoundApp, t: TrackId) -> Option<Vec<u8>> {
 fn a_copied_state_wins_over_the_live_one_it_replaces() {
     crate::track_preset_state::install_clap_fixture();
     let (a, b) = (gain_state(0.5), gain_state(1.5));
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let mut ids = Vec::new();
     for (name, state) in [("Vox", &b), ("Gtr", &a)] {
         e.execute("track.new", &json!({"count": 1, "name": name, "format": "stereo"})).unwrap();
-        e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+        e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
         e.execute("mix.insert_state", &json!({"track": name, "slot": "a", "state": b64::encode(state)})).unwrap();
         ids.push(e.session().track_by_name(name).unwrap().id);
     }
     let (vox, gtr) = (ids[0], ids[1]);
-    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let player = orion_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let mut app = SoundApp::new(e, Some(player), Services::default());
     let live = |app: &SoundApp| app.player().unwrap().capture_states().into_iter().find(|s| s.0 == gtr).map(|s| s.2);
     assert_eq!(live(&app), Some(a.clone()));
@@ -229,14 +229,14 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
 fn a_state_stored_again_unchanged_still_reaches_the_player() {
     crate::track_preset_state::install_clap_fixture();
     let a = gain_state(0.5);
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "stereo"})).unwrap();
-    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
     e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": b64::encode(&a)})).unwrap();
     let vox = e.session().track_by_name("Vox").unwrap().id;
-    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let player = orion_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let app = SoundApp::new(e, Some(player), Services::default());
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
         },
@@ -258,13 +258,13 @@ fn a_state_stored_again_unchanged_still_reaches_the_player() {
 /// were, and the status line says why.
 #[test]
 fn a_drop_onto_a_plugin_whose_state_cant_be_read_is_refused() {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "mono"})).unwrap();
     e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
     e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
     e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor", "params": {"threshold": -10.0}})).unwrap();
     let gtr = e.session().track_by_name("Gtr").unwrap().id;
-    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let player = orion_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     player.set_state_reader(gtr, 1, Box::new(|| None::<Vec<u8>>));
     let mut app = SoundApp::new(e, Some(player), Services::default());
     let slots = |app: &SoundApp| {
@@ -399,7 +399,7 @@ fn a_change_under_a_drag_moves_nothing() {
 /// reusable window, showing another insert, stays as it is.
 #[test]
 fn a_moved_kept_window_stays_kept() {
-    use soundcraft_ui_egui::plugin_windows::Role;
+    use orion_ui_egui::plugin_windows::Role;
     let mut h = mix();
     let (vox, gtr) = {
         let s = h.state().engine.session();

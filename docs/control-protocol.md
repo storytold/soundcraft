@@ -1,20 +1,20 @@
 # Control protocol
 
-SoundCraft can be driven completely by other programs: scripts and test harnesses.
+Orion-Studio can be driven completely by other programs: scripts and test harnesses.
 Every menu item, button, mouse gesture and keystroke maps to a **command** (or to synthetic
 input), and every command is reachable from:
 
 | Surface | How |
 |---|---|
-| Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the run's token file as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`; see [Signing in](#signing-in)) |
-| CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
-| Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
+| Desktop app control channel | `orion-studio --control <port>` (`0` = pick a free port; printed as `ORION_CONTROL_PORT=…`, then the run's token file as `ORION_CONTROL_TOKEN_FILE=…`; see [Signing in](#signing-in)) |
+| CLI against a running app | `orion-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
+| Headless CLI | `orion-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
 
 ## Isolated automation profiles
 
-Set `SOUNDCRAFT_CONFIG_DIR` to a fresh directory to isolate UI preferences, `Autosave`, `Presets`, and `logs`.
-The nonempty value is used as the complete settings directory, even in portable mode (`portable.txt` beside the executable, which otherwise uses `SoundCraftData` next to it). Unset retains the normal platform paths;
-an explicit empty value disables the settings directory instead of falling back to a personal profile. Save synthetic sessions to explicit scratch paths. Do not use `SOUNDCRAFT_NO_PREFS`
+Set `ORION_CONFIG_DIR` to a fresh directory to isolate UI preferences, `Autosave`, `Presets`, and `logs`.
+The nonempty value is used as the complete settings directory, even in portable mode (`portable.txt` beside the executable, which otherwise uses `OrionData` next to it). Unset retains the normal platform paths;
+an explicit empty value disables the settings directory instead of falling back to a personal profile. Save synthetic sessions to explicit scratch paths. Do not use `ORION_NO_PREFS`
 when testing preference persistence across restarts.
 
 Run UI acceptance with `--no-audio`. This disables the output player; it does not disable recording
@@ -39,10 +39,10 @@ send again. Any other `timeout` means it had started and may still apply, so ins
 
 ### Signing in
 
-Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
+Each run of `orion-studio --control <port>` makes a new random token and keeps it in a file only
 your user account can read: `control-<port>.token` in the settings folder (see
-`SOUNDCRAFT_CONFIG_DIR` above), or `soundcraft-control-<port>.token` in the temp folder when the
-run has no settings folder. The app prints the file's path as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`;
+`ORION_CONFIG_DIR` above), or `orion-control-<port>.token` in the temp folder when the
+run has no settings folder. The app prints the file's path as `ORION_CONTROL_TOKEN_FILE=…`;
 the token itself is never printed or logged. If the token can't be made, no control server starts.
 The file is removed when the app quits; one a crash left behind is replaced by the next run on that
 port.
@@ -57,19 +57,19 @@ A connection must sign in before its first request. Either send the token in one
 or use the challenge handshake, which never sends the token and lets the client check that the
 app holds it before revealing anything: `auth.challenge {clientNonce}` is answered with
 `{serverNonce, serverProof}`, then `auth {proof}` signs in (the same handshake as the agents
-channel; `soundcraft-cli app` uses it, reading the token file itself).
+channel; `orion-cli app` uses it, reading the token file itself).
 Anything else before signing in is answered `authentication required` and the connection closes,
 except a line over 1 MiB, which is answered with a line-length error and the same close.
 A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
 connection that sends nothing for 10 minutes is closed, without a reply line.
 
-`soundcraft-cli app` reads the file `--token-file` names, else `SOUNDCRAFT_CONTROL_TOKEN_FILE`'s.
+`orion-cli app` reads the file `--token-file` names, else `ORION_CONTROL_TOKEN_FILE`'s.
 Without either it looks in its own settings folder and the temp folder, newest file first, and
 tries the other file if the app can't prove it holds the newest one's token (a file's time can be
 off after a clock change). Known limit: the CLI doesn't find the token of an app that keeps its
 settings elsewhere, such as a portable app (`portable.txt` beside it, settings in
-`SoundCraftData`) or one started with another `SOUNDCRAFT_CONFIG_DIR`. Pass the path the app
-printed, with `--token-file` or `SOUNDCRAFT_CONTROL_TOKEN_FILE`; the CLI's error says so.
+`OrionData`) or one started with another `ORION_CONFIG_DIR`. Pass the path the app
+printed, with `--token-file` or `ORION_CONTROL_TOKEN_FILE`; the CLI's error says so.
 
 #### What the token does, and what it doesn't
 
@@ -79,7 +79,7 @@ computer's own disks:
 
 - **No agent folders.** Unlike the agents channel, a signed-in `--control` client may open and save
   files anywhere your account can (`agent.folders` says `unrestricted: true`). For confined file
-  access, run commands headless with `soundcraft-cli run`.
+  access, run commands headless with `orion-cli run`.
 - **A check of how a path is written, not of where it lives.** On Windows, a path written as a path
   on another computer (`\\server\share\...`, `\\?\UNC\...`), a device path, or a path through a
   link whose own text leads to one, is refused before anything opens it (opening a network path
@@ -152,16 +152,16 @@ The `setup.current_timecode` command refuses a `timecode` the session's timecode
 ## Examples
 
 ```sh
-P=$(soundcraft --demo --control 0 | sed -n 's/SOUNDCRAFT_CONTROL_PORT=//p')   # or read stderr
-# soundcraft-cli app finds the run's token file itself; for a portable app, add
-# --token-file <the SOUNDCRAFT_CONTROL_TOKEN_FILE path it printed>.
-soundcraft-cli app --port $P mix.solo '{"track":"Bass"}'
-soundcraft-cli app --port $P transport.play
-soundcraft-cli app --port $P ui.screenshot '{"path":"/tmp/shot.png"}'
-soundcraft-cli app --port $P ui.menu.invoke '{"path":"Track > New..."}'
+P=$(orion-studio --demo --control 0 | sed -n 's/ORION_CONTROL_PORT=//p')   # or read stderr
+# orion-cli app finds the run's token file itself; for a portable app, add
+# --token-file <the ORION_CONTROL_TOKEN_FILE path it printed>.
+orion-cli app --port $P mix.solo '{"track":"Bass"}'
+orion-cli app --port $P transport.play
+orion-cli app --port $P ui.screenshot '{"path":"/tmp/shot.png"}'
+orion-cli app --port $P ui.menu.invoke '{"path":"Track > New..."}'
 ```
 
-Offscreen (no window): `cargo run -p soundcraft-ui-egui --example ui_shot -- out.png script.jsonl`,
+Offscreen (no window): `cargo run -p orion-ui-egui --example ui_shot -- out.png script.jsonl`,
 where each script line is a request (`{"method": …, "params": …}`), `{"shot": "path.png"}` or
 `{"steps": n}`. Use `--system-theme light|dark|none` to supply the initial OS appearance, and
 script events such as `{"system_theme": "dark"}` to change it on subsequent frames.
@@ -174,7 +174,7 @@ a portal answer it uses Dark. Manual Light and Dark stay fixed when the OS appea
 An offscreen render without `--system-theme` supplies no OS appearance and therefore resolves
 System to Dark, or on Linux to the desktop's portal setting when one is available.
 When `ui.theme` or `ui.theme.color` requests arrive over the control channel, the look in force
-after a frame's drain paints SoundCraft's own painting and egui's widgets in that frame, and
+after a frame's drain paints Orion-Studio's own painting and egui's widgets in that frame, and
 craft-ui's widgets from the next frame.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
@@ -225,8 +225,8 @@ or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `wind
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
 window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
 slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
-the window's own commands: `soundcraft-cli run` answer that they need
-the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
+the window's own commands: `orion-cli run` answer that they need
+the open Orion-Studio window. A slot whose plugin isn't installed has no window: `window.plugin`
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
 editor closes when the slot leaves the window (Hide All Floating
@@ -238,7 +238,7 @@ a click on the waveform there does; past the file's end it starts from the begin
 the session's mix, at the Workspace window's Volume, and changes nothing in the session, its undo history or the
 transport. `file.preview_stop {}` ends it, and so do playback, Stop and another preview; it is
 refused while the transport runs. The reply is `{path, sent}`. Without an audio device, as in
-`soundcraft-cli run`, `sent` is false and `reason` is
+`orion-cli run`, `sent` is false and `reason` is
 `no_audio_output`; so it is once the device has stopped, until it is reconnected, and while it has
 stopped asking for audio. The file is read after the reply, so a long one holds nothing up (where
 reading is confined to folders, or without a device, it is opened before the reply, and one that can't be
@@ -256,7 +256,7 @@ locate while stopped only moves the insertion point and leaves a note you sounde
 MIDI Editor ends a note a pointer holds there); nothing is
 written to the session and nothing is undoable. The reply is `{track, note, on, sent}`: `sent:
 true` when the note went to the audio engine. When nothing can play it, `sent` is false and
-`reason` says why (`no_audio_output`: no audio device, as in `soundcraft-cli run` and a headless
+`reason` says why (`no_audio_output`: no audio device, as in `orion-cli run` and a headless
 MCP session; `no_instrument`: the track has none; `inactive`: the track is inactive;
 `queue_full`: too many notes were waiting to reach the audio engine, so this one was dropped and
 every auditioned note released; `pending`, with `pending: true`: a command asked for before it

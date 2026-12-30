@@ -1,20 +1,20 @@
 //! Autosave and recovery with no window: `recovery::keep_changes` and `session.recovery.*`.
 
+use orion_engine::Engine;
+use orion_engine::autosave::{self, AGENT_FOLDER, Autosaver, leftovers};
+use orion_engine::file_access::{AutomationRoots, confine};
+use orion_engine::recovery::{self, Keeper};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{self, AGENT_FOLDER, Autosaver, leftovers};
-use soundcraft_engine::file_access::{AutomationRoots, confine};
-use soundcraft_engine::recovery::{self, Keeper};
 use std::path::{Path, PathBuf};
 
 fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("soundcraft-headless-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-headless-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-/// An engine that autosaves under `root`, as `soundcraft-cli mcp` runs one.
+/// An engine that autosaves under `root`, as `orion-cli mcp` runs one.
 fn session(root: &Path) -> Engine {
     let mut e = Engine::default();
     e.recovery.folder = Some(root.to_path_buf());
@@ -38,7 +38,7 @@ fn a_session_that_ends_unsaved_is_recovered_with_its_audio() {
     let dir = folder("ends");
     let root = dir.join("Autosave");
     let mut e = session(&root);
-    e.replace_session(soundcraft_engine::demo::demo_engine().session().clone());
+    e.replace_session(orion_engine::demo::demo_engine().session().clone());
     recovery::keep_changes(&mut e);
     run(&mut e, "track.new", json!({"name": "Vocal"}));
     let audio: Vec<_> = e.session().sources.iter().map(|s| e.session().pool.get(s.id).unwrap().buffer.channels.clone()).collect();
@@ -106,7 +106,7 @@ fn recovering_never_drops_unsaved_changes_unasked() {
     let mut first = session(&dir);
     run(&mut first, "track.new", json!({"name": "Vocal"}));
     drop(first);
-    // No autosave of its own (`soundcraft-cli run`): the only copy left is the folder, so it stays.
+    // No autosave of its own (`orion-cli run`): the only copy left is the folder, so it stays.
     let mut e = session(&dir);
     e.recovery.keeper = Keeper::Nothing;
     run(&mut e, "track.new", json!({"name": "Drums"}));
@@ -179,12 +179,12 @@ fn a_failing_autosave_is_reported_until_it_works() {
     run(&mut e, "track.new", json!({"name": "Vocal"}));
     let listed = run(&mut e, "session.recovery.list", json!({}));
     assert!(listed["autosave_error"].is_string(), "{listed}");
-    assert!(soundcraft_engine::inspect::session(&e, false)["autosave_error"].is_string());
+    assert!(orion_engine::inspect::session(&e, false)["autosave_error"].is_string());
     std::fs::remove_file(&root).unwrap();
     run(&mut e, "track.new", json!({"name": "Bass"}));
     // It is tried again with a later call, not with each one.
     let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while soundcraft_engine::inspect::session(&e, false)["autosave_error"].is_string() {
+    while orion_engine::inspect::session(&e, false)["autosave_error"].is_string() {
         assert!(std::time::Instant::now() < give_up);
         std::thread::sleep(std::time::Duration::from_millis(50));
         recovery::keep_changes(&mut e);
@@ -272,7 +272,7 @@ fn another_process_looking_for_leftovers_does_not_stop_an_autosave() {
 fn a_failing_autosave_does_not_pile_up_audio() {
     let dir = folder("pile");
     let mut e = Engine::default();
-    e.replace_session(soundcraft_engine::demo::demo_session());
+    e.replace_session(orion_engine::demo::demo_session());
     let w = Autosaver::new(dir.clone());
     w.write(e.session_arc(), None, None);
     w.flush().unwrap();
@@ -283,7 +283,7 @@ fn a_failing_autosave_does_not_pile_up_audio() {
     // A folder in the session's place can't be replaced by a file.
     std::fs::remove_file(made.join("session.scraft")).unwrap();
     std::fs::create_dir(made.join("session.scraft")).unwrap();
-    e.replace_session(soundcraft_engine::demo::demo_session());
+    e.replace_session(orion_engine::demo::demo_session());
     for _ in 0..3 {
         w.write(e.session_arc(), None, None);
         assert!(w.flush().is_err());
@@ -300,7 +300,7 @@ fn a_file_missing_during_a_recovery_is_found_when_it_is_back() {
     let dir = folder("away");
     let song = dir.join("Song");
     let mut e = session(&dir.join("Autosave"));
-    e.replace_session(soundcraft_engine::demo::demo_session());
+    e.replace_session(orion_engine::demo::demo_session());
     let file = song.join("Song.scraft");
     run(&mut e, "session.save_as", json!({"path": file}));
     let wav = std::fs::read_dir(song.join("Audio Files")).unwrap().next().unwrap().unwrap().path();

@@ -4,7 +4,7 @@ use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
-use soundcraft_model::{MarkerId, MarkerKind, MemoryLocation};
+use orion_model::{MarkerId, MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
 
@@ -757,11 +757,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             "key_staff" => key_staff(&painter, &s, tl, row),
             "timecode2" => {
                 // A second timecode ruler at 25 fps when the session runs at another rate (or 30 otherwise).
-                let alt = if s.frame_rate == soundcraft_time::FrameRate::Fps25 {
-                    soundcraft_time::FrameRate::Fps30
-                } else {
-                    soundcraft_time::FrameRate::Fps25
-                };
+                let alt = if s.frame_rate == orion_time::FrameRate::Fps25 { orion_time::FrameRate::Fps30 } else { orion_time::FrameRate::Fps25 };
                 timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
                 let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                 locate_or_select(app, ui, &s, tl, &resp);
@@ -1134,7 +1130,7 @@ fn nudge_marker(app: &mut SoundApp, tl: Rect, id: MarkerId, dir: i64) {
     let Some(m) = s.markers.iter().find(|m| m.id == id) else { return };
     let step = s.edit.nudge.step_samples(m.start, s.sample_rate, &s.tempo, s.frame_rate);
     // A selection marker's end moves along, so it has to stay in range too.
-    let latest = soundcraft_time::MAX_POSITION.saturating_sub(m.end.saturating_sub(m.start).max(0)).max(0);
+    let latest = orion_time::MAX_POSITION.saturating_sub(m.end.saturating_sub(m.start).max(0)).max(0);
     let at = m.start.saturating_add(step.saturating_mul(dir)).clamp(0, latest);
     // At the session's start there is no earlier to go: it says where it is and leaves no undo step.
     // A refused move leaves its own message on the status line.
@@ -1150,7 +1146,7 @@ fn nudge_marker(app: &mut SoundApp, tl: Rect, id: MarkerId, dir: i64) {
 fn keep_in_view(app: &mut SoundApp, tl: Rect, at: Samples) {
     let s = app.engine.session();
     if !tl.x_range().contains(x_of(s, tl, at)) {
-        let half = soundcraft_time::to_samples(f64::from(tl.width()) / 2.0 * s.edit.zoom.samples_per_px.max(0.01));
+        let half = orion_time::to_samples(f64::from(tl.width()) / 2.0 * s.edit.zoom.samples_per_px.max(0.01));
         let _ = app.engine.execute("view.scroll", &json!({"to": at.saturating_sub(half)}));
     }
 }
@@ -1311,7 +1307,7 @@ pub(super) fn first_ruler_bar(first: i64, every: i64) -> i64 {
     i64::try_from(aligned).unwrap_or(first)
 }
 
-fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: soundcraft_time::FrameRate) {
+fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: TimeFormat, rate: orion_time::FrameRate) {
     let RulerRow { tl, row, view, bottom } = *place;
     let t = Tokens::current();
     let sr = s.sample_rate;
@@ -1330,7 +1326,7 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
             let mut bar = first_ruler_bar(first, every);
             let mut guard = 0;
             loop {
-                let at = s.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar, beat: 1, tick: 0 }, sr);
+                let at = s.tempo.samples_at_bar_beat(orion_time::BarBeat { bar, beat: 1, tick: 0 }, sr);
                 if at > view.end || guard > 400 {
                     break;
                 }
@@ -1338,7 +1334,7 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
                 if bar_px * every as f64 >= 240.0 {
                     let m = s.tempo.meter_at_tick(s.tempo.samples_to_ticks(at, sr));
                     for beat in 2..=i64::from(m.numerator) {
-                        marks.push((s.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar, beat, tick: 0 }, sr), false));
+                        marks.push((s.tempo.samples_at_bar_beat(orion_time::BarBeat { bar, beat, tick: 0 }, sr), false));
                     }
                 }
                 let Some(next) = bar.checked_add(every) else { break };

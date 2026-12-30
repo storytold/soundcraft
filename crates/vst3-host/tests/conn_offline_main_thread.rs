@@ -8,11 +8,11 @@
 
 mod common;
 
-use soundcraft_dsp::Plugin as _;
+use orion_dsp::Plugin as _;
 
 /// The controller state's second f64 is its latest connection-delivery report. It lives inside
-/// SoundCraft's `SCV3` container after the component state.
-fn conn_report(p: &mut soundcraft_vst3_host::Vst3Plugin) -> f64 {
+/// Orion-Studio's `SCV3` container after the component state.
+fn conn_report(p: &mut orion_vst3_host::Vst3Plugin) -> f64 {
     let blob = p.save_state().expect("the fixture has a state");
     assert!(blob.starts_with(b"SCV3"), "Orion-Studio VST3 state container");
     let component_len = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
@@ -24,15 +24,15 @@ fn conn_report(p: &mut soundcraft_vst3_host::Vst3Plugin) -> f64 {
 }
 
 fn main() {
-    soundcraft_vst3_host::register_ui_thread();
+    orion_vst3_host::register_ui_thread();
     // nextest lists custom-harness tests with `--list`; each binary here is one test.
     if std::env::args().any(|a| a == "--list") {
         println!("conn_offline_main_thread: test");
         return;
     }
     let dir = common::fixture_dir();
-    let gain = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
-    let mut p = soundcraft_vst3_host::instantiate_plugin(&gain).expect("instantiate");
+    let gain = orion_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
+    let mut p = orion_vst3_host::instantiate_plugin(&gain).expect("instantiate");
 
     p.set_offline(true);
     p.prepare(48_000.0, 256, 2);
@@ -47,7 +47,7 @@ fn main() {
     let mut p = std::thread::Builder::new()
         .name("main".into())
         .spawn(move || {
-            soundcraft_dsp::Plugin::idle(&mut p);
+            orion_dsp::Plugin::idle(&mut p);
             p
         })
         .expect("spawn the render worker")
@@ -56,10 +56,10 @@ fn main() {
     let before = conn_report(&mut p);
     assert!(before.is_nan(), "the worker idle delivered the message (the fixture reported {before})");
 
-    // Driven on the main thread, as SoundCraft's bounce and CLI drivers run, the render idle
+    // Driven on the main thread, as Orion-Studio's bounce and CLI drivers run, the render idle
     // delivers — and the fixture reports that `notify` ran on the module's UI thread. The report
     // is 1.0 only when both the right thread and the first payload arrived.
-    soundcraft_dsp::Plugin::idle(&mut p);
+    orion_dsp::Plugin::idle(&mut p);
     let report = conn_report(&mut p);
     assert!(report > 0.5, "the offline idle did not deliver on the UI thread (the fixture reported {report})");
 
@@ -68,7 +68,7 @@ fn main() {
     // preserves order and storage lifetime, but is not a send-time snapshot. The controller's
     // report stays over the boolean threshold only when that pair arrives with the newest data.
     p.process(&mut io, 256);
-    soundcraft_dsp::Plugin::idle(&mut p);
+    orion_dsp::Plugin::idle(&mut p);
     let repeated = conn_report(&mut p);
     assert!(repeated > 0.5, "a reused message did not deliver its newest contents (the fixture reported {repeated})");
     println!("conn_offline_main_thread: ok");

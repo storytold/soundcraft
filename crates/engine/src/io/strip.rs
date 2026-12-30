@@ -20,11 +20,11 @@ pub fn transients_in(s: &Session, t: TrackId, r: Range, sens: f32) -> Result<Vec
     // With what comes before it, silence at the very start, so that one right at its start is found as well.
     let lead = s.sample_rate.samples(0.05);
     let early = lead.min(r.start.max(0));
-    let mut audio = super::render_track_checked(s, t, Range::new(r.start - early, r.end), label, soundcraft_mix::render_clips)?;
+    let mut audio = super::render_track_checked(s, t, Range::new(r.start - early, r.end), label, orion_mix::render_clips)?;
     for c in &mut audio {
         c.splice(0..0, std::iter::repeat_n(0.0, usize::try_from(lead - early).unwrap_or(0)));
     }
-    let found = soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter();
+    let found = orion_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter();
     // A few milliseconds before the start is still the one at the start.
     let near = s.sample_rate.samples(0.005);
     let mut hits: Vec<Samples> = found.map(|i| i as Samples - lead).filter(|at| *at >= -near).map(|at| r.start + at.max(0)).collect();
@@ -72,9 +72,9 @@ impl Default for StripNames {
 
 impl StripNames {
     /// The largest first number.
-    pub const MAX_NUMBER: u64 = soundcraft_model::AutoName::MAX_NUMBER;
+    pub const MAX_NUMBER: u64 = orion_model::AutoName::MAX_NUMBER;
     /// The most zeros before the number.
-    pub const MAX_ZEROS: usize = soundcraft_model::AutoName::MAX_ZEROS;
+    pub const MAX_ZEROS: usize = orion_model::AutoName::MAX_ZEROS;
 
     /// The name of the clip `i` places after the first one.
     pub fn clip_name(&self, i: u64) -> String {
@@ -82,8 +82,8 @@ impl StripNames {
     }
 }
 
-impl From<&soundcraft_model::AutoName> for StripNames {
-    fn from(a: &soundcraft_model::AutoName) -> Self {
+impl From<&orion_model::AutoName> for StripNames {
+    fn from(a: &orion_model::AutoName) -> Self {
         Self { name: a.name.clone(), number: a.number, zeros: a.zeros, suffix: a.suffix.clone() }
     }
 }
@@ -279,7 +279,7 @@ fn non_silent(
     let s = alone.as_ref().unwrap_or(s);
     let window = i64::try_from(STRIP_WINDOW_SAMPLES / tr.channels().max(1)).unwrap_or(i64::MAX);
     let len = |n: Samples| u64::try_from(n).unwrap_or(0);
-    let mut scan = soundcraft_dsp::offline::SilenceScan::new(thr, len(min_len));
+    let mut scan = orion_dsp::offline::SilenceScan::new(thr, len(min_len));
     let mut at = r.start;
     for x in spans {
         scan.skip(len(x.start - at));
@@ -290,7 +290,7 @@ fn non_silent(
             }
             let end = at.saturating_add(window).min(x.end);
             // An unreadable streamed source would scan as silence and have its audio stripped.
-            scan.push(&super::render_track_checked(s, t, Range::new(at, end), &tr.name, soundcraft_mix::render_clips)?);
+            scan.push(&super::render_track_checked(s, t, Range::new(at, end), &tr.name, orion_mix::render_clips)?);
             at = end;
         }
     }
@@ -379,7 +379,7 @@ mod strip_tests {
                 .unwrap()
                 .clips()
                 .iter()
-                .map(|c| (c.start, c.end(), if let soundcraft_model::ClipContent::Audio { offset, .. } = c.content { offset } else { -1 }))
+                .map(|c| (c.start, c.end(), if let orion_model::ClipContent::Audio { offset, .. } = c.content { offset } else { -1 }))
                 .collect();
             v.sort_unstable();
             v

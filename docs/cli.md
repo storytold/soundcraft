@@ -1,11 +1,11 @@
 # Command-line tool
 
-`soundcraft-cli` runs SoundCraft without a window: it converts and inspects audio, runs engine
+`orion-cli` runs Orion-Studio without a window: it converts and inspects audio, runs engine
 commands on a session, and calls a running app. Follows
 [RFC-0012](https://github.com/storytold/craft-contrib/pull/18) (command-line conventions for the
 Craft apps).
 
-`soundcraft-cli --help` and `soundcraft-cli <subcommand> --help` are the source of truth for
+`orion-cli --help` and `orion-cli <subcommand> --help` are the source of truth for
 flags, values and defaults. This page does not repeat them.
 
 | Subcommand | What it does |
@@ -21,15 +21,15 @@ flags, values and defaults. This page does not repeat them.
 | `plugins` | Lists the built-in plugins |
 
 ```sh
-soundcraft-cli --version                 # also -V; there is no `version` subcommand
-soundcraft-cli help convert              # the same as `convert --help`
-soundcraft-cli info session.scraft
-soundcraft-cli convert in.wav out.flac --bit-depth 16 --rate 44100
-soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce mix.wav
-soundcraft-cli script steps.txt --demo --keep-going --save out.scraft
-soundcraft-cli commands bounce
-soundcraft-cli commands --json --compact
-soundcraft-cli describe file.bounce_mix
+orion-cli --version                 # also -V; there is no `version` subcommand
+orion-cli help convert              # the same as `convert --help`
+orion-cli info session.scraft
+orion-cli convert in.wav out.flac --bit-depth 16 --rate 44100
+orion-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce mix.wav
+orion-cli script steps.txt --demo --keep-going --save out.scraft
+orion-cli commands bounce
+orion-cli commands --json --compact
+orion-cli describe file.bounce_mix
 ```
 
 ## Render a MIDI file to WAV
@@ -43,10 +43,10 @@ file.import_midi {"path":"song.mid"}
 Run this command from that folder.
 
 ```sh
-soundcraft-cli script render-midi.txt --bounce song.wav
+orion-cli script render-midi.txt --bounce song.wav
 ```
 
-This imports the MIDI file into a new session and uses its tempo map when present. SoundCraft
+This imports the MIDI file into a new session and uses its tempo map when present. Orion-Studio
 assigns its built-in Drum Synth to percussion-only tracks on MIDI channel 10 and its Subtractive
 Synth to other tracks. The WAV contains the resulting session mix. With neither `--start` nor `--end`,
 `--bounce` renders from the start through the end of the session content. To leave time for synth
@@ -57,7 +57,7 @@ that extends far enough past the last note.
 
 There is no audio device here, so nothing can play or record. The commands that start playback or
 recording (`transport.play`, `transport.record`, `edit.play_timeline` and so on) fail and say they need
-the open window, as `window.plugin` does. `soundcraft-cli app` sends them to a running app. To render
+the open window, as `window.plugin` does. `orion-cli app` sends them to a running app. To render
 a session without the window, use `--bounce`.
 
 ## Output and exit codes
@@ -68,7 +68,7 @@ pretty-print it; `--compact` prints the same JSON on one line. The result lines 
 `script` (`ID: JSON`) and the `--bounce` and `--save` results are always one line each. `commands`
 (without `--json`), `plugins`, `parity` and the `.scraft` summary of `info` are text. The
 `enabled` and `disabled_reason` fields of `describe` and `commands --json` are worked out against
-an empty session, not a session you have open. Errors go to standard error as `error: <message>`, and so do the warnings and errors SoundCraft and the plugin hosts log (`warning: <message>`, `error: <message>`), such as a plugin that fails to load. `mcp` writes only the protocol
+an empty session, not a session you have open. Errors go to standard error as `error: <message>`, and so do the warnings and errors Orion-Studio and the plugin hosts log (`warning: <message>`, `error: <message>`), such as a plugin that fails to load. `mcp` writes only the protocol
 to standard output.
 
 | Exit code | Meaning |
@@ -117,8 +117,8 @@ that is not an input is replaced without asking.
 
 | Variable | Flag | Notes |
 |---|---|---|
-| `SOUNDCRAFT_CONTROL_PORT` | `app --port` (CLI), `--control` (desktop app) | A port or `host:port`, an IPv6 host in brackets (`[::1]:7979`). The desktop app takes the port of a loopback `host:port` (`127.0.0.1`, `localhost`). Its control server listens on `127.0.0.1` only, so it ignores another host from the variable, with a log warning, and starts no control server; given to `--control`, another host is a usage error |
-| `SOUNDCRAFT_CONTROL_TOKEN_FILE` | `app --token-file` | `app` only: the token file the desktop app printed for its `--control` channel (`app --token-file` wins over it). Without either they try `control-<port>.token` in the settings folder (which `SOUNDCRAFT_CONFIG_DIR` sets) and `soundcraft-control-<port>.token` in the temp folder, newest first. A portable app keeps its file beside it, so name that file ([the control protocol](control-protocol.md#signing-in)) |
+| `ORION_CONTROL_PORT` | `app --port` (CLI), `--control` (desktop app) | A port or `host:port`, an IPv6 host in brackets (`[::1]:7979`). The desktop app takes the port of a loopback `host:port` (`127.0.0.1`, `localhost`). Its control server listens on `127.0.0.1` only, so it ignores another host from the variable, with a log warning, and starts no control server; given to `--control`, another host is a usage error |
+| `ORION_CONTROL_TOKEN_FILE` | `app --token-file` | `app` only: the token file the desktop app printed for its `--control` channel (`app --token-file` wins over it). Without either they try `control-<port>.token` in the settings folder (which `ORION_CONFIG_DIR` sets) and `orion-control-<port>.token` in the temp folder, newest first. A portable app keeps its file beside it, so name that file ([the control protocol](control-protocol.md#signing-in)) |
 
 - A flag wins over its variable.
 - An empty variable counts as unset.
@@ -142,8 +142,8 @@ those values changes or you force a rescan. If the helper reports a load error o
 cannot start, the next run that requests discovery retries the plugin. If you fixed a
 dependency or replaced a binary without changing its size or modification time,
 refresh that format's results with
-`soundcraft-cli run --cmd 'engine.vst3_plugins={"rescan":true}'` or
-`soundcraft-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
+`orion-cli run --cmd 'engine.vst3_plugins={"rescan":true}'` or
+`orion-cli run --cmd 'engine.clap_plugins={"rescan":true}'`.
 The rescan returns the fresh results for that call. If another scan finishes writing
 later or the cache cannot be saved, the next call may still see older results.
 Wait for other scans to finish, check that the settings folder is writable and
@@ -151,24 +151,24 @@ repeat the rescan. A separate limitation affects plugin paths that are not valid
 Unicode. One such path can prevent saving the entire cache for that format,
 even after a successful rescan.
 
-`SOUNDCRAFT_CONFIG_DIR` selects the settings folder. An empty value or `SOUNDCRAFT_NO_PREFS=1`
+`ORION_CONFIG_DIR` selects the settings folder. An empty value or `ORION_NO_PREFS=1`
 disables persistence. Without an override, Stable uses the user profile or a writable
-`SoundCraftData` beside the executable in portable mode. Nightly needs an explicit
-`SOUNDCRAFT_CONFIG_DIR` to persist these settings.
+`OrionData` beside the executable in portable mode. Nightly needs an explicit
+`ORION_CONFIG_DIR` to persist these settings.
 
-The desktop app also reads `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND` (Linux) and
+The desktop app also reads `ORION_NO_SYSTEM_FONTS`, `ORION_WAYLAND` (Linux) and
 `RUST_LOG` (see the [README](../README.md#logs) and [the control protocol](control-protocol.md)).
-`soundcraft --help` lists them.
+`orion-studio --help` lists them.
 
-`SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS` and `SOUNDCRAFT_WAYLAND` are on/off switches with
+`ORION_NO_PREFS`, `ORION_NO_SYSTEM_FONTS` and `ORION_WAYLAND` are on/off switches with
 one rule: `1/on/true/yes` is on, `0/off/false/no` is off (any case, spaces ignored), and unset or
 blank is the default (off). A value that isn't one of these spellings is ignored (the default applies).
 The desktop app logs a warning that names the variable.
 
 ## Desktop app launch flags
 
-`soundcraft [OPTIONS] [FILES]...` takes the same strict parsing and exit codes.
-`soundcraft --help` lists the flags:
+`orion-studio [OPTIONS] [FILES]...` takes the same strict parsing and exit codes.
+`orion-studio --help` lists the flags:
 
 | Flag | Meaning |
 |---|---|
@@ -176,7 +176,7 @@ The desktop app logs a warning that names the variable.
 | `--demo` (alias `--sample`) | Start with the demo session |
 | `--no-audio` | Don't open an audio device |
 | `--no-update-check` | Don't look for an update at the start, nor say what the last one came to |
-| `--control <PORT>` | Start the control server on this port (`0` picks a free port and prints it); falls back to `SOUNDCRAFT_CONTROL_PORT` |
+| `--control <PORT>` | Start the control server on this port (`0` picks a free port and prints it); falls back to `ORION_CONTROL_PORT` |
 | `--version`, `-V` | Print the version |
 | `--help`, `-h` | Print the flags and the environment variables |
 
@@ -186,8 +186,8 @@ For stable Linux AppImages built with this launcher, pass `--cli` as the first
 argument to run the bundled command-line program. For example:
 
 ```sh
-./SoundCraft.AppImage --cli --version
-./SoundCraft.AppImage --cli commands bounce
+./Orion-Studio.AppImage --cli --version
+./Orion-Studio.AppImage --cli commands bounce
 ```
 
 The second command lists bounce commands without opening a window. Relative paths remain relative
@@ -202,9 +202,9 @@ own settings, presets and autosaves stay untouched), drives it over the control 
 status is 0 only for `PASS`. Build the app, then run a step:
 
 ```sh
-cargo build --release -p soundcraft
-cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft crash
-cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft dropouts
+cargo build --release -p orion-studio
+cargo run --release -p orion-cli --example phase1-runner -- --app target/release/orion-studio crash
+cargo run --release -p orion-cli --example phase1-runner -- --app target/release/orion-studio dropouts
 ```
 
 | Step | What it does | PASS when |
@@ -216,8 +216,8 @@ Both steps run on the typical test project (#2880), which the runner builds itse
 tracks and a Master fader. `--tracks 100` builds the big one from the same parts (the Master is not
 counted), and `--session FILE` takes a session of your own.
 The built project plays quietly (a Master fader at -40 dB); a session of your own plays as loud as it is.
-For the packaged macOS app, `--app` is `SoundCraft.app/Contents/MacOS/SoundCraft`. Ctrl-C leaves the
-scratch folder (`soundcraft-phase1…`, a few hundred MB) in the temp folder, and ending only the runner
+For the packaged macOS app, `--app` is `Orion-Studio.app/Contents/MacOS/Orion-Studio`. Ctrl-C leaves the
+scratch folder (`orion-phase1…`, a few hundred MB) in the temp folder, and ending only the runner
 leaves the app open.
 On Windows, ASIO4ALL and WASAPI can report 0 `xruns` while
 callbacks run late: read `late_callbacks`, not only `xruns`. Close other audio programs first and
@@ -228,26 +228,26 @@ Without a graphics card, drawing can take all the CPU and cause dropouts of its 
 
 ## Man pages and completions
 
-The Linux `.deb` and `.rpm` packages install `man soundcraft-cli` (plus a page per subcommand, such
-as `man soundcraft-cli-convert`) and completions for bash, zsh and fish. The Linux and FreeBSD
+The Linux `.deb` and `.rpm` packages install `man orion-cli` (plus a page per subcommand, such
+as `man orion-cli-convert`) and completions for bash, zsh and fish. The Linux and FreeBSD
 tarballs carry the same files. The pages list each flag's environment variable, as `--help` does.
 The desktop app has neither.
 
 Without a package, generate them from a source checkout:
 
 ```sh
-cargo run -p soundcraft-cli --example man-and-completions -- out/
+cargo run -p orion-cli --example man-and-completions -- out/
 ```
 
-`out/` then holds `soundcraft-cli.bash`, `_soundcraft-cli` (zsh), `soundcraft-cli.fish`,
-`soundcraft-cli.elv` (elvish), `_soundcraft-cli.ps1` (PowerShell) and the `.1` man pages. Copy
-`soundcraft-cli.bash` to `~/.local/share/bash-completion/completions/soundcraft-cli`,
-`soundcraft-cli.fish` into `~/.config/fish/completions/`, `_soundcraft-cli` into a directory on
-zsh's `$fpath`, and read a page with `man -l out/soundcraft-cli.1`.
+`out/` then holds `orion-cli.bash`, `_orion-cli` (zsh), `orion-cli.fish`,
+`orion-cli.elv` (elvish), `_orion-cli.ps1` (PowerShell) and the `.1` man pages. Copy
+`orion-cli.bash` to `~/.local/share/bash-completion/completions/orion-cli`,
+`orion-cli.fish` into `~/.config/fish/completions/`, `_orion-cli` into a directory on
+zsh's `$fpath`, and read a page with `man -l out/orion-cli.1`.
 
 ## RFC-0012
 
-soundcraft-cli follows [RFC-0012](https://github.com/storytold/craft-contrib/pull/18): clap derive
+orion-cli follows [RFC-0012](https://github.com/storytold/craft-contrib/pull/18): clap derive
 types, thiserror errors, `run(args, out, err)` behind `main`, environment variables declared on
 their flags, generated completions and man pages, tests that pin help and every usage error, no
 output replacing an input without `--in-place`, and the ast-grep rules in `lint/ast-grep`. The shared automation flags are declared once in

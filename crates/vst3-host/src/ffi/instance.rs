@@ -104,7 +104,7 @@ pub(crate) struct Instance {
 }
 
 // SAFETY: an `Instance` is used through `&mut self` only, so calls into the plugin are always
-// serialised. SoundCraft creates instances on the engine/UI thread and then moves them into the
+// serialised. Orion-Studio creates instances on the engine/UI thread and then moves them into the
 // mix engine (documented limitation: VST3 expects `setActive`, controller calls etc. on the UI
 // thread; they may then happen on the audio thread).
 unsafe impl Send for Instance {}
@@ -689,7 +689,7 @@ impl Drop for Instance {
     }
 }
 
-/// Splits a state blob into (component, controller) parts. A blob without SoundCraft's container
+/// Splits a state blob into (component, controller) parts. A blob without Orion-Studio's container
 /// header is taken as a bare component state.
 pub(crate) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let Some(rest) = data.strip_prefix(STATE_MAGIC) else {

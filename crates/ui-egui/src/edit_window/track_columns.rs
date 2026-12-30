@@ -5,7 +5,7 @@ use super::{Rect, Sense, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, p
 use crate::localization::text;
 use crate::widgets::{inset, show_focus};
 use egui::Color32;
-use soundcraft_model::MarkerId;
+use orion_model::MarkerId;
 
 /// The column's background, and its own `Ui`.
 fn column(ui: &mut Ui, r: Rect, name: &str, bg: Color32) -> Ui {
@@ -26,7 +26,7 @@ fn number(ui: &mut Ui, r: Rect, name: String, drag: egui::DragValue<'_>) -> egui
 /// Mic Preamps: the track's preamp, as on its strip in the mixer.
 pub(super) fn preamp(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, bg: Color32) {
     let mut ui = column(ui, r, "mic_preamps", bg);
-    if soundcraft_engine::cmd::preamp::takes_one(track) && r.height() >= 20.0 {
+    if orion_engine::cmd::preamp::takes_one(track) && r.height() >= 20.0 {
         let tall = if r.height() >= 40.0 { 36.0 } else { 18.0 };
         crate::mix_window::preamp::controls(app, &mut ui, track, Rect::from_min_size(r.min + vec2(4.0, 2.0), vec2(r.width() - 7.0, tall)));
     }
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn the_columns_change_the_track_beside_them() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.run("track.new", json!({"name": "Vox"})).unwrap();
         app.run("track.new", json!({"name": "Bass", "kind": "midi"})).unwrap();
         for view in ["mic_preamps", "realtime_properties", "marker_controls", "track_color"] {

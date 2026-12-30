@@ -2,12 +2,12 @@
 
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-11 · **Change:** trivial (recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
-SoundCraft is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
+Orion-Studio is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
 Nothing below the UI knows about egui, so the interface can be replaced.
 
 The UI package pins `craft-ui` for common icon-button and track record-enable interactions, and draws the
 Undo History window's steps with its List.
-SoundCraft supplies each state's colors, border, radius and icon painter; selection and command
+Orion-Studio supplies each state's colors, border, radius and icon painter; selection and command
 dispatch remain in the toolbar and track controls. The single-shape frame option preserves the
 existing fill/border blending when controls are disabled. Specialized transport Play/Stop/Record styling,
 nonlinear meters, faders, pan gestures, fonts and the live theme resolver remain local. Shared adapters read the current palette. The UI
@@ -22,16 +22,16 @@ L3  mix                                         (the mix engine)
 L4  engine      playback                        (commands, undo, I/O · audio devices)
 L5  automation                                  (control-channel client)
 L6  ui-egui                                     (the user interface)
-    apps: soundcraft (desktop) · soundcraft-cli · soundcraft-web (wasm)
+    apps: orion-studio (desktop) · orion-cli · orion-web (wasm)
 ```
 
 Audio file formats, codecs and waveform peaks come from `craft-audio` in
-[craft-libs](https://github.com/storytold/craft-libs), shared with the other Craft apps. SoundCraft
-keeps only `soundcraft_model::FileFormat`, the kind of file a session records for each source.
+[craft-libs](https://github.com/storytold/craft-libs), shared with the other Craft apps. Orion-Studio
+keeps only `orion_model::FileFormat`, the kind of file a session records for each source.
 
 ## The document
 
-`soundcraft_model::Session` is plain data (serde): tracks with playlists of clips, mixer state
+`orion_model::Session` is plain data (serde): tracks with playlists of clips, mixer state
 (inserts, sends, routing, automation lanes), tempo and meter maps, memory locations, groups,
 busses, and `EditState` (selection, tools, modes, view flags). Decoded audio lives in a
 `SourcePool` of `Arc`s that is not serialised; cloning a session is cheap. Sessions save as
@@ -49,13 +49,13 @@ report.
 
 ## Audio
 
-`soundcraft_mix::MixEngine::render(session, pos, frames, out)` renders one block: clips (gain,
+`orion_mix::MixEngine::render(session, pos, frames, out)` renders one block: clips (gain,
 fades, clip effects) → trim → inserts → pre-fader sends → fader/mute (automation, VCA, trim
 automation) → post-fader sends → pan → busses → aux inputs → master faders. Independent strips
 process in parallel (in a bounce, a strip whose hosted plugin gets knob changes stays on the calling thread, as some plugins take them only there); plugin delay compensation aligns every path, the master faders' inserts included, except a monitored input,
 which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it). The same engine renders
 bounces offline (`RangeRender`, streamed to the file block by block) and realtime playback
-(`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
+(`orion_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).
 
 Device I/O today is the system's *default* output and *default* input device, opened as two
@@ -75,11 +75,11 @@ next one are always read, even over the limit, for up to eight clips of one file
 reads the block it renders from in the same way, so the memory in use can pass the limit by the
 blocks being played or bounced at that moment. The waveform overviews are not counted.
 
-`soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
+`orion-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
 destroyed off the audio thread; only `process` runs on it.
 
-The cpal callbacks mark their thread (`soundcraft_playback::mark_audio_thread`). Code that may run
+The cpal callbacks mark their thread (`orion_playback::mark_audio_thread`). Code that may run
 there can ask `on_audio_thread()` before doing anything that blocks; the desktop app's logger does,
 so a `log::` record from the audio thread (a stream error, a full synth event queue, a hosted
 plugin's failed `process`, a CLAP plugin's own log call) is kept without waiting and written later

@@ -2,9 +2,9 @@ use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_model::{Clip, ClipContent, ClipId, FileFormat, Source, SourceId, TrackId};
+use orion_ui_egui::{ControlRequest, Services, SoundApp, edit_window, widgets};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, ClipId, FileFormat, Source, SourceId, TrackId};
-use soundcraft_ui_egui::{ControlRequest, Services, SoundApp, edit_window, widgets};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
@@ -35,9 +35,9 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 /// chunk of a split take can be set straight away; View > Clip > Clip Gain Info still hides it.
 #[test]
 fn a_new_session_has_the_clip_gain_fader_on_a_clip_without_gain() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     let kick = app.engine.session().track_by_name("Kick").unwrap().clone();
@@ -77,7 +77,7 @@ fn alt_click(ctx: &egui::Context, app: &mut SoundApp, at: Pos2) {
 
 #[test]
 fn alt_click_resets_only_the_icon_clip_in_one_undo_step() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
     let s = app.engine.session();
     let kick = s.track_by_name("Kick").unwrap().clone();
@@ -91,7 +91,7 @@ fn alt_click_resets_only_the_icon_clip_in_one_undo_step() {
     app.engine.execute("edit.select", &json!({"clips": [other.0]})).unwrap();
 
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     let [x0, y0, x1, y1] = app.edit_layout.timeline;
@@ -140,13 +140,13 @@ fn alt_click_resets_only_the_icon_clip_in_one_undo_step() {
 #[test]
 fn alt_click_must_start_on_the_same_gain_icon_even_when_events_are_queued() {
     for queued in [false, true] {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
         let kick = app.engine.session().track_by_name("Kick").unwrap().clone();
         let clip = kick.clips()[0].clone();
         app.engine.execute("clip.gain", &json!({"clips": [clip.id.0], "db": -6.0})).unwrap();
         let ctx = egui::Context::default();
-        soundcraft_ui_egui::framework::install_headless(&ctx);
+        orion_ui_egui::framework::install_headless(&ctx);
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         let [x0, y0, x1, y1] = app.edit_layout.timeline;
@@ -218,7 +218,7 @@ fn gain_reset_uses_the_modifiers_at_release_whatever_comes_later_in_that_frame()
         // A finger was lifted.
         (Modifiers::ALT, Event::PointerGone, 0.0, -6.0),
     ] {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
         let kick = app.engine.session().track_by_name("Kick").unwrap().clone();
         let clip = kick.clips()[0].id;
@@ -227,7 +227,7 @@ fn gain_reset_uses_the_modifiers_at_release_whatever_comes_later_in_that_frame()
             app.engine.execute("clip.gain", &json!({"clips": [id.0], "db": db})).unwrap();
         }
         let ctx = egui::Context::default();
-        soundcraft_ui_egui::framework::install_headless(&ctx);
+        orion_ui_egui::framework::install_headless(&ctx);
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         let [x0, y0, x1, y1] = app.edit_layout.timeline;
@@ -252,10 +252,10 @@ fn gain_reset_uses_the_modifiers_at_release_whatever_comes_later_in_that_frame()
 
 #[test]
 fn the_clip_gain_icon_drags_with_the_pointer_in_one_undo_step() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     let s = app.engine.session().clone();
@@ -291,7 +291,7 @@ const GAIN_LABEL: &str = "Clip Gain (dB)";
 const ADJUST: &str = "Adjust Clip Gain...";
 
 fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2], Sender<ControlRequest>) {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     let track = TrackId(engine.execute("track.new", &json!({"name": "Gain witness"})).unwrap()["tracks"][0].as_u64().unwrap());
     let session = engine.session_mut();
     let source = SourceId(7);
@@ -333,14 +333,13 @@ fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2], Sender<Control
 }
 
 fn gain_harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(5);
     h
 }
@@ -382,13 +381,13 @@ fn open_with_search(h: &mut Harness<'_, SoundApp>) {
 fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step() {
     let (mut h, [narrow, wide], _control) = narrow_and_wide();
     let path = "Clip > Clip Gain > Adjust Clip Gain...";
-    let aliases = soundcraft_ui_egui::menus::ui_aliases();
-    let command = soundcraft_ui_egui::menus::command_for_path(path, &aliases);
-    assert!(!soundcraft_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
+    let aliases = orion_ui_egui::menus::ui_aliases();
+    let command = orion_ui_egui::menus::command_for_path(path, &aliases);
+    assert!(!orion_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
     h.state_mut().run("edit.select", json!({"clips": [narrow.0, wide.0]})).unwrap();
-    assert!(!soundcraft_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
+    assert!(!orion_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
     h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
-    assert!(soundcraft_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
+    assert!(orion_ui_egui::menus::item_state(h.state(), path, command.as_deref()).0);
     open_with_search(&mut h);
     let dialog = h.get_by_role_and_label(Role::Dialog, "Clip Gain");
     assert!(dialog.get_by_role_and_label(Role::Slider, GAIN_LABEL).is_focused());
@@ -418,12 +417,12 @@ fn a_narrow_clip_gain_is_named_and_adjustable_from_the_keyboard_in_one_undo_step
     key(&mut h, Key::Escape);
     assert!(h.state().dialogs.open_name().is_none());
     assert_eq!(clip(&h, narrow).gain_db, 0.0, "Escape drops the pending value");
-    assert_eq!(h.ctx.memory(|m| m.focused()), Some(soundcraft_ui_egui::framework::session_view_id(true)));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(orion_ui_egui::framework::session_view_id(true)));
 }
 
 #[test]
 fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
-    use soundcraft_ui_egui::localization::Language;
+    use orion_ui_egui::localization::Language;
 
     let cases = [(Language::PortugueseBrazil, "Ganho do clipe"), (Language::SimplifiedChinese, "片段增益")];
     for (language, label) in cases {
@@ -432,7 +431,7 @@ fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
             // Keep the app's initialized fonts and use its bundled Han face when the test host has none.
             let mut fonts = h.ctx.fonts(|fonts| fonts.definitions().clone());
             let name = "clip-gain-test-han";
-            let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+            let han = egui::FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansSC-OrionSubset.ttf"));
             fonts.font_data.insert(name.into(), han.into());
             for chain in fonts.families.values_mut() {
                 chain.push(name.into());
@@ -441,7 +440,7 @@ fn the_clip_gain_slider_uses_the_translated_name_and_keeps_its_db_unit() {
         }
         h.state_mut().ui.language = language;
         h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
-        soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "ui.clip_gain_dialog", "Clip > Clip Gain > Adjust Clip Gain...");
+        orion_ui_egui::menus::invoke_menu(h.state_mut(), "ui.clip_gain_dialog", "Clip > Clip Gain > Adjust Clip Gain...");
         h.run_steps(3);
         let dialog = h.get_by_role_and_label(Role::Dialog, label);
         let slider_label = format!("{label} (dB)");
@@ -470,7 +469,7 @@ fn clip_gain_search_reports_why_no_dialog_opened_for_an_invalid_selection() {
 
 #[test]
 fn clip_gain_menu_invoke_refuses_invalid_selection_and_opens_for_one_audio_clip() {
-    use soundcraft_ui_egui::localization::Language;
+    use orion_ui_egui::localization::Language;
 
     let (mut h, [narrow, wide], control) = narrow_and_wide();
     h.state_mut().ui.language = Language::PortugueseBrazil;
@@ -644,7 +643,7 @@ fn undo_discards_a_pending_clip_gain_edit() {
 
 #[test]
 fn replacing_the_session_discards_a_pending_clip_gain_edit_for_a_reused_id() {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let mut h = gain_harness(app);
     let target = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
     let original_db = clip(&h, target).gain_db;

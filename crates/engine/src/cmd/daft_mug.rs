@@ -13,11 +13,11 @@ mod xml;
 
 use super::{CommandSpec, bad, has_selection, str_param, tracks_required};
 use crate::{Engine, EngineError, Result, cmd};
+use orion_dsp::plugins::daft_mug::tools::{self, MutateValues, Mutation, Slicing};
+use orion_dsp::plugins::daft_mug::{INFO, PADS, pad_param};
+use orion_mix::pads::{Pad, Pads, has_pads};
+use orion_model::{ClipContent, ClipId, Insert, SourceAudio, SourceId, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::plugins::daft_mug::tools::{self, MutateValues, Mutation, Slicing};
-use soundcraft_dsp::plugins::daft_mug::{INFO, PADS, pad_param};
-use soundcraft_mix::pads::{Pad, Pads, has_pads};
-use soundcraft_model::{ClipContent, ClipId, Insert, SourceAudio, SourceId, TrackId};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -182,7 +182,7 @@ fn put(ins: &mut Insert, pad: usize, what: &str, v: f32) {
     }
 }
 
-fn put_param(ins: &mut Insert, p: &soundcraft_dsp::ParamInfo, v: f32) {
+fn put_param(ins: &mut Insert, p: &orion_dsp::ParamInfo, v: f32) {
     let v = p.clamp(v);
     if v == p.default {
         ins.params.remove(p.id);
@@ -204,7 +204,7 @@ fn read_source(e: &mut Engine, path: &str) -> Result<(SourceId, String)> {
     let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_SAMPLE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for a sample (ten minutes of 192 kHz stereo at most)"))))?;
     let s = e.session_mut();
-    let source = crate::io::add_source(s, &name, buf, Some(path), soundcraft_model::FileFormat::of(&file));
+    let source = crate::io::add_source(s, &name, buf, Some(path), orion_model::FileFormat::of(&file));
     let stem = s.source(source).map_or(name, |x| x.name.clone());
     super::track_more::remember_file_audio(e, source, own);
     Ok((source, stem))
@@ -214,13 +214,13 @@ fn read_source(e: &mut Engine, path: &str) -> Result<(SourceId, String)> {
 fn whole_audio(e: &Engine, id: &str, source: SourceId) -> Result<Arc<SourceAudio>> {
     let name = e.session().source(source).map(|x| x.name.as_str()).ok_or_else(|| bad(id, format!("no audio file with id {}", source.0)))?;
     let audio = e.session().pool.get(source).ok_or_else(|| bad(id, format!("`{name}` has no audio in this session")))?;
-    soundcraft_mix::whole(audio).map_err(|err| EngineError::Io(format!("{name}: {err}")))
+    orion_mix::whole(audio).map_err(|err| EngineError::Io(format!("{name}: {err}")))
 }
 
 /// [`whole_audio`], which the session holds from here on: a pad plays from memory.
 fn audio_of(e: &mut Engine, id: &str, source: SourceId) -> Result<Arc<SourceAudio>> {
     let whole = whole_audio(e, id, source)?;
-    if e.session().pool.get(source).is_some_and(|a| soundcraft_mix::streamed(a).is_some()) {
+    if e.session().pool.get(source).is_some_and(|a| orion_mix::streamed(a).is_some()) {
         e.session_mut().pool.insert(source, Arc::clone(&whole));
     }
     Ok(whole)
@@ -293,7 +293,7 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if made {
         // What the plugin it replaced still has to say about its state isn't Daft Mug's.
-        e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
+        e.replace_plugin_state(t, orion_mix::INSTRUMENT_SLOT);
     }
     Ok(json!({"track": t, "pads": out}))
 }
@@ -353,7 +353,7 @@ fn set(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Every parameter of a pad but its MIDI note, by its name without the pad.
 fn sound(ins: &Insert, pad: usize) -> Vec<(&'static str, f32)> {
-    let all = soundcraft_dsp::plugins::daft_mug::pad_params(pad);
+    let all = orion_dsp::plugins::daft_mug::pad_params(pad);
     let named = all.iter().filter_map(|p| Some((p.id.get(6..)?, ins.params.get(p.id).copied().unwrap_or(p.default))));
     named.filter(|(what, _)| *what != "note").collect()
 }
@@ -508,7 +508,7 @@ fn tempo(e: &mut Engine, p: &Value) -> Result<Value> {
         let s = e.session_mut();
         let name = format!("{} {target:.0} BPM", s.source(own).map(|x| x.name.clone()).unwrap_or_default());
         let buf = craft_audio::AudioBuffer { sample_rate: rate, channels };
-        (crate::io::add_source(s, &name, buf, None, soundcraft_model::FileFormat::Wav), Some(own))
+        (crate::io::add_source(s, &name, buf, None, orion_model::FileFormat::Wav), Some(own))
     };
     change(e, TEMPO, t, pad, |p| *p = Pad { source: Some(source), original, bpm, target_bpm: target, ..p.clone() })?;
     Ok(json!({"track": t, "pad": pad + 1, "bpm": bpm, "target": target}))
@@ -527,7 +527,7 @@ fn response(e: &mut Engine, p: &Value) -> Result<Value> {
 
 struct Played(Arc<SourceAudio>);
 
-impl soundcraft_dsp::SampleSource for Played {
+impl orion_dsp::SampleSource for Played {
     fn sample_rate(&self) -> f32 {
         self.0.buffer.sample_rate as f32
     }
@@ -548,7 +548,7 @@ fn render(e: &Engine, t: TrackId, pad: usize) -> Result<craft_audio::AudioBuffer
     let audio = whole_audio(e, EXPORT, source)?;
     let room = held.response.map(|r| whole_audio(e, EXPORT, r)).transpose()?;
     let rate = e.session().sample_rate.hz();
-    let mut plugin = soundcraft_dsp::create(INFO.id).ok_or_else(|| bad(EXPORT, "Daft Mug is not available"))?;
+    let mut plugin = orion_dsp::create(INFO.id).ok_or_else(|| bad(EXPORT, "Daft Mug is not available"))?;
     plugin.set_offline(true);
     plugin.prepare(rate as f32, BLOCK, 2);
     for (what, v) in sound(&ins, pad) {
@@ -564,7 +564,7 @@ fn render(e: &Engine, t: TrackId, pad: usize) -> Result<craft_audio::AudioBuffer
     }
     plugin.set_param("global_limiter", 0.0);
     plugin.set_pad(pad, Some(Arc::new(Played(audio))));
-    plugin.set_pad_response(pad, room.map(|r| Arc::new(Played(r)) as Arc<dyn soundcraft_dsp::SampleSource>));
+    plugin.set_pad_response(pad, room.map(|r| Arc::new(Played(r)) as Arc<dyn orion_dsp::SampleSource>));
     plugin.reset();
     plugin.note_on(0, 60, 127);
     let total = plugin.tail_samples().min(rate as usize * 600);

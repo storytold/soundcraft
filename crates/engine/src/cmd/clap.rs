@@ -1,11 +1,11 @@
 //! Third-party CLAP plugins: discovery (`engine.clap_plugins`) and id lookup shared by the mixer
-//! commands. Hosting itself lives in `soundcraft-clap-host`.
+//! commands. Hosting itself lives in `orion-clap-host`.
 use super::{CommandSpec, always};
 
 use crate::cmd;
 use crate::plugin_catalog::Format;
+use orion_dsp::PluginInfo;
 use serde_json::{Value, json};
-use soundcraft_dsp::PluginInfo;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -18,9 +18,9 @@ pub fn specs() -> Vec<CommandSpec> {
         |e, p| {
             let list = if p.get("rescan").and_then(Value::as_bool).unwrap_or(false) {
                 super::plugins::not_while_scanning(e, "engine.clap_plugins", &[Format::Clap])?;
-                soundcraft_clap_host::rescan()
+                orion_clap_host::rescan()
             } else {
-                soundcraft_clap_host::scan()
+                orion_clap_host::scan()
             };
             Ok(json!(list))
         }
@@ -30,24 +30,24 @@ pub fn specs() -> Vec<CommandSpec> {
 /// A built-in plugin's description, else a hosted CLAP (`clap:<id>`), VST3 (`vst3:<class id>`) or
 /// Audio Units (`au:<type>:<subtype>:<manufacturer>`) plugin's.
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
-    soundcraft_dsp::plugin_info(id)
-        .or_else(|| soundcraft_clap_host::plugin_info(id))
-        .or_else(|| soundcraft_vst3_host::plugin_info(id))
-        .or_else(|| soundcraft_au_host::plugin_info(id))
+    orion_dsp::plugin_info(id)
+        .or_else(|| orion_clap_host::plugin_info(id))
+        .or_else(|| orion_vst3_host::plugin_info(id))
+        .or_else(|| orion_au_host::plugin_info(id))
 }
 
 /// Whether the plugin makes stereo from a mono input: the built-in reverbs, or a hosted CLAP or
 /// VST3 plugin that takes mono in with stereo out. Audio Units aren't asked.
 pub fn mono_to_stereo(id: &str) -> bool {
-    matches!(id, "room_reverb" | "plate_reverb") || soundcraft_clap_host::mono_to_stereo(id) || soundcraft_vst3_host::mono_to_stereo(id)
+    matches!(id, "room_reverb" | "plate_reverb") || orion_clap_host::mono_to_stereo(id) || orion_vst3_host::mono_to_stereo(id)
 }
 
 /// Test harness: hosted-plugin scans read only `CLAP_PATH`/`VST3_PATH` and added folders, never
 /// the machine's installed plugins (some never let a test process exit once loaded).
 #[cfg(test)]
 pub(crate) fn leave_out_system_plugin_folders() {
-    soundcraft_clap_host::set_system_folders(false);
-    soundcraft_vst3_host::set_system_folders(false);
+    orion_clap_host::set_system_folders(false);
+    orion_vst3_host::set_system_folders(false);
 }
 
 #[cfg(test)]

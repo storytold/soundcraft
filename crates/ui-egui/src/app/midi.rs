@@ -2,10 +2,10 @@
 //! record pass into MIDI clips.
 
 use super::{Range, Samples, SoundApp, json};
-use soundcraft_engine::io::{MidiPass, MidiTakeBuilder, MidiTakeEvent};
-use soundcraft_midi::Note;
-use soundcraft_model::TrackId;
-use soundcraft_playback::midi::{MidiFeed, MidiInputs, RecordedMidi};
+use orion_engine::io::{MidiPass, MidiTakeBuilder, MidiTakeEvent};
+use orion_midi::Note;
+use orion_model::TrackId;
+use orion_playback::midi::{MidiFeed, MidiInputs, RecordedMidi};
 
 /// The MIDI of the record pass under way as its take will hold it, for the Edit window to draw
 /// while the pass records ([`SoundApp::update_midi_preview`]). Empty when no pass records MIDI.
@@ -48,7 +48,7 @@ impl SoundApp {
     }
 
     /// Hand the MIDI inputs to a (new) audio engine.
-    pub(crate) fn attach_midi(&self, player: &soundcraft_playback::Player) {
+    pub(crate) fn attach_midi(&self, player: &orion_playback::Player) {
         if let Some(m) = &self.midi_inputs {
             // A pass the old engine never confirmed is not this one's to answer: it starts idle.
             m.feed().forgive_passes();
@@ -71,7 +71,7 @@ impl SoundApp {
         }
         self.midi_take.clear();
         self.midi_take_lost = 0;
-        self.midi_take_inputs = soundcraft_engine::io::midi_record_inputs(&self.engine);
+        self.midi_take_inputs = orion_engine::io::midi_record_inputs(&self.engine);
         // From here on what is played belongs to the pass (punching in while playing: also what
         // the audio engine takes in before it hears of the pass).
         if let Some(m) = &self.midi_inputs {
@@ -164,7 +164,7 @@ impl SoundApp {
         let pass = pass_with_known_stop(pass, uncollected);
         let range = span_keeping_captured(range, pass, limit, &events);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
-        let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
+        let take = orion_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
         (take.clips.len(), midi_take_problem(take.gaps, uncollected, confirmed))
     }
 
@@ -194,7 +194,7 @@ impl SoundApp {
         let live = &mut self.midi_preview;
         let same_devices = match feed {
             Some(f) => {
-                live.devices.len() == soundcraft_mix::MAX_MIDI_PORTS
+                live.devices.len() == orion_mix::MAX_MIDI_PORTS
                     && live.devices.iter().enumerate().all(|(i, d)| u8::try_from(i).ok().and_then(|i| f.ports().name(i)).unwrap_or_default() == d)
             }
             None => live.devices.is_empty(),
@@ -292,7 +292,7 @@ impl SoundApp {
                     m.feed().take_recorded(&mut self.midi_take);
                     self.midi_take_lost = self.midi_take_lost.saturating_add(u64::from(m.feed().take_recorded_lost()));
                     // A take longer than the engine keeps: say so instead of growing without end.
-                    let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
+                    let most = orion_engine::io::MAX_MIDI_TAKE_EVENTS;
                     if self.midi_take.len() > most {
                         self.midi_take_lost = self.midi_take_lost.saturating_add((self.midi_take.len() - most) as u64);
                         self.midi_take.truncate(most);
@@ -395,7 +395,7 @@ fn take_events(recorded: &[RecordedMidi]) -> Vec<MidiTakeEvent> {
 
 /// The names of the devices the entries of a take come from, by [`MidiTakeEvent::device`].
 fn feed_devices(feed: &MidiFeed) -> Vec<String> {
-    (0..soundcraft_mix::MAX_MIDI_PORTS).map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string()).collect()
+    (0..orion_mix::MAX_MIDI_PORTS).map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string()).collect()
 }
 
 /// Whether the end of a record pass waits for the audio engine's answer: there is an engine
@@ -418,7 +418,7 @@ fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
 
 /// The loop a loop record pass goes round. With pre-roll the pass starts before it, and the loop is
 /// in `punch`.
-pub(crate) fn recorded_loop(plan: &soundcraft_engine::io::Recording) -> Option<Range> {
+pub(crate) fn recorded_loop(plan: &orion_engine::io::Recording) -> Option<Range> {
     let start = plan.punch.map_or(plan.start, |range| range.start);
     plan.pass.map(|len| Range::new(start, start.saturating_add(len)))
 }
@@ -518,15 +518,15 @@ mod tests {
         pass_stop, pass_with_known_stop, span_keeping_captured,
     };
     use crate::TransportRequest;
+    use orion_midi::Sequence;
+    use orion_model::{ClipContent, TrackId};
     use serde_json::json;
-    use soundcraft_midi::Sequence;
-    use soundcraft_model::{ClipContent, TrackId};
 
     /// An app with two MIDI devices, "Keys" and "Pad", and two record-enabled instrument tracks:
     /// one takes every device, one only "Pad".
     fn midi_recording_app() -> (SoundApp, TrackId, TrackId) {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string(), "Pad".to_string()]));
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
+        app.midi_inputs = Some(orion_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string(), "Pad".to_string()]));
         let mut track = |name: &str, input: &str| {
             let id = app.run("track.new", json!({"name": name, "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
             app.run("track.input", json!({"tracks": [id], "input": input})).unwrap();
@@ -813,7 +813,7 @@ mod tests {
     /// the audio, and that must not hide that the recording stopped.
     #[test]
     fn midi_news_leaves_what_the_line_says_about_the_audio() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Interface".into()]));
         let scan = |app: &mut SoundApp, ports: &[&str]| {
             let m = app.midi_inputs.as_mut().unwrap();
@@ -835,7 +835,7 @@ mod tests {
 
     /// An app with one MIDI input port, "Keys", and a scan that takes the given ports.
     fn app_with_keys() -> SoundApp {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
         app
     }
@@ -853,7 +853,7 @@ mod tests {
     #[test]
     fn audio_and_midi_device_lines_are_announced() {
         let mut app = app_with_keys();
-        app.input_failed(soundcraft_playback::record::Trouble::Device("“Interface” is unavailable".into()));
+        app.input_failed(orion_playback::record::Trouble::Device("“Interface” is unavailable".into()));
         assert!(app.ui.status.contains("Reconnect"), "{}", app.ui.status);
         assert_eq!(app.ui.announcement, app.ui.status, "the audio device problem");
         app.ui.status = "Saved".into();
@@ -862,17 +862,16 @@ mod tests {
         assert_eq!(app.ui.announcement, gone, "the MIDI device that went away");
         let back = scan(&mut app, &["Keys"]);
         assert_eq!(app.ui.announcement, back, "the MIDI device that is back");
-        app.input_failed(soundcraft_playback::record::Trouble::Disk("the disk is full".into()));
+        app.input_failed(orion_playback::record::Trouble::Disk("the disk is full".into()));
         assert_eq!(app.ui.announcement, app.ui.status, "a disk problem");
     }
 
     /// A full disk or a writer error has nothing to do with the devices: MIDI news replaces it as any other line.
     #[test]
     fn a_disk_or_writer_problem_does_not_hold_back_midi_news() {
-        for trouble in [
-            soundcraft_playback::record::Trouble::Disk("the disk is full".into()),
-            soundcraft_playback::record::Trouble::Bug("the writer failed".into()),
-        ] {
+        for trouble in
+            [orion_playback::record::Trouble::Disk("the disk is full".into()), orion_playback::record::Trouble::Bug("the writer failed".into())]
+        {
             let mut app = app_with_keys();
             app.input_failed(trouble);
             assert!(app.ui.status.contains("then record again"), "{}", app.ui.status);
@@ -908,7 +907,7 @@ mod tests {
         let notice = format!("Recording stopped: the output is unavailable. {unread}");
         (app.take_unread, app.take_notice) = (true, Some(notice.clone()));
         app.say_audio_problem(notice, true);
-        app.input_failed(soundcraft_playback::record::Trouble::Device("“Interface” is unavailable".into()));
+        app.input_failed(orion_playback::record::Trouble::Device("“Interface” is unavailable".into()));
         assert_eq!(app.ui.status.matches(unread).count(), 1, "{}", app.ui.status);
         assert!(app.ui.status.contains("Reconnect"), "{}", app.ui.status);
         let line = app.ui.status.clone();
@@ -1040,7 +1039,7 @@ mod tests {
             .clips()
             .iter()
             .flat_map(|c| match &c.content {
-                soundcraft_model::ClipContent::Midi { sequence } => {
+                orion_model::ClipContent::Midi { sequence } => {
                     sequence.notes.iter().map(|n| (c.range().start + n.start * 25, c.range().start + (n.start + n.length) * 25)).collect()
                 }
                 _ => Vec::new(),
@@ -1053,14 +1052,14 @@ mod tests {
     /// a key still held at the stop ends there.
     #[test]
     fn a_midi_punch_stopped_early_keeps_the_notes_after_the_stop() {
-        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        use orion_playback::midi::{MidiInputs, RecordedMidi};
         let play = |app: &mut super::SoundApp, seconds: f32| app.handle_transport(seconds);
         let key = |app: &mut super::SoundApp, at: i64, on: bool| {
             let status = if on { 0x90 } else { 0x80 };
             app.midi_take.push(RecordedMidi { at, port: 0, status, data1: 60, data2: if on { 100 } else { 0 } });
         };
         for punch_out in [false, true] {
-            let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = super::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", serde_json::json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
             app.run("mix.record_arm", serde_json::json!({"value": true})).unwrap();
             app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
@@ -1105,9 +1104,9 @@ mod tests {
     /// take keeps it, though the stop is the exclusive end of its range.
     #[test]
     fn a_key_pressed_at_the_stop_position_is_kept() {
-        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        use orion_playback::midi::{MidiInputs, RecordedMidi};
         for punch in [None, Some(Range::new(96_000, 384_000))] {
-            let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = super::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", serde_json::json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
             app.run("mix.record_arm", serde_json::json!({"value": true})).unwrap();
             app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));

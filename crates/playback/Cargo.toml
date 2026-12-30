@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-playback"
-description = "SoundCraft audio and MIDI device I/O: realtime playback and recording through the mix engine"
+name = "orion-playback"
+description = "Orion-Studio audio and MIDI device I/O: realtime playback and recording through the mix engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,11 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-soundcraft-time.workspace = true
+orion-time.workspace = true
 craft-audio.workspace = true
-soundcraft-model.workspace = true
-soundcraft-mix.workspace = true
-soundcraft-dsp.workspace = true
+orion-model.workspace = true
+orion-mix.workspace = true
+orion-dsp.workspace = true
 log.workspace = true
 serde.workspace = true
 web-time.workspace = true
@@ -40,15 +40,15 @@ windows-registry = "0.6"
 
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK
-# (its own licence) and needs LLVM (libclang) for the bindings. `cargo build -p soundcraft --features asio`.
+# (its own licence) and needs LLVM (libclang) for the bindings. `cargo build -p orion-studio --features asio`.
 asio = ["cpal/asio"]
 
 [dev-dependencies]
 # Tracks set up as a user does, for the test of takes from many inputs.
-soundcraft-engine.workspace = true
+orion-engine.workspace = true
 serde_json.workspace = true
 # The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
-soundcraft-clap-host.workspace = true
+orion-clap-host.workspace = true
 
 [lints]
 workspace = true

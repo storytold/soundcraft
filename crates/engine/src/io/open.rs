@@ -60,7 +60,7 @@ impl OpenProgress {
 
 /// What a source counts for in [`OpenProgress::fraction`]. The numbers are the session file's
 /// own, so they can be anything.
-pub(super) fn weight(src: &soundcraft_model::Source) -> u64 {
+pub(super) fn weight(src: &orion_model::Source) -> u64 {
     src.frames.saturating_mul(src.channels as u64).max(1)
 }
 

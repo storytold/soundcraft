@@ -1,7 +1,7 @@
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, pos2, vec2};
+use orion_time::to_samples;
+use orion_ui_egui::{ControlRequest, Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_time::to_samples;
-use soundcraft_ui_egui::{ControlRequest, Services, SoundApp};
 use std::sync::mpsc::{Sender, channel};
 
 struct Rig {
@@ -16,9 +16,9 @@ impl Rig {
     /// offset assertions.
     fn new(width: f32) -> Rig {
         let (tx, rx) = channel();
-        let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()).with_control(rx);
+        let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default()).with_control(rx);
         let mut r = Rig { ctx: egui::Context::default(), app, tx, width };
-        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        orion_ui_egui::framework::install_headless(&r.ctx);
         // egui 0.37 scroll areas treat point wheel events as a trackpad: they rubber-band at an
         // edge and can coast after the gesture. These tests assert exact offsets, so the rig uses
         // deterministic scrolling (production keeps the kinetic feel).
@@ -112,7 +112,7 @@ fn pinch_and_cmd_scroll_zoom_around_the_pointer_and_shift_scroll_pans() {
     assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
 }
 
-/// SoundCraft unbinds the runtime's pane keys, so F6 reaches its own shortcuts.
+/// Orion-Studio unbinds the runtime's pane keys, so F6 reaches its own shortcuts.
 #[test]
 fn f6_chooses_the_trim_tool_from_the_keyboard_and_from_the_control_channel() {
     let mut r = Rig::new(1400.0);

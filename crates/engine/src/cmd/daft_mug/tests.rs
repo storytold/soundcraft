@@ -1,8 +1,8 @@
 use super::*;
 use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
-use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::Clip;
-use soundcraft_time::{Range, TICKS_PER_QUARTER};
+use orion_midi::{Note, Sequence};
+use orion_model::Clip;
+use orion_time::{Range, TICKS_PER_QUARTER};
 use std::path::PathBuf;
 
 fn dir(name: &str) -> PathBuf {
@@ -46,7 +46,7 @@ fn heard(e: &mut Engine, t: TrackId, note: u8) -> f32 {
     let clip = s.new_clip_id();
     let track = s.track_mut(t).unwrap();
     track.playlist_mut().unwrap().clips = vec![Clip::midi(clip, "hit", 0, 48_000, seq)];
-    let out = soundcraft_mix::render_range(e.session(), Range::new(0, 24_000), 512);
+    let out = orion_mix::render_range(e.session(), Range::new(0, 24_000), 512);
     out[0].iter().map(|x| x.abs()).sum::<f32>() / 24_000.0
 }
 
@@ -154,7 +154,7 @@ fn a_clip_goes_to_a_pad_as_the_part_it_plays() {
     run(&mut e, "file.import_audio", json!({"paths": [beat]}));
     let source = e.session().sources[0].id;
     let clip = e.session_mut().new_clip_id();
-    let audio = e.session().tracks.iter().find(|x| x.kind == soundcraft_model::TrackKind::Audio).map(|x| x.id);
+    let audio = e.session().tracks.iter().find(|x| x.kind == orion_model::TrackKind::Audio).map(|x| x.id);
     let audio = audio.unwrap_or_else(|| {
         run(&mut e, "track.new", json!({"kind": "audio"}));
         e.session().tracks.last().unwrap().id

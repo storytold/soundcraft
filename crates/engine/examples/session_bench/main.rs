@@ -9,9 +9,9 @@
 mod memory;
 mod routing;
 
+use orion_mix::MixEngine;
+use orion_model::{Session, TrackKind};
 use serde_json::json;
-use soundcraft_mix::MixEngine;
-use soundcraft_model::{Session, TrackKind};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -171,7 +171,7 @@ fn track_count(o: &Options) -> Result<(), String> {
 
 /// The demo song with every track but the master there `copies` times.
 fn demo_copies(copies: usize) -> Result<Session, String> {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let originals: Vec<u64> = e.session().tracks.iter().filter(|t| t.kind != TrackKind::Master).map(|t| t.id.0).collect();
     for _ in 1..copies {
         e.execute("track.duplicate", &json!({"tracks": originals})).map_err(|e| e.to_string())?;
@@ -191,7 +191,7 @@ fn buffers(o: &Options, seconds: usize) -> usize {
 
 /// Where the chorus of the demo song starts.
 fn chorus(session: &Session) -> i64 {
-    session.tempo.samples_at_bar_beat(soundcraft_time::BarBeat { bar: CHORUS_BAR, beat: 1, tick: 0 }, session.sample_rate)
+    session.tempo.samples_at_bar_beat(orion_time::BarBeat { bar: CHORUS_BAR, beat: 1, tick: 0 }, session.sample_rate)
 }
 
 /// Mixes the song from `start`, a buffer at a time, and returns how long each buffer took. `live`: as
@@ -201,7 +201,7 @@ fn play(session: &Session, o: &Options, start: i64, live: bool) -> Result<Vec<Du
     let rate = session.sample_rate;
     let mix_all = || {
         if live {
-            soundcraft_mix::mark_audio_thread();
+            orion_mix::mark_audio_thread();
         }
         let mut mix = MixEngine::new(rate.as_f64() as f32, MIX_BLOCK);
         mix.ensure_synced(session);

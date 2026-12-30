@@ -5235,6 +5235,375 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-au-host"
+version = "0.21.0"
+dependencies = [
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "orion-dsp",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orion-automation"
+version = "0.21.0"
+dependencies = [
+ "clap",
+ "craft-audio",
+ "craft-automation",
+ "log",
+ "orion-engine",
+ "orion-time",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orion-clap-host"
+version = "0.21.0"
+dependencies = [
+ "clap-sys",
+ "craft-atomic",
+ "libc",
+ "libloading 0.9.0",
+ "log",
+ "orion-dsp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
+name = "orion-cli"
+version = "0.21.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "clap_mangen",
+ "craft-atomic",
+ "craft-audio",
+ "log",
+ "orion-automation",
+ "orion-clap-host",
+ "orion-dsp",
+ "orion-engine",
+ "orion-vst3-host",
+ "same-file",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orion-dsp"
+version = "0.21.0"
+dependencies = [
+ "craft-audio-dsp",
+ "log",
+ "orion-guitar",
+ "orion-valvra",
+ "proptest",
+ "rustfft",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "orion-engine"
+version = "0.21.0"
+dependencies = [
+ "blake3",
+ "cfb",
+ "craft-aaf",
+ "craft-audio",
+ "craft-docpath",
+ "craft-media",
+ "craft-media-catalog",
+ "craft-scraft-format",
+ "craft-time",
+ "craft-xml",
+ "log",
+ "nix",
+ "orion-au-host",
+ "orion-clap-host",
+ "orion-dsp",
+ "orion-engrave",
+ "orion-interchange",
+ "orion-ltc",
+ "orion-midi",
+ "orion-mix",
+ "orion-model",
+ "orion-time",
+ "orion-video",
+ "orion-vst3-host",
+ "proptest",
+ "rustix 1.1.6",
+ "same-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "winsafe",
+ "zip",
+]
+
+[[package]]
+name = "orion-engrave"
+version = "0.21.0"
+dependencies = [
+ "cc",
+ "miniz_oxide 0.8.9",
+ "resvg",
+ "roxmltree",
+ "usvg",
+]
+
+[[package]]
+name = "orion-guitar"
+version = "0.21.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "orion-interchange"
+version = "0.21.0"
+dependencies = [
+ "cfb",
+ "craft-aaf",
+ "orion-model",
+ "orion-time",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orion-ltc"
+version = "0.21.0"
+dependencies = [
+ "orion-time",
+]
+
+[[package]]
+name = "orion-midi"
+version = "0.21.0"
+dependencies = [
+ "craft-midi",
+ "proptest",
+]
+
+[[package]]
+name = "orion-mix"
+version = "0.21.0"
+dependencies = [
+ "audio_thread_priority",
+ "craft-audio",
+ "log",
+ "orion-au-host",
+ "orion-clap-host",
+ "orion-dsp",
+ "orion-midi",
+ "orion-model",
+ "orion-time",
+ "orion-vst3-host",
+ "rayon",
+ "rustix 1.1.6",
+ "sysinfo",
+ "thread-priority",
+]
+
+[[package]]
+name = "orion-model"
+version = "0.21.0"
+dependencies = [
+ "craft-scraft-format",
+]
+
+[[package]]
+name = "orion-playback"
+version = "0.21.0"
+dependencies = [
+ "coreaudio-rs",
+ "cpal",
+ "craft-audio",
+ "log",
+ "midir",
+ "orion-clap-host",
+ "orion-dsp",
+ "orion-engine",
+ "orion-mix",
+ "orion-model",
+ "orion-time",
+ "serde",
+ "serde_json",
+ "web-time",
+ "windows-registry",
+]
+
+[[package]]
+name = "orion-studio"
+version = "0.21.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "craft-atomic",
+ "craft-audio",
+ "craft-automation",
+ "craft-nightly",
+ "craft-update",
+ "eframe",
+ "egui",
+ "image",
+ "log",
+ "muda",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "orion-automation",
+ "orion-clap-host",
+ "orion-dsp",
+ "orion-engine",
+ "orion-playback",
+ "orion-ui-egui",
+ "orion-vst3-host",
+ "raw-window-handle",
+ "rfd",
+ "serde_json",
+ "winit",
+ "winresource",
+ "winsafe",
+]
+
+[[package]]
+name = "orion-time"
+version = "0.21.0"
+dependencies = [
+ "craft-time",
+]
+
+[[package]]
+name = "orion-transcribe"
+version = "0.21.0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "orion-dsp",
+ "rten",
+ "rten-tensor",
+ "rustfft",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orion-ui-egui"
+version = "0.21.0"
+dependencies = [
+ "chrono",
+ "craft-audio",
+ "craft-automation",
+ "craft-behavior",
+ "craft-host",
+ "craft-i18n",
+ "craft-keymap",
+ "craft-menu",
+ "craft-mime",
+ "craft-theme",
+ "craft-ui",
+ "craft-update",
+ "craft-window",
+ "egui",
+ "egui_extras",
+ "egui_kittest",
+ "image",
+ "log",
+ "orion-au-host",
+ "orion-clap-host",
+ "orion-dsp",
+ "orion-engine",
+ "orion-engrave",
+ "orion-midi",
+ "orion-mix",
+ "orion-model",
+ "orion-playback",
+ "orion-time",
+ "orion-transcribe",
+ "orion-video",
+ "orion-vst3-host",
+ "serde",
+ "serde_json",
+ "sys-locale",
+ "tempfile",
+ "unicode-segmentation",
+ "web-time",
+ "zbus",
+]
+
+[[package]]
+name = "orion-valvra"
+version = "0.21.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "orion-video"
+version = "0.21.0"
+dependencies = [
+ "craft-media",
+ "craft-video",
+ "proptest",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orion-vst3-host"
+version = "0.21.0"
+dependencies = [
+ "craft-atomic",
+ "libc",
+ "libloading 0.9.0",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "orion-dsp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "vst3",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
+name = "orion-web"
+version = "0.21.0"
+dependencies = [
+ "craft-audio",
+ "craft-web-api",
+ "eframe",
+ "egui",
+ "js-sys",
+ "log",
+ "orion-engine",
+ "orion-model",
+ "orion-playback",
+ "orion-ui-egui",
+ "rfd",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "os_pipe"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6711,387 +7080,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "soundcraft"
-version = "0.21.0"
-dependencies = [
- "chrono",
- "clap",
- "craft-atomic",
- "craft-audio",
- "craft-automation",
- "craft-nightly",
- "craft-update",
- "eframe",
- "egui",
- "image",
- "log",
- "muda",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "raw-window-handle",
- "rfd",
- "serde_json",
- "soundcraft-automation",
- "soundcraft-clap-host",
- "soundcraft-dsp",
- "soundcraft-engine",
- "soundcraft-playback",
- "soundcraft-ui-egui",
- "soundcraft-vst3-host",
- "winit",
- "winresource",
- "winsafe",
-]
-
-[[package]]
-name = "soundcraft-au-host"
-version = "0.21.0"
-dependencies = [
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "serde",
- "soundcraft-dsp",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "soundcraft-automation"
-version = "0.21.0"
-dependencies = [
- "clap",
- "craft-audio",
- "craft-automation",
- "log",
- "serde_json",
- "soundcraft-engine",
- "soundcraft-time",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "soundcraft-clap-host"
-version = "0.21.0"
-dependencies = [
- "clap-sys",
- "craft-atomic",
- "libc",
- "libloading 0.9.0",
- "log",
- "serde",
- "serde_json",
- "soundcraft-dsp",
- "thiserror 2.0.21",
- "windows-sys 0.61.2",
- "x11rb",
-]
-
-[[package]]
-name = "soundcraft-cli"
-version = "0.21.0"
-dependencies = [
- "clap",
- "clap_complete",
- "clap_mangen",
- "craft-atomic",
- "craft-audio",
- "log",
- "same-file",
- "serde",
- "serde_json",
- "soundcraft-automation",
- "soundcraft-clap-host",
- "soundcraft-dsp",
- "soundcraft-engine",
- "soundcraft-vst3-host",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "soundcraft-dsp"
-version = "0.21.0"
-dependencies = [
- "craft-audio-dsp",
- "log",
- "proptest",
- "rustfft",
- "serde",
- "serde_json",
- "soundcraft-guitar",
- "soundcraft-valvra",
-]
-
-[[package]]
-name = "soundcraft-engine"
-version = "0.21.0"
-dependencies = [
- "blake3",
- "cfb",
- "craft-aaf",
- "craft-audio",
- "craft-docpath",
- "craft-media",
- "craft-media-catalog",
- "craft-scraft-format",
- "craft-time",
- "craft-xml",
- "log",
- "nix",
- "proptest",
- "rustix 1.1.6",
- "same-file",
- "serde",
- "serde_json",
- "soundcraft-au-host",
- "soundcraft-clap-host",
- "soundcraft-dsp",
- "soundcraft-engrave",
- "soundcraft-interchange",
- "soundcraft-ltc",
- "soundcraft-midi",
- "soundcraft-mix",
- "soundcraft-model",
- "soundcraft-time",
- "soundcraft-video",
- "soundcraft-vst3-host",
- "tempfile",
- "thiserror 2.0.21",
- "winsafe",
- "zip",
-]
-
-[[package]]
-name = "soundcraft-engrave"
-version = "0.21.0"
-dependencies = [
- "cc",
- "miniz_oxide 0.8.9",
- "resvg",
- "roxmltree",
- "usvg",
-]
-
-[[package]]
-name = "soundcraft-guitar"
-version = "0.21.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "soundcraft-interchange"
-version = "0.21.0"
-dependencies = [
- "cfb",
- "craft-aaf",
- "serde",
- "serde_json",
- "soundcraft-model",
- "soundcraft-time",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "soundcraft-ltc"
-version = "0.21.0"
-dependencies = [
- "soundcraft-time",
-]
-
-[[package]]
-name = "soundcraft-midi"
-version = "0.21.0"
-dependencies = [
- "craft-midi",
- "proptest",
-]
-
-[[package]]
-name = "soundcraft-mix"
-version = "0.21.0"
-dependencies = [
- "audio_thread_priority",
- "craft-audio",
- "log",
- "rayon",
- "rustix 1.1.6",
- "soundcraft-au-host",
- "soundcraft-clap-host",
- "soundcraft-dsp",
- "soundcraft-midi",
- "soundcraft-model",
- "soundcraft-time",
- "soundcraft-vst3-host",
- "sysinfo",
- "thread-priority",
-]
-
-[[package]]
-name = "soundcraft-model"
-version = "0.21.0"
-dependencies = [
- "craft-scraft-format",
-]
-
-[[package]]
-name = "soundcraft-playback"
-version = "0.21.0"
-dependencies = [
- "coreaudio-rs",
- "cpal",
- "craft-audio",
- "log",
- "midir",
- "serde",
- "serde_json",
- "soundcraft-clap-host",
- "soundcraft-dsp",
- "soundcraft-engine",
- "soundcraft-mix",
- "soundcraft-model",
- "soundcraft-time",
- "web-time",
- "windows-registry",
-]
-
-[[package]]
-name = "soundcraft-time"
-version = "0.21.0"
-dependencies = [
- "craft-time",
-]
-
-[[package]]
-name = "soundcraft-transcribe"
-version = "0.21.0"
-dependencies = [
- "base64 0.22.1",
- "log",
- "rten",
- "rten-tensor",
- "rustfft",
- "soundcraft-dsp",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "soundcraft-ui-egui"
-version = "0.21.0"
-dependencies = [
- "chrono",
- "craft-audio",
- "craft-automation",
- "craft-behavior",
- "craft-host",
- "craft-i18n",
- "craft-keymap",
- "craft-menu",
- "craft-mime",
- "craft-theme",
- "craft-ui",
- "craft-update",
- "craft-window",
- "egui",
- "egui_extras",
- "egui_kittest",
- "image",
- "log",
- "serde",
- "serde_json",
- "soundcraft-au-host",
- "soundcraft-clap-host",
- "soundcraft-dsp",
- "soundcraft-engine",
- "soundcraft-engrave",
- "soundcraft-midi",
- "soundcraft-mix",
- "soundcraft-model",
- "soundcraft-playback",
- "soundcraft-time",
- "soundcraft-transcribe",
- "soundcraft-unmix",
- "soundcraft-video",
- "soundcraft-vst3-host",
- "sys-locale",
- "tempfile",
- "unicode-segmentation",
- "web-time",
- "zbus",
-]
-
-[[package]]
-name = "soundcraft-unmix"
-version = "0.21.0"
-dependencies = [
- "log",
- "rten",
- "rten-tensor",
- "soundcraft-dsp",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "soundcraft-valvra"
-version = "0.21.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "soundcraft-video"
-version = "0.21.0"
-dependencies = [
- "craft-media",
- "craft-video",
- "proptest",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "soundcraft-vst3-host"
-version = "0.21.0"
-dependencies = [
- "craft-atomic",
- "libc",
- "libloading 0.9.0",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "serde",
- "serde_json",
- "soundcraft-dsp",
- "thiserror 2.0.21",
- "vst3",
- "windows-sys 0.61.2",
- "x11rb",
-]
-
-[[package]]
-name = "soundcraft-web"
-version = "0.21.0"
-dependencies = [
- "craft-audio",
- "craft-web-api",
- "eframe",
- "egui",
- "js-sys",
- "log",
- "rfd",
- "serde_json",
- "soundcraft-engine",
- "soundcraft-model",
- "soundcraft-playback",
- "soundcraft-ui-egui",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]

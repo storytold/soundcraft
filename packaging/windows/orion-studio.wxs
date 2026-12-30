@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Orion-Studio" Manufacturer="Learning Machines LLC" Version="$(var.Version)" UpgradeCode="EE53D3E5-D0AE-40F9-808D-9417FDEBF61A" Scope="perUserOrMachine" Compressed="yes" Language="1033">
+    <SummaryInformation Description="Orion-Studio digital audio workstation" Manufacturer="Learning Machines LLC" />
+    <?include $(sys.SOURCEFILEDIR)install-policy.wxi?>
+    <!-- Same-version upgrades let successive pre-releases of one X.Y.Z replace each other
+         (MSI versions are numeric, so 1.2.3-rc.1 and 1.2.3-rc.2 are both 1.2.3). -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Orion-Studio is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="OrionIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="OrionIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://getartcraft.com/apps/orion-studio" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://getartcraft.com/apps/orion-studio" />
+    <Property Id="ARPHELPLINK" Value="https://discord.gg/artcraft" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="CraftSuiteFolder" Name="ArtCraft">
+        <Directory Id="INSTALLFOLDER" Name="Orion-Studio" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Keep shortcut consent in one registry view across x86, x64 and ARM64 packages.
+         The component's HKMU key still follows the selected installation context. -->
+    <Property Id="SC_USER_DESKTOP" Secure="yes">
+      <RegistrySearch Id="OrionUserDesktop" Bitness="always32" Root="HKCU" Key="Software\Orion-Studio" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <Property Id="SC_MACHINE_DESKTOP" Secure="yes">
+      <RegistrySearch Id="OrionMachineDesktop" Bitness="always32" Root="HKLM" Key="Software\Orion-Studio" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <Property Id="ORION_DESKTOP" Secure="yes" />
+
+    <Feature Id="Main" Title="Orion-Studio" Level="1">
+      <ComponentGroupRef Id="OrionFiles" />
+    </Feature>
+  <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Dialog Id="OrionDesktopDlg" Width="370" Height="220" Title="[ProductName] Setup" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="20" Y="20" Width="330" Height="30" Text="Desktop shortcut" />
+        <Control Id="Desktop" Type="CheckBox" X="20" Y="65" Width="330" Height="25" Property="ORION_DESKTOP" CheckBoxValue="1" Text="Create a Orion-Studio desktop shortcut" />
+        <Control Id="Continue" Type="PushButton" X="214" Y="182" Width="66" Height="20" Default="yes" Text="Continue">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="290" Y="182" Width="60" Height="20" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="NOT Installed" />
+    </UI>
+    <InstallUISequence>
+      <Show Dialog="OrionDesktopDlg" Before="CostInitialize" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT REMOVE AND UILevel = 5" />
+    </InstallUISequence>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="OrionFiles" Directory="INSTALLFOLDER">
+      <Component Id="OrionNotice">
+        <File Id="OrionNoticeFile" Source="$(var.BinDir)\NOTICE" KeyPath="yes" />
+      </Component>
+      <Component Id="OrionDesktop" Bitness="always32" Directory="DesktopFolder" Guid="D7E91C6F-21ED-4AF9-9E3F-563438C8A96B"
+                 Condition="(NOT Installed AND NOT WIX_UPGRADE_DETECTED AND UILevel = 5 AND ORION_DESKTOP = &quot;1&quot;) OR (WIX_UPGRADE_DETECTED AND ((ALLUSERS = 1 AND SC_MACHINE_DESKTOP = &quot;#1&quot;) OR (ALLUSERS &lt;&gt; 1 AND SC_USER_DESKTOP = &quot;#1&quot;)))">
+        <Shortcut Id="OrionDesktopShortcut" Name="Orion-Studio" Target="[#OrionExe]" WorkingDirectory="INSTALLFOLDER" Icon="OrionIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKMU" Key="Software\Orion-Studio" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="OrionApp" Guid="091136D7-205E-41A8-9D27-5E231F7CBBD4">
+        <File Id="OrionExe" Source="$(var.BinDir)\orion-studio.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Orion-Studio" Description="Orion-Studio digital audio workstation" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="OrionIcon.ico" IconIndex="0" />
+        </File>
+
+        <!-- .scraft: Orion-Studio's own session format; Orion-Studio is its default app. -->
+        <ProgId Id="Orion-Studio.Session" Description="Orion-Studio Session" Icon="OrionExe" IconIndex="0">
+          <Extension Id="scraft" ContentType="application/x-orion-session">
+            <Verb Id="open" Command="Open" TargetFile="OrionExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+        <!-- Audio and MIDI files: offered under "Open with" (imported into a session), never forced
+             as the default. -->
+        <ProgId Id="Orion-Studio.Audio" Description="Audio File" Icon="OrionExe" IconIndex="0" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Orion-Studio.Audio\shell\open\command" Value="&quot;[#OrionExe]&quot; &quot;%1&quot;" Type="string" />
+        <ProgId Id="Orion-Studio.Midi" Description="MIDI File" Icon="OrionExe" IconIndex="0" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Orion-Studio.Midi\shell\open\command" Value="&quot;[#OrionExe]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.wav\OpenWithProgids" Name="Orion-Studio.Audio" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.aif\OpenWithProgids" Name="Orion-Studio.Audio" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.aiff\OpenWithProgids" Name="Orion-Studio.Audio" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.flac\OpenWithProgids" Name="Orion-Studio.Audio" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.mp3\OpenWithProgids" Name="Orion-Studio.Audio" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.mid\OpenWithProgids" Name="Orion-Studio.Midi" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.midi\OpenWithProgids" Name="Orion-Studio.Midi" Value="" Type="string" />
+
+        <!-- "Open with" app list and the Run dialog (Win+R "orion-studio"). -->
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe" Name="FriendlyAppName" Value="Orion-Studio" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\shell\open\command" Value="&quot;[#OrionExe]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".scraft" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".wav" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".aif" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".aiff" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".flac" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".mp3" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".mid" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\orion-studio.exe\SupportedTypes" Name=".midi" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\orion-studio.exe" Value="[#OrionExe]" Type="string" />
+      <RegistryValue Root="HKMU" Key="Software\Orion-Studio" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" />
+      </Component>
+
+      <Component Id="OrionCli" Guid="4552049A-C2F0-4AB0-BAE6-A62C3348F4B4">
+        <File Id="OrionCliExe" Source="$(var.BinDir)\orion-cli.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

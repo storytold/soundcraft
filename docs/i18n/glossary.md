@@ -1,6 +1,6 @@
 # i18n glossary
 
-The decisions behind SoundCraft's Simplified Chinese wording. The strings themselves live in
+The decisions behind Orion-Studio's Simplified Chinese wording. The strings themselves live in
 `crates/ui-egui/src/i18n/zh-hans.tsv`; the mechanism is in
 [`../localization.md`](../localization.md) and the translator workflow in
 [`../localization-zh-hans.md`](../localization-zh-hans.md).

@@ -1,6 +1,6 @@
 //! Tracks and playlists.
 
-use crate::soundcraft_time::{Range, Samples};
+use crate::orion_time::{Range, Samples};
 use crate::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipId, Mixer, TrackId};
 
 /// Track types (Track › New).
@@ -217,7 +217,7 @@ impl TrackHeight {
     }
 }
 
-/// The default track colour palette (original, chosen for SoundCraft).
+/// The default track colour palette (original, chosen for Orion-Studio).
 pub const TRACK_COLORS: [[u8; 3]; 16] = [
     [86, 132, 214],
     [94, 170, 214],

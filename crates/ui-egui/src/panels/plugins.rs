@@ -1,5 +1,5 @@
 use super::{SoundApp, Tokens, Ui, json, mono};
-use soundcraft_model::TrackId;
+use orion_model::TrackId;
 use std::io::Write as _;
 
 #[derive(Clone, Default)]
@@ -8,15 +8,15 @@ struct Scrub {
     siblings: Vec<TrackId>,
 }
 
-/// The setting of a track's MIDI channel (see [`soundcraft_mix::midi_channel_key`]).
+/// The setting of a track's MIDI channel (see [`orion_mix::midi_channel_key`]).
 fn channel_of(app: &SoundApp, tid: TrackId) -> u8 {
-    app.engine.session().edit.value(&soundcraft_mix::midi_channel_key(tid), 0.0).clamp(0.0, f64::from(soundcraft_mix::MPE_CHANNEL)) as u8
+    app.engine.session().edit.value(&orion_mix::midi_channel_key(tid), 0.0).clamp(0.0, f64::from(orion_mix::MPE_CHANNEL)) as u8
 }
 
 fn channel_label(set: u8, button: bool) -> String {
     let what = match set {
         0 => crate::localization::text("As recorded").to_string(),
-        soundcraft_mix::MPE_CHANNEL => "MPE".to_string(),
+        orion_mix::MPE_CHANNEL => "MPE".to_string(),
         n => n.to_string(),
     };
     if button { crate::localized_format!("MIDI channel: {channel} v", channel = what) } else { what }
@@ -26,7 +26,7 @@ fn channel_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId) {
     let now = channel_of(app, tid);
     let mut picked = None;
     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-        for set in [0, soundcraft_mix::MPE_CHANNEL].into_iter().chain(1..=16) {
+        for set in [0, orion_mix::MPE_CHANNEL].into_iter().chain(1..=16) {
             if ui.selectable_label(now == set, channel_label(set, false)).clicked() {
                 picked = Some(set);
             }
@@ -36,7 +36,7 @@ fn channel_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId) {
         ui.close();
         let channel = match set {
             0 => json!("each"),
-            soundcraft_mix::MPE_CHANNEL => json!("mpe"),
+            orion_mix::MPE_CHANNEL => json!("mpe"),
             n => json!(n),
         };
         let _ = app.run("event.midi_channel", json!({"track": tid.0, "channel": channel}));
@@ -44,7 +44,7 @@ fn channel_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId) {
 }
 
 /// The value of parameter `p` that selects program `i` of `count`.
-fn program_value(p: &soundcraft_dsp::ParamInfo, i: usize, count: usize) -> f32 {
+fn program_value(p: &orion_dsp::ParamInfo, i: usize, count: usize) -> f32 {
     p.min + (p.max - p.min) * i as f32 / count.saturating_sub(1).max(1) as f32
 }
 
@@ -54,12 +54,12 @@ fn program_menu(
     ui: &mut egui::Ui,
     tid: TrackId,
     slot: usize,
-    info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
-    lists: &[soundcraft_dsp::ProgramList],
+    info: &orion_dsp::PluginInfo,
+    ins: &orion_model::Insert,
+    lists: &[orion_dsp::ProgramList],
 ) {
     let mut picked = None;
-    let mut show = |ui: &mut egui::Ui, list: &soundcraft_dsp::ProgramList| {
+    let mut show = |ui: &mut egui::Ui, list: &orion_dsp::ProgramList| {
         let Some(p) = info.param(&list.param) else { return };
         let count = list.programs.len();
         let now = ins.params.get(p.id).copied().unwrap_or(p.default);
@@ -86,7 +86,7 @@ fn program_menu(
     if let Some((id, value)) = picked {
         ui.close();
         // The plugin's own controls are told as well: there it sets the values the program brings, which it then reports.
-        if slot == soundcraft_mix::INSTRUMENT_SLOT {
+        if slot == orion_mix::INSTRUMENT_SLOT {
             let set = json!({"track": tid.0, "slot": "instrument", "param": id, "value": value});
             if app.run("mix.insert_param", set).is_ok() {
                 app.correct_editor(tid, slot, id, value);
@@ -100,10 +100,10 @@ fn program_menu(
 }
 
 /// The name of the track or bus the insert's sidechain listens to, if it has one that is there.
-fn key_name(app: &SoundApp, tid: TrackId, ins: &soundcraft_model::Insert) -> Option<String> {
-    use soundcraft_mix::KeySource;
+fn key_name(app: &SoundApp, tid: TrackId, ins: &orion_model::Insert) -> Option<String> {
+    use orion_mix::KeySource;
     let s = app.engine.session();
-    let source = soundcraft_mix::key_source(ins).filter(|k| s.track(tid).is_some_and(|t| soundcraft_mix::can_listen(s, t, *k)))?;
+    let source = orion_mix::key_source(ins).filter(|k| s.track(tid).is_some_and(|t| orion_mix::can_listen(s, t, *k)))?;
     match source {
         KeySource::Track(id) => s.track(id).map(|t| t.name.clone()),
         KeySource::Bus(id) => s.bus(id).map(|b| b.name.clone()),
@@ -111,12 +111,12 @@ fn key_name(app: &SoundApp, tid: TrackId, ins: &soundcraft_model::Insert) -> Opt
 }
 
 /// The tracks and busses an insert's sidechain can listen to.
-fn key_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId, slot: usize, ins: &soundcraft_model::Insert) {
-    use soundcraft_mix::KeySource;
+fn key_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId, slot: usize, ins: &orion_model::Insert) {
+    use orion_mix::KeySource;
     let s = app.engine.session();
     let Some(track) = s.track(tid) else { return };
-    let now = soundcraft_mix::key_source(ins).filter(|k| soundcraft_mix::can_listen(s, track, *k));
-    let offered = |source: KeySource| soundcraft_mix::can_listen(s, track, source) && !soundcraft_mix::makes_a_loop(s, track, source);
+    let now = orion_mix::key_source(ins).filter(|k| orion_mix::can_listen(s, track, *k));
+    let offered = |source: KeySource| orion_mix::can_listen(s, track, source) && !orion_mix::makes_a_loop(s, track, source);
     let tracks: Vec<_> = s.tracks.iter().map(|t| (KeySource::Track(t.id), t.name.clone())).filter(|(k, _)| offered(*k)).collect();
     let busses: Vec<_> = s.busses.iter().map(|b| (KeySource::Bus(b.id), b.name.clone())).filter(|(k, _)| offered(*k)).collect();
     let mut picked = None;
@@ -154,19 +154,19 @@ fn key_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId, slot: usize, in
 
 /// The settings of an insert a preset keeps: not the sidechain, which names a track or bus of this session.
 pub(crate) fn preset_params(params: &std::collections::BTreeMap<String, f32>) -> std::collections::BTreeMap<&str, f32> {
-    params.iter().filter(|(k, _)| !soundcraft_mix::is_kept_param(k)).map(|(k, v)| (k.as_str(), *v)).collect()
+    params.iter().filter(|(k, _)| !orion_mix::is_kept_param(k)).map(|(k, v)| (k.as_str(), *v)).collect()
 }
 
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
 /// can be large and which the window never reads, so drawing doesn't copy it every frame.
-fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
-    soundcraft_model::Insert {
+fn window_view(ins: &orion_model::Insert) -> orion_model::Insert {
+    orion_model::Insert {
         plugin: ins.plugin.clone(),
         params: ins.params.clone(),
         bypass: ins.bypass,
         active: ins.active,
         preset: ins.preset.clone(),
-        state: ins.state.clone().filter(|_| soundcraft_mix::pads::has_pads(ins) || ins.plugin == soundcraft_dsp::plugins::guitar::ID),
+        state: ins.state.clone().filter(|_| orion_mix::pads::has_pads(ins) || ins.plugin == orion_dsp::plugins::guitar::ID),
         sample: ins.sample,
     }
 }
@@ -188,17 +188,17 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
 /// What a hosted plugin's own window doesn't have, for the menu of its slot: the session's presets, what its sidechain
 /// listens to, its programs and its MIDI channel.
 pub(crate) fn hosted_menus(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId, slot: usize) {
-    let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+    let instrument = slot == orion_mix::INSTRUMENT_SLOT;
     let Some(ins) = app.engine.session().track(tid).and_then(|t| {
         let ins = if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
-        ins.filter(|i| soundcraft_mix::is_third_party(&i.plugin)).map(window_view)
+        ins.filter(|i| orion_mix::is_third_party(&i.plugin)).map(window_view)
     }) else {
         return;
     };
     let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { return };
     if !instrument {
         ui.menu_button(crate::localization::text("Presets"), |ui| preset_menu(app, ui, tid, slot, info, &ins));
-        if soundcraft_mix::takes_key(&ins.plugin) {
+        if orion_mix::takes_key(&ins.plugin) {
             let label = match key_name(app, tid, &ins) {
                 Some(name) => crate::localized_format!("Sidechain: {name}", name = name),
                 None => crate::localization::text("Sidechain").to_string(),
@@ -228,14 +228,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
     let mut gone = Vec::new();
     let mut closed = Vec::new();
     // Each window's open Presets menu: its popup layer, which isn't the window's.
-    let mut popups: Vec<(egui::LayerId, (soundcraft_model::TrackId, usize))> = Vec::new();
+    let mut popups: Vec<(egui::LayerId, (orion_model::TrackId, usize))> = Vec::new();
     // By index: a window's controls may open another window, which joins the end of the list.
     let mut i = 0;
     while let Some(&at) = app.ui.plugin_windows.get(i) {
         i += 1;
         let (tid, slot) = at;
         // The instrument slot (an instrument track's instrument) or an insert slot.
-        let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+        let instrument = slot == orion_mix::INSTRUMENT_SLOT;
         let Some(ins) = app.engine.session().track(tid).and_then(|t| {
             let ins = if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
             ins.map(window_view)
@@ -248,7 +248,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         };
         // A plugin with a window of its own has its settings there: this one only stands in for it while it can't show.
-        if soundcraft_mix::is_third_party(&ins.plugin) {
+        if orion_mix::is_third_party(&ins.plugin) {
             use crate::plugin_windows::Own;
             let own = app.own_window(at);
             if own == Own::Closed {
@@ -266,11 +266,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let focus_into = app.ui.plugin_window_focus.into == Some(at);
         let mut open = true;
         let width = match info.view() {
-            Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
-            Some(soundcraft_dsp::PluginView::Relay) => super::relay_window::WIDTH,
-            Some(soundcraft_dsp::PluginView::DaftMug) => super::daft_mug::SIZE.x + 20.0,
-            Some(soundcraft_dsp::PluginView::Valvra) => super::valvra::SIZE.x + 20.0,
-            Some(soundcraft_dsp::PluginView::Guitar) => super::guitar::SIZE.x + 20.0,
+            Some(orion_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
+            Some(orion_dsp::PluginView::Relay) => super::relay_window::WIDTH,
+            Some(orion_dsp::PluginView::DaftMug) => super::daft_mug::SIZE.x + 20.0,
+            Some(orion_dsp::PluginView::Valvra) => super::valvra::SIZE.x + 20.0,
+            Some(orion_dsp::PluginView::Guitar) => super::guitar::SIZE.x + 20.0,
             Some(_) => 560.0,
             None => 340.0,
         };
@@ -282,18 +282,18 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             .open(&mut open)
             .default_width(width)
             .default_pos(clear_of_slot_panel(ctx, first));
-        if info.id == soundcraft_dsp::plugins::relay::ID {
+        if info.id == orion_dsp::plugins::relay::ID {
             // Tall enough for the notes and the photo's buttons.
             window = window.default_height(480.0_f32.min(ctx.content_rect().height() - 60.0));
         }
-        if ins.plugin == soundcraft_dsp::plugins::daft_mug::INFO.id {
+        if ins.plugin == orion_dsp::plugins::daft_mug::INFO.id {
             // Every pad on show; a smaller screen scrolls them.
             window = window.default_height((super::daft_mug::SIZE.y + 76.0).min(ctx.content_rect().height() - 60.0));
         }
-        if info.id == soundcraft_dsp::plugins::guitar::ID {
+        if info.id == orion_dsp::plugins::guitar::ID {
             window = window.default_height((super::guitar::SIZE.y + 76.0).min(ctx.content_rect().height() - 60.0));
         }
-        if info.id == soundcraft_dsp::plugins::valvra::ID {
+        if info.id == orion_dsp::plugins::valvra::ID {
             window = window.default_height((super::valvra::SIZE.y + 76.0).min(ctx.content_rect().height() - 60.0));
         }
         // EQ 7-Band has every control on show, so its window opens wide enough for them, and stays so when it takes the
@@ -378,10 +378,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
                     // RELAY has its configurations in the window itself.
-                    if ins.plugin != soundcraft_dsp::plugins::relay::ID {
+                    if ins.plugin != orion_dsp::plugins::relay::ID {
                         popups.extend(presets_button(app, ui, at, info, &ins).map(|layer| (layer, at)));
                     }
-                    if soundcraft_mix::takes_key(&ins.plugin) {
+                    if orion_mix::takes_key(&ins.plugin) {
                         let source = key_name(app, tid, &ins);
                         let label = match &source {
                             Some(name) => crate::localized_format!("Sidechain: {name} v", name = name),
@@ -411,7 +411,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         menu.response.request_focus();
                     }
                 }
-                if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
+                if instrument && orion_mix::is_third_party(&ins.plugin) {
                     let menu = ui.menu_button(channel_label(channel_of(app, tid), true), |ui| {
                         popups.push((ui.layer_id(), at));
                         channel_menu(app, ui, tid);
@@ -424,7 +424,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         menu.response.request_focus();
                     }
                 }
-                if soundcraft_mix::is_third_party(&ins.plugin) {
+                if orion_mix::is_third_party(&ins.plugin) {
                     let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
                     let available = app.player().is_some_and(|p| p.has_editor(tid, slot));
                     let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
@@ -445,7 +445,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
             });
-            if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
+            if instrument && orion_mix::is_third_party(&ins.plugin) {
                 // A hosted instrument keeps its sounds and settings in its own editor.
                 ui.label(
                     egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor."))
@@ -464,28 +464,28 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             match info.view() {
                 // CleanQ's own editor, alone: its top bar, graph and band cards reach every
                 // parameter (and `mix.insert_params` does headlessly), so no generic list.
-                Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
+                Some(orion_dsp::PluginView::CleanQ) if !instrument => {
                     super::cleanq_editor::show(app, ui, tid, slot, &ins);
                     return;
                 }
-                Some(soundcraft_dsp::PluginView::Relay) if !instrument => {
+                Some(orion_dsp::PluginView::Relay) if !instrument => {
                     egui::ScrollArea::vertical().show(ui, |ui| super::relay_window::show(app, ui, tid, slot, info, &ins));
                     return;
                 }
-                Some(soundcraft_dsp::PluginView::DaftMug) if instrument => {
+                Some(orion_dsp::PluginView::DaftMug) if instrument => {
                     super::daft_mug::show(app, ui, tid, &ins);
                     return;
                 }
-                Some(soundcraft_dsp::PluginView::Guitar) if !instrument => {
+                Some(orion_dsp::PluginView::Guitar) if !instrument => {
                     super::guitar::show(app, ui, tid, slot, &ins);
                     return;
                 }
-                Some(soundcraft_dsp::PluginView::Valvra) if !instrument => {
+                Some(orion_dsp::PluginView::Valvra) if !instrument => {
                     super::valvra::show(app, ui, tid, slot, &ins);
                     return;
                 }
                 // The response with a node per band; the parameter list stays below it.
-                Some(soundcraft_dsp::PluginView::Eq(view)) if !instrument && !soundcraft_mix::is_third_party(&ins.plugin) => {
+                Some(orion_dsp::PluginView::Eq(view)) if !instrument && !orion_mix::is_third_party(&ins.plugin) => {
                     super::plugin_view::eq_view(app, ui, tid, slot, info, view, &ins);
                     ui.add_space(4.0);
                 }
@@ -520,7 +520,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
                     // Built-in parameters are translated; a third-party plugin supplies its own names.
-                    let localize_params = !soundcraft_mix::is_third_party(&ins.plugin);
+                    let localize_params = !orion_mix::is_third_party(&ins.plugin);
                     for p in info.params {
                         let v = ins.params.get(p.id).copied().unwrap_or(p.default);
                         let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
@@ -553,10 +553,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             if instrument && crate::sampler_window::whole_number(&ins.plugin, p.id) {
                                 sl = sl.integer();
                             }
-                            if p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0 {
+                            if p.taper == orion_dsp::Taper::Log && p.min > 0.0 {
                                 sl = sl.logarithmic(true);
                             }
-                            if matches!(p.taper, soundcraft_dsp::Taper::Curve(_)) {
+                            if matches!(p.taper, orion_dsp::Taper::Curve(_)) {
                                 sl = sl.curve(p);
                             }
                             let r = sl.show(ui);
@@ -570,7 +570,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // plugin's keeps the plugin's own readout, and so does a whole-number one
                         // (the sampler's notes, read by name, and velocities), which takes no fraction.
                         let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
-                        let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
+                        let typed = p.choices.is_empty() && p.unit != orion_dsp::Unit::Toggle && localize_params && !whole;
                         let x = edit_param(app, ui, &at_param, p, label_text, [v, x], typed.then_some(None));
                         if typed {
                             // The field beside the slider writes the region's decimal mark, so the slider says it too.
@@ -667,7 +667,7 @@ pub(super) fn edit_param(
     app: &mut SoundApp,
     ui: &mut Ui,
     at: &ParamAt<'_>,
-    p: &soundcraft_dsp::ParamInfo,
+    p: &orion_dsp::ParamInfo,
     name: &str,
     [v, mut x]: [f32; 2],
     field: Option<Option<egui::Rect>>,
@@ -758,7 +758,7 @@ pub(super) fn edit_param(
     }
     // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
     // Near the foot of a hosted plugin's curve a step may be smaller than that, and is still a step.
-    let curve = matches!(p.taper, soundcraft_dsp::Taper::Curve(_));
+    let curve = matches!(p.taper, orion_dsp::Taper::Curve(_));
     let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
     if moved {
         let applied = if instrument {
@@ -823,9 +823,9 @@ struct Edges {
 /// A parameter's value as a field that takes typed text, with or without its unit ("-6 dB", "2.5k"):
 /// Enter applies it and Escape leaves the value as it was. Text that is no value, blank text
 /// included, is refused and said so through the live region.
-fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, rect: Option<egui::Rect>) -> (Entry, Edges) {
+fn value_field(ui: &mut Ui, name: &str, p: &orion_dsp::ParamInfo, x: f32, rect: Option<egui::Rect>) -> (Entry, Edges) {
     use craft_ui::contract::{Bind, Show as _};
-    use soundcraft_dsp::Unit;
+    use orion_dsp::Unit;
     let (unit, most, least) = match p.unit {
         Unit::Db => (Some("dB"), 1, 1),
         Unit::Hz => (Some("Hz"), 1, 0),
@@ -903,10 +903,10 @@ fn refused(ui: &Ui, name: &str) -> Entry {
 /// which are left out. A setting it lacks goes to its default in a built-in plugin: left as it is, the insert's own would
 /// change how the preset sounds. A CLAP, VST3 or Audio Unit plugin keeps what it has for one, as it may hold it itself.
 pub(crate) fn recallable(
-    info: &soundcraft_dsp::PluginInfo,
+    info: &orion_dsp::PluginInfo,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let hosted = soundcraft_mix::is_third_party(info.id);
+    let hosted = orion_mix::is_third_party(info.id);
     info.params
         .iter()
         .filter_map(|p| {
@@ -933,7 +933,7 @@ pub(crate) fn preset_folder_ok(dir: &std::path::Path, write: bool) -> std::io::R
     if !meta.file_type().is_dir() {
         return Err(std::io::Error::other("the preset folder is not a directory"));
     }
-    let allowed = if write { soundcraft_engine::file_access::check_write(dir) } else { soundcraft_engine::file_access::check_read(dir) };
+    let allowed = if write { orion_engine::file_access::check_write(dir) } else { orion_engine::file_access::check_read(dir) };
     allowed.map_err(std::io::Error::other)
 }
 
@@ -969,7 +969,7 @@ fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, repl
     match std::fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            soundcraft_engine::file_access::check_write(dir).map_err(std::io::Error::other)?;
+            orion_engine::file_access::check_write(dir).map_err(std::io::Error::other)?;
             std::fs::create_dir_all(dir)?;
         }
         Err(error) => return Err(error),
@@ -980,7 +980,7 @@ fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, repl
         return Err(std::io::Error::other("the preset is not a regular file"));
     }
     let ending = format!(".json.{}.tmp", std::process::id());
-    let staged = dir.join(format!("{}{ending}", soundcraft_engine::io::fit_name(&format!(".{name}"), &ending)));
+    let staged = dir.join(format!("{}{ending}", orion_engine::io::fit_name(&format!(".{name}"), &ending)));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
     // On the disk before it takes the old preset's place, so a power cut can't leave an empty one.
     if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| file.sync_all()) {
@@ -999,7 +999,7 @@ fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, repl
 /// `typed` as the name of a preset's file, without its `.json`. A name that was cut doesn't end in the space that was in
 /// its middle: typed again, it would lose it and be another preset's.
 pub(crate) fn preset_name(typed: &str) -> String {
-    soundcraft_engine::io::fit_name(&soundcraft_engine::io::sanitize_name(typed), ".json").trim_end().to_owned()
+    orion_engine::io::fit_name(&orion_engine::io::sanitize_name(typed), ".json").trim_end().to_owned()
 }
 
 /// The [`preset_name`] a plugin's preset typed as `typed` gets. Nothing typed is refused: every such preset would be
@@ -1018,7 +1018,7 @@ pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_js
     let name = typed_preset_name(typed)?;
     // Each character is kept or replaced by one, so a name with fewer was cut.
     let cut = name.chars().count() < typed.trim().trim_start_matches('.').chars().count();
-    let own = !cut && name == soundcraft_engine::io::name_part(typed);
+    let own = !cut && name == orion_engine::io::name_part(typed);
     match save_preset(dir, &name, body, own) {
         Ok(()) => Ok(name),
         Err(e) if !own && e.kind() == std::io::ErrorKind::AlreadyExists => Err(crate::localized_format!("{preset} already exists", preset = name)),
@@ -1073,10 +1073,10 @@ fn copy_to_new(
 }
 
 /// Loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`).
-fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, slot: usize, plugin: &str) {
-    let extension = if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: orion_model::TrackId, slot: usize, plugin: &str) {
+    let extension = if plugin.starts_with(orion_vst3_host::ID_PREFIX) {
         "vstpreset"
-    } else if plugin.starts_with(soundcraft_au_host::ID_PREFIX) {
+    } else if plugin.starts_with(orion_au_host::ID_PREFIX) {
         "aupreset"
     } else {
         return;
@@ -1128,9 +1128,9 @@ struct NameDraft {
 fn presets_button(
     app: &mut SoundApp,
     ui: &mut Ui,
-    (tid, slot): (soundcraft_model::TrackId, usize),
-    info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
+    (tid, slot): (orion_model::TrackId, usize),
+    info: &orion_dsp::PluginInfo,
+    ins: &orion_model::Insert,
 ) -> Option<egui::LayerId> {
     let mut layer = None;
     let presets = crate::widgets::menu_with_a_field(ui, crate::localization::text("Presets v"), |ui| {
@@ -1152,14 +1152,7 @@ fn presets_button(
 }
 
 /// The presets of a plugin, to choose and to save.
-fn preset_menu(
-    app: &mut SoundApp,
-    ui: &mut Ui,
-    tid: soundcraft_model::TrackId,
-    slot: usize,
-    info: &soundcraft_dsp::PluginInfo,
-    ins: &soundcraft_model::Insert,
-) {
+fn preset_menu(app: &mut SoundApp, ui: &mut Ui, tid: orion_model::TrackId, slot: usize, info: &orion_dsp::PluginInfo, ins: &orion_model::Insert) {
     if ui.button(crate::localization::text("<factory default>")).clicked() {
         let defaults: serde_json::Map<String, serde_json::Value> = info.params.iter().map(|p| (p.id.to_string(), json!(p.default))).collect();
         let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": defaults, "preset": "<factory default>"}));
@@ -1200,7 +1193,7 @@ fn preset_menu(
         let enter = crate::widgets::entered(&field);
         crate::widgets::menu_field_has_keys(&field);
         if ui.button(crate::localization::text("Save")).clicked() || enter {
-            let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": preset_params(&ins.params)});
+            let body = json!({"format": "orion-plugin-preset", "plugin": info.id, "params": preset_params(&ins.params)});
             let saved = save_preset_as(&dir, &name, &body);
             app.ui.say(match &saved {
                 Ok(clean) => crate::localized_format!("Saved preset {clean}", clean = clean),
@@ -1228,17 +1221,17 @@ mod tests {
     /// The value a program menu sets: the step itself for a parameter of steps, or its share of another range.
     #[test]
     fn a_program_is_a_step_of_its_parameter() {
-        let p = soundcraft_dsp::plugin_info("compressor").unwrap().param("threshold").unwrap();
+        let p = orion_dsp::plugin_info("compressor").unwrap().param("threshold").unwrap();
         assert_eq!([0, 3, 60].map(|i| super::program_value(p, i, 61)), [-60.0, -57.0, 0.0]);
         assert_eq!(super::program_value(p, 0, 1), -60.0);
-        let steps = soundcraft_dsp::ParamInfo { min: 0.0, max: 4.0, ..p.clone() };
+        let steps = orion_dsp::ParamInfo { min: 0.0, max: 4.0, ..p.clone() };
         assert_eq!([0, 1, 4].map(|i| super::program_value(&steps, i, 5)), [0.0, 1.0, 4.0]);
     }
 
     /// A preset saved before its plugin gained a setting loads the same whatever the insert was set to.
     #[test]
     fn an_older_preset_puts_the_settings_it_lacks_at_their_defaults() {
-        let info = soundcraft_dsp::plugin_info("eq_7band").unwrap();
+        let info = orion_dsp::plugin_info("eq_7band").unwrap();
         let saved = serde_json::json!({"mid_gain": 6.0, "gone": 1.0, "mid_freq": "loud"});
         let applied = super::recallable(info, saved.as_object().unwrap());
         assert_eq!(applied["mid_gain"], 6.0);
@@ -1247,7 +1240,7 @@ mod tests {
             assert_eq!(applied[p.id].as_f64(), Some(f64::from(p.default)), "{}", p.id);
         }
         // A hosted plugin gets only what its preset has.
-        let hosted = soundcraft_dsp::PluginInfo { id: "clap:test", ..*info };
+        let hosted = orion_dsp::PluginInfo { id: "clap:test", ..*info };
         let applied = super::recallable(&hosted, saved.as_object().unwrap());
         assert_eq!(applied.keys().collect::<Vec<_>>(), ["mid_gain"]);
     }

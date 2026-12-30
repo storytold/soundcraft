@@ -6,9 +6,9 @@
 
 use super::{CommandSpec, always, bad, bool_or, tracks_required};
 use crate::{Engine, Result, cmd};
+use orion_dsp::plugins::valvra::{ID, INFO, PRESETS, REALISM, SEEDS};
+use orion_model::{Insert, PREAMP_SLOT, Session, Track, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::plugins::valvra::{ID, INFO, PRESETS, REALISM, SEEDS};
-use soundcraft_model::{Insert, PREAMP_SLOT, Session, Track, TrackId};
 
 const CMD: &str = "mix.preamp";
 const ALL: &str = "mix.preamp_all";

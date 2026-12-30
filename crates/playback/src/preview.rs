@@ -9,9 +9,9 @@
 //! The level is the callback's to follow, so a change is heard at once. A looped file starts over
 //! in the same ring: the worker decides that only when the end is about to be heard.
 
-use soundcraft_dsp::offline::StreamResampler;
-use soundcraft_mix::itu_stereo_fold;
-use soundcraft_model::ChannelFormat;
+use orion_dsp::offline::StreamResampler;
+use orion_mix::itu_stereo_fold;
+use orion_model::ChannelFormat;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -350,7 +350,7 @@ where
         feed.finish(turn, played.unwrap_or_else(|_| Err("the file can't be read".into())).err());
         feed.workers.fetch_sub(1, Ordering::Relaxed);
     };
-    if let Err(e) = std::thread::Builder::new().name("soundcraft-preview".into()).spawn(work) {
+    if let Err(e) = std::thread::Builder::new().name("orion-preview".into()).spawn(work) {
         ring.workers.fetch_sub(1, Ordering::Relaxed);
         ring.stop();
         return Err(e.to_string());

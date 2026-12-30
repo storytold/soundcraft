@@ -2,16 +2,16 @@
 use egui::{Event, Key, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::plugin_browser::{self, Side};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::plugin_browser::{self, Side};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 pub(crate) fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     harness_sized(app, vec2(1600.0, 1000.0))
 }
 
 fn harness_sized(app: SoundApp, size: egui::Vec2) -> Harness<'static, SoundApp> {
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(size).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -30,7 +30,7 @@ pub(crate) fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
 
 /// An app with one audio track named Voice, selected or not.
 pub(crate) fn app(select: bool) -> SoundApp {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap_or(1);
     let tracks = if select { json!([t]) } else { json!([]) };
     app.run("edit.select", json!({"tracks": tracks, "start": 0, "end": 48_000})).unwrap();
@@ -51,7 +51,7 @@ fn opened(select: bool) -> Harness<'static, SoundApp> {
 
 /// An effect whose name, typed in the search, matches it alone.
 pub(crate) fn unique_effect() -> (String, String) {
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let v = e.execute("plugins.list", &json!({"kind": "effect"})).unwrap();
     let all = v["plugins"].as_array().unwrap().clone();
     let named = |p: &serde_json::Value| p["name"].as_str().unwrap_or_default().to_lowercase();
@@ -173,7 +173,7 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plugins.json"), b"{ not json").unwrap();
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.set_settings_dir(&dir);
     let h = open(harness(SoundApp::new(engine, None, Services::default())));
     assert!(h.state().ui.status.contains("plugin favorites not read"), "{}", h.state().ui.status);
@@ -185,7 +185,7 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
 fn a_mark_that_could_not_be_saved_keeps_its_announcement_after_the_list_is_read_again() {
     let _hosts = crate::plugin_manager::stable_hosts();
     // A settings folder that can't be made: its path runs through a file.
-    let base = std::env::temp_dir().join(format!("soundcraft-browser-unsaved-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("orion-browser-unsaved-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(base.join("a-file"), b"").unwrap();
@@ -243,7 +243,7 @@ fn reopening_by_docking_reads_marks_changed_while_closed() {
 
 #[test]
 fn it_opens_as_a_floating_window_and_the_window_menu_toggles_it() {
-    use soundcraft_ui_egui::docking::Panel;
+    use orion_ui_egui::docking::Panel;
     let mut h = opened(true);
     let layout = h.state().ui.docking.layout();
     assert!(layout.floating.iter().any(|w| w.contains(&Panel::PluginBrowser)), "the full browser floats");
@@ -296,7 +296,7 @@ fn a_docking_reopen_forgets_the_slot_it_was_opened_for() {
 #[test]
 fn a_search_finds_the_category_as_shown_in_the_interface_language() {
     let mut h = opened(true);
-    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    h.state_mut().ui.language = orion_ui_egui::localization::Language::PortugueseBrazil;
     h.run_steps(2);
     search(&mut h, "dinâmica");
     assert!(!h.state().plugin_browser.note.contains("No plugins match"), "{}", h.state().plugin_browser.note);
@@ -402,7 +402,7 @@ fn a_change_from_elsewhere_recounts_the_search_in_the_live_region() {
 fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
     let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     let v = e.execute("plugins.list", &json!({})).unwrap();
     let mut all: Vec<(String, String)> = v["plugins"]
         .as_array()
@@ -424,7 +424,7 @@ fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
 #[test]
 fn escape_returns_to_the_search_in_a_collapsed_columns_flyout() {
     use craft_behavior::dock::{Action, Permissions};
-    use soundcraft_ui_egui::{docking::Panel, plugin_slot};
+    use orion_ui_egui::{docking::Panel, plugin_slot};
     for (command, panel, icon, field) in [
         ("window.plugin_browser", Panel::PluginBrowser, "Plugin Browser", plugin_browser::search_id()),
         ("ui.plugin_slot", Panel::PluginSlot, "Insert Plugin", plugin_slot::search_id()),
@@ -455,7 +455,7 @@ fn folder_with_new_plugins(name: &str) {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("browser-scan-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    soundcraft_clap_host::add_search_dir(&dir);
+    orion_clap_host::add_search_dir(&dir);
     std::fs::copy(library, dir.join("New.clap")).unwrap();
     std::fs::write(dir.join("Broken.clap"), b"not a plugin").unwrap();
 }
@@ -580,7 +580,7 @@ fn the_manager_button_opens_the_plugin_manager_and_keeps_it_open() {
         press(&mut h, Key::Enter);
         h.run_steps(3);
         assert!(h.state().ui.show_plugins);
-        assert_eq!(focused(&h), Some(soundcraft_ui_egui::plugin_manager::search_id()), "with the keyboard in it");
+        assert_eq!(focused(&h), Some(orion_ui_egui::plugin_manager::search_id()), "with the keyboard in it");
         if again {
             let manager = &h.state().plugin_manager;
             assert_eq!((manager.note.as_str(), manager.lists_read()), ("What it said", reads), "and what it shows stays");

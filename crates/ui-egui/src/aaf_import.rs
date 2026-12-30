@@ -78,7 +78,7 @@ impl ImportState {
         json!({"open":self.open,"path":self.path,"media_dir":self.media_dir,"busy":self.busy.is_some(),"preview":self.preview,"selected":self.selected,"markers":self.markers,"error":self.error,"report":self.report})
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn analyze(&mut self, ctx: &egui::Context, engine: &soundcraft_engine::Engine) {
+    fn analyze(&mut self, ctx: &egui::Context, engine: &orion_engine::Engine) {
         if self.busy.is_some() {
             return;
         }
@@ -90,8 +90,8 @@ impl ImportState {
         if !self.composition.is_empty() {
             params["composition"] = json!(self.composition);
         }
-        let roots = soundcraft_engine::file_access::current();
-        let mut reader = soundcraft_engine::Engine::default();
+        let roots = orion_engine::file_access::current();
+        let mut reader = orion_engine::Engine::default();
         #[cfg(any(unix, windows))]
         {
             reader.set_media_catalog(engine.media_catalog.clone());
@@ -102,13 +102,13 @@ impl ImportState {
         self.busy = Some(rx);
         std::thread::spawn(move || {
             let result =
-                soundcraft_engine::file_access::confine(roots.as_ref(), || reader.execute("file.preview_aaf", &params).map_err(|e| e.to_string()));
+                orion_engine::file_access::confine(roots.as_ref(), || reader.execute("file.preview_aaf", &params).map_err(|e| e.to_string()));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
     #[cfg(target_arch = "wasm32")]
-    fn analyze(&mut self, _: &egui::Context, _: &soundcraft_engine::Engine) {
+    fn analyze(&mut self, _: &egui::Context, _: &orion_engine::Engine) {
         self.error = Some("AAF import needs the desktop app: its media files are read from a local folder".into());
     }
 }
@@ -420,7 +420,7 @@ mod tests {
     /// The list of compositions shows only for a file with several, and has its name as the window's other inputs do.
     #[test]
     fn every_input_of_the_window_has_a_name_with_several_compositions_too() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.aaf_import.open = true;
         app.aaf_import.compositions = ["Reel 1", "Alt cut"].map(|name| (name.to_string(), format!("urn:smpte:umid:{name}"))).to_vec();
         let mut h = egui_kittest::Harness::builder()
@@ -434,7 +434,7 @@ mod tests {
     /// names it anyway is dropped when the list is drawn, so Import never sends it.
     #[test]
     fn a_track_the_preview_cannot_import_is_listed_but_not_selected() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
         let frame = |app: &mut SoundApp| {
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn markers_are_offered_when_the_aaf_has_some() {
         use egui_kittest::kittest::Queryable;
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.aaf_import.open = true;
         app.aaf_import.preview = Some(json!({"plan": {"embedded_aaf": {}}, "markers": 0}));
         let mut h = egui_kittest::Harness::builder()
@@ -477,7 +477,7 @@ mod tests {
     }
     #[test]
     fn menu_opens_preview_but_programmatic_import_does_not_open_a_dialog() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         assert!(app.run("file.import_aaf", json!({})).is_err());
         assert!(!app.aaf_import.open);
         crate::menus::invoke_menu(&mut app, "file.import_aaf", "File > Import > Session Data...");

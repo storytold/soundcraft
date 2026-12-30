@@ -8,10 +8,10 @@ use craft_ui::contract::{Bind, Gap, Outcome as _, Show as _, ShowContainer as _}
 use craft_ui::layout_components::Row;
 use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use egui::Ui;
+use orion_engine::Engine;
+use orion_model::{MarkerId, MarkerKind, Session};
+use orion_time::{MAX_POSITION, Samples, TimeFormat};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_model::{MarkerId, MarkerKind, Session};
-use soundcraft_time::{MAX_POSITION, Samples, TimeFormat};
 
 /// Colours offered for a memory location, each with the name its swatch is announced by.
 pub const SWATCHES: [(&str, [u8; 3]); 8] = [
@@ -44,7 +44,7 @@ pub struct Location {
     /// The marker ruler the location is on.
     pub ruler: u8,
     /// The track a new marker goes on instead (Options › Marker Target Follows First Selected Track).
-    track: Option<soundcraft_model::TrackId>,
+    track: Option<orion_model::TrackId>,
     /// The marker rulers to choose from: those shown, and the location's own.
     rulers: Vec<u8>,
     /// The timeline selection when the dialog opened, if not empty: the range a switch to Selection takes.
@@ -170,11 +170,11 @@ impl Location {
             None if e.transport.playing => (e.transport.position, e.transport.position),
             None => (sel.start, sel.start),
         };
-        let number = soundcraft_engine::free_marker_number(s);
+        let number = orion_engine::free_marker_number(s);
         let mut d = Location::with(s, None, format!("Marker {number}"), number, kind, (range.0.max(0), range.1.max(range.0).max(0)));
         d.ruler = ruler.clamp(1, 5);
         // One asked for on a ruler goes there.
-        d.track = if at.is_none() { soundcraft_engine::cmd::marker_target(s) } else { None };
+        d.track = if at.is_none() { orion_engine::cmd::marker_target(s) } else { None };
         if d.track.is_some() { d } else { d.with_rulers(s) }
     }
 
@@ -387,9 +387,7 @@ impl Location {
                 row
             }),
             // Enter in Comments starts a new line, so it does not press OK.
-            Param::new("comments", text("Comments"), ParamKind::text(self.comments.clone()))
-                .multiline(3)
-                .max_chars(soundcraft_model::MAX_COMMENT_CHARS),
+            Param::new("comments", text("Comments"), ParamKind::text(self.comments.clone())).multiline(3).max_chars(orion_model::MAX_COMMENT_CHARS),
         ]
     }
 
@@ -448,7 +446,7 @@ impl Location {
     /// can hold and no more, so a pasted text can lose its end there: a full box says so under the rows too. Returns
     /// that line when this pass found the box newly full, for the status line.
     pub(super) fn sync(&mut self, s: &Session, form: &mut HostedParamDialog) -> Option<String> {
-        let max = soundcraft_model::MAX_COMMENT_CHARS;
+        let max = orion_model::MAX_COMMENT_CHARS;
         let was_full = self.comments_full.unwrap_or_else(|| self.comments.chars().count() >= max);
         let fields = form.fields().clone();
         if self.refused.as_ref().is_some_and(|r| r.0 != snapshot(&fields)) {

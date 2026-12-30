@@ -9,7 +9,7 @@ Build from source with Rust 1.95 or later:
 ```sh
 git clone https://github.com/declic29/ORION-STUDIO
 cd ORION-STUDIO
-cargo run --release -p soundcraft -- --demo     # opens the demo song
+cargo run --release -p orion-studio -- --demo     # opens the demo song
 ```
 
 Linux needs the ALSA headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora).
@@ -17,7 +17,7 @@ Linux needs the ALSA headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel
 The web build:
 
 ```sh
-cd apps/soundcraft-web && trunk serve --release   # then open http://127.0.0.1:8080
+cd apps/orion-web && trunk serve --release   # then open http://127.0.0.1:8080
 ```
 
 Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edit,
@@ -60,25 +60,25 @@ device, and there is no MIDI input on FreeBSD or the web. The guide is
 
 ### Logs
 
-The desktop app writes its `log` records to standard error and to `logs/soundcraft.log` in the
+The desktop app writes its `log` records to standard error and to `logs/orion-studio.log` in the
 settings directory, beside `ui.json`, `Autosave/` and `Presets/` (Linux `~/.config/orion-studio/logs/`,
 or `$XDG_CONFIG_HOME/orion-studio/logs/`; macOS `~/Library/Application Support/Orion-Studio/logs/`;
 Windows `%APPDATA%\Orion-Studio\logs\`). A start from a desktop menu or the Dock has no terminal, so
 this file is what to attach to a bug report: the engine's panic report, audio devices that failed to
 open or broke, plugins that refused their stored state, CLAP plugins' own messages and files that
-failed to open land there. Each launch moves the previous log to `soundcraft.1.log` (and that one to
-`soundcraft.2.log`), so the log of a run that crashed survives the next start. The file stops
-growing at 16 MiB. `--version` writes no file, and runs with `SOUNDCRAFT_NO_PREFS` log to standard
+failed to open land there. Each launch moves the previous log to `orion-studio.1.log` (and that one to
+`orion-studio.2.log`), so the log of a run that crashed survives the next start. The file stops
+growing at 16 MiB. `--version` writes no file, and runs with `ORION_NO_PREFS` log to standard
 error only.
 
 | Variable | Effect |
 |---|---|
-| `RUST_LOG` | Log levels for standard error and the log file. Default: `info` for Orion-Studio's own crates, `warn` for everything else. env_logger-style directives replace that, e.g. `RUST_LOG=debug`, `RUST_LOG=warn,soundcraft_mix=trace` or `RUST_LOG=info,wgpu_core=warn`; a directive ending in `*` covers every target starting with it (`soundcraft*=debug`). |
-| `SOUNDCRAFT_NO_PREFS` | `1`: no preferences read or written and no log file (agents' test runs). |
+| `RUST_LOG` | Log levels for standard error and the log file. Default: `info` for Orion-Studio's own crates, `warn` for everything else. env_logger-style directives replace that, e.g. `RUST_LOG=debug`, `RUST_LOG=warn,orion_mix=trace` or `RUST_LOG=info,wgpu_core=warn`; a directive ending in `*` covers every target starting with it (`orion-studio*=debug`). |
+| `ORION_NO_PREFS` | `1`: no preferences read or written and no log file (agents' test runs). |
 
 The realtime audio thread never writes a record itself: the logger keeps the first one it logs
 (without waiting or allocating), counts the rest, and the UI thread writes them. The logger is
-`apps/soundcraft/src/logging.rs`. The web app logs to the browser console instead.
+`apps/orion-studio/src/logging.rs`. The web app logs to the browser console instead.
 
 ## For scripts
 
@@ -90,26 +90,26 @@ before and after.
 
 ```sh
 # Headless: load the demo, turn the kick down, add an EQ, bounce.
-soundcraft-cli run --demo \
+orion-cli run --demo \
   --cmd 'mix.volume={"track":"Kick","db":-6}' \
   --cmd 'mix.insert={"track":"Bass","plugin":"eq_7band"}' \
   --bounce mix.wav
 
 # Drive the running app.
-soundcraft --demo --control 7801 &
-soundcraft-cli app --port 7801 transport.play
-soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
+orion-studio --demo --control 7801 &
+orion-cli app --port 7801 transport.play
+orion-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
 ```
 
 See [`docs/cli.md`](cli.md) for the command-line tool (subcommands, exit codes, environment
-variables, man pages and completions), [`docs/control-protocol.md`](control-protocol.md). `soundcraft-cli commands` lists every command (`--json` for each
+variables, man pages and completions), [`docs/control-protocol.md`](control-protocol.md). `orion-cli commands` lists every command (`--json` for each
 one's parameters and details, as JSON).
 
 Open **Orion-Studio › Session Audio Health** to check loaded audio availability, sample-rate
 mismatches, clip source bounds and clips whose track plays only some of their channels, across all
 playlists, including alternate takes. The report offers a refresh button and suggests how to
 resolve each issue. Scripts can obtain the same JSON report with
-`soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media, not files on
+`orion-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media, not files on
 disk, signal levels, plugins or routing.
 
 ## How it's built
@@ -119,15 +119,15 @@ about egui, so the interface could be swapped for another one.
 
 | Crate | What it does |
 |---|---|
-| `soundcraft-time` | Compatibility re-export of `craft-time`'s Orion-Studio sample-index API |
-| `soundcraft-midi` | Standard MIDI Files and MIDI operations |
-| `soundcraft-dsp` | Plugins, offline processing, meters, loudness, FFT |
-| `soundcraft-model` | Compatibility re-export of `craft-scraft-format`'s schema, validation and JSON API |
-| `soundcraft-mix` | The mix engine (realtime and offline share it) |
-| `soundcraft-engine` | Commands, undo, editing, import/export, bounce |
-| `soundcraft-playback` | Audio devices (CoreAudio, WASAPI, ALSA, WebAudio), MIDI input devices and recording |
-| `soundcraft-automation` | control-channel client |
-| `soundcraft-ui-egui` | The user interface |
+| `orion-time` | Compatibility re-export of `craft-time`'s Orion-Studio sample-index API |
+| `orion-midi` | Standard MIDI Files and MIDI operations |
+| `orion-dsp` | Plugins, offline processing, meters, loudness, FFT |
+| `orion-model` | Compatibility re-export of `craft-scraft-format`'s schema, validation and JSON API |
+| `orion-mix` | The mix engine (realtime and offline share it) |
+| `orion-engine` | Commands, undo, editing, import/export, bounce |
+| `orion-playback` | Audio devices (CoreAudio, WASAPI, ALSA, WebAudio), MIDI input devices and recording |
+| `orion-automation` | control-channel client |
+| `orion-ui-egui` | The user interface |
 
 The code never panics on bad input: errors are values, and a malformed file or a bad agent call
 produces a message, never a crash. `cargo xtask ci` runs formatting, clippy, the tests, the asset

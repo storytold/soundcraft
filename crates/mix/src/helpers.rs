@@ -9,7 +9,7 @@
 
 use super::strip::{ArmedInput, Block, BusBuf, LiveInput, Strip, process_strip};
 use super::{Audition, LiveMidi, MidiPorts};
-use soundcraft_model::{BusId, Session};
+use orion_model::{BusId, Session};
 use std::collections::HashMap;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
@@ -43,7 +43,7 @@ pub(crate) struct Job {
     pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
-    pub(crate) cycle: Option<soundcraft_time::Range>,
+    pub(crate) cycle: Option<orion_time::Range>,
     pub(crate) armed_input: ArmedInput,
     pub(crate) blk: Block,
     /// The block's hint round ([`super::stream::render_round`]), which is counted per thread.
@@ -279,9 +279,9 @@ fn raise_priority() {
 mod tests {
     use super::*;
     use crate::MixEngine;
-    use soundcraft_dsp::Plugin;
-    use soundcraft_midi::{Note, Sequence};
-    use soundcraft_model::{ChannelFormat, Clip, Insert, TrackKind};
+    use orion_dsp::Plugin;
+    use orion_midi::{Note, Sequence};
+    use orion_model::{ChannelFormat, Clip, Insert, TrackKind};
 
     /// Synths through effects, a sidechain listener and an aux.
     fn session(tracks: usize) -> Arc<Session> {
@@ -337,8 +337,8 @@ mod tests {
     struct Slow(Arc<Mutex<Vec<bool>>>, bool);
 
     impl Plugin for Slow {
-        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
-            soundcraft_dsp::plugins()[0]
+        fn info(&self) -> &'static orion_dsp::PluginInfo {
+            orion_dsp::plugins()[0]
         }
         fn prepare(&mut self, _: f32, _: usize, _: usize) {}
         fn reset(&mut self) {}

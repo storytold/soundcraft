@@ -6,8 +6,8 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Color32, Rect, Sense, Ui, pos2, vec2};
-use soundcraft_mix::Delay;
-use soundcraft_model::{TrackId, TrackKind};
+use orion_mix::Delay;
+use orion_model::{TrackId, TrackKind};
 
 const HEIGHT: f32 = 46.0;
 /// The track the others wait for.
@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn the_delay_compensation_view_shows_the_delays_in_samples_or_milliseconds() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         app.run("window.mix", json!({})).unwrap();
         app.run("view.mix_section", json!({"section": "delays"})).unwrap();
         let kick = app.engine.session().tracks.iter().find(|t| t.name == "Kick").unwrap().id;

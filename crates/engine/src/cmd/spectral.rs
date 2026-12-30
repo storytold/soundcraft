@@ -1,12 +1,12 @@
 //! The Spectral Editor's end in the session: a clip's own sound for the desktop app to edit, and the edited one put back,
 //! with the layers taken out of it on tracks of their own.
 
-use super::unmix::ClipSound;
+use super::clip_sound::ClipSound;
 use super::{CommandSpec, bad};
 use crate::{Engine, EngineError, Result, cmd};
 use craft_audio::AudioBuffer;
+use orion_model::{ChannelFormat, Clip, ClipContent, ClipId, Session, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, Session, TrackKind};
 
 const PLACE: &str = "clip.spectral_place";
 
@@ -52,7 +52,7 @@ pub fn source_sound(s: &Session, clip: ClipId, longest: f64) -> Result<ClipSound
         let bare = Clip { muted: false, gain_db: 0.0, gain_env: Vec::new(), fade_in: Default::default(), fade_out: Default::default(), ..c };
         list.clips = vec![bare];
     }
-    let channels = crate::io::render_track_checked(&alone, track, range, &name, soundcraft_mix::render_clips)?;
+    let channels = crate::io::render_track_checked(&alone, track, range, &name, orion_mix::render_clips)?;
     if channels.is_empty() || channels.iter().any(|c| c.len() as i64 != range.len()) {
         return Err(EngineError::Internal(ID.into(), "the clip rendered the wrong length".into()));
     }
@@ -89,7 +89,7 @@ fn place(e: &mut Engine, _: &Value) -> Result<Value> {
         let own = Clip { id, name, content: ClipContent::Audio { source, offset: 0 }, stretch: 1.0, ..now.clone() };
         crate::edit::place_clip(s, new, own);
         copy_effects(s, clip, id);
-        super::unmix::put_under(s, new, track, under);
+        super::clip_sound::put_under(s, new, track, under);
         under = new;
         tracks.push(new);
     }
@@ -110,7 +110,7 @@ fn copy_effects(s: &mut Session, from: ClipId, to: ClipId) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_time::Range;
+    use orion_time::Range;
 
     fn session() -> (Engine, ClipId) {
         let mut e = Engine::default();
@@ -119,7 +119,7 @@ mod tests {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Below"));
         let sound = |g: f32| (0..9000).map(|i| (i as f32 * 0.03).sin() * g).collect::<Vec<f32>>();
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![sound(0.5), sound(0.3)] };
-        let source = crate::io::add_source(s, "song.wav", buf, None, soundcraft_model::FileFormat::Wav);
+        let source = crate::io::add_source(s, "song.wav", buf, None, orion_model::FileFormat::Wav);
         let id = s.new_clip_id();
         let mut clip = Clip { gain_db: -6.0, ..Clip::audio(id, "Song", source, 1000, 4000, 6000) };
         clip.fade_in.len = 500;
@@ -129,7 +129,7 @@ mod tests {
     }
 
     fn heard(e: &Engine) -> Vec<Vec<f32>> {
-        soundcraft_mix::render_range(e.session(), Range::new(0, 12_000), 512)
+        orion_mix::render_range(e.session(), Range::new(0, 12_000), 512)
     }
 
     fn apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {

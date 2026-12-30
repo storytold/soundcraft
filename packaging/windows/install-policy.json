@@ -1,140 +1,140 @@
 {
-  "id": "soundcraft",
-  "name": "SoundCraft",
+  "id": "orion-studio",
+  "name": "Orion-Studio",
   "upgradeCode": "EE53D3E5-D0AE-40F9-808D-9417FDEBF61A",
   "sources": [
-    "soundcraft.wxs"
+    "orion-studio.wxs"
   ],
-  "icon": "assets/app-icon/soundcraft.ico",
+  "icon": "assets/app-icon/orion-studio.ico",
   "localization": [],
   "extensions": [
     "UI"
   ],
   "payloads": [
     "NOTICE",
-    "soundcraft-cli.exe",
-    "soundcraft.exe"
+    "orion-cli.exe",
+    "orion-studio.exe"
   ],
   "registry": [
     [
       "-1",
-      "Software\\Classes\\SoundCraft.Audio\\shell\\open\\command",
+      "Software\\Classes\\Orion-Studio.Audio\\shell\\open\\command",
       "",
-      "\"[#SoundcraftExe]\" \"%1\""
+      "\"[#OrionExe]\" \"%1\""
     ],
     [
       "-1",
-      "Software\\Classes\\SoundCraft.Midi\\shell\\open\\command",
+      "Software\\Classes\\Orion-Studio.Midi\\shell\\open\\command",
       "",
-      "\"[#SoundcraftExe]\" \"%1\""
+      "\"[#OrionExe]\" \"%1\""
     ],
     [
       "-1",
       "Software\\Classes\\.wav\\OpenWithProgids",
-      "SoundCraft.Audio",
+      "Orion-Studio.Audio",
       ""
     ],
     [
       "-1",
       "Software\\Classes\\.aif\\OpenWithProgids",
-      "SoundCraft.Audio",
+      "Orion-Studio.Audio",
       ""
     ],
     [
       "-1",
       "Software\\Classes\\.aiff\\OpenWithProgids",
-      "SoundCraft.Audio",
+      "Orion-Studio.Audio",
       ""
     ],
     [
       "-1",
       "Software\\Classes\\.flac\\OpenWithProgids",
-      "SoundCraft.Audio",
+      "Orion-Studio.Audio",
       ""
     ],
     [
       "-1",
       "Software\\Classes\\.mp3\\OpenWithProgids",
-      "SoundCraft.Audio",
+      "Orion-Studio.Audio",
       ""
     ],
     [
       "-1",
       "Software\\Classes\\.mid\\OpenWithProgids",
-      "SoundCraft.Midi",
+      "Orion-Studio.Midi",
       ""
     ],
     [
       "-1",
       "Software\\Classes\\.midi\\OpenWithProgids",
-      "SoundCraft.Midi",
+      "Orion-Studio.Midi",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe",
+      "Software\\Classes\\Applications\\orion-studio.exe",
       "FriendlyAppName",
-      "SoundCraft"
+      "Orion-Studio"
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\shell\\open\\command",
+      "Software\\Classes\\Applications\\orion-studio.exe\\shell\\open\\command",
       "",
-      "\"[#SoundcraftExe]\" \"%1\""
+      "\"[#OrionExe]\" \"%1\""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".scraft",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".wav",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".aif",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".aiff",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".flac",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".mp3",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".mid",
       ""
     ],
     [
       "-1",
-      "Software\\Classes\\Applications\\soundcraft.exe\\SupportedTypes",
+      "Software\\Classes\\Applications\\orion-studio.exe\\SupportedTypes",
       ".midi",
       ""
     ],
     [
       "-1",
-      "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\soundcraft.exe",
+      "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\orion-studio.exe",
       "",
-      "[#SoundcraftExe]"
+      "[#OrionExe]"
     ]
   ],
   "mode": "dualScope"

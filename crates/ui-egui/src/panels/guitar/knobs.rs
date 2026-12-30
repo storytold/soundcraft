@@ -4,7 +4,7 @@ use super::{
     Align2, BAD, Color32, Cx, DIM, Effect, GLOW, INK, Node, PANEL, Rect, Sense, SoundApp, Stroke, StrokeKind, Ui, View, bold, choose, colour, face,
     json, mono, pos2, regular, run, show_focus, tr, vec2, white, within, word,
 };
-use soundcraft_dsp::plugins::guitar::catalog::Knob;
+use orion_dsp::plugins::guitar::catalog::Knob;
 
 const CELL: egui::Vec2 = vec2(82.0, 92.0);
 

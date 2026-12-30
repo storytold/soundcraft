@@ -1,5 +1,5 @@
 //! The guitar rig: amplifiers, pedals, cabinets and effects one after the other, played by the engine of
-//! <https://github.com/webprofusion/soundshed-guitar> (AGPL-3.0, crate `soundcraft-guitar`).
+//! <https://github.com/webprofusion/soundshed-guitar> (AGPL-3.0, crate `orion-guitar`).
 //!
 //! What is in the chain and how it is set is not in the plug-in's parameters, which are only the levels: it is a [`Rig`], kept
 //! as the insert's state. [`live`] finds the rig that plays, to have it follow the session and to show what it hears.
@@ -39,7 +39,7 @@ pub struct Live {
     slot: AtomicUsize,
     rate: AtomicU32,
     #[cfg(not(target_arch = "wasm32"))]
-    remote: soundcraft_guitar::Remote,
+    remote: orion_guitar::Remote,
     heard: Box<[AtomicU32]>,
     written: AtomicUsize,
 }
@@ -114,7 +114,7 @@ pub struct Guitar {
     offline: bool,
     bpm: f64,
     #[cfg(not(target_arch = "wasm32"))]
-    unit: Option<soundcraft_guitar::Rig>,
+    unit: Option<orion_guitar::Rig>,
     live: Option<Arc<Live>>,
 }
 
@@ -127,7 +127,7 @@ impl Default for Guitar {
 impl Guitar {
     pub fn new() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let unit = soundcraft_guitar::Rig::new();
+        let unit = orion_guitar::Rig::new();
         #[cfg(not(target_arch = "wasm32"))]
         let live = unit.as_ref().map(|u| {
             Arc::new(Live {
@@ -190,7 +190,7 @@ impl Plugin for Guitar {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn latency(&self) -> usize {
-        self.unit.as_ref().map_or(0, soundcraft_guitar::Rig::latency)
+        self.unit.as_ref().map_or(0, orion_guitar::Rig::latency)
     }
 
     fn tail_samples(&self) -> usize {

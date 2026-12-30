@@ -1,9 +1,9 @@
 //! A solo is heard through the folders its tracks and their returns are in.
 
 use craft_audio::AudioBuffer;
-use soundcraft_mix::render_range;
-use soundcraft_model::{ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind};
-use soundcraft_time::Range;
+use orion_mix::render_range;
+use orion_model::{ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind};
+use orion_time::Range;
 use std::sync::Arc;
 
 /// An audio track at a constant level that sends to a reverb-like aux, and another audio track.
@@ -57,7 +57,7 @@ fn a_return_in_folders_sounds_when_its_source_is_soloed() {
         let outer = into_folder(&mut s, inner, "All returns");
         assert!((level(&s) - before).abs() < 1e-5, "in two folders, safe {safe}: {} instead of {before}", level(&s));
         for t in [aux, inner, outer] {
-            assert!(!soundcraft_mix::solo_mutes(&s, s.track(t).unwrap()), "the Mute key must not look muted");
+            assert!(!orion_mix::solo_mutes(&s, s.track(t).unwrap()), "the Mute key must not look muted");
         }
     }
 }
@@ -74,6 +74,6 @@ fn a_folder_with_nothing_heard_in_it_stays_muted_by_a_solo() {
     let inner_input = s.track(inner).unwrap().mixer.input.clone();
     s.track_mut(outer).unwrap().mixer.sends[0] = Some(SendSlot::new(inner_input));
     assert!((level(&s) - before).abs() < 1e-5);
-    assert!([inner, outer].iter().all(|t| soundcraft_mix::solo_mutes(&s, s.track(*t).unwrap())));
-    assert!(!soundcraft_mix::solo_mutes(&s, s.track(aux).unwrap()));
+    assert!([inner, outer].iter().all(|t| orion_mix::solo_mutes(&s, s.track(*t).unwrap())));
+    assert!(!orion_mix::solo_mutes(&s, s.track(aux).unwrap()));
 }

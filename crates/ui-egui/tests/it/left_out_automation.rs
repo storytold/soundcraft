@@ -1,9 +1,9 @@
 //! The status line says when a paste, move or copy left automation out.
 
+use orion_engine::Engine;
+use orion_model::{ChannelFormat, Clip, SourceId, TrackKind};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Clip, SourceId, TrackKind};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 #[test]
 fn a_paste_move_or_copy_that_leaves_automation_out_says_so() {
@@ -16,7 +16,7 @@ fn a_paste_move_or_copy_that_leaves_automation_out_says_so() {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("options.automation_follows_edit", json!({"value": true})).unwrap();
     // The fixture doesn't automate its parameter 3.
-    app.run("mix.insert", json!({"track": to.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    app.run("mix.insert", json!({"track": to.0, "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
     app.run("automation.set_point", json!({"track": from.0, "param": "plugin:a:3", "at": 500, "value": 1.0})).unwrap();
     app.run("edit.copy", json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
 

@@ -1,8 +1,8 @@
 //! Regression test for #264: the Edit toolbar clipped its tools in a narrow window; it now scrolls horizontally.
 
 use egui::{Event, Pos2, Shape, vec2};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const WIDTH: f32 = 700.0;
 
@@ -17,13 +17,11 @@ fn tempo(h: &egui_kittest::Harness<'_, SoundApp>) -> Option<(egui::Rect, egui::R
 /// In a narrow window the toolbar scrolls horizontally far enough to reach the tempo readout.
 #[test]
 fn a_narrow_window_scrolls_the_toolbar_to_reach_the_tempo() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({})).unwrap();
     let app = SoundApp::new(engine, None, Services::default());
-    let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
-        .with_size(vec2(WIDTH, 700.0))
-        .build_ui_state(
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(WIDTH, 700.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -60,9 +58,9 @@ fn a_narrow_window_scrolls_the_toolbar_to_reach_the_tempo() {
 #[test]
 fn the_toolbar_is_a_named_toolbar() {
     use egui_kittest::kittest::Queryable;
-    let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 700.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {

@@ -86,7 +86,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     match &snd {
         Some(s) => {
             let name = output_name(app, &s.target);
-            let level = soundcraft_model::fader_db_to_pos(s.level_db);
+            let level = orion_model::fader_db_to_pos(s.level_db);
             let color = if muted { t.mute } else { t.text };
             used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(Right::Level(level)));
             let shown = app.ui.send_window == Some((id, slot));
@@ -385,11 +385,11 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
     let stopped = !app.is_playing();
     super::ridden_members(app, id, Some(slot))
         .filter(|t| !held || !super::carries(app, t.id, Some(slot)))
-        .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
+        .filter(|t| t.mixer.automation_mode == orion_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
         .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot, super::control_instance(app, t.id, Some(slot)))))
         .filter_map(|t| {
             let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
-            let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
+            let lane = t.lane(&orion_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
             Some(json!({"track": t.id.0, "db": lane.value_at(position, stored).clamp(-144.0, 12.0)}))
         })
         .collect()
@@ -412,14 +412,14 @@ pub(crate) fn set_send_level(app: &mut SoundApp, id: TrackId, slot: usize, db: f
 
 /// After a send was moved by hand while stopped: it and the sends linked to it go on from where they are now. `before`
 /// is the session the move was made on.
-fn keep_stopped_send_levels(app: &mut SoundApp, id: TrackId, slot: usize, before: &std::sync::Arc<soundcraft_model::Session>) {
+fn keep_stopped_send_levels(app: &mut SoundApp, id: TrackId, slot: usize, before: &std::sync::Arc<orion_model::Session>) {
     if app.is_playing() {
         return;
     }
     let step = super::step_since(app, before);
     let s = app.engine.session();
     let sends = |t: &TrackId| s.track(*t).and_then(|t| t.mixer.sends.get(slot)).is_some_and(Option::is_some);
-    let linked: Vec<_> = soundcraft_engine::cmd::group_members(s, id, Some(slot)).into_iter().chain([id]).filter(sends).collect();
+    let linked: Vec<_> = orion_engine::cmd::group_members(s, id, Some(slot)).into_iter().chain([id]).filter(sends).collect();
     for t in linked {
         let send = super::control_instance(app, t, Some(slot));
         app.stopped_send_overrides.hold((t, slot, send), step);
@@ -438,7 +438,7 @@ fn say_why_off(pan: egui::Response) {
 /// Whether the mixer pans this track's sends: it does for a mono signal, and sends a wider one channel by channel.
 fn is_panned(app: &SoundApp, id: TrackId) -> bool {
     let s = app.engine.session();
-    s.track(id).is_some_and(|t| soundcraft_mix::strip_processing_format(t, soundcraft_mix::main_channels(s)).channels() == 1)
+    s.track(id).is_some_and(|t| orion_mix::strip_processing_format(t, orion_mix::main_channels(s)).channels() == 1)
 }
 
 /// Channels of a send's destination: the main mix, a bus or an output path (0 when it is missing).
@@ -457,7 +457,7 @@ fn destination_channels(app: &SoundApp, target: &Route) -> usize {
 }
 
 /// Secondary controls live behind the amount readout, separate from the bus selector like Logic.
-fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, send: &soundcraft_model::SendSlot) {
+fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, send: &orion_model::SendSlot) {
     ui.set_min_width(230.0);
     ui.strong(crate::localized_format!("Send {} · {}", (b'A' + slot as u8) as char, output_name(app, &send.target)));
     let before = send.level_db.max(-60.0);
@@ -528,7 +528,7 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
 /// so it runs smoothly down to −∞ and back. About 0.15 dB a point near 0 dB (0.02 when fine).
 pub(super) fn dragged_send_db(db: f32, dy: f32, fine: bool) -> f32 {
     let per_point = if fine { 0.0004 } else { 0.003 };
-    soundcraft_model::fader_pos_to_db(soundcraft_model::fader_db_to_pos(db) - dy * per_point)
+    orion_model::fader_pos_to_db(orion_model::fader_db_to_pos(db) - dy * per_point)
 }
 
 /// What an [`editable_readout`] shows and how a typed value is parsed.
@@ -665,7 +665,7 @@ fn send_level_scale(ui: &mut Ui, db: f32) {
     let line_y = r.min.y + 4.0;
     ui.painter().line_segment([pos2(r.min.x, line_y), pos2(r.max.x, line_y)], Stroke::new(1.0, t.border));
     for (i, mark) in [-60.0f32, -24.0, -10.0, 0.0, 6.0, 12.0].into_iter().enumerate() {
-        let x = r.min.x + r.width() * soundcraft_model::fader_db_to_pos(mark);
+        let x = r.min.x + r.width() * orion_model::fader_db_to_pos(mark);
         ui.painter().line_segment([pos2(x, line_y - 3.0), pos2(x, line_y + 3.0)], Stroke::new(1.0, t.text_dim));
         let align = if i == 0 {
             Align2::LEFT_TOP
@@ -677,7 +677,7 @@ fn send_level_scale(ui: &mut Ui, db: f32) {
         let label = if mark > 0.0 { format!("+{mark:.0}") } else { format!("{mark:.0}") };
         ui.painter().text(pos2(x, line_y + 5.0), align, label, regular(8.0), t.text_dim);
     }
-    let x = r.min.x + r.width() * soundcraft_model::fader_db_to_pos(db);
+    let x = r.min.x + r.width() * orion_model::fader_db_to_pos(db);
     ui.painter().line_segment([pos2(x, r.min.y), pos2(x, line_y + 3.0)], Stroke::new(2.0, t.counter_text));
 }
 
@@ -756,7 +756,7 @@ enum SendRow {
     /// An output path: its label and the name `mix.send` is given as `output`.
     Output(String, String),
     /// A bus, by name.
-    Bus(soundcraft_model::BusId, String),
+    Bus(orion_model::BusId, String),
 }
 
 /// The send's destination menu: a title and the search on top, then the output paths in I/O
@@ -910,10 +910,10 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
 
     fn app_with_send() -> (SoundApp, TrackId) {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.run("track.new", json!({"name": "Vox"})).unwrap();
         let track = app.engine.session().tracks[0].id;
         app.run("edit.select", json!({"tracks": [track.0]})).unwrap();
@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn undo_and_redo_announce_only_restored_pre_fader_changes() {
         let (mut app, track) = app_with_send();
-        app.engine = soundcraft_engine::Engine::new(app.engine.session().clone());
+        app.engine = orion_engine::Engine::new(app.engine.session().clone());
         let mut h = send_harness(app);
         let pre = "Send A for Vox: Pre-fader";
         let post = "Send A for Vox: Post-fader";
@@ -1103,7 +1103,7 @@ mod tests {
     fn send_test_viewports(mix_focused: bool) -> egui::ViewportIdMap<egui::ViewportInfo> {
         let root = egui::ViewportInfo { focused: Some(!mix_focused), ..Default::default() };
         let mix = egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), focused: Some(mix_focused), ..Default::default() };
-        [(egui::ViewportId::ROOT, root), (egui::ViewportId::from_hash_of("soundcraft.mix"), mix)].into_iter().collect()
+        [(egui::ViewportId::ROOT, root), (egui::ViewportId::from_hash_of("orion-studio.mix"), mix)].into_iter().collect()
     }
 
     #[derive(Default)]
@@ -1234,7 +1234,7 @@ mod tests {
         let _palette = crate::theme::lock_test_palette();
         for theme in [ThemeMode::Dark, ThemeMode::Light] {
             for (window, height, compact) in [(MainWindow::Mix, "medium", false)] {
-                let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+                let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
                 app.ui.theme = theme;
                 app.ui.window = window;
                 app.run("track.new", json!({"name": "Vox"})).unwrap();
@@ -1342,7 +1342,7 @@ mod tests {
     /// back, with the search field in the same place and the footer under the list.
     #[test]
     fn the_send_destination_menu_grows_back_when_the_search_is_cleared() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         for n in 0..30 {
             app.run("mix.new_bus", json!({"name": format!("Aux {n}")})).unwrap();
         }
@@ -1390,7 +1390,7 @@ mod tests {
     /// Kick's send A slot in a test harness, with buses "Aux" and "Other"; with `existing_send`, the
     /// slot already sends to "Other".
     fn kick_send_harness(existing_send: bool) -> (Harness<'static, (SoundApp, TrackId)>, TrackId) {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.run("mix.new_bus", json!({"name": "Aux"})).unwrap();
         app.run("mix.new_bus", json!({"name": "Other"})).unwrap();
         let kick = app.engine.session().track_by_name("Kick").unwrap().id;
@@ -1419,7 +1419,7 @@ mod tests {
     /// starts there keeps the balance.
     #[test]
     fn a_level_typed_while_stopped_moves_the_linked_sends_from_their_curves() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.run("mix.new_bus", json!({"name": "Aux"})).unwrap();
         let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
         let (kick, snare) = (id(&app, "Kick"), id(&app, "Snare"));
@@ -1538,7 +1538,7 @@ mod tests {
     #[test]
     fn the_send_selector_lists_the_output_paths_in_io_setup_and_the_buses() {
         let _palette = crate::theme::lock_test_palette();
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
         engine.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "format": "mono", "first_channel": 4})).unwrap();
         engine.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();

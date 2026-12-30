@@ -7,15 +7,15 @@ use egui::epaint::Shape;
 use egui::{Color32, Rect, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::mix_window::strip_width;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::mix_window::strip_width;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// Kick and Keys at the top level, Snare inside the Drums folder, each in its own colour, with comments shown.
 const COLOURS: [(&str, [u8; 3]); 4] = [("Kick", [220, 60, 50]), ("Keys", [40, 170, 120]), ("Drums", [230, 170, 40]), ("Snare", [90, 110, 230])];
 
 fn mix() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Snare", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
     }
@@ -37,7 +37,7 @@ fn harness_wide(mut app: SoundApp, width: f32) -> Harness<'static, SoundApp> {
     app.run("view.mix_section", json!({"section": "comments"})).unwrap();
     assert!(app.ui.mix_views.iter().any(|v| v == "color"), "Track Color is shown by default");
     app.engine.session_mut().edit.selected_tracks.clear();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -198,7 +198,7 @@ fn a_members_band_starts_with_its_folders_colour_at_the_outer_edge() {
 /// second and third, as F4's strip does.
 #[test]
 fn a_deeply_nested_band_shows_the_outermost_folders() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Lead"})).unwrap();
     let mut inner = "Lead".to_string();
     for name in ["F4", "F3", "F2", "F1"] {
@@ -222,7 +222,7 @@ fn a_deeply_nested_band_shows_the_outermost_folders() {
 /// of the frames round it: Leaf, seventeen folders deep.
 #[test]
 fn the_comments_box_stays_clear_of_deep_frames() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Leaf"})).unwrap();
     let mut inner = "Leaf".to_string();
     for k in (1..=17).rev() {
@@ -272,7 +272,7 @@ fn painted_at(h: &Harness<'_, SoundApp>, p: egui::Pos2) -> Option<Color32> {
 /// folder's frame runs along its own row, not across its parent's. F1 > F2 > Lead, each in its own colour.
 #[test]
 fn each_folders_row_shows_its_colour_with_the_frames_painted() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Lead"})).unwrap();
     app.run("track.move_to_new_folder", json!({"tracks": ["Lead"], "name": "F2"})).unwrap();
     app.run("track.move_to_new_folder", json!({"tracks": ["F2"], "name": "F1"})).unwrap();
@@ -311,7 +311,7 @@ fn assert_folder_rows(h: &Harness<'_, SoundApp>, track: &str, folders: &[(&str, 
 fn the_folders_rows_line_up_with_closed_split_and_deep_frames() {
     const RHYTHM: (&str, [u8; 3]) = ("Rhythm", [60, 120, 220]);
     const DRUMS: (&str, [u8; 3]) = ("Drums", [230, 170, 40]);
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for (name, c) in [("Kick", [200, 60, 60]), ("Snare", [90, 200, 90]), ("Bass", [150, 80, 200]), ("Keys", [40, 170, 170])] {
         app.run("track.new", json!({"name": name})).unwrap();
         app.run("track.color", json!({"tracks": [name], "color": c})).unwrap();
@@ -347,7 +347,7 @@ fn the_folders_rows_line_up_with_closed_split_and_deep_frames() {
     }
 
     // Six folders deep: the bands show the three outermost, each row along its frame.
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Leaf"})).unwrap();
     let deep: Vec<(String, [u8; 3])> = (1..=6u8).map(|k| (format!("F{k}"), [20 + 35 * k, 210 - 30 * k, 60 + 20 * k])).collect();
     let mut inner = "Leaf".to_owned();

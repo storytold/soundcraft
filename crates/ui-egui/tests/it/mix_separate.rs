@@ -5,26 +5,25 @@ use std::cell::{Cell, RefCell};
 use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportCommand, ViewportId, ViewportInfo, vec2};
 use egui_kittest::Harness;
+use orion_ui_egui::{MainWindow, Services, SoundApp, mix_window};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp, mix_window};
 
 #[test]
 fn mix_in_a_separate_window_toggles_and_closing_it_returns_to_the_main_window() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     assert!(!app.ui.mix_separate);
     app.run("window.mix_separate", json!({})).unwrap();
     assert!(app.ui.mix_separate);
     app.run("window.toggle_mix_edit", json!({})).unwrap();
     assert_eq!(app.ui.window, MainWindow::Edit, "Mix is already on screen: the main window keeps Edit");
 
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     let app = h.state_mut();
     assert!(app.ui.mix_separate, "drawing both windows keeps them both");
@@ -51,7 +50,7 @@ thread_local! {
 }
 
 fn mix() -> ViewportId {
-    ViewportId::from_hash_of("soundcraft.mix")
+    ViewportId::from_hash_of("orion-studio.mix")
 }
 
 /// The input of `window`, with both windows as the OS shows them.
@@ -98,10 +97,10 @@ impl Windows {
     /// Both windows open, with Edit in front.
     fn new() -> Self {
         let ctx = egui::Context::default();
-        soundcraft_ui_egui::framework::install_headless(&ctx);
+        orion_ui_egui::framework::install_headless(&ctx);
         ctx.enable_accesskit();
         native_windows(&ctx);
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.run("window.mix_separate", json!({"value": true})).unwrap();
         let mut windows = Windows { ctx, app, modal: false, switches: 0 };
         windows.frames(4);
@@ -161,7 +160,7 @@ impl Windows {
         self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     }
 
-    fn kick(&self) -> &soundcraft_model::Track {
+    fn kick(&self) -> &orion_model::Track {
         self.app.engine.session().track_by_name("Kick").unwrap()
     }
 
@@ -217,7 +216,7 @@ fn cut_in_the_mix_window_takes_the_clips_selected_in_edit() {
     w.app.run("window.midi_editor", json!({"value": true})).unwrap();
     w.app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 48_000 * 600})).unwrap();
     w.frames(4);
-    let editor = w.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI editor is drawn");
+    let editor = w.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("orion-midi-body"))).expect("the MIDI editor is drawn");
     w.click(mix());
     w.frame(vec![Event::PointerMoved(editor.center())]);
     w.press(Modifiers::COMMAND, Key::X);
@@ -312,7 +311,7 @@ fn a_dialog_from_the_menu_bar_comes_forward_from_mix() {
     let mut w = Windows::new();
     w.click(mix());
     w.frames(3);
-    soundcraft_ui_egui::menus::invoke_menu(&mut w.app, "session.save_as", "File > Save As...");
+    orion_ui_egui::menus::invoke_menu(&mut w.app, "session.save_as", "File > Save As...");
     assert!(w.app.dialogs.open.is_some(), "the menu opened the dialog");
     w.frames(4);
     assert_eq!(FRONT.get(), ViewportId::ROOT, "the main window shows it");
@@ -357,16 +356,15 @@ fn a_held_mix_edit_key_switches_once() {
 /// Without native windows Mix is an egui window in the main one, whose keys the main window has already handled.
 #[test]
 fn a_key_runs_once_when_the_mix_window_is_embedded() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("window.mix_separate", json!({"value": true})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h.key_press(Key::Space);
     h.run_steps(2);
@@ -377,16 +375,15 @@ fn a_key_runs_once_when_the_mix_window_is_embedded() {
 #[test]
 fn the_buttons_over_the_strips_detach_the_mix_window_and_put_it_back() {
     use egui_kittest::kittest::Queryable;
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("window.mix", json!({})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h.get_by_role_and_label(
         egui::accesskit::Role::Button,

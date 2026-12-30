@@ -1,11 +1,11 @@
 //! A session that is opened brings the settings of its hosted plugins with it.
 
+use orion_engine::Engine;
+use orion_engine::autosave::{Autosaver, leftovers};
+use orion_model::b64;
+use orion_playback::Player;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{Autosaver, leftovers};
-use soundcraft_model::b64;
-use soundcraft_playback::Player;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The test CLAP gain's state: its gain, then its mode, as little-endian f64s.
 fn gain_state(gain: f64) -> Vec<u8> {
@@ -17,7 +17,7 @@ fn gain_state(gain: f64) -> Vec<u8> {
 fn two_sessions(dir: &std::path::Path) -> (SoundApp, [String; 2]) {
     two_sessions_with(dir, |e, gain| {
         e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
-        e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
         // Its Gain parameter with it, as in a saved session: once it plays, the plugin gets the parameters stored beside
         // its state, and the default there would replace the gain of the state.
         let state = json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain)), "params": {"7": gain}});
@@ -61,7 +61,7 @@ fn stored(app: &SoundApp) -> Option<Vec<u8>> {
 
 #[test]
 fn a_session_opened_after_another_plays_and_saves_its_own_plugin_settings() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-{}", std::process::id()));
     let (mut app, [first, second]) = two_sessions(&dir);
     for (path, gain) in [(&first, 0.5), (&second, 1.5), (&first, 0.5)] {
         app.run("session.open", json!({"path": path})).unwrap();
@@ -76,7 +76,7 @@ fn a_session_opened_after_another_plays_and_saves_its_own_plugin_settings() {
 /// A save can come before the frame that hands the player the session (#3036).
 #[test]
 fn a_save_right_after_a_session_is_opened_keeps_its_plugin_settings() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-save-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-save-{}", std::process::id()));
     let (mut app, [first, second]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -89,7 +89,7 @@ fn a_save_right_after_a_session_is_opened_keeps_its_plugin_settings() {
 /// The same for unsaved work that an earlier run left behind.
 #[test]
 fn a_session_recovered_after_another_was_open_keeps_its_plugin_settings() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-recover-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-recover-{}", std::process::id()));
     let (mut app, [first, second]) = two_sessions(&dir);
     let mut lost = Engine::default();
     lost.execute("session.open", &json!({"path": second})).unwrap();
@@ -105,7 +105,7 @@ fn a_session_recovered_after_another_was_open_keeps_its_plugin_settings() {
 
 #[test]
 fn reverting_a_session_brings_back_its_plugin_settings() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-revert-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-revert-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -123,7 +123,7 @@ fn reverting_a_session_brings_back_its_plugin_settings() {
 /// An editor that reports one edit.
 struct OneEdit(Option<(String, f32)>);
 
-impl soundcraft_dsp::PluginEditor for OneEdit {
+impl orion_dsp::PluginEditor for OneEdit {
     fn open(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -139,16 +139,16 @@ impl soundcraft_dsp::PluginEditor for OneEdit {
 /// The editor of the session before can report its last edit when the next session is open already.
 #[test]
 fn an_edit_in_an_instrument_of_the_session_before_stays_out_of_the_session_opened() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-edit-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-edit-{}", std::process::id()));
     let (mut app, [first, second]) = two_sessions_with(&dir, |e, volume| {
         e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
-        e.execute("mix.instrument", &json!({"track": "Keys", "plugin": "clap:org.soundcraft.test.synth"})).unwrap();
+        e.execute("mix.instrument", &json!({"track": "Keys", "plugin": "clap:org.orion-studio.test.synth"})).unwrap();
         e.execute("mix.insert_params", &json!({"track": "Keys", "slot": "instrument", "params": {"12": volume}})).unwrap();
     });
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
     let keys = app.engine.session().tracks[0].id;
-    app.player().unwrap().set_editor(keys, soundcraft_mix::INSTRUMENT_SLOT, Box::new(OneEdit(Some(("12".into(), 1.0)))));
+    app.player().unwrap().set_editor(keys, orion_mix::INSTRUMENT_SLOT, Box::new(OneEdit(Some(("12".into(), 1.0)))));
     app.run("session.open", json!({"path": second})).unwrap();
     // The frame that polls the editors and then hands the player the session.
     let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
@@ -163,7 +163,7 @@ fn an_edit_in_an_instrument_of_the_session_before_stays_out_of_the_session_opene
 /// still brings those back, and leaves Redo alone. A width changed by hand goes on from the settings of now.
 #[test]
 fn undo_of_a_width_change_brings_back_the_plugin_settings_from_before_it() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-width-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-width-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -192,7 +192,7 @@ fn undo_of_a_width_change_brings_back_the_plugin_settings_from_before_it() {
 /// Settings changed in the plugin's own window after a width change, with a fader move in between.
 #[test]
 fn redo_past_a_width_change_brings_back_the_settings_made_after_it() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-redo-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-redo-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -216,7 +216,7 @@ fn redo_past_a_width_change_brings_back_the_settings_made_after_it() {
 /// A knob turned in the plugin's own window changes the session's parameter as well as the plugin's settings.
 #[test]
 fn redo_past_a_width_change_brings_back_a_knob_turned_after_it() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-knob-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-knob-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -251,7 +251,7 @@ fn redo_past_a_width_change_brings_back_a_knob_turned_after_it() {
 /// Nor does a save write the settings the plugin refused.
 #[test]
 fn a_plugin_that_refuses_its_own_settings_at_another_width_goes_back_to_the_stored_ones() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-refused-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-refused-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
@@ -277,7 +277,7 @@ fn a_plugin_that_refuses_its_own_settings_at_another_width_goes_back_to_the_stor
 /// Another width change since doesn't lose the settings the plugin takes, as far back as Undo goes.
 #[test]
 fn undo_past_two_width_changes_goes_back_to_the_settings_the_plugin_takes() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-refused-twice-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-refused-twice-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
@@ -303,10 +303,10 @@ fn undo_past_two_width_changes_goes_back_to_the_settings_the_plugin_takes() {
 /// A width change that was refused because of one plugin has already stored the settings of another.
 #[test]
 fn a_width_change_tried_again_still_goes_back_to_the_settings_the_plugin_takes() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-again-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-again-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
-    app.run("mix.insert", json!({"track": "Vox", "slot": "b", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    app.run("mix.insert", json!({"track": "Vox", "slot": "b", "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
     let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
     h.run_steps(2);
     let app = h.state_mut();
@@ -326,7 +326,7 @@ fn a_width_change_tried_again_still_goes_back_to_the_settings_the_plugin_takes()
 
 #[test]
 fn a_width_change_waits_for_plugin_settings_that_can_be_stored() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-large-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-large-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -346,7 +346,7 @@ fn a_width_change_waits_for_plugin_settings_that_can_be_stored() {
 /// A track changed to mono and a knob turned on it, with the plugin's own window at `mode` from before the knob: a choice
 /// there that is no parameter, like an impulse response. Then both steps are taken back and done again. `known` is
 /// whether the session has a value for the knob before that.
-fn width_and_knob_and_back(dir: &std::path::Path, mode: f64, save: bool, known: bool) -> (SoundApp, soundcraft_model::TrackId) {
+fn width_and_knob_and_back(dir: &std::path::Path, mode: f64, save: bool, known: bool) -> (SoundApp, orion_model::TrackId) {
     let (mut app, [first, _]) = two_sessions(dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -370,13 +370,13 @@ fn width_and_knob_and_back(dir: &std::path::Path, mode: f64, save: bool, known: 
     (app, vox)
 }
 
-fn window_at(app: &SoundApp, vox: soundcraft_model::TrackId, gain: f64, mode: f64) {
+fn window_at(app: &SoundApp, vox: orion_model::TrackId, gain: f64, mode: f64) {
     app.player().unwrap().set_state_reader(vox, 0, Box::new(move || Some([gain, mode].into_iter().flat_map(f64::to_le_bytes).collect())));
 }
 
 #[test]
 fn a_choice_in_the_plugins_window_before_a_knob_comes_back_with_redo() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-before-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-plugin-window-before-{}", std::process::id()));
     let (app, _) = width_and_knob_and_back(&dir, 1.0, false, true);
     assert_eq!(live(&app)[8..], 1.0f64.to_le_bytes());
     let _ = std::fs::remove_dir_all(&dir);
@@ -384,7 +384,7 @@ fn a_choice_in_the_plugins_window_before_a_knob_comes_back_with_redo() {
 
 #[test]
 fn a_choice_in_the_plugins_window_after_redo_stays_when_the_knob_is_undone() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-after-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-plugin-window-after-{}", std::process::id()));
     let (mut app, vox) = width_and_knob_and_back(&dir, 0.0, true, true);
     window_at(&app, vox, 1.5, 1.0);
     app.run("edit.undo", json!({})).unwrap();
@@ -397,7 +397,7 @@ fn a_choice_in_the_plugins_window_after_redo_stays_when_the_knob_is_undone() {
 /// with that step, and Redo brings both back.
 #[test]
 fn a_choice_in_the_plugins_window_comes_back_with_the_first_turn_of_a_knob() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-first-turn-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-plugin-window-first-turn-{}", std::process::id()));
     let (mut app, vox) = width_and_knob_and_back(&dir, 0.0, true, false);
     window_at(&app, vox, 1.5, 1.0);
     app.run("edit.undo", json!({})).unwrap();
@@ -412,7 +412,7 @@ fn a_choice_in_the_plugins_window_comes_back_with_the_first_turn_of_a_knob() {
 /// As above, with a fader moved after the knob and nothing saved: Redo brings the choice back, and the fader's step keeps it.
 #[test]
 fn a_choice_in_the_plugins_window_stays_with_the_steps_after_the_knob() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-steps-after-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-plugin-window-steps-after-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -436,7 +436,7 @@ fn a_choice_in_the_plugins_window_stays_with_the_steps_after_the_knob() {
 /// A plugin whose settings can't be read would go on with older ones at the new width.
 #[test]
 fn a_width_change_waits_for_plugin_settings_that_can_be_read() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-width-unread-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-width-unread-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
@@ -456,10 +456,10 @@ fn a_width_change_waits_for_plugin_settings_that_can_be_read() {
 /// A plugin that never gives its settings, and has none in the session, has none to lose.
 #[test]
 fn a_plugin_that_never_gives_its_settings_does_not_hold_a_width_change_back() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-never-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-never-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
-    app.run("mix.insert", json!({"track": "Vox", "slot": "b", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    app.run("mix.insert", json!({"track": "Vox", "slot": "b", "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
     next_frame(&app);
     let vox = app.engine.session().tracks[0].id;
     let player = app.player().unwrap();
@@ -468,7 +468,7 @@ fn a_plugin_that_never_gives_its_settings_does_not_hold_a_width_change_back() {
     assert_eq!(app.engine.session().tracks[0].mixer.inserts[1].as_ref().unwrap().state_bytes(), None);
     app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
     next_frame(&app);
-    assert_eq!(app.engine.session().tracks[0].format, soundcraft_model::ChannelFormat::Mono);
+    assert_eq!(app.engine.session().tracks[0].format, orion_model::ChannelFormat::Mono);
     let beside = app.player().unwrap().capture_states().into_iter().find(|(_, slot, _)| *slot == 0).unwrap();
     assert_eq!(beside.2, gain_state(1.5), "the plugin beside it keeps its settings");
     let _ = std::fs::remove_dir_all(&dir);
@@ -478,14 +478,14 @@ fn a_plugin_that_never_gives_its_settings_does_not_hold_a_width_change_back() {
 /// it still leaves the first plugin with settings it takes.
 #[test]
 fn a_plugin_put_on_a_mono_aux_again_still_goes_back_to_the_settings_the_others_take() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-widened-again-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-widened-again-{}", std::process::id()));
     let inserted = json!({"track": "Verb", "slot": "c", "plugin": "plate_reverb"});
     let dragged = json!({"track": "Other", "slot": "a", "to_track": "Verb", "to_slot": "c"});
     for (id, params) in [("mix.insert", inserted), ("mix.insert_transfer", dragged)] {
         let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
             e.execute("track.new", &json!({"name": "Verb", "kind": "aux", "format": "mono"})).unwrap();
             for slot in ["a", "b"] {
-                e.execute("mix.insert", &json!({"track": "Verb", "slot": slot, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+                e.execute("mix.insert", &json!({"track": "Verb", "slot": slot, "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
                 e.execute("mix.insert_state", &json!({"track": "Verb", "slot": slot, "state": b64::encode(&gain_state(gain))})).unwrap();
             }
             e.execute("track.new", &json!({"name": "Other", "kind": "aux", "format": "stereo"})).unwrap();
@@ -517,7 +517,7 @@ fn a_plugin_put_on_a_mono_aux_again_still_goes_back_to_the_settings_the_others_t
 /// settings the session holds since.
 #[test]
 fn plugin_settings_stay_in_the_session_while_the_output_has_failed() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-failed-output-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-failed-output-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
@@ -544,13 +544,13 @@ fn plugin_settings_stay_in_the_session_while_the_output_has_failed() {
 /// A plugin that makes a mono aux stereo has the aux's other plugins made again, as a width change does.
 #[test]
 fn a_plugin_that_refuses_its_own_settings_on_a_widened_aux_goes_back_to_the_stored_ones() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-widened-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-widened-{}", std::process::id()));
     let inserted = json!({"track": "Verb", "slot": "b", "plugin": "plate_reverb"});
     let dragged = json!({"track": "Other", "slot": "a", "to_track": "Verb", "to_slot": "b"});
     for (id, params) in [("mix.insert", inserted), ("mix.insert_transfer", dragged)] {
         let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
             e.execute("track.new", &json!({"name": "Verb", "kind": "aux", "format": "mono"})).unwrap();
-            e.execute("mix.insert", &json!({"track": "Verb", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+            e.execute("mix.insert", &json!({"track": "Verb", "slot": "a", "plugin": "clap:org.orion-studio.test.gain"})).unwrap();
             e.execute("mix.insert_state", &json!({"track": "Verb", "slot": "a", "state": b64::encode(&gain_state(gain))})).unwrap();
             e.execute("track.new", &json!({"name": "Other", "kind": "aux", "format": "stereo"})).unwrap();
             e.execute("mix.insert", &json!({"track": "Other", "slot": "a", "plugin": "plate_reverb"})).unwrap();
@@ -575,12 +575,12 @@ fn a_plugin_that_refuses_its_own_settings_on_a_widened_aux_goes_back_to_the_stor
 /// An instrument has a stereo output on a mono track too, so it plays on, with settings it can't give or wouldn't take back.
 #[test]
 fn a_midi_tracks_instrument_plays_on_when_the_track_gets_another_width() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-instrument-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-instrument-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
         e.execute("track.new", &json!({"name": "Keys", "kind": "midi", "format": "mono"})).unwrap();
         // The gain stands in for an instrument that gives its settings.
         let keys = e.session().tracks[0].id;
-        e.session_mut().track_mut(keys).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.gain"));
+        e.session_mut().track_mut(keys).unwrap().instrument = Some(orion_model::Insert::new("clap:org.orion-studio.test.gain"));
         e.execute("mix.insert_state", &json!({"track": "Keys", "slot": "instrument", "state": b64::encode(&gain_state(gain))})).unwrap();
     });
     app.run("session.open", json!({"path": first})).unwrap();
@@ -588,7 +588,7 @@ fn a_midi_tracks_instrument_plays_on_when_the_track_gets_another_width() {
     let keys = app.engine.session().tracks[0].id;
     for (format, given) in [("stereo", None), ("mono", Some(vec![0xff; 16]))] {
         let reader = given.clone();
-        app.player().unwrap().set_state_reader(keys, soundcraft_mix::INSTRUMENT_SLOT, Box::new(move || reader.clone()));
+        app.player().unwrap().set_state_reader(keys, orion_mix::INSTRUMENT_SLOT, Box::new(move || reader.clone()));
         app.run("track.change_width", json!({"tracks": ["Keys"], "format": format})).unwrap();
         next_frame(&app);
         // Made again, it would answer with the settings it was made from.
@@ -615,7 +615,7 @@ fn told(app: &SoundApp) -> bool {
 
 #[test]
 fn every_save_says_which_plugin_did_not_hand_over_its_settings() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-unread-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-unread-{}", std::process::id()));
     let mut app = with_a_silent_plugin(&dir);
     for (id, params) in [
         ("session.save", json!({})),
@@ -636,7 +636,7 @@ fn every_save_says_which_plugin_did_not_hand_over_its_settings() {
 
 #[test]
 fn a_save_that_reads_the_settings_takes_the_note_away() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-reread-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-reread-{}", std::process::id()));
     let mut app = with_a_silent_plugin(&dir);
     app.run("session.save", json!({})).unwrap();
     assert!(told(&app));
@@ -658,7 +658,7 @@ fn a_save_that_reads_the_settings_takes_the_note_away() {
 /// The note is about the session that was saved: it goes with it, and another message stays.
 #[test]
 fn the_note_goes_with_its_session() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-gone-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-gone-{}", std::process::id()));
     for (id, params) in [("session.close", json!({})), ("session.new", json!({"sample_rate": 48000}))] {
         for other in [None, Some("Something else")] {
             let mut app = with_a_silent_plugin(&dir);
@@ -679,14 +679,14 @@ fn the_note_goes_with_its_session() {
 /// The save dialog closes and the window draws on: nothing puts another message over the note.
 #[test]
 fn the_note_stays_after_the_save_dialog_closes() {
-    use soundcraft_ui_egui::dialogs::Dialog;
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-note-{}", std::process::id()));
+    use orion_ui_egui::dialogs::Dialog;
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-note-{}", std::process::id()));
     for id in ["session.save_as", "session.save_copy"] {
         let mut app = with_a_silent_plugin(&dir);
-        soundcraft_ui_egui::menus::invoke_menu(&mut app, id, "");
+        orion_ui_egui::menus::invoke_menu(&mut app, id, "");
         let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open else { panic!("no save prompt: {:?}", app.dialogs.open) };
         *path = dir.join("Dialog.scraft").to_string_lossy().into_owned();
-        let mut h = egui_kittest::Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
+        let mut h = egui_kittest::Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).build_ui_state(
             |ui, app: &mut SoundApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
@@ -709,7 +709,7 @@ fn the_note_stays_after_the_save_dialog_closes() {
 /// plugin refused there are still taken back.
 #[test]
 fn settings_refused_at_play_are_taken_back_when_the_output_fails_right_after() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-play-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-session-plugin-states-play-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);

@@ -3,13 +3,13 @@ use super::{
     CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, flag_param, has_clipboard, has_range, has_selection,
     has_tracks, i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
 };
-use soundcraft_time::{Range, Samples};
+use orion_time::{Range, Samples};
 
 use super::more_util::{activate_playlist, new_playlist_name, toggle_flag};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
+use orion_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -247,7 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
             shuffle_lock
         ),
         cmd!(noundo "edit.tool", "Edit Tool", [], Some("F5-F9, F6+F7, F7+F8, Cmd+6-7"), "{tool: zoom|trim|selector|grabber|scrubber|pencil|smart}", always, |e, p| {
-            let t = str_param(p, "tool").and_then(soundcraft_model::Tool::from_id).ok_or_else(|| bad("edit.tool", "unknown tool"))?;
+            let t = str_param(p, "tool").and_then(orion_model::Tool::from_id).ok_or_else(|| bad("edit.tool", "unknown tool"))?;
             e.session_mut().edit.tool = t;
             Ok(json!({"tool": t}))
         }),
@@ -332,7 +332,7 @@ pub(crate) fn remember_selection(e: &mut Engine, before: &Session) {
 
 /// Moves the selection to another range or other tracks with `f`. Clips and Clip List files selected before
 /// no longer are then: the clip commands would act on those alone, while the window shows the new selection.
-fn select_material(ed: &mut soundcraft_model::EditState, f: impl FnOnce(&mut soundcraft_model::EditState)) {
+fn select_material(ed: &mut orion_model::EditState, f: impl FnOnce(&mut orion_model::EditState)) {
     let before = (ed.selection, ed.selected_tracks.clone());
     f(ed);
     if before != (ed.selection, ed.selected_tracks.clone()) {
@@ -411,7 +411,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
             clips.retain(|c| going.contains(&c.id));
         }
         cb.push_clips(s, range.start, clips);
-        let lanes = |f: &dyn Fn(&soundcraft_model::AutomationLane) -> Vec<soundcraft_model::AutomationPoint>| {
+        let lanes = |f: &dyn Fn(&orion_model::AutomationLane) -> Vec<orion_model::AutomationPoint>| {
             e.session()
                 .track(*t)
                 .map(|tr| {
@@ -432,7 +432,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
                 .filter(|p| {
                     range.contains(p.at) && (named.is_none() || parts.iter().any(|(on, r)| on == t && r.contains(p.at)) && !under_stays(t, p.at))
                 })
-                .map(|p| soundcraft_model::AutomationPoint { at: p.at - range.start, value: p.value })
+                .map(|p| orion_model::AutomationPoint { at: p.at - range.start, value: p.value })
                 .collect()
         }));
         // The curve as it plays over the range, edges included, so a paste outside Shuffle reproduces it. With named
@@ -449,7 +449,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         .session()
         .markers
         .iter()
-        .filter(|m| m.kind == soundcraft_model::MarkerKind::Marker && range.contains(m.start))
+        .filter(|m| m.kind == orion_model::MarkerKind::Marker && range.contains(m.start))
         .map(|m| {
             let mut m = m.clone();
             m.end -= m.start;
@@ -483,7 +483,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
             }
         }
         retain_existing_clip_selection(s);
-        s.edit.selection = soundcraft_time::Range::point(range.start);
+        s.edit.selection = orion_time::Range::point(range.start);
         cb.cut_from = Some(range.start);
     }
     let n: usize = cb.tracks.iter().map(Vec::len).sum();
@@ -496,7 +496,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
 /// stays where it is (see [`ops::clear_range`]), and so does the automation over it. A locked clip in
 /// the range also keeps Shuffle from closing the gap, so then the range is flattened as outside
 /// Shuffle: the parts it leaves keep their edge values and the curve into the clip plays as before.
-fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, follow: bool) {
+fn cut_track(s: &mut Session, t: TrackId, r: orion_time::Range, sh: bool, follow: bool) {
     if follow && (!sh || ops::holds_locked(s, t, r)) {
         ops::flatten_unlocked(s, t, r.start, r.end);
     } else if follow {
@@ -505,7 +505,7 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
     ops::clear_range(s, t, r, sh);
 }
 
-fn clear_lanes(s: &mut Session, t: TrackId, r: soundcraft_time::Range) {
+fn clear_lanes(s: &mut Session, t: TrackId, r: orion_time::Range) {
     for l in s.track_mut(t).into_iter().flat_map(|tr| &mut tr.automation) {
         l.clear_range(r.start, r.end);
     }
@@ -639,7 +639,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     if pasted != 0 || (replace.is_some() && !cb.tracks.is_empty()) {
         retain_existing_clip_selection(s);
     }
-    s.edit.selection = soundcraft_time::Range::new(at, at.saturating_add(lengths.into_iter().max().unwrap_or(cb.length)));
+    s.edit.selection = orion_time::Range::new(at, at.saturating_add(lengths.into_iter().max().unwrap_or(cb.length)));
     e.clipboard = cb;
     Ok(json!({"pasted": pasted, "skipped_lanes": skipped_lanes}))
 }
@@ -747,8 +747,8 @@ fn clear_automation(e: &mut Engine, p: &Value, which: Option<&str>) -> Result<Va
             for l in &mut tr.automation {
                 let hit = match which {
                     None => true,
-                    Some("pan") => matches!(l.param, soundcraft_model::AutoParam::Pan(_)),
-                    Some(_) => matches!(l.param, soundcraft_model::AutoParam::Plugin { .. }),
+                    Some("pan") => matches!(l.param, orion_model::AutoParam::Pan(_)),
+                    Some(_) => matches!(l.param, orion_model::AutoParam::Plugin { .. }),
                 };
                 if hit {
                     n += l.clear_range(r.start, r.end);
@@ -790,7 +790,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                     .collect();
                 if let Some(first) = trimmed.iter().map(|c| at + c.start).min() {
                     if let Some(end) = ends[i].filter(|end| *end < first) {
-                        ops::clear_range(s, *t, soundcraft_time::Range::new(end, first), false);
+                        ops::clear_range(s, *t, orion_time::Range::new(end, first), false);
                     }
                     ends[i] = trimmed.iter().map(|c| at + c.end()).max();
                 }
@@ -805,7 +805,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let filled = at.min(range.end);
     for (t, end) in tracks.iter().zip(ends) {
         if let Some(end) = end.filter(|end| *end < filled) {
-            ops::clear_range(s, *t, soundcraft_time::Range::new(end, filled), false);
+            ops::clear_range(s, *t, orion_time::Range::new(end, filled), false);
         }
     }
     // The pasted spans and the cleared pauses can remove selected clips.
@@ -818,7 +818,7 @@ fn select_all(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session_mut();
     s.edit.selected_tracks = s.tracks.iter().filter(|t| !t.hidden).map(|t| t.id).collect();
     let end = s.content_end();
-    s.edit.selection = soundcraft_time::Range::new(0, end);
+    s.edit.selection = orion_time::Range::new(0, end);
     // (a clip or a Clip List file selected before would keep the clip commands to itself). Unlike the other commands
     // that move the selection, this clears them even when the range and tracks come out as they were: everything is
     // highlighted, so what a clip command then acts on must be all of it.
@@ -841,12 +841,12 @@ fn add_group_members(s: &Session, t: &mut Vec<TrackId>) {
 }
 
 /// Selecting clips also selects their range and tracks (Grabber click).
-fn select_clip_ids(s: &Session, ed: &mut soundcraft_model::EditState, c: Vec<ClipId>) {
-    let mut range: Option<soundcraft_time::Range> = None;
+fn select_clip_ids(s: &Session, ed: &mut orion_model::EditState, c: Vec<ClipId>) {
+    let mut range: Option<orion_time::Range> = None;
     let mut trs = Vec::new();
     for id in &c {
         if let Some((tid, clip)) = s.find_clip(*id) {
-            range = Some(range.map_or(clip.range(), |r| soundcraft_time::Range::new(r.start.min(clip.start), r.end.max(clip.end()))));
+            range = Some(range.map_or(clip.range(), |r| orion_time::Range::new(r.start.min(clip.start), r.end.max(clip.end()))));
             if !trs.contains(&tid) {
                 trs.push(tid);
             }
@@ -863,10 +863,9 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = if p.get("tracks").is_some() || p.get("track").is_some() { Some(tracks_param(e, "edit.select", p)?) } else { None };
     let st = position_param(e, "edit.select", p, "start")?;
     let en = position_param(e, "edit.select", p, "end")?;
-    let clips =
-        p.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::ClipId).collect::<Vec<_>>());
+    let clips = p.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(orion_model::ClipId).collect::<Vec<_>>());
     let sources =
-        p.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::SourceId).collect::<Vec<_>>());
+        p.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(orion_model::SourceId).collect::<Vec<_>>());
     let exact = bool_or(p, "exact", false);
     let s = e.session();
     let mut ed = s.edit.clone();
@@ -881,8 +880,8 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let range = if timeline_only { &mut ed.timeline_selection } else { &mut ed.selection };
     match (st, en) {
-        (Some(a), Some(b)) => *range = soundcraft_time::Range::new(a.max(0), b.max(0)),
-        (Some(a), None) => *range = soundcraft_time::Range::point(a.max(0)),
+        (Some(a), Some(b)) => *range = orion_time::Range::new(a.max(0), b.max(0)),
+        (Some(a), None) => *range = orion_time::Range::point(a.max(0)),
         _ => {}
     }
     if let Some(c) = clips {
@@ -928,7 +927,7 @@ fn shift_selection(e: &mut Engine, dir: i64) -> Result<Value> {
 
 fn scale_selection(e: &mut Engine, f: f64) -> Result<Value> {
     let s = e.session_mut();
-    let len = soundcraft_time::to_samples(s.edit.selection.len() as f64 * f);
+    let len = orion_time::to_samples(s.edit.selection.len() as f64 * f);
     select_material(&mut s.edit, |ed| ed.selection.end = ed.selection.start.saturating_add(len));
     Ok(json!({"selection": s.edit.selection}))
 }
@@ -937,7 +936,7 @@ fn scale_selection(e: &mut Engine, f: f64) -> Result<Value> {
 fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session();
     // Every folder above must be open, not only the nearest: a track in an open folder inside a closed one is hidden.
-    let shown = |t: &&soundcraft_model::Track| s.track_shown(t);
+    let shown = |t: &&orion_model::Track| s.track_shown(t);
     let idxs: Vec<usize> = s.edit.selected_tracks.iter().filter_map(|t| s.track_index(*t)).collect();
     let next = match (idxs.iter().min(), idxs.iter().max()) {
         (Some(&top), _) if dir < 0 => s.tracks.iter().take(top).rev().find(shown),
@@ -1160,7 +1159,7 @@ fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) ->
 
 /// Moves the named edges of `c` to those of the selection `r`, as far as its file (`frames` long) reaches and
 /// the `(lo, hi)` pair, the earliest start and the latest end its neighbours leave room for, allow.
-fn fill_edges(c: &mut Clip, frames: Samples, (lo, hi): (Samples, Samples), r: soundcraft_time::Range, start: bool, end: bool) {
+fn fill_edges(c: &mut Clip, frames: Samples, (lo, hi): (Samples, Samples), r: orion_time::Range, start: bool, end: bool) {
     let (file_start, file_end) = file_span(c, frames);
     if start {
         ops::trim_start(c, r.start.max(file_start).max(lo));
@@ -1235,7 +1234,7 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         if let Some(tr) = s.track_mut(*t) {
             let name = new_playlist_name(tr);
-            tr.playlists.push(soundcraft_model::Playlist { name, clips: fresh });
+            tr.playlists.push(orion_model::Playlist { name, clips: fresh });
             let last = tr.playlists.len() - 1;
             activate_playlist(s, *t, last);
         }
@@ -1286,7 +1285,7 @@ pub(super) fn strip_names(cmd: &str, p: &Value) -> Result<Option<crate::io::Stri
     };
     let d = StripNames::default();
     let suffix = suffix.unwrap_or(d.suffix);
-    let max_text = soundcraft_model::AutoName::MAX_TEXT_CHARS;
+    let max_text = orion_model::AutoName::MAX_TEXT_CHARS;
     if name.chars().count() + suffix.chars().count() > max_text {
         return Err(bad(cmd, format!("`name` and `suffix` together must be at most {max_text} characters")));
     }
@@ -1315,7 +1314,7 @@ fn fades_create(e: &mut Engine, p: &Value) -> Result<Value> {
         if ["track", "tracks", "clips", "start", "end"].iter().any(|key| p.get(key).is_some()) {
             return Err(bad("edit.fades_create", "clip fades cannot also specify tracks or an edit range"));
         }
-        let id = p.get("clip").and_then(Value::as_u64).map(soundcraft_model::ClipId).ok_or_else(|| bad("edit.fades_create", "clip must be an id"))?;
+        let id = p.get("clip").and_then(Value::as_u64).map(orion_model::ClipId).ok_or_else(|| bad("edit.fades_create", "clip must be an id"))?;
         let fade_in = match str_param(p, "side") {
             Some("in") => true,
             Some("out") => false,
@@ -1378,7 +1377,7 @@ fn fade_to(e: &mut Engine, p: &Value, to_start: bool) -> Result<Value> {
             tr.clips()
                 .iter()
                 .find(|c| c.range().contains(at))
-                .map(|c| if to_start { soundcraft_time::Range::new(c.start, at) } else { soundcraft_time::Range::new(at, c.end()) })
+                .map(|c| if to_start { orion_time::Range::new(c.start, at) } else { orion_time::Range::new(at, c.end()) })
         });
         if let Some(r) = range {
             n += ops::create_fades(s, *t, r, FadeShape::EqualPower).made;
@@ -1410,13 +1409,7 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Selection `r` moved by `step` with clips `ids`, which covered `span` before. MIDI clips get another length where the
 /// tempo is another one: a selection that held them all still does, so the next nudge or cut takes them whole.
-fn nudged_selection(
-    s: &Session,
-    r: soundcraft_time::Range,
-    step: Samples,
-    ids: &[ClipId],
-    span: Option<soundcraft_time::Range>,
-) -> soundcraft_time::Range {
+fn nudged_selection(s: &Session, r: orion_time::Range, step: Samples, ids: &[ClipId], span: Option<orion_time::Range>) -> orion_time::Range {
     let mut moved = r.shifted(step);
     // Nothing moved, so the selection may still cut clips that would have come apart there.
     if step == 0 {
@@ -1478,7 +1471,7 @@ fn move_to_track(e: &mut Engine, p: &Value, cmd: &str, down: bool) -> Result<Val
 /// are separated at its edges, then every clip inside it moves, over whatever it lands on, and
 /// leaves a gap where it was. Locked clips stay put. The material stops at 0, and the selection
 /// moves with it.
-fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> Result<Value> {
+fn nudge_range(e: &mut Engine, range: orion_time::Range, step: Samples) -> Result<Value> {
     let tracks: Vec<TrackId> = e.session().edit.selected_tracks.clone();
     // Separate on a copy, so a nudge that moves nothing leaves the clips whole.
     let mut s = e.session().clone();
@@ -1504,7 +1497,7 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
         // The selection moves by the material's step and stops at 0, so its end stays on the
         // material. With no material it moves whole, as a selection does.
         s.edit.selection =
-            if ids.is_empty() { s.edit.selection.shifted(-s.edit.selection.start) } else { soundcraft_time::Range::new(0, s.edit.selection.end) };
+            if ids.is_empty() { s.edit.selection.shifted(-s.edit.selection.start) } else { orion_time::Range::new(0, s.edit.selection.end) };
     }
     if s.edit.link_timeline_edit {
         s.edit.timeline_selection = s.edit.selection;
@@ -1642,8 +1635,8 @@ fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, Clip, ClipContent, TrackId, TrackKind};
-    use soundcraft_time::Range;
+    use orion_model::{ChannelFormat, Clip, ClipContent, TrackId, TrackKind};
+    use orion_time::Range;
 
     #[test]
     fn targeted_fade_curvature_saves_reopens_and_undoes_without_changing_lengths() {
@@ -1742,7 +1735,7 @@ mod tests {
             assert_eq!(e.session(), &before, "{params}");
             assert_eq!(e.undo_history(), history, "{params}");
         }
-        e.session_mut().find_clip_mut(soundcraft_model::ClipId(id)).unwrap().length = 0;
+        e.session_mut().find_clip_mut(orion_model::ClipId(id)).unwrap().length = 0;
         let before = e.session().clone();
         assert!(e.execute("edit.fades_create", &json!({"clip": id, "side": "in", "length": 1})).is_err());
         assert_eq!(e.session(), &before);
@@ -1790,12 +1783,12 @@ mod tests {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
-        (e, t, move |q| tempo.tick_to_samples(q * soundcraft_time::TICKS_PER_QUARTER, sr))
+        (e, t, move |q| tempo.tick_to_samples(q * orion_time::TICKS_PER_QUARTER, sr))
     }
 
-    fn note(start: i64, length: i64, pitch: u8) -> soundcraft_midi::Note {
-        let q = soundcraft_time::TICKS_PER_QUARTER;
-        soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start: start * q, length: length * q }
+    fn note(start: i64, length: i64, pitch: u8) -> orion_midi::Note {
+        let q = orion_time::TICKS_PER_QUARTER;
+        orion_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start: start * q, length: length * q }
     }
 
     #[test]
@@ -1812,10 +1805,10 @@ mod tests {
     fn consolidating_midi_merges_the_clips_as_they_sound() {
         let (mut e, t, at) = keys();
         let s = e.session_mut();
-        let cc = soundcraft_midi::CtrlEvent { tick: 0, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(1), value: 64 };
-        let a = soundcraft_midi::Sequence { notes: vec![note(0, 1, 60), note(3, 2, 62), note(5, 1, 63)], ..Default::default() };
-        let b = soundcraft_midi::Sequence { notes: vec![note(0, 1, 64)], ..Default::default() };
-        let c = soundcraft_midi::Sequence { notes: vec![note(1, 1, 65)], ctrls: vec![cc], ..Default::default() };
+        let cc = orion_midi::CtrlEvent { tick: 0, channel: 0, kind: orion_midi::CtrlKind::Cc(1), value: 64 };
+        let a = orion_midi::Sequence { notes: vec![note(0, 1, 60), note(3, 2, 62), note(5, 1, 63)], ..Default::default() };
+        let b = orion_midi::Sequence { notes: vec![note(0, 1, 64)], ..Default::default() };
+        let c = orion_midi::Sequence { notes: vec![note(1, 1, 65)], ctrls: vec![cc], ..Default::default() };
         for (start, end, seq, muted) in [(0, 4, a, false), (6, 8, b, true), (8, 12, c, false)] {
             let id = s.new_clip_id();
             let mut clip = Clip::midi(id, "Keys", at(start), at(end) - at(start), seq);
@@ -1828,16 +1821,16 @@ mod tests {
         assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), vec![(0, at(2)), (at(2), at(10)), (at(10), at(12))]);
         let ClipContent::Midi { sequence } = &clips[1].content else { panic!("not MIDI") };
         assert_eq!(sequence.notes, vec![note(1, 1, 62), note(7, 1, 65)]);
-        assert_eq!(sequence.ctrls, vec![soundcraft_midi::CtrlEvent { tick: 6 * soundcraft_time::TICKS_PER_QUARTER, ..cc }]);
+        assert_eq!(sequence.ctrls, vec![orion_midi::CtrlEvent { tick: 6 * orion_time::TICKS_PER_QUARTER, ..cc }]);
     }
 
     /// A 60,000-frame source with `clips` placed on one track as (start, length, source offset).
     fn trim_session(clips: &[(Samples, Samples, Samples)]) -> (Engine, TrackId, Vec<ClipId>) {
-        use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+        use orion_model::{ChannelFormat, Clip, TrackKind};
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 60_000]] };
-        let src = crate::io::add_source(&mut s, "src", buf, None, soundcraft_model::FileFormat::Wav);
+        let src = crate::io::add_source(&mut s, "src", buf, None, orion_model::FileFormat::Wav);
         let mut ids = Vec::new();
         for &(start, len, off) in clips {
             let id = s.new_clip_id();
@@ -1861,7 +1854,7 @@ mod tests {
         e.execute("edit.select", &json!({"tracks": [t.0], "start": 20_000, "end": 30_000})).unwrap();
         e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
         assert_eq!(bounds(&e, t), [(0, 20_000, 0), (25_000, 35_000, 20_000), (35_000, 60_000, 35_000)]);
-        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(25_000, 35_000));
+        assert_eq!(e.session().edit.selection, orion_time::Range::new(25_000, 35_000));
         assert!(e.undo());
         assert_eq!(bounds(&e, t), [(0, 60_000, 0)]);
 
@@ -1934,7 +1927,7 @@ mod tests {
         e.execute("edit.select", &json!({"tracks": [t.0], "start": 20_000, "end": 30_000})).unwrap();
         e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
         assert_eq!(bounds(&e, t), [(0, 5_000, 0), (5_000, 15_000, 20_000), (15_000, 20_000, 15_000), (30_000, 60_000, 30_000)]);
-        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(5_000, 15_000));
+        assert_eq!(e.session().edit.selection, orion_time::Range::new(5_000, 15_000));
     }
 
     /// Five range nudges move the same piece on by the step each time and leave the rest alone;
@@ -2057,7 +2050,7 @@ mod tests {
 
     #[test]
     fn trim_clip_only_moves_the_matching_range_on_its_own_track() {
-        use soundcraft_model::{ChannelFormat, TrackKind};
+        use orion_model::{ChannelFormat, TrackKind};
 
         let (engine, track, ids) = trim_session(&[(20_000, 10_000, 0)]);
         let mut session = engine.session().clone();
@@ -2097,8 +2090,8 @@ mod tests {
             e.execute("options.link_timeline_edit", &json!({"value": linked})).unwrap();
             let reply = e.execute("edit.select", &json!({"start": 1_000, "end": 2_000, "timeline": true})).unwrap();
             let edit = &e.session().edit;
-            let set = soundcraft_time::Range::new(1_000, 2_000);
-            let (selection, clips) = if linked { (set, vec![]) } else { (soundcraft_time::Range::new(20_000, 30_000), ids) };
+            let set = orion_time::Range::new(1_000, 2_000);
+            let (selection, clips) = if linked { (set, vec![]) } else { (orion_time::Range::new(20_000, 30_000), ids) };
             assert_eq!((edit.timeline_selection, edit.selection, &edit.selected_clips), (set, selection, &clips), "linked: {linked}");
             let expected = json!({"selection": selection, "timeline_selection": set, "tracks": [t], "clips": clips, "sources": []});
             assert_eq!(reply, expected, "linked: {linked}");
@@ -2156,7 +2149,7 @@ mod tests {
     /// Earlier versions could save linked selections that differ. They open as the edit selection; unlinked ones stay (#1925).
     #[test]
     fn linked_selections_saved_apart_open_as_one() {
-        let (edit, timeline) = (soundcraft_time::Range::new(20_000, 30_000), soundcraft_time::Range::new(5_000, 6_000));
+        let (edit, timeline) = (orion_time::Range::new(20_000, 30_000), orion_time::Range::new(5_000, 6_000));
         for (linked, expected) in [(true, edit), (false, timeline)] {
             let mut s = Session::default();
             (s.edit.selection, s.edit.timeline_selection, s.edit.link_timeline_edit) = (edit, timeline, linked);
@@ -2313,10 +2306,10 @@ mod tests {
         e.execute("edit.select", &json!({"tracks": [ids[1]], "start": 7_000, "end": 9_000})).unwrap();
         let tracks = |e: &Engine| e.session().edit.selected_tracks.iter().map(|t| t.0).collect::<Vec<_>>();
         e.execute("edit.restore_last_selection", &json!({})).unwrap();
-        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(1_000, 4_000));
+        assert_eq!(e.session().edit.selection, orion_time::Range::new(1_000, 4_000));
         assert_eq!(json!(tracks(&e)), json!([ids[0]]));
         e.execute("edit.restore_last_selection", &json!({})).unwrap();
-        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(7_000, 9_000));
+        assert_eq!(e.session().edit.selection, orion_time::Range::new(7_000, 9_000));
         assert_eq!(json!(tracks(&e)), json!([ids[1]]));
     }
 
@@ -2385,13 +2378,13 @@ mod tests {
         let (track, start, len) = (t.id, clip.start, clip.length);
         let source = clip.source().unwrap();
         let copied = s.pool.get(source).unwrap().clone();
-        let folder = std::env::temp_dir().join("soundcraft-copied-from");
+        let folder = std::env::temp_dir().join("orion-copied-from");
         e.session_mut().folder = Some(folder.clone());
         e.execute("edit.copy", &json!({"tracks": [track], "start": start, "end": start + len})).unwrap();
         // The other session: another folder, and the same number holds another file.
         e.session_mut().folder = None;
         let other = craft_audio::AudioBuffer { sample_rate: e.session().sample_rate.hz(), channels: vec![vec![0.25; 4_800]] };
-        e.session_mut().pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(other)));
+        e.session_mut().pool.insert(source, std::sync::Arc::new(orion_model::SourceAudio::new(other)));
         let at = e.session().content_end() + 48_000;
         e.execute("edit.paste", &json!({"tracks": [track], "at": at})).unwrap();
         let s = e.session();
@@ -2414,7 +2407,7 @@ mod tests {
         let t = e.session().track_by_name("Kick").unwrap();
         let (track, start, len, clips) = (t.id, t.clips()[0].start, t.clips()[0].length, t.clips().len());
         e.execute("edit.copy", &json!({"tracks": [track], "start": start, "end": start + len})).unwrap();
-        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        e.session_mut().sample_rate = orion_time::SampleRate::new(96_000).unwrap();
         let at = e.session().content_end() + 48_000;
         let err = e.execute("edit.paste", &json!({"tracks": [track], "at": at})).unwrap_err();
         assert!(err.to_string().contains("96000 Hz"), "{err}");
@@ -2438,7 +2431,7 @@ mod tests {
             src.path = "other.wav".into();
         }
         let other = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 4_800]] };
-        s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(other)));
+        s.pool.insert(source, std::sync::Arc::new(orion_model::SourceAudio::new(other)));
         let at = s.content_end() + 48_000;
         e.execute("edit.paste", &json!({"tracks": [track], "at": at})).unwrap();
         let s = e.session();
@@ -2461,7 +2454,7 @@ mod tests {
         let (track, start, len, clips) = (t.id, t.clips()[0].start, t.clips()[0].length, t.clips().len());
         let source = t.clips()[0].source().unwrap();
         for src in e.session_mut().sources.iter_mut().filter(|src| src.id == source) {
-            src.media_identity = Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+            src.media_identity = Some(orion_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
             // A path the session's stored-path rule refuses on this system.
             src.path = if cfg!(windows) { "Audio Files/take:2.wav" } else { r"C:\Audio\k.wav" }.into();
         }
@@ -2469,10 +2462,10 @@ mod tests {
         // The other session: the same number holds another file.
         let s = e.session_mut();
         let other = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 4_800]] };
-        s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(other)));
+        s.pool.insert(source, std::sync::Arc::new(orion_model::SourceAudio::new(other)));
         let n = s.sources.len();
         let at = s.content_end() + 48_000;
-        let dir = std::env::temp_dir().join(format!("soundcraft-paste-folders-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-paste-folders-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for folders in [json!({"enabled": false}), json!({"enabled": true, "folders": [&dir]})] {
             e.execute("media.configure", &folders).unwrap();
@@ -2520,7 +2513,7 @@ mod tests {
         let rate = e.session().sample_rate.hz();
         for id in ids {
             let other = craft_audio::AudioBuffer { sample_rate: rate, channels: vec![vec![0.25; 4_800]] };
-            e.session_mut().pool.insert(id, std::sync::Arc::new(soundcraft_model::SourceAudio::new(other)));
+            e.session_mut().pool.insert(id, std::sync::Arc::new(orion_model::SourceAudio::new(other)));
         }
         let n = e.session().sources.len();
         let at = e.session().content_end() + 48_000;
@@ -2561,7 +2554,7 @@ mod tests {
         let (track, start, len) = (t.id, t.clips()[0].start, t.clips()[0].length);
         e.execute("edit.copy", &json!({"tracks": [track], "start": start, "end": start + len})).unwrap();
         e.clipboard.tracks[0][0].start = 2_400;
-        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        e.session_mut().sample_rate = orion_time::SampleRate::new(96_000).unwrap();
         let n = e.session().sources.len();
         let at = e.session().content_end() + 48_000;
         e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [track], "start": at, "end": at + 1_200})).unwrap();
@@ -2578,7 +2571,7 @@ mod tests {
         let (keys, kick) = (s.track_by_name("Keys").unwrap(), s.track_by_name("Kick").unwrap());
         let start = keys.clips()[0].start.max(kick.clips()[0].start);
         e.execute("edit.copy", &json!({"tracks": ["Keys", "Kick"], "start": start, "end": start + 4_800})).unwrap();
-        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        e.session_mut().sample_rate = orion_time::SampleRate::new(96_000).unwrap();
         let at = e.session().content_end() + 48_000;
         e.execute("edit.paste", &json!({"tracks": ["Lead"], "at": at})).unwrap();
         let err = e.execute("edit.paste", &json!({"tracks": ["Lead", "Hats"], "at": at + 48_000})).unwrap_err();

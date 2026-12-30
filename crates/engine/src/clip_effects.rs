@@ -2,7 +2,7 @@
 //! settings as `clip_fx.<clip>.<setting>` in `EditState::values`, and the flag `clip_fx.bypass.<clip>` while they are
 //! bypassed. A piece or a copy of a clip has an id of its own, so whatever makes one gives it these as well.
 
-use soundcraft_model::{ClipId, Session};
+use orion_model::{ClipId, Session};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

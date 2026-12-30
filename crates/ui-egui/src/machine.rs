@@ -5,10 +5,10 @@
 use crate::SoundApp;
 use crate::localization::{error_text, text};
 use egui::{Button, Color32, RichText, vec2};
+use orion_playback::mmc::{self, ALL_DEVICES, MOST_TRACKS, Order};
+use orion_playback::sync::{CodeRate, MidiOut};
+use orion_time::{FrameRate, Timecode};
 use serde_json::{Value, json};
-use soundcraft_playback::mmc::{self, ALL_DEVICES, MOST_TRACKS, Order};
-use soundcraft_playback::sync::{CodeRate, MidiOut};
-use soundcraft_time::{FrameRate, Timecode};
 use std::collections::BTreeSet;
 
 const ARMED: Color32 = Color32::from_rgb(200, 44, 44);
@@ -94,13 +94,13 @@ impl SoundApp {
     }
 
     /// Sends the machine to `at` in the session.
-    pub(crate) fn locate_machine(&mut self, at: soundcraft_time::Samples) {
+    pub(crate) fn locate_machine(&mut self, at: orion_time::Samples) {
         let Some(device) = self.machine_profile().map(|p| p.device) else { return };
         let message = self.locate_order(device, at);
         self.tell_machine(&[message]);
     }
 
-    fn locate_order(&self, device: u8, at: soundcraft_time::Samples) -> Vec<u8> {
+    fn locate_order(&self, device: u8, at: orion_time::Samples) -> Vec<u8> {
         let s = self.engine.session();
         let rate = match s.frame_rate {
             FrameRate::Fps23_976 | FrameRate::Fps24 => CodeRate::Fps24,
@@ -161,7 +161,7 @@ pub(crate) fn prepare(app: &mut SoundApp) {
         app.ui.machines.push(Profile { name: crate::localized_format!("Machine {n}", n = 1), ..Profile::default() });
         app.ui.machine = 0;
     }
-    app.machine.ports = soundcraft_playback::sync::output_ports().unwrap_or_default();
+    app.machine.ports = orion_playback::sync::output_ports().unwrap_or_default();
 }
 
 /// Opens one of the windows.
@@ -291,7 +291,7 @@ pub(crate) fn profile(app: &mut SoundApp, ui: &mut egui::Ui) {
     fields(p, &ports, ui);
     app.machine.armed.retain(|t| *t < p.tracks.len());
     if ui.button(text("Look for MIDI outputs again")).clicked() {
-        app.machine.ports = soundcraft_playback::sync::output_ports().unwrap_or_default();
+        app.machine.ports = orion_playback::sync::output_ports().unwrap_or_default();
     }
 }
 
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn a_machine_is_armed_and_runs_with_the_session() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         assert!(app.run("ui.machine_arm", json!({"track": 1})).is_err(), "there is no machine yet");
         app.run("window.machine_arming", json!({})).unwrap();
         app.ui.machines[0].port = "nowhere".into();

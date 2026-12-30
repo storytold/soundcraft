@@ -1,13 +1,13 @@
-//! Reusable interchange plan -> SoundCraft session. No processes, UI, or filesystem access.
+//! Reusable interchange plan -> Orion-Studio session. No processes, UI, or filesystem access.
 //! Readers supply rational seconds. Endpoints are rounded independently (nearest, ties away
 //! from zero), so adjacent edits share exactly the same boundary without cumulative drift. The
 //! composition's start is rounded up, so it reads as its own timecode.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 pub mod aaf;
 
+use orion_model::{ChannelFormat, Clip, ClipId, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
+use orion_time::{FrameRate, MAX_POSITION, SampleRate};
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
-use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate};
 use std::collections::HashMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -70,7 +70,7 @@ pub struct Media {
     /// The file package and source slot of an MXF recording, which is linked and may be offline.
     /// `path` is then only where to look first, and may be empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_reference: Option<soundcraft_model::MediaIdentity>,
+    pub file_reference: Option<orion_model::MediaIdentity>,
     pub key: String,
     pub name: String,
     pub path: String,
@@ -127,7 +127,7 @@ fn name(s: &str) -> Result<()> {
 pub fn shorten_name(name: &mut String) -> bool {
     let long = name.chars().nth(MAX_NAME_CHARS).is_some();
     if long {
-        soundcraft_model::truncate_chars(name, MAX_NAME_CHARS);
+        orion_model::truncate_chars(name, MAX_NAME_CHARS);
     }
     long
 }
@@ -204,7 +204,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             channels: m.channels,
             frames: m.frames,
             sample_rate: m.sample_rate,
-            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { soundcraft_model::FileFormat::Wav },
+            format: if m.file_reference.is_some() { orion_model::FileFormat::Mxf } else { orion_model::FileFormat::Wav },
             media_identity: m.file_reference.clone(),
             original_media_identity: None,
             reference: Default::default(),
@@ -243,7 +243,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         }
         s.tracks.push(track);
     }
-    s.comments = "Imported by soundcraft-interchange schema v1; see accompanying import report for limitations.".into();
+    s.comments = "Imported by orion-interchange schema v1; see accompanying import report for limitations.".into();
     shorten_names(&mut s, &mut report);
     Ok(Imported { session: s, report })
 }
@@ -252,7 +252,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_time::{TimeFormat, Timecode};
+    use orion_time::{TimeFormat, Timecode};
     fn plan() -> Plan {
         Plan {
             schema_version: 1,

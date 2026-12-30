@@ -11,8 +11,8 @@ use craft_update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
 use craft_update::updater::{Action, Status, Updater};
 
 /// Whether this project publishes releases the updater can install. Off in Orion-Studio: the
-/// updater's feed ([`crate::UPDATE_APP`]) is SoundCraft's, so an update would replace
-/// Orion-Studio with SoundCraft. Turn it on only once the feed is Orion-Studio's own.
+/// updater's feed ([`crate::UPDATE_APP`]) is Orion-Studio's, so an update would replace
+/// Orion-Studio with Orion-Studio. Turn it on only once the feed is Orion-Studio's own.
 const OWN_RELEASE_FEED: bool = false;
 
 pub(crate) struct Runtime {
@@ -237,9 +237,9 @@ mod tests {
     #[test]
     fn a_nightly_launch_never_checks_for_or_offers_a_release() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = std::env::temp_dir().join(format!("soundcraft-update-nightly-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-update-nightly-{}", std::process::id()));
         let asked = Arc::new(AtomicUsize::new(0));
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.set_update_services_for_test(false);
         let counted = asked.clone();
         app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, "0.20.1")
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(app.updates_rt.updater.status(), &Status::Idle);
 
         // The same frames on a Stable launch do reach the feed, so the assertions above are the gate.
-        let mut stable = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut stable = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         stable.set_update_services_for_test(true);
         let counted = asked.clone();
         stable.updates_rt.updater = Updater::new(&crate::UPDATE_APP, "0.20.1")
@@ -291,11 +291,11 @@ mod tests {
     /// The first start after an update says so in the result dialog, which stays until the user closes it.
     #[test]
     fn the_first_start_after_an_update_reports_it_until_closed() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-update-result-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-update-result-{}", std::process::id()));
         let paths = Paths::under(&dir);
         std::fs::create_dir_all(&paths.data).unwrap();
         std::fs::write(paths.data.join("self-update-done.txt"), "v0.2.0").unwrap();
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         app.set_update_services_for_test(true);
         app.updates_rt.updater =
             Updater::new(&crate::UPDATE_APP, "0.2.0").with_source(Arc::new(|| Ok(None))).with_pins_path(dir.join("pins.json")).with_paths(paths);

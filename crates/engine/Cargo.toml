@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-engine"
-description = "SoundCraft command engine: commands, undo, editing operations, import/export, bounce, parity catalog"
+name = "orion-engine"
+description = "Orion-Studio command engine: commands, undo, editing operations, import/export, bounce, parity catalog"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,21 +10,21 @@ repository.workspace = true
 [dependencies]
 craft-aaf.workspace = true
 craft-time.workspace = true
-soundcraft-interchange.workspace = true
+orion-interchange.workspace = true
 craft-xml.workspace = true
-soundcraft-time.workspace = true
-soundcraft-ltc.workspace = true
+orion-time.workspace = true
+orion-ltc.workspace = true
 craft-audio.workspace = true
 craft-scraft-format.workspace = true
-soundcraft-midi.workspace = true
-soundcraft-dsp.workspace = true
-soundcraft-engrave.workspace = true
-soundcraft-clap-host.workspace = true
-soundcraft-vst3-host.workspace = true
-soundcraft-au-host.workspace = true
-soundcraft-model.workspace = true
-soundcraft-mix.workspace = true
-soundcraft-video.workspace = true
+orion-midi.workspace = true
+orion-dsp.workspace = true
+orion-engrave.workspace = true
+orion-clap-host.workspace = true
+orion-vst3-host.workspace = true
+orion-au-host.workspace = true
+orion-model.workspace = true
+orion-mix.workspace = true
+orion-video.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -43,7 +43,7 @@ tempfile = "3"
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
 # Unix: inspect native publication errors; Linux also preserves access lists and security labels.
-# The account SoundCraft runs as decides which kept copies it trusts and which files it may replace.
+# The account Orion-Studio runs as decides which kept copies it trusts and which files it may replace.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 

@@ -1,4 +1,4 @@
-//! The SoundCraft session document.
+//! The Orion-Studio session document.
 //!
 //! A [`Session`] is pure data: tracks with playlists of clips, the mixer (inserts, sends, routing,
 //! automation), tempo/meter, memory locations and groups. Audio sample data lives in
@@ -19,8 +19,8 @@ pub use paged_audio::{AUDIO_CACHE_PAGES, AUDIO_PAGE_FRAMES, MonoReader, PagedAud
 mod source;
 mod track;
 
-pub use craft_midi as soundcraft_midi;
-pub use craft_time::soundcraft as soundcraft_time;
+pub use craft_midi as orion_midi;
+pub use craft_time::soundcraft as orion_time;
 
 pub use automation::{AutoParam, AutomationLane, AutomationMode, AutomationPoint};
 pub use bundle::{BUNDLE_EXTENSION, BundleError, BundleLimits, DEFAULT_BUNDLE_LIMITS, check_session_size, read_bundle, write_bundle};
@@ -38,9 +38,9 @@ pub use session::{
 pub use source::{FileFormat, MediaIdentity, Source, SourceAudio, SourcePool, SourceReference, VideoSource};
 pub use track::{Playlist, TRACK_COLORS, Track, TrackHeight, TrackKind};
 
-pub use soundcraft_time as time;
+pub use orion_time as time;
 
-/// Largest `.scraft` session opened or written by SoundCraft.
+/// Largest `.scraft` session opened or written by Orion-Studio.
 pub const MAX_SESSION_BYTES: u64 = 256 << 20;
 
 /// Read a bare `.scraft` file after enforcing the caller's byte limit.
@@ -52,7 +52,7 @@ pub fn read_session_bytes(name: &str, bytes: &[u8], limit: u64) -> Result<String
 /// Turn already-read `.scraft` bytes into text without making another copy.
 pub fn read_session_data(name: &str, bytes: Vec<u8>, limit: u64) -> Result<String, BundleError> {
     check_session_size(name, u64::try_from(bytes.len()).unwrap_or(u64::MAX), limit, false)?;
-    String::from_utf8(bytes).map_err(|_| BundleError::Session(format!("{name}: not a SoundCraft session")))
+    String::from_utf8(bytes).map_err(|_| BundleError::Session(format!("{name}: not a Orion-Studio session")))
 }
 
 /// The size of pretty JSON for `session`, measured without retaining the serialized document.

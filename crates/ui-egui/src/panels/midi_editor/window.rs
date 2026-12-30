@@ -7,9 +7,9 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, mono};
 use egui::Ui;
+use orion_engine::cmd::MidiEditorView;
+use orion_model::ClipId;
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::MidiEditorView;
-use soundcraft_model::ClipId;
 
 /// The settings column's own values.
 #[derive(Debug, Clone)]
@@ -35,7 +35,7 @@ impl Default for Settings {
 const SIDE_W: f32 = 204.0;
 
 pub(crate) fn viewport() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("soundcraft.midi_editor")
+    egui::ViewportId::from_hash_of("orion-studio.midi_editor")
 }
 
 /// Whether the pass under way is this window's.
@@ -83,8 +83,8 @@ fn closed(app: &mut SoundApp) {
     app.midi.body = None;
     if let Some(ctx) = &app.docking_context {
         ctx.data_mut(|d| {
-            d.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"));
-            d.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-roll"));
+            d.remove::<egui::Rect>(egui::Id::unique("orion-midi-body"));
+            d.remove::<egui::Rect>(egui::Id::unique("orion-midi-roll"));
         });
     }
 }
@@ -118,7 +118,7 @@ pub(crate) fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         let native = class != egui::ViewportClass::EmbeddedWindow;
         // The main window forgets where the docked editor was in every pass; the keys below go by where this one is.
         if let Some(body) = app.midi.body {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("orion-midi-body"), body));
         }
         let dialog = crate::mix_window::dialog_in_main(app);
         if native {
@@ -168,7 +168,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui) {
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.panel_bg)).show(ui, |ui| {
         app.midi.body = Some(ui.max_rect());
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("orion-midi-body"), ui.max_rect()));
         super::show(app, ui);
     });
 }
@@ -302,7 +302,7 @@ fn settings(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
         lanes::shapes(app, ui);
     });
     section(ui, "Display", false, |ui| {
-        let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+        let mut names = orion_engine::cmd::midi_editor_note_names(app.engine.session());
         if ui.checkbox(&mut names, text("Show Note Names")).changed() {
             let _ = app.run("midi.editor_note_names", json!({"value": names}));
         }
@@ -324,8 +324,8 @@ fn quantize(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
 }
 
 fn scale(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
-    use soundcraft_engine::cmd::{midi_editor_held_key, midi_editor_key, midi_editor_root};
-    use soundcraft_midi::harmony::{SCALES, root_name};
+    use orion_engine::cmd::{midi_editor_held_key, midi_editor_key, midi_editor_root};
+    use orion_midi::harmony::{SCALES, root_name};
     let s = app.engine.session();
     let (key, root) = (midi_editor_key(s), midi_editor_root(s));
     let mut hold = midi_editor_held_key(s).is_some();
@@ -429,9 +429,9 @@ fn human(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
 }
 
 fn groove(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
-    use soundcraft_midi::feel::GROOVES;
+    use orion_midi::feel::GROOVES;
     const OWN: (&str, &str) = ("own", "Taken from Notes");
-    let own = soundcraft_engine::cmd::midi_has_own_groove(app.engine.session());
+    let own = orion_engine::cmd::midi_has_own_groove(app.engine.session());
     let choices = || GROOVES.into_iter().chain(own.then_some(OWN));
     if !choices().any(|(id, _)| id == app.midi.settings.groove) {
         app.midi.settings.groove = "swing16";

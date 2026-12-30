@@ -15,7 +15,7 @@
 //! that turns a decoded locator path into checked media properties.
 //!
 //! # Provenance
-//! Written for SoundCraft. The storage layout (properties streams, reference indexes, the
+//! Written for Orion-Studio. The storage layout (properties streams, reference indexes, the
 //! referenced-properties table), the class and property identifiers and the MobID text form
 //! were learned by reading pyaaf2 (MIT, Mark Reid); no pyaaf2 code was copied. The reader was
 //! checked against plans from a pyaaf2 prototype on the synthetic fixture, edited variants of
@@ -1116,7 +1116,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             if src.channels != Some(1) {
                 return Err(fail(format!("{}: only mono MXF recordings can be imported", src.name)));
             }
-            let identity = soundcraft_model::MediaIdentity::Mxf {
+            let identity = orion_model::MediaIdentity::Mxf {
                 file_package_umid: src.reference.file_package_umid,
                 aaf_source_slot: Some(src.reference.source_slot),
                 mxf_track_id: None,

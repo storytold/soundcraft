@@ -1,7 +1,7 @@
 //! The step grid commands edit ordinary MIDI notes; what counts is when the step sounds (#2394).
+use orion_engine::Engine;
+use orion_time::{Range, TICKS_PER_QUARTER};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_time::{Range, TICKS_PER_QUARTER};
 
 const CLIP_LEN: i64 = 96_000;
 const SIXTEENTH: i64 = TICKS_PER_QUARTER / 4;
@@ -19,7 +19,7 @@ fn fixture() -> (Engine, u64) {
 }
 
 fn first_sound(e: &Engine, end: i64) -> Option<usize> {
-    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, end), 512);
+    let mix = orion_mix::render_range(e.session(), Range::new(0, end), 512);
     mix.iter().filter_map(|ch| ch.iter().position(|x| x.abs() > 1e-4)).min()
 }
 
@@ -76,10 +76,10 @@ fn steps_count_from_a_clip_that_starts_on_the_beat_and_the_grid_scales_them() {
 fn setting_a_step_twice_does_not_stack_notes() {
     let (mut e, clip) = fixture();
     set(&mut e, clip, 60, 4, true);
-    let once = soundcraft_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512);
+    let once = orion_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512);
     set(&mut e, clip, 60, 4, true);
     assert_eq!(notes(&mut e, clip).len(), 1);
-    assert!(soundcraft_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512) == once, "a repeated set must not change the sound");
+    assert!(orion_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512) == once, "a repeated set must not change the sound");
     let grid = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
     assert_eq!(grid["rows"][0]["steps"].as_array().unwrap().len(), 1);
 }
@@ -157,7 +157,7 @@ fn merging_a_paste_and_consolidating_keep_the_velocity_of_a_step() {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": step * SIXTEENTH, "velocity": velocity})).unwrap();
         }
         e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
-        let (track, range) = e.session().find_clip(soundcraft_model::ClipId(clip)).map(|(t, c)| (t.0, c.range())).unwrap();
+        let (track, range) = e.session().find_clip(orion_model::ClipId(clip)).map(|(t, c)| (t.0, c.range())).unwrap();
         if command == "edit.paste_merge_midi" {
             let half = range.start + (range.end - range.start) / 2;
             // The two notes of the step land on two others that start there on the same pitch.
@@ -189,7 +189,7 @@ fn of_two_notes_that_start_together_the_step_changes_the_one_that_is_heard() {
     }
     let mut level = |v: i64| {
         e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 0, "on": true, "velocity": v})).unwrap();
-        soundcraft_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512).iter().flatten().map(|x| x * x).sum::<f32>()
+        orion_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512).iter().flatten().map(|x| x * x).sum::<f32>()
     };
     let (quiet, middle, loud) = (level(20), level(60), level(120));
     // Clearly louder: a change to the note underneath also moves the level, but only a little.
@@ -199,9 +199,9 @@ fn of_two_notes_that_start_together_the_step_changes_the_one_that_is_heard() {
 #[test]
 fn the_grid_read_shows_the_earliest_note_of_a_step_even_if_the_notes_are_unsorted() {
     let (mut e, clip) = fixture();
-    let make = |start: i64, velocity: u8| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start, length: 10 };
-    let id = soundcraft_model::ClipId(clip);
-    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+    let make = |start: i64, velocity: u8| orion_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start, length: 10 };
+    let id = orion_model::ClipId(clip);
+    if let Some(orion_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
         // Later note first, as a loader or a plugin may leave them.
         sequence.notes = vec![make(SIXTEENTH + 30, 40), make(SIXTEENTH + 5, 80)];
     }
@@ -307,12 +307,12 @@ fn bad_parameters_are_refused_with_an_error() {
     assert!(e.execute("midi.step_grid", &json!({"clip": 99_999})).is_err());
 
     let s = e.session_mut();
-    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Audio"));
+    let track = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, Some("Audio"));
     let audio = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.1; 48_000]] };
-    let source = soundcraft_engine::io::add_source(s, "tone", audio, None, soundcraft_model::FileFormat::Wav);
-    let audio_clip = soundcraft_model::Clip::audio(s.new_clip_id(), "tone", source, 0, 0, 48_000);
+    let source = orion_engine::io::add_source(s, "tone", audio, None, orion_model::FileFormat::Wav);
+    let audio_clip = orion_model::Clip::audio(s.new_clip_id(), "tone", source, 0, 0, 48_000);
     let id = audio_clip.id.0;
-    soundcraft_engine::edit::place_clip(s, track, audio_clip);
+    orion_engine::edit::place_clip(s, track, audio_clip);
     assert!(e.execute("midi.step_grid", &json!({"clip": id})).is_err(), "an audio clip is not a step grid");
     assert!(e.execute("midi.step_set", &json!({"clip": id, "pitch": 60, "step": 0, "on": true})).is_err());
 }
@@ -338,7 +338,7 @@ fn a_step_edit_maps_each_note_to_its_new_index() {
 /// The song ticks where notes of `pitch` start, with the clip's own start.
 fn heard_ticks(e: &mut Engine, clip: u64, pitch: u64) -> (i64, Vec<i64>) {
     let s = e.session();
-    let (_, c) = s.find_clip(soundcraft_model::ClipId(clip)).unwrap();
+    let (_, c) = s.find_clip(orion_model::ClipId(clip)).unwrap();
     let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
     (base, starts(e, clip, pitch).into_iter().map(|t| base + t).collect())
 }
@@ -411,7 +411,7 @@ fn a_note_hidden_past_the_clips_end_is_no_step() {
     e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 15 * SIXTEENTH + 200})).unwrap();
     // The clip now ends in the last step, ahead of that note.
     let end = e.session().tempo.tick_to_samples(15 * SIXTEENTH + 150, e.session().sample_rate);
-    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().length = end;
+    e.session_mut().find_clip_mut(orion_model::ClipId(clip)).unwrap().length = end;
     assert_eq!(e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"], json!([]));
     assert_eq!(set(&mut e, clip, 60, 15, true)["added"], 1, "the step gets a note that sounds");
     // As far out as a note can be.
@@ -502,7 +502,7 @@ fn an_exported_file_has_the_velocity_of_a_step() {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 2 * SIXTEENTH, "velocity": other})).unwrap();
         }
         e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": velocity})).unwrap();
-        let file = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+        let file = orion_midi::read_smf(&orion_engine::io::export_midi(&e, None).unwrap()).unwrap();
         let notes: Vec<u8> = file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| n.velocity).collect();
         assert_eq!(notes, [velocity]);
     }
@@ -578,7 +578,7 @@ fn quantizing_a_double_hit_leaves_a_hidden_note_hidden() {
     e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/16"})).unwrap();
     let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
     assert_eq!(g["rows"][0]["steps"], json!([{"step": 2, "velocity": 40}]));
-    let file = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+    let file = orion_midi::read_smf(&orion_engine::io::export_midi(&e, None).unwrap()).unwrap();
     let written: Vec<u8> = file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| n.velocity).collect();
     assert_eq!(written, [40]);
 }

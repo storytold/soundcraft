@@ -1,7 +1,7 @@
 //! Import Audio's Browse button lets the user select several files at once (#1089).
 use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
-use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog};
+use orion_ui_egui::{Services, SoundApp, dialogs::Dialog};
 use std::path::PathBuf;
 
 fn browse(picked: Vec<PathBuf>) -> Harness<'static, SoundApp> {
@@ -9,16 +9,15 @@ fn browse(picked: Vec<PathBuf>) -> Harness<'static, SoundApp> {
         assert_eq!(purpose, "file.import_audio");
         picked.clone()
     });
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services { pick_open_many: Some(pick_open_many), ..Default::default() });
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services { pick_open_many: Some(pick_open_many), ..Default::default() });
     assert!(app.dialogs.open_for_command(&app.engine, "file.import_audio"));
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h.get_by_label("Browse…").click();
     h.run_steps(1);

@@ -1,8 +1,8 @@
 //! `session.inspect` reports what the README promises: tracks, clips, mixer, markers and the last
 //! undo and redo labels, so two inspections taken around an edit show what the edit changed.
 
+use orion_engine::Engine;
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
 
 /// The engine's current `session.inspect` reply, with default (summary) detail.
 fn inspect(e: &mut Engine) -> Value {
@@ -74,14 +74,14 @@ fn the_technical_guide_describes_inspect_as_current_state() {
 /// Every track carries its clips and mixer fields, and the session lists its markers.
 #[test]
 fn inspect_reports_tracks_clips_mixer_and_markers() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     assert_reports_session_state(&inspect(&mut e));
 }
 
 /// Full detail reports the same state, and adds each insert's parameters.
 #[test]
 fn full_detail_reports_the_same_state_with_insert_params() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     e.execute("mix.volume", &json!({"track": "Kick", "db": -6.0})).unwrap();
     let summary = inspect(&mut e);
     let full = inspect_full(&mut e);
@@ -138,7 +138,7 @@ fn undo_moves_the_step_label_to_redo() {
 /// Inspecting is read-only: two calls in a row agree and add no undo step.
 #[test]
 fn inspecting_does_not_change_the_session_or_history() {
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let history = e.undo_history().len();
     let first = inspect(&mut e);
     let second = inspect(&mut e);

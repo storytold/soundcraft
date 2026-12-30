@@ -1,7 +1,7 @@
 //! End to end against the Audio Units Apple ships with macOS: scan → instantiate → params →
 //! process → state, plus an instrument playing a note. Skips (passes) when a unit is missing.
 
-use soundcraft_dsp::{Category, Plugin};
+use orion_dsp::{Category, Plugin};
 
 const LOWPASS: &str = "au:aufx:lpas:appl";
 const DELAY: &str = "au:aufx:dely:appl";
@@ -10,7 +10,7 @@ const DLS: &str = "au:aumu:dls :appl";
 const LIMITER: &str = "au:aufx:lmtr:appl";
 
 fn available(id: &str) -> bool {
-    let ok = soundcraft_au_host::scan().iter().any(|d| d.id == id);
+    let ok = orion_au_host::scan().iter().any(|d| d.id == id);
     if !ok {
         eprintln!("{id} not installed; skipping");
     }
@@ -47,14 +47,14 @@ fn run_tone(p: &mut dyn Plugin, freq: f32) -> f32 {
 
 #[test]
 fn scan_lists_apple_units() {
-    let all = soundcraft_au_host::scan();
-    if std::env::var_os("SOUNDCRAFT_AU_APPLE_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    let all = orion_au_host::scan();
+    if std::env::var_os("ORION_AU_APPLE_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
         assert!(!all.is_empty(), "the isolated scan found no built-in Audio Unit");
         assert!(all.iter().all(|d| d.manufacturer == "appl"), "{all:?}");
     }
     for d in &all {
-        assert!(d.id.starts_with(soundcraft_au_host::ID_PREFIX), "{d:?}");
-        assert_eq!(soundcraft_au_host::parse_id(&d.id).map(|(t, s, m)| soundcraft_au_host::format_id(t, s, m)), Some(d.id.clone()));
+        assert!(d.id.starts_with(orion_au_host::ID_PREFIX), "{d:?}");
+        assert_eq!(orion_au_host::parse_id(&d.id).map(|(t, s, m)| orion_au_host::format_id(t, s, m)), Some(d.id.clone()));
         assert_eq!(d.is_instrument, d.component_type == "aumu");
     }
     if let Some(d) = all.iter().find(|d| d.id == LOWPASS) {
@@ -67,7 +67,7 @@ fn scan_lists_apple_units() {
         assert!(d.is_instrument);
         assert_eq!(d.category, Category::Instrument);
     }
-    assert_eq!(soundcraft_au_host::rescan().len(), all.len());
+    assert_eq!(orion_au_host::rescan().len(), all.len());
 }
 
 #[test]
@@ -75,12 +75,12 @@ fn lowpass_attenuates_highs() {
     if !available(LOWPASS) {
         return;
     }
-    let info = soundcraft_au_host::plugin_info(LOWPASS).unwrap();
+    let info = orion_au_host::plugin_info(LOWPASS).unwrap();
     assert_eq!(info.id, LOWPASS);
     assert!(!info.params.is_empty(), "AULowpass has a cutoff");
-    let mut p = soundcraft_au_host::create(LOWPASS).unwrap();
+    let mut p = orion_au_host::create(LOWPASS).unwrap();
     p.prepare(48_000.0, 512, 2);
-    let cutoff = info.params.iter().find(|q| q.unit == soundcraft_dsp::Unit::Hz).unwrap();
+    let cutoff = info.params.iter().find(|q| q.unit == orion_dsp::Unit::Hz).unwrap();
     assert!(p.set_param(cutoff.id, 500.0));
     assert!((p.param(cutoff.id).unwrap() - 500.0).abs() < 1e-3);
     assert!(!p.set_param("999999", 1.0));
@@ -112,7 +112,7 @@ fn parameter_text_round_trips_through_an_apple_unit() {
     if !available(DELAY) {
         return;
     }
-    let mut p = soundcraft_au_host::create(DELAY).unwrap();
+    let mut p = orion_au_host::create(DELAY).unwrap();
     let candidates: Vec<_> = p.info().params.iter().map(|param| (param.id, param.default, param.min, param.max)).collect();
     let Some((id, value, min, max, text)) =
         candidates.into_iter().find_map(|(id, value, min, max)| p.value_text(id, value).map(|text| (id, value, min, max, text)))
@@ -144,9 +144,9 @@ fn state_reader_reads_while_another_thread_renders() {
     if !available(LOWPASS) {
         return;
     }
-    let info = soundcraft_au_host::plugin_info(LOWPASS).unwrap();
-    let cutoff = info.params.iter().find(|q| q.unit == soundcraft_dsp::Unit::Hz).unwrap();
-    let mut p = soundcraft_au_host::create(LOWPASS).unwrap();
+    let info = orion_au_host::plugin_info(LOWPASS).unwrap();
+    let cutoff = info.params.iter().find(|q| q.unit == orion_dsp::Unit::Hz).unwrap();
+    let mut p = orion_au_host::create(LOWPASS).unwrap();
     p.prepare(48_000.0, 512, 2);
     assert!(p.set_param(cutoff.id, 500.0));
     let mut reader = p.state_reader().expect("every unit has a ClassInfo");
@@ -162,7 +162,7 @@ fn state_reader_reads_while_another_thread_renders() {
     let p = audio.join().unwrap();
     let state = reader.save_state().expect("ClassInfo");
     drop(p);
-    let mut q = soundcraft_au_host::create(LOWPASS).unwrap();
+    let mut q = orion_au_host::create(LOWPASS).unwrap();
     assert_eq!(reader.save_state(), None);
     assert!(q.load_state(&state));
     assert!((q.param(cutoff.id).unwrap() - 500.0).abs() < 1.0, "{:?}", q.param(cutoff.id));
@@ -175,12 +175,12 @@ fn an_editor_takes_the_values_of_the_host_and_says_so() {
     if !available(DELAY) {
         return;
     }
-    let mut p = soundcraft_au_host::instantiate(DELAY).unwrap();
+    let mut p = orion_au_host::instantiate(DELAY).unwrap();
     let mut editor = p.editor().expect("AUDelay has a view");
     let mix = p.info().params.first().unwrap();
     editor.set_param(mix.id, 25.0);
     assert!(editor.idle().is_empty(), "a value of the host is not reported back as an edit");
-    let mut copy = soundcraft_au_host::create(DELAY).unwrap();
+    let mut copy = orion_au_host::create(DELAY).unwrap();
     assert!(copy.load_state(&p.save_state().unwrap()));
     assert_eq!(copy.param(mix.id), Some(25.0), "the unit has the value");
     assert!(editor.shows_host_values());
@@ -191,7 +191,7 @@ fn delay_runs_mono_stereo_and_odd_blocks() {
     if !available(DELAY) {
         return;
     }
-    let mut p = soundcraft_au_host::instantiate(DELAY).unwrap();
+    let mut p = orion_au_host::instantiate(DELAY).unwrap();
     for (ch, block) in [(2usize, 1024usize), (1, 300), (2, 5000)] {
         p.prepare(44_100.0, block, ch);
         let mut io: Vec<Vec<f32>> = (0..ch).map(|_| sine(440.0, 44_100.0, block, 0)).collect();
@@ -217,7 +217,7 @@ fn dls_synth_plays_a_note() {
     if !available(DLS) {
         return;
     }
-    let mut p = match soundcraft_au_host::instantiate(DLS) {
+    let mut p = match orion_au_host::instantiate(DLS) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("DLSMusicDevice unavailable: {e}");
@@ -274,8 +274,8 @@ fn dls_synth_plays_a_note() {
     assert!(full > 1e-3 && muted < full * 0.01, "volume 127: {full}, volume 0: {muted}");
 }
 
-fn attack_time() -> &'static soundcraft_dsp::ParamInfo {
-    let info = soundcraft_au_host::plugin_info(LIMITER).unwrap();
+fn attack_time() -> &'static orion_dsp::ParamInfo {
+    let info = orion_au_host::plugin_info(LIMITER).unwrap();
     info.params.iter().find(|q| q.name.to_lowercase().contains("attack")).expect("AUPeakLimiter has an attack time")
 }
 
@@ -301,7 +301,7 @@ fn a_latency_that_follows_a_setting_is_read_again_between_blocks() {
         return;
     }
     let attack = attack_time();
-    let mut p = soundcraft_au_host::create(LIMITER).unwrap();
+    let mut p = orion_au_host::create(LIMITER).unwrap();
     p.prepare(48_000.0, 512, 2);
     let short = p.latency();
     assert_eq!(click_delay(p.as_mut()), short);
@@ -322,7 +322,7 @@ fn the_editor_handle_brings_a_new_latency_to_the_playing_instance() {
         return;
     }
     let attack = attack_time();
-    let mut p = soundcraft_au_host::create(LIMITER).unwrap();
+    let mut p = orion_au_host::create(LIMITER).unwrap();
     p.prepare(48_000.0, 512, 2);
     let mut ed = p.editor().expect("handle");
     let short = p.latency();

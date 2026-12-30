@@ -1,7 +1,7 @@
 use crate::overview::{self, Keep, Kept, Overview, OverviewStore};
 use craft_audio::peak_file::PeakLevels;
 use craft_audio::{AudioBuffer, CodecId, Container, DecodeOptions, Decoder};
-use soundcraft_model::SourceAudio;
+use orion_model::SourceAudio;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
@@ -942,7 +942,7 @@ fn ensure_worker() -> bool {
     }
     let mut started = lock(&WORKER);
     if !*started {
-        *started = std::thread::Builder::new().name("soundcraft-stream".into()).spawn(worker).is_ok();
+        *started = std::thread::Builder::new().name("orion-stream".into()).spawn(worker).is_ok();
     }
     *started
 }
@@ -964,34 +964,34 @@ fn reap(registry: &RwLock<Streams>) {
 }
 
 /// Blocks that offline reads of the streamed sources in `s` could not get from their files.
-pub fn read_failures(s: &soundcraft_model::Session) -> u64 {
+pub fn read_failures(s: &orion_model::Session) -> u64 {
     read_failures_in(s, None)
 }
 
 /// [`read_failures`] of the sources of the clips that play in `range` only (all clips for
 /// `None`), so a failed read of another clip (an export running at the same time) is not
 /// counted against a render of `range`.
-pub fn read_failures_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> u64 {
+pub fn read_failures_in(s: &orion_model::Session, range: Option<orion_time::Range>) -> u64 {
     sources_in(s, range).into_iter().filter_map(|id| s.pool.get(id)).filter_map(|a| streamed(a)).map(|st| st.read_failures()).sum()
 }
 
 /// Errors on the sources read by a single track's offline render.
-pub fn track_read_failures(s: &soundcraft_model::Session, track: soundcraft_model::TrackId, range: soundcraft_time::Range) -> u64 {
+pub fn track_read_failures(s: &orion_model::Session, track: orion_model::TrackId, range: orion_time::Range) -> u64 {
     let Some(track) = s.track(track) else { return 0 };
     let sources: std::collections::BTreeSet<_> =
-        track.clips().iter().filter(|clip| !clip.muted && clip.range().overlaps(&range)).filter_map(soundcraft_model::Clip::source).collect();
+        track.clips().iter().filter(|clip| !clip.muted && clip.range().overlaps(&range)).filter_map(orion_model::Clip::source).collect();
     sources.into_iter().filter_map(|id| s.pool.get(id)).filter_map(|a| streamed(a)).map(|st| st.read_failures()).sum()
 }
 
 /// The read failures of each streamed source in `s` so far, for [`read_failures_since`].
-pub fn read_failures_by_source(s: &soundcraft_model::Session) -> Vec<(soundcraft_model::SourceId, u64)> {
+pub fn read_failures_by_source(s: &orion_model::Session) -> Vec<(orion_model::SourceId, u64)> {
     sources_in(s, None).into_iter().filter_map(|id| Some((id, streamed(s.pool.get(id)?)?.read_failures()))).collect()
 }
 
 /// The read failures since `before` ([`read_failures_by_source`]) of the sources of the clips
 /// that play in `range`. Unlike comparing two [`read_failures_in`] counts, the span may grow
 /// between the two calls: a source it takes in later is compared with its own earlier count.
-pub fn read_failures_since(s: &soundcraft_model::Session, range: soundcraft_time::Range, before: &[(soundcraft_model::SourceId, u64)]) -> u64 {
+pub fn read_failures_since(s: &orion_model::Session, range: orion_time::Range, before: &[(orion_model::SourceId, u64)]) -> u64 {
     sources_in(s, Some(range))
         .into_iter()
         .filter_map(|id| {
@@ -1002,13 +1002,13 @@ pub fn read_failures_since(s: &soundcraft_model::Session, range: soundcraft_time
         .sum()
 }
 
-fn sources_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
+fn sources_in(s: &orion_model::Session, range: Option<orion_time::Range>) -> std::collections::BTreeSet<orion_model::SourceId> {
     s.tracks
         .iter()
         .flat_map(|t| t.clips())
         .filter(|c| range.is_none_or(|r| c.range().overlaps(&r)))
         .filter_map(|c| match c.content {
-            soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
+            orion_model::ClipContent::Audio { source, .. } => Some(source),
             _ => None,
         })
         .collect()
@@ -1060,7 +1060,7 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 /// where it starts and where a loop starts again. Then reads the cued blocks on this thread,
 /// every stream's first block before any stream's next one, for up to [`CUE_READ_BUDGET`]; the
 /// worker reads the rest, the most urgent first.
-pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) {
+pub fn cue_streams(s: &orion_model::Session, positions: &[orion_time::Samples]) {
     // The registry is let go of before any file is read: a registry writer waiting meanwhile
     // would keep the audio thread from every stream.
     let cued: Vec<(Arc<StreamedAudio>, u64)> = {
@@ -1079,7 +1079,7 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
         for (n, &pos) in positions.iter().enumerate() {
             for t in &s.tracks {
                 for c in t.clips() {
-                    let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
+                    let orion_model::ClipContent::Audio { source, offset } = c.content else { continue };
                     if pos >= c.end() || c.start > pos.saturating_add((AHEAD * STREAM_BLOCK as u64) as i64) {
                         continue;
                     }
@@ -1133,7 +1133,7 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
 /// without a gap. `loop_start` is where a loop starts again: a stream with nothing cued yet keeps
 /// that place cached too. Muted clips and inactive tracks are not read, as nothing plays them,
 /// and a stream that can't be read is tried once, not at every edit. What is cached already costs a look-up.
-pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples, loop_start: Option<soundcraft_time::Samples>) {
+pub fn prime_streams(s: &orion_model::Session, at: orion_time::Samples, loop_start: Option<orion_time::Samples>) {
     // As in [`cue_streams`], the registry is let go of before any file is read.
     let mut wanted: Vec<(Arc<StreamedAudio>, u64)> = Vec::new();
     // The streams this call cues: each clip of one takes a slot of its own, while there is one.
@@ -1146,7 +1146,7 @@ pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples
         for (pos, looped) in std::iter::once((at, false)).chain(loop_start.map(|l| (l, true))) {
             let clips = s.tracks.iter().filter(|t| !t.inactive).flat_map(|t| t.clips()).filter(|c| !c.muted);
             for c in clips.filter(|c| c.start < pos.saturating_add(STREAM_BLOCK as i64) && pos < c.end()) {
-                let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
+                let orion_model::ClipContent::Audio { source, offset } = c.content else { continue };
                 let Some(st) = s.pool.get(source).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) else { continue };
                 let frame = clip_frame(c, offset, pos);
                 if looped {
@@ -1184,7 +1184,7 @@ pub fn prime_streams(s: &soundcraft_model::Session, at: soundcraft_time::Samples
 
 /// The frame of its source that `c`, which starts at `offset` in it, plays at `pos` (its first
 /// one before the clip starts).
-fn clip_frame(c: &soundcraft_model::Clip, offset: soundcraft_time::Samples, pos: soundcraft_time::Samples) -> u64 {
+fn clip_frame(c: &orion_model::Clip, offset: orion_time::Samples, pos: orion_time::Samples) -> u64 {
     let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
     let rel = pos.saturating_sub(c.start).max(0) as f64 / stretch;
     (offset as f64 + rel).max(0.0) as u64
@@ -1506,8 +1506,8 @@ pub(crate) fn render_round() -> u64 {
 
 /// Lets the worker read the first blocks of `clip` before it starts playing: called on the
 /// audio thread for a clip that starts within a block after the one being rendered.
-pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip) {
-    let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
+pub(crate) fn hint_upcoming(s: &orion_model::Session, clip: &orion_model::Clip) {
+    let orion_model::ClipContent::Audio { source, offset } = clip.content else { return };
     let Some(audio) = s.pool.get(source).filter(|a| is_stub(a)) else { return };
     if !crate::on_audio_thread() {
         return;
@@ -1558,8 +1558,8 @@ mod tests {
     use super::*;
     use crate::{render_clips, render_range};
     use craft_audio::{BitDepth, EncodeFormat, EncodeOptions};
-    use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
-    use soundcraft_time::Range;
+    use orion_model::{ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
+    use orion_time::Range;
 
     const FRAMES: usize = 3 * STREAM_BLOCK + 777;
 
@@ -1567,7 +1567,7 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            let dir = std::env::temp_dir().join(format!("soundcraft-mix-stream-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("orion-mix-stream-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Scratch(dir)
@@ -2460,7 +2460,7 @@ mod tests {
         let mut pair = disk.clone();
         let clips = &mut pair.track_mut(t).unwrap().playlist_mut().unwrap().clips;
         let mut other = clips[1].clone();
-        let soundcraft_model::ClipContent::Audio { offset, .. } = &mut other.content else { panic!("not audio") };
+        let orion_model::ClipContent::Audio { offset, .. } = &mut other.content else { panic!("not audio") };
         *offset = 0;
         clips.push(other);
         clear_cache(&st);
@@ -2470,7 +2470,7 @@ mod tests {
         assert_eq!(cued, 2, "one clip left the other without its loop start");
         let start = 4 * STREAM_BLOCK as i64;
         for c in pair.track(t).unwrap().clips().iter().filter(|c| c.start <= start && start < c.end()) {
-            let soundcraft_model::ClipContent::Audio { offset, .. } = c.content else { panic!("not audio") };
+            let orion_model::ClipContent::Audio { offset, .. } = c.content else { panic!("not audio") };
             let block = clip_frame(c, offset, start) / STREAM_BLOCK as u64;
             assert!(lock(&st.cache).find(block).is_some(), "the loop start in block {block} was not read");
         }
@@ -2713,7 +2713,7 @@ mod tests {
         let moved = 36;
         let first = s.tracks[0].id;
         if let Some(pl) = s.track_mut(first).and_then(|t| t.playlist_mut()) {
-            pl.clips[0].content = soundcraft_model::ClipContent::Audio { source: SourceId(7), offset: block_offset(moved) };
+            pl.clips[0].content = orion_model::ClipContent::Audio { source: SourceId(7), offset: block_offset(moved) };
         }
         let hinted = Arc::clone(&st);
         render_until(s, 0, move || hinted.wanted().contains(&moved));

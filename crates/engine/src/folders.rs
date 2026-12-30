@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use soundcraft_model::{Session, TrackId};
+use orion_model::{Session, TrackId};
 
 /// Whether `track` sits inside `folder`, directly or through nested folders.
 pub fn is_inside(s: &Session, track: TrackId, folder: TrackId) -> bool {

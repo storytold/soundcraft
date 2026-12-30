@@ -1,6 +1,6 @@
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, built_in_text, json, pos2, vec2};
-use soundcraft_engine::pack::{Kind, built_ins};
+use orion_engine::pack::{Kind, built_ins};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
 /// Bypass, removal, moving and copying, and the plugins by category and format. On an instrument
@@ -72,14 +72,14 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
             }
         });
     }
-    if soundcraft_engine::pack::in_use()
+    if orion_engine::pack::in_use()
         && let Some(p) = crate::pack::menus(ui, |kind| kind != Kind::Instrument)
         && let Some(plugin) = app.pack_id(p)
     {
         pick_insert(app, ui, id, slot, &plugin);
         return;
     }
-    let mut cats: Vec<soundcraft_dsp::Category> = Vec::new();
+    let mut cats: Vec<orion_dsp::Category> = Vec::new();
     for p in built_ins() {
         if !p.is_instrument && !marks.hidden(p.id) && !cats.contains(&p.category) {
             cats.push(p.category);
@@ -104,7 +104,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
 /// they were when the menu opened or a host finished its first scan. Hidden plugins are left out of the menus'
 /// lists but still found by their search.
 pub(super) struct MenuMarks {
-    marks: soundcraft_engine::plugin_catalog::SavedMarks,
+    marks: orion_engine::plugin_catalog::SavedMarks,
     hosts: std::sync::Arc<HostLists>,
     /// How Preferences has the menus organized.
     by: usize,
@@ -144,18 +144,18 @@ struct HostLists {
 }
 
 fn generations() -> (u64, u64) {
-    (soundcraft_clap_host::published_version(), soundcraft_vst3_host::published_version())
+    (orion_clap_host::published_version(), orion_vst3_host::published_version())
 }
 
 impl HostLists {
     fn clap() -> Option<Vec<Hosted>> {
-        soundcraft_clap_host::cached().map(|l| {
+        orion_clap_host::cached().map(|l| {
             l.into_iter().map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor, instrument: d.is_instrument, format: "CLAP" }).collect()
         })
     }
 
     fn vst3() -> Option<Vec<Hosted>> {
-        soundcraft_vst3_host::cached().map(|l| {
+        orion_vst3_host::cached().map(|l| {
             l.into_iter().map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor, instrument: d.is_instrument, format: "VST3" }).collect()
         })
     }
@@ -163,7 +163,7 @@ impl HostLists {
     /// The hosts' lists; Audio Units only while `au_on` (listing them reads the system's component list).
     fn read(au_on: bool) -> Self {
         let au = if cfg!(target_os = "macos") && au_on {
-            soundcraft_au_host::scan()
+            orion_au_host::scan()
                 .into_iter()
                 .map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor, instrument: d.is_instrument, format: "AU" })
                 .collect()
@@ -200,7 +200,7 @@ impl MenuMarks {
             }
             None => {
                 let _ = app.engine.execute("plugins.list", &json!({}));
-                let au_on = app.engine.plugin_marks().format_on(soundcraft_engine::plugin_catalog::Format::Au);
+                let au_on = app.engine.plugin_marks().format_on(orion_engine::plugin_catalog::Format::Au);
                 let h = std::sync::Arc::new(HostLists::read(au_on));
                 ui.data_mut(|d| d.insert_temp(key, h.clone()));
                 h
@@ -215,7 +215,7 @@ impl MenuMarks {
 
     /// Whether a host's format (as the menus name it) is switched on; a plugin of one switched off isn't offered.
     fn on(&self, format: &str) -> bool {
-        use soundcraft_engine::plugin_catalog::Format;
+        use orion_engine::plugin_catalog::Format;
         let format = match format {
             "CLAP" => Format::Clap,
             "VST3" => Format::Vst3,
@@ -291,7 +291,7 @@ pub(crate) fn own_effects(app: &mut SoundApp, ui: &mut Ui) -> Option<String> {
     }
     let picked = favorites(ui, &marks, false);
     // The menu has the built-in plugins in a submenu of their own.
-    hosted_menus_without(ui, false, &marks, soundcraft_engine::pack::holds).or(picked)
+    hosted_menus_without(ui, false, &marks, orion_engine::pack::holds).or(picked)
 }
 
 /// `Move to` and `Copy to`: each lists the tracks the Mix window shows, and each track its insert
@@ -347,7 +347,7 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
 /// (until something is typed) its instrument's editor and the built-in, CLAP, VST3 and Audio Units
 /// instruments.
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
-    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let slot = orion_mix::INSTRUMENT_SLOT;
     let mut search = MenuSearch::show(ui, egui::Id::unique(("instrument-search", id.0)), crate::localization::text("Search instruments…"));
     let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
     if search.typing() {
@@ -360,7 +360,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let current = app.engine.session().track(id).and_then(|t| t.instrument.clone());
     if let Some(info) = current.as_ref().and_then(|i| plugin_info(&i.plugin)) {
         ui.label(egui::RichText::new(built_in_text(info, info.name)).strong());
-        if current.as_ref().is_some_and(|i| !soundcraft_mix::is_third_party(&i.plugin))
+        if current.as_ref().is_some_and(|i| !orion_mix::is_third_party(&i.plugin))
             && ui.button(crate::localization::text("Edit Parameters…")).clicked()
         {
             app.show_plugin_window((id, slot), false);
@@ -397,7 +397,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             }
         }
     });
-    if soundcraft_engine::pack::in_use()
+    if orion_engine::pack::in_use()
         && let Some(p) = crate::pack::menus(ui, |kind| kind == Kind::Instrument)
     {
         picked = app.pack_id(p);
@@ -465,10 +465,10 @@ pub(crate) enum Kept {
 /// with no live instance is made again.
 pub(crate) fn keep_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str) -> Option<Kept> {
     let track = app.engine.session().track(id)?;
-    let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+    let instrument = slot == orion_mix::INSTRUMENT_SLOT;
     let held = if instrument { track.instrument.as_ref() } else { track.mixer.inserts.get(slot)?.as_ref() };
     let held = held.filter(|i| i.plugin == plugin)?;
-    let dead = soundcraft_mix::is_third_party(plugin) && app.player.as_ref().is_some_and(|p| p.state_generation(id, slot).is_none());
+    let dead = orion_mix::is_third_party(plugin) && app.player.as_ref().is_some_and(|p| p.state_generation(id, slot).is_none());
     if !dead {
         return Some(Kept::Running);
     }
@@ -490,7 +490,7 @@ pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
 }
 
 pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
-    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let slot = orion_mix::INSTRUMENT_SLOT;
     if let Some(kept) = keep_held(app, id, slot, plugin) {
         let name = plugin_info(plugin).map_or(plugin, |p| built_in_text(p, p.name));
         let track = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
@@ -603,7 +603,7 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
 /// order the single-kind picker uses.
 #[derive(Default)]
 struct SearchSide<'a> {
-    built_in: Vec<&'static soundcraft_dsp::PluginInfo>,
+    built_in: Vec<&'static orion_dsp::PluginInfo>,
     hosted: Vec<&'a Hosted>,
     order: Vec<(bool, usize)>,
     favorites: usize,
@@ -611,7 +611,7 @@ struct SearchSide<'a> {
 
 impl<'a> SearchSide<'a> {
     fn matches(search: &MenuSearch, instruments: bool, marks: &'a MenuMarks) -> Self {
-        let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
+        let mut built_in: Vec<&orion_dsp::PluginInfo> =
             built_ins().filter(|p| p.is_instrument == instruments && (search.matches(p.name) || search.matches(built_in_text(p, p.name)))).collect();
         built_in.sort_by_cached_key(|p| built_in_text(p, p.name).to_lowercase());
         marks.arrange(&mut built_in, |p| p.id, true);
@@ -712,30 +712,16 @@ fn plugin_search_kinds(
         // The note is on screen before the click. The click still closes this menu; reopening it
         // shows the progress or the list. The scan itself runs in the background, or, without
         // helper processes, on this thread after the note has been shown.
-        if (clap && soundcraft_clap_host::scans_in_process()) || (vst3 && soundcraft_vst3_host::scans_in_process()) {
+        if (clap && orion_clap_host::scans_in_process()) || (vst3 && orion_vst3_host::scans_in_process()) {
             ui.label(in_process_scan_note());
         }
         ui.horizontal(|ui| {
-            scan_button(
-                ui,
-                clap,
-                crate::localization::text("Scan CLAP"),
-                soundcraft_clap_host::scan_running(),
-                soundcraft_clap_host::scan_progress(),
-                || {
-                    soundcraft_clap_host::scan_in_background();
-                },
-            );
-            scan_button(
-                ui,
-                vst3,
-                crate::localization::text("Scan VST3"),
-                soundcraft_vst3_host::scan_running(),
-                soundcraft_vst3_host::scan_progress(),
-                || {
-                    soundcraft_vst3_host::scan_in_background();
-                },
-            );
+            scan_button(ui, clap, crate::localization::text("Scan CLAP"), orion_clap_host::scan_running(), orion_clap_host::scan_progress(), || {
+                orion_clap_host::scan_in_background();
+            });
+            scan_button(ui, vst3, crate::localization::text("Scan VST3"), orion_vst3_host::scan_running(), orion_vst3_host::scan_progress(), || {
+                orion_vst3_host::scan_in_background();
+            });
         });
     }
     search.remember(ui, &ids);
@@ -904,11 +890,11 @@ fn hosted_menus_without(ui: &mut Ui, instruments: bool, marks: &MenuMarks, elsew
             ui,
             crate::localization::text("CLAP"),
             marks.hosts.clap.as_ref(),
-            soundcraft_clap_host::scans_in_process() && !soundcraft_clap_host::is_scanned(),
+            orion_clap_host::scans_in_process() && !orion_clap_host::is_scanned(),
             "Scan CLAP",
-            || match soundcraft_clap_host::scan_in_background() {
-                soundcraft_clap_host::ScanState::Ready(_) => (0, 0),
-                soundcraft_clap_host::ScanState::Scanning { done, total } => (done, total),
+            || match orion_clap_host::scan_in_background() {
+                orion_clap_host::ScanState::Ready(_) => (0, 0),
+                orion_clap_host::ScanState::Scanning { done, total } => (done, total),
             },
             "No CLAP plugins found",
         );
@@ -918,11 +904,11 @@ fn hosted_menus_without(ui: &mut Ui, instruments: bool, marks: &MenuMarks, elsew
             ui,
             crate::localization::text("VST3"),
             marks.hosts.vst3.as_ref(),
-            soundcraft_vst3_host::scans_in_process() && !soundcraft_vst3_host::is_scanned(),
+            orion_vst3_host::scans_in_process() && !orion_vst3_host::is_scanned(),
             "Scan VST3",
-            || match soundcraft_vst3_host::scan_in_background() {
-                soundcraft_vst3_host::ScanState::Ready(_) => (0, 0),
-                soundcraft_vst3_host::ScanState::Scanning { done, total } => (done, total),
+            || match orion_vst3_host::scan_in_background() {
+                orion_vst3_host::ScanState::Ready(_) => (0, 0),
+                orion_vst3_host::ScanState::Scanning { done, total } => (done, total),
             },
             "No VST3 plugins found",
         );
@@ -975,19 +961,12 @@ fn scan_button(ui: &mut Ui, missing: bool, label: &str, running: bool, progress:
 
 /// The control for a menu that needs the VST3 list before there is one (Track › ARA Plugins).
 pub(crate) fn scan_vst3_button(ui: &mut Ui) {
-    if soundcraft_vst3_host::scans_in_process() {
+    if orion_vst3_host::scans_in_process() {
         ui.label(in_process_scan_note());
     }
-    scan_button(
-        ui,
-        true,
-        crate::localization::text("Scan VST3"),
-        soundcraft_vst3_host::scan_running(),
-        soundcraft_vst3_host::scan_progress(),
-        || {
-            soundcraft_vst3_host::scan_in_background();
-        },
-    );
+    scan_button(ui, true, crate::localization::text("Scan VST3"), orion_vst3_host::scan_running(), orion_vst3_host::scan_progress(), || {
+        orion_vst3_host::scan_in_background();
+    });
 }
 
 /// How often a scan's progress is redrawn while it runs.
@@ -1008,7 +987,7 @@ fn vendor_menus(ui: &mut Ui, mut list: Vec<&Hosted>, none: &str, by: usize) -> O
     }
     let maker = |p: &Hosted| if p.vendor.is_empty() { crate::localization::text("Unknown vendor").to_string() } else { p.vendor.clone() };
     let category = |p: &Hosted| {
-        let id = plugin_info(&p.id).map_or("other", |info| soundcraft_engine::plugin_catalog::category_id(info.category));
+        let id = plugin_info(&p.id).map_or("other", |info| orion_engine::plugin_catalog::category_id(info.category));
         crate::localization::text(crate::plugin_manager::category_label(id)).to_string()
     };
     // Preferences › Organize Plugin Menus By.
@@ -1044,11 +1023,11 @@ fn plugin_level(ui: &mut Ui, list: &[(Vec<String>, &Hosted)], depth: usize) -> O
 
 /// A built-in plugin's description, else a hosted CLAP (`clap:<id>`), VST3 (`vst3:<class id>`) or
 /// Audio Unit (`au:<type>:<subtype>:<manufacturer>`) plugin's.
-pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
-    soundcraft_dsp::plugin_info(id)
-        .or_else(|| soundcraft_clap_host::plugin_info(id))
-        .or_else(|| soundcraft_vst3_host::plugin_info(id))
-        .or_else(|| soundcraft_au_host::plugin_info(id))
+pub fn plugin_info(id: &str) -> Option<&'static orion_dsp::PluginInfo> {
+    orion_dsp::plugin_info(id)
+        .or_else(|| orion_clap_host::plugin_info(id))
+        .or_else(|| orion_vst3_host::plugin_info(id))
+        .or_else(|| orion_au_host::plugin_info(id))
 }
 
 #[cfg(test)]
@@ -1079,7 +1058,7 @@ mod tests {
 
     #[test]
     fn a_held_plugin_picked_again_is_reloaded_only_when_it_has_no_instance() {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
         let track = engine.session().tracks[0].id;
         for slot in [0, 1, 2] {
@@ -1090,7 +1069,7 @@ mod tests {
             let ins = engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap();
             (ins.plugin, ins.state) = (missing.into(), Some(state.into()));
         }
-        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        let player = orion_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
         let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
         let before = app.engine.session().tracks[0].mixer.inserts.clone();
         let generation = |app: &crate::SoundApp, slot| app.engine.state_generation(track, slot);
@@ -1109,16 +1088,16 @@ mod tests {
 
     #[test]
     fn a_held_instrument_picked_again_is_reloaded_when_it_has_no_instance() {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap();
         let track = engine.session().tracks[0].id;
         engine.execute("mix.instrument", &json!({"track": track.0, "plugin": "sampler"})).unwrap();
         let missing = "au:no.such.plugin";
         let ins = engine.session_mut().tracks[0].instrument.as_mut().unwrap();
         (ins.plugin, ins.state) = (missing.into(), Some("c3RhdGU=".into()));
-        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        let player = orion_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
         let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
-        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let slot = orion_mix::INSTRUMENT_SLOT;
         let (before, was) = (app.engine.session().tracks[0].instrument.clone(), app.engine.state_generation(track, slot));
         pick_instrument(&mut app, track, missing);
         assert_ne!(app.engine.state_generation(track, slot), was, "made again: {}", app.ui.status);

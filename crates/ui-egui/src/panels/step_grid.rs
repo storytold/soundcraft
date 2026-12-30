@@ -6,14 +6,14 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Event, EventFilter, Id, Key, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo, pos2, vec2};
+use orion_midi::Note;
+use orion_model::{ClipContent, ClipId};
 use serde_json::{Value, json};
-use soundcraft_midi::Note;
-use soundcraft_model::{ClipContent, ClipId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The length of a step in ticks: a sixteenth, the grid `midi.step_grid` and `midi.step_set` use by default.
-const STEP_TICKS: i64 = soundcraft_time::TICKS_PER_QUARTER / 4;
+const STEP_TICKS: i64 = orion_time::TICKS_PER_QUARTER / 4;
 /// Steps shown at once. A page is a fixed run of steps, not a bar: the meter may differ from 4/4.
 const PAGE: i64 = 16;
 /// Steps in a beat: they are set apart from the next beat's.
@@ -34,11 +34,11 @@ const LANE_SPACE: f32 = LANE_HEIGHT + 4.0;
 const DEFAULT_ROWS: [u8; 8] = [36, 38, 39, 41, 42, 45, 46, 49];
 
 /// The row label: the General MIDI percussion name with the note name, or the note name alone.
-/// Names come from `soundcraft_midi`.
+/// Names come from `orion_midi`.
 fn row_name(pitch: u8) -> String {
-    match soundcraft_midi::gm_drum_name(pitch) {
-        Some(name) => format!("{} ({})", crate::localization::text(name), soundcraft_midi::note_name(pitch)),
-        None => soundcraft_midi::note_name(pitch),
+    match orion_midi::gm_drum_name(pitch) {
+        Some(name) => format!("{} ({})", crate::localization::text(name), orion_midi::note_name(pitch)),
+        None => orion_midi::note_name(pitch),
     }
 }
 
@@ -124,7 +124,7 @@ fn grid(app: &mut SoundApp, ctx: &egui::Context, clip: u64) -> Result<Arc<Grid>,
 }
 
 /// The step the transport is on, while it plays, in a grid whose step 0 starts `origin` ticks after the clip.
-fn playing_step(app: &SoundApp, clip: soundcraft_model::ClipId, steps: i64, origin: i64) -> Option<i64> {
+fn playing_step(app: &SoundApp, clip: orion_model::ClipId, steps: i64, origin: i64) -> Option<i64> {
     if !app.is_playing() {
         return None;
     }

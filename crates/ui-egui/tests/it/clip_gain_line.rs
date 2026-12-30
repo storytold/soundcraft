@@ -1,8 +1,8 @@
 //! Editing the clip gain line with the mouse in the Clip Gain track view.
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use orion_model::ClipId;
+use orion_ui_egui::{Services, SoundApp, edit_window};
 use serde_json::json;
-use soundcraft_model::ClipId;
-use soundcraft_ui_egui::{Services, SoundApp, edit_window};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, modifiers: Modifiers, mut events: Vec<Event>) {
     events.insert(0, Event::ModifiersChanged(modifiers));
@@ -51,12 +51,12 @@ fn breakpoints(app: &SoundApp, clip: ClipId) -> usize {
 
 #[test]
 fn the_gain_line_takes_clicks_drags_and_alt_clicks_in_the_clip_gain_view() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("track.height", json!({"tracks": ["Kick"], "height": "large"})).unwrap();
     app.run("track.view", json!({"tracks": ["Kick"], "view": "clip_gain"})).unwrap();
     app.run("view.clip_gain_line", json!({"value": true})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     frame(&ctx, &mut app, Modifiers::NONE, vec![]);
     frame(&ctx, &mut app, Modifiers::NONE, vec![]);
     let s = app.engine.session().clone();
@@ -107,7 +107,7 @@ fn the_gain_line_takes_clicks_drags_and_alt_clicks_in_the_clip_gain_view() {
 struct Kick {
     app: SoundApp,
     ctx: egui::Context,
-    clip: soundcraft_model::Clip,
+    clip: orion_model::Clip,
     lane: Rect,
     tl: Rect,
     x0: f32,
@@ -115,12 +115,12 @@ struct Kick {
 }
 
 fn kick() -> Kick {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("track.height", json!({"tracks": ["Kick"], "height": "large"})).unwrap();
     app.run("track.view", json!({"tracks": ["Kick"], "view": "clip_gain"})).unwrap();
     app.run("view.clip_gain_line", json!({"value": true})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     frame(&ctx, &mut app, Modifiers::NONE, vec![]);
     frame(&ctx, &mut app, Modifiers::NONE, vec![]);
     let s = app.engine.session().clone();

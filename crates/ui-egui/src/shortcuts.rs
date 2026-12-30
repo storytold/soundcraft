@@ -5,9 +5,9 @@ use crate::dialogs::Dialog;
 use crate::keymap::keeps_default;
 use crate::{MainWindow, SoundApp};
 use egui::{Key, Modifiers};
+use orion_model::{ClipId, TrackId};
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_model::{ClipId, TrackId};
-use soundcraft_time::Range;
 
 /// Parse "Cmd+Shift+X" style strings. Returns None for descriptive ones ("F1-F4", "Plus/Minus").
 pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
@@ -273,7 +273,7 @@ pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
 /// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
 /// `edit.tab` has a stop ahead.
 pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
+    !dialog_open(app) && orion_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
 }
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
@@ -916,7 +916,7 @@ fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static s
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
-    soundcraft_engine::command_specs()
+    orion_engine::command_specs()
         .iter()
         .filter(|c| keeps_default(c.id))
         .find(|c| c.shortcut.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
@@ -1144,8 +1144,7 @@ fn edit_mode_key(app: &mut SoundApp, pressed: Key) {
     let keep_grid = ed.edit_mode.is_grid() && ed.flag("options.edit_tool_mode_keyboard_lock");
     // F4 pressed first in an F4+F1–F3 chord switched the Grid mode on its own; put that back.
     let flipped = egui::Id::unique("edit_mode_key_grid_before_f4");
-    let before =
-        (ed.edit_mode.is_grid() && !keep_grid).then(|| if ed.flag(soundcraft_engine::edit::RELATIVE_GRID) { "relative_grid" } else { "grid" });
+    let before = (ed.edit_mode.is_grid() && !keep_grid).then(|| if ed.flag(orion_engine::edit::RELATIVE_GRID) { "relative_grid" } else { "grid" });
     let restore = match &ctx {
         Some(c) if pressed == Key::F4 => {
             c.data_mut(|d| d.insert_temp(flipped, before));
@@ -1185,9 +1184,9 @@ fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
 
 /// The key shown after an Edit tool's name: its function key, or Cmd+6 for Pencil, which has none (F10 is the
 /// menu bar's, #2164). None once that key was given to another command.
-pub fn tool_shortcut(tool: soundcraft_model::Tool) -> Option<&'static str> {
+pub fn tool_shortcut(tool: orion_model::Tool) -> Option<&'static str> {
     let key = match tool {
-        soundcraft_model::Tool::Pencil => Some("Cmd+6"),
+        orion_model::Tool::Pencil => Some("Cmd+6"),
         _ => tool.fkey(),
     };
     key.filter(|key| !crate::keymap::given_away(key))
@@ -1195,25 +1194,25 @@ pub fn tool_shortcut(tool: soundcraft_model::Tool) -> Option<&'static str> {
 
 /// What choosing Grid picks: in Grid the other Grid mode, from another mode the one used last.
 pub(crate) fn grid_mode(app: &SoundApp) -> &'static str {
-    use soundcraft_model::EditMode;
+    use orion_model::EditMode;
     let ed = &app.engine.session().edit;
     match ed.edit_mode {
         EditMode::Grid => "relative_grid",
         EditMode::GridRelative => "grid",
-        _ if ed.flag(soundcraft_engine::edit::RELATIVE_GRID) => "relative_grid",
+        _ if ed.flag(orion_engine::edit::RELATIVE_GRID) => "relative_grid",
         _ => "grid",
     }
 }
 
 /// ` steps through the Edit modes in F-key order, past a locked Shuffle.
 fn cycle_edit_mode(app: &mut SoundApp) {
-    use soundcraft_model::EditMode;
+    use orion_model::EditMode;
     let ed = &app.engine.session().edit;
     let mode = match ed.edit_mode {
         EditMode::Shuffle => "slip",
         EditMode::Slip => "spot",
         EditMode::Spot => grid_mode(app),
-        _ if ed.flag(soundcraft_engine::edit::SHUFFLE_LOCK) => "slip",
+        _ if ed.flag(orion_engine::edit::SHUFFLE_LOCK) => "slip",
         _ => "shuffle",
     };
     let _ = app.run("edit.mode", json!({"mode": mode}));
@@ -1311,7 +1310,7 @@ fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
     }
     let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
     let at = if end { sel.end } else { sel.start };
-    let _ = app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)}));
+    let _ = app.run("view.scroll", json!({"to": at.saturating_sub(orion_time::to_samples(half)).max(0)}));
     true
 }
 
@@ -1352,7 +1351,7 @@ fn midi_dock_drawn(app: &SoundApp) -> bool {
     }
     app.ui.show_midi_editor
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
-        && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
+        && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("orion-midi-body"))).is_some())
 }
 
 /// What the MIDI editor does with its notes on the keys of an Edit command, which works on clips elsewhere.
@@ -1439,7 +1438,7 @@ pub fn midi_editor_takes_chord(app: &SoundApp, key: Key, mods: Modifiers, mac: b
 fn roll_has_pointer(app: &SoundApp) -> bool {
     piano_roll_has_pointer(app)
         && app.docking_context.as_ref().is_some_and(|c| {
-            let roll = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-roll")));
+            let roll = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("orion-midi-roll")));
             c.pointer_hover_pos().zip(roll).is_some_and(|(p, r)| r.contains(p))
         })
 }
@@ -1455,7 +1454,7 @@ fn midi_dock_has_pointer(app: &SoundApp) -> bool {
     (app.ui.show_midi_editor || crate::midi_editor::window::has_keys(app))
         && !crate::mix_window::pass_is_separate(app)
         && app.docking_context.as_ref().is_some_and(|c| {
-            let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
+            let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("orion-midi-body")));
             c.pointer_hover_pos().zip(body).is_some_and(|(p, r)| r.contains(p))
         })
 }
@@ -1472,8 +1471,8 @@ fn event_list_has_pointer(app: &SoundApp) -> bool {
 fn piano_roll_shown(app: &SoundApp) -> bool {
     (app.ui.show_midi_editor || app.ui.midi_window)
         && matches!(
-            soundcraft_engine::cmd::MidiEditorView::current(app.engine.session()),
-            soundcraft_engine::cmd::MidiEditorView::PianoRoll | soundcraft_engine::cmd::MidiEditorView::Drums
+            orion_engine::cmd::MidiEditorView::current(app.engine.session()),
+            orion_engine::cmd::MidiEditorView::PianoRoll | orion_engine::cmd::MidiEditorView::Drums
         )
 }
 
@@ -1890,7 +1889,7 @@ mod tests {
         let ctx = egui::Context::default();
         // The framework runtime a test window has (the Mix window's dock reads its commands from it).
         crate::framework::install_headless(&ctx);
-        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         let mut frame = |events: Vec<egui::Event>| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
             let mut raw = egui::RawInput { screen_rect: Some(rect), events, ..Default::default() };
@@ -1948,7 +1947,7 @@ mod tests {
         };
         // Whether the command with this id has a shortcut without Ctrl, the Mac Control key.
         let without_ctrl = |id: &str| {
-            let shortcut = soundcraft_engine::command_specs()
+            let shortcut = orion_engine::command_specs()
                 .iter()
                 .find(|c| c.id == id)
                 .and_then(|c| c.shortcut)
@@ -1957,7 +1956,7 @@ mod tests {
         };
         for mac in [true, false] {
             let shown = |shortcut: &&str| !shortcut_label(shortcut, mac).is_empty();
-            for command in soundcraft_engine::command_specs() {
+            for command in orion_engine::command_specs() {
                 let Some(shortcut) = command.shortcut else { continue };
                 let Some((want, key)) = parse(shortcut).filter(|keys| *keys != (Modifiers::NONE, Key::Space)) else { continue };
                 let modifiers = held(want, mac);
@@ -2026,7 +2025,7 @@ mod tests {
     }
 
     fn app_with_selection() -> crate::SoundApp {
-        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         app.ui.window = crate::MainWindow::Edit;
         app.edit_layout.timeline = [0.0, 0.0, 100.0, 100.0];
         app.run("view.zoom_set", serde_json::json!({"samples_per_px": 10.0})).unwrap();
@@ -2089,7 +2088,7 @@ mod tests {
             app.ui.show_midi_editor = true;
             app.docking_context = Some(ctx.clone());
             let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
-            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("orion-midi-body"), body));
             app.midi.selected = vec![0];
             let video = egui::ViewportId::from_hash_of("video");
             let split = vec![press(Key::E, split)];
@@ -2114,7 +2113,7 @@ mod tests {
         let mut app = app_with_selection();
         app.docking_context = Some(ctx.clone());
         let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("orion-midi-body"), body));
         let split = |app: &crate::SoundApp| midi_editor_takes_chord(app, Key::E, MAC_CMD, true);
         let paste = |app: &crate::SoundApp| midi_editor_takes_chord(app, Key::V, MAC_CMD, true);
 
@@ -2129,14 +2128,7 @@ mod tests {
         assert!(!split(&app), "nothing selected");
 
         assert!(!paste(&app), "no notes copied");
-        app.engine.note_clipboard.notes.push(soundcraft_midi::Note {
-            pitch: 60,
-            velocity: 100,
-            release_velocity: 64,
-            channel: 0,
-            start: 0,
-            length: 480,
-        });
+        app.engine.note_clipboard.notes.push(orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480 });
         assert!(paste(&app), "⌘V with notes copied, the pointer nowhere");
         let cmd_ctrl = Modifiers { ctrl: true, ..MAC_CMD };
         assert!(!midi_editor_takes_chord(&app, Key::V, cmd_ctrl, true), "⌘⌃V is not Paste");
@@ -2149,7 +2141,7 @@ mod tests {
         app.ui.show_midi_editor = true;
         app.docking_context = Some(ctx.clone());
         let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("orion-midi-body"), body));
         for (pointer, handled) in [(body.center(), false), (egui::pos2(200.0, 200.0), true)] {
             let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(pointer)], ..Default::default() }, |_| {
                 for key in [Key::ArrowLeft, Key::ArrowRight] {

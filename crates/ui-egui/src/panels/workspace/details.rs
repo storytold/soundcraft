@@ -30,7 +30,7 @@ impl FromFile for Details {
 
     fn read(path: &Path, stamp: Option<Stamp>, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         // (one outside an agent's folders is left alone when the agent chose the folder)
-        if stamp.is_some_and(|s| s.online) || soundcraft_engine::file_access::check_read(path).is_err() {
+        if stamp.is_some_and(|s| s.online) || orion_engine::file_access::check_read(path).is_err() {
             return Details { stamp, format: ending(path), ..Details::default() };
         }
         match read(path, wanted) {

@@ -17,7 +17,7 @@ use super::pan::apply_matrix;
 use super::strip::{BusBuf, DelayLine, Strip, strip_format};
 use super::{MAX_CHANNELS, PanLaw, PanSpec, build_matrix, is_aux, is_live, send_automation, with_level};
 use crate::send_automation::SignalAge;
-use soundcraft_model::{AutoParam, BusId, ChannelFormat, Insert, Route, Session, Track, TrackId, TrackKind};
+use orion_model::{AutoParam, BusId, ChannelFormat, Insert, Route, Session, Track, TrackId, TrackKind};
 use std::collections::HashMap;
 
 /// Channels of a key: every source is folded to stereo.
@@ -81,9 +81,9 @@ pub fn set_key_source(ins: &mut Insert, source: Option<KeySource>) -> bool {
 /// Whether a plugin has a sidechain input: the built-in compressor and gate, and the hosted plugins with one.
 pub fn takes_key(plugin: &str) -> bool {
     matches!(plugin, "compressor" | "expander_gate")
-        || soundcraft_vst3_host::has_key_input(plugin)
-        || soundcraft_clap_host::has_key_input(plugin)
-        || soundcraft_au_host::has_key_input(plugin)
+        || orion_vst3_host::has_key_input(plugin)
+        || orion_clap_host::has_key_input(plugin)
+        || orion_au_host::has_key_input(plugin)
 }
 
 /// Whether `t` may listen to `source`: not to itself, nor to a track that passes no sound of its own.

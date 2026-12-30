@@ -93,14 +93,14 @@ impl SoundApp {
     /// plugins' own state reaches the session when it changes in their windows (`apply_editor_edits`,
     /// `watch_plugin_windows`), and all of it every two minutes (`autosave`).
     pub(crate) fn autosave_changes(&mut self) {
-        if self.autosaver.as_ref().is_some_and(soundcraft_engine::autosave::Autosaver::worked) {
+        if self.autosaver.as_ref().is_some_and(orion_engine::autosave::Autosaver::worked) {
             self.autosave_failure_heard = false;
             // (an older write that worked, while the one with the take's plan is still to come, saves no take)
-            if self.autosaver.as_ref().is_some_and(soundcraft_engine::autosave::Autosaver::newest_saved) {
+            if self.autosaver.as_ref().is_some_and(orion_engine::autosave::Autosaver::newest_saved) {
                 self.waiting_take_saved();
             }
         }
-        if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
+        if let Some(e) = self.autosaver.as_ref().and_then(orion_engine::autosave::Autosaver::failure) {
             // (Stop's notice says it already while it shows)
             if !self.failed_autosave_said() {
                 self.say_autosave_failed(e);
@@ -152,7 +152,7 @@ impl SoundApp {
     /// Hand the session to the autosaver for its folder under `root`.
     pub(super) fn queue_autosave(&mut self, root: std::path::PathBuf) {
         self.autosaved_rev = self.engine.revision;
-        let w = self.autosaver.get_or_insert_with(|| soundcraft_engine::autosave::Autosaver::new(root));
+        let w = self.autosaver.get_or_insert_with(|| orion_engine::autosave::Autosaver::new(root));
         w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
     }
 
@@ -268,7 +268,7 @@ impl SoundApp {
         }
     }
 
-    /// SoundCraft's Quit, from the command or the control channel: the window closes without
+    /// Orion-Studio's Quit, from the command or the control channel: the window closes without
     /// asking. A take still recording or in its punch tail then is noted, so it stays (see
     /// `close_autosave`) even when its tail ends before the window closes.
     pub(crate) fn request_quit(&mut self) {
@@ -277,7 +277,7 @@ impl SoundApp {
     }
 
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
-    /// launch, unless the user quit with SoundCraft's Quit (one a script sent asks nobody, so it
+    /// launch, unless the user quit with Orion-Studio's Quit (one a script sent asks nobody, so it
     /// keeps them, see `control`); a take still recording, or still taking in its punch tail (when
     /// Quit was asked for, or now), is finished and always stays.
     /// The plan of a take Stop couldn't read always stays too, Quit or not: without it nothing
@@ -332,7 +332,7 @@ impl SoundApp {
         if id == "session.recovery.open" {
             self.settle_take_tail();
         }
-        let left = soundcraft_engine::recovery::target(&self.engine, id, params, self.has_unsaved_changes());
+        let left = orion_engine::recovery::target(&self.engine, id, params, self.has_unsaved_changes());
         let done = left.map_err(|e| e.to_string()).and_then(|left| {
             let done = if id == "session.recovery.open" {
                 self.try_recover(&left, true)?
@@ -351,7 +351,7 @@ impl SoundApp {
     /// Replace the open session with unsaved work an earlier run left behind; the status line says
     /// how it went. Unsaved changes in the open one go to its autosave first; when they can't be
     /// written there, nothing is replaced. Work that wasn't recovered stays on offer.
-    pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
+    pub fn recover(&mut self, left: &orion_engine::autosave::Leftover) {
         if self.try_recover(left, false).is_err() {
             // The autosave is still there: it can be tried again without a restart.
             self.offer_again(left);
@@ -360,14 +360,14 @@ impl SoundApp {
 
     /// [`Self::recover`], returning what `session.recovery.open` answers. `by_command`: that asked for
     /// it, so the recovery folder stays when some of its audio is missing.
-    fn try_recover(&mut self, left: &soundcraft_engine::autosave::Leftover, by_command: bool) -> Result<serde_json::Value, String> {
+    fn try_recover(&mut self, left: &orion_engine::autosave::Leftover, by_command: bool) -> Result<serde_json::Value, String> {
         if self.engine.transport.recording {
             let message = crate::localization::text("Stop recording before recovering other work.").to_owned();
             self.ui.say(message.clone());
             return Err(message);
         }
-        // Held until it is recovered and autosaved again, so no other SoundCraft opens it meanwhile.
-        let claim = soundcraft_engine::autosave::claim(left).map_err(|e| {
+        // Held until it is recovered and autosaved again, so no other Orion-Studio opens it meanwhile.
+        let claim = orion_engine::autosave::claim(left).map_err(|e| {
             let status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
             self.ui.say(status.clone());
             status
@@ -390,7 +390,7 @@ impl SoundApp {
         if !keep_current {
             self.close_autosave();
         }
-        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
+        match orion_engine::autosave::recover_with_status(&mut self.engine, left) {
             Ok((missing, keep_plan)) => {
                 if keep_current {
                     self.release_autosave(true);
@@ -400,9 +400,9 @@ impl SoundApp {
                 // One with a take on a drive that isn't connected, or with a plan that can't be read,
                 // is kept to be recovered again.
                 let autosaved = self.autosave_dir.clone().map(|root| self.autosave_to(&root, None));
-                let incomplete = (by_command && !missing.is_empty()) || soundcraft_engine::autosave::holds_unread_audio(&self.engine, left);
+                let incomplete = (by_command && !missing.is_empty()) || orion_engine::autosave::holds_unread_audio(&self.engine, left);
                 let removed = autosaved == Some(Ok(())) && keep_plan.is_none() && !incomplete && claim.discard();
-                let mut answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
+                let mut answer = orion_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
@@ -412,7 +412,7 @@ impl SoundApp {
                     ),
                 };
                 if let Some(why) = keep_plan {
-                    use soundcraft_engine::autosave::PlanKept;
+                    use orion_engine::autosave::PlanKept;
                     let kept = match why {
                         PlanKept::CatalogOff => crate::localized_format!(
                             "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart Orion-Studio, then recover “{name}” again to place it.",
@@ -428,7 +428,7 @@ impl SoundApp {
                         ),
                         PlanKept::Unreadable => crate::localized_format!(
                             "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. Orion-Studio offers “{name}” again at every start until you discard it.",
-                            folder = soundcraft_engine::autosave::takes_folder(left).display(),
+                            folder = orion_engine::autosave::takes_folder(left).display(),
                             name = left.name
                         ),
                     };
@@ -465,7 +465,7 @@ impl SoundApp {
     }
 
     /// Puts `left` back on the list it was taken off to be recovered, when nothing was recovered.
-    fn offer_again(&mut self, left: &soundcraft_engine::autosave::Leftover) {
+    fn offer_again(&mut self, left: &orion_engine::autosave::Leftover) {
         if !self.leftovers.contains(left) {
             self.leftovers.insert(0, left.clone());
         }
@@ -498,9 +498,9 @@ mod tests {
     /// autosave, so one is written with the next frame.
     #[test]
     fn a_session_whose_file_was_replaced_is_autosaved_at_once() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-replaced-autosave-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-replaced-autosave-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         app.autosave_dir = Some(dir.join("Autosave"));
         let path = dir.join("Song").join("Song.scraft");
         app.run("session.save_as", serde_json::json!({"path": path})).unwrap();
@@ -515,11 +515,11 @@ mod tests {
 
     #[test]
     fn work_to_recover_is_offered_again_when_an_unplaced_recording_can_not_be_kept() {
-        use soundcraft_engine::{autosave, io};
+        use orion_engine::{autosave, io};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Autosave");
         let edited = |folder: &std::path::Path| {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = Some(folder.to_path_buf());
             app.run("track.new", serde_json::json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
             app
@@ -553,11 +553,11 @@ mod tests {
     /// An autosave that can't be read just now stays on offer, and Recover works once it can be read again.
     #[test]
     fn work_that_could_not_be_recovered_is_offered_again() {
-        use soundcraft_engine::autosave;
+        use orion_engine::autosave;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Autosave");
         let app = || {
-            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = Some(root.clone());
             app
         };

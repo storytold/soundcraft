@@ -46,11 +46,11 @@ enum Format {
 
 impl Format {
     fn of(plugin: &str) -> std::result::Result<Self, String> {
-        if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        if plugin.starts_with(orion_vst3_host::ID_PREFIX) {
             Ok(Self::Vst3)
-        } else if plugin.starts_with(soundcraft_au_host::ID_PREFIX) {
+        } else if plugin.starts_with(orion_au_host::ID_PREFIX) {
             if cfg!(target_os = "macos") { Ok(Self::Au) } else { Err(format!("Audio Units need macOS (`{plugin}`)")) }
-        } else if plugin.starts_with(soundcraft_clap_host::ID_PREFIX) {
+        } else if plugin.starts_with(orion_clap_host::ID_PREFIX) {
             Err(format!("presets of CLAP plugins aren't supported yet (`{plugin}`)"))
         } else {
             Err(format!("`{plugin}` is built in and has no preset files: set its values with mix.insert_params"))
@@ -67,7 +67,7 @@ impl Format {
     /// How much of a file [`Format::is_for`] needs.
     fn head(self) -> usize {
         match self {
-            Self::Vst3 => soundcraft_vst3_host::PRESET_HEAD,
+            Self::Vst3 => orion_vst3_host::PRESET_HEAD,
             Self::Au => MAX_PRESET_BYTES,
         }
     }
@@ -75,8 +75,8 @@ impl Format {
     /// `None` when `data` isn't a preset file of this format.
     fn is_for(self, data: &[u8], plugin: &str) -> Option<bool> {
         match self {
-            Self::Vst3 => soundcraft_vst3_host::preset_is_for(data, plugin),
-            Self::Au => soundcraft_au_host::preset_id(data).map(|id| id == plugin),
+            Self::Vst3 => orion_vst3_host::preset_is_for(data, plugin),
+            Self::Au => orion_au_host::preset_id(data).map(|id| id == plugin),
         }
     }
 }
@@ -109,7 +109,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             vec![PathBuf::from(folder)]
         }
         // On macOS both formats keep presets in the same folders.
-        None => soundcraft_vst3_host::preset_dirs(),
+        None => orion_vst3_host::preset_dirs(),
     };
     let mut walk = io::FolderWalk { left: MAX_ENTRIES, truncated: false, skipped: Vec::new() };
     let (mut searched, mut files) = (Vec::new(), Vec::new());
@@ -178,14 +178,14 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(true) => {}
     }
     let state = match format {
-        Format::Vst3 => soundcraft_vst3_host::preset_state(&data).ok_or_else(|| refuse("damaged, or holds no plugin state"))?,
+        Format::Vst3 => orion_vst3_host::preset_state(&data).ok_or_else(|| refuse("damaged, or holds no plugin state"))?,
         Format::Au => data,
     };
     if state.len() > MAX_PRESET_BYTES {
         return Err(refuse("too large for a preset"));
     }
     let rate = e.session().sample_rate.as_f64() as f32;
-    let tried = soundcraft_mix::create_instance(&plugin, Some(&state), rate, 512, 2)
+    let tried = orion_mix::create_instance(&plugin, Some(&state), rate, 512, 2)
         .ok_or_else(|| bad(LOAD, format!("`{plugin}` can't be loaded, so the preset can't be tried")))?;
     if tried.refused_state {
         return Err(refuse("the plugin refused this preset"));
@@ -199,13 +199,12 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     for &track in std::iter::once(&t).chain(&linked) {
         let ins = plugin_mut(e.session_mut(), track, slot, LOAD)?;
         // Stored values are sent to the plugin after its state: the old ones would undo the preset.
-        ins.params
-            .retain(|id, value| soundcraft_mix::is_kept_param(id) || tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+        ins.params.retain(|id, value| orion_mix::is_kept_param(id) || tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
         ins.set_state_bytes(&state);
         ins.preset.clone_from(&preset);
         e.replace_plugin_state(track, index);
     }
-    let slot = if index == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(index) };
+    let slot = if index == orion_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(index) };
     let linked: Vec<u64> = linked.iter().map(|t| t.0).collect();
     Ok(json!({"track": t.0, "slot": slot, "plugin": plugin, "preset": preset, "linked": linked, "skipped": skipped}))
 }

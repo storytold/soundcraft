@@ -1,8 +1,8 @@
 use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchPhase, os::OperatingSystem, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::{ClipContent, ClipId};
+use orion_ui_egui::{Services, SoundApp, midi_editor};
 use serde_json::json;
-use soundcraft_model::{ClipContent, ClipId};
-use soundcraft_ui_egui::{Services, SoundApp, midi_editor};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
@@ -16,7 +16,7 @@ fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
 
 /// The MIDI editor's last laid-out body rectangle, stored by the dock.
 fn panel(ctx: &egui::Context) -> Rect {
-    ctx.data(|data| data.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap()
+    ctx.data(|data| data.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap()
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -25,8 +25,8 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 
 #[test]
 fn a_selected_video_clip_is_not_a_midi_target() {
-    use soundcraft_model::{ChannelFormat, Clip, SourceId, Track, TrackKind};
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    use orion_model::{ChannelFormat, Clip, SourceId, Track, TrackKind};
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
     let midi = midi_editor::target_clip(&app).unwrap();
     let s = app.engine.session_mut();
@@ -45,15 +45,15 @@ fn a_selected_video_clip_is_not_a_midi_target() {
 
 #[test]
 fn only_pencil_inserts_notes_in_the_midi_roll() {
-    use soundcraft_model::Tool;
+    use orion_model::Tool;
 
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let created = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap();
     let clip = created["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     for _ in 0..6 {
         frame(&ctx, &mut app, vec![]);
     }
@@ -65,7 +65,7 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
         frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
         frame(&ctx, &mut app, vec![button(point, true)]);
         frame(&ctx, &mut app, vec![button(point, false)]);
-        let (_, edited) = app.engine.session().find_clip(soundcraft_model::ClipId(clip)).unwrap();
+        let (_, edited) = app.engine.session().find_clip(orion_model::ClipId(clip)).unwrap();
         let ClipContent::Midi { sequence } = &edited.content else { panic!("MIDI clip required") };
         if tool == Tool::Pencil {
             assert_eq!(sequence.notes.len(), 1);
@@ -76,7 +76,7 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
 }
 
 fn midi_history_harness() -> (Harness<'static, SoundApp>, ClipId) {
-    midi_harness(SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()))
+    midi_harness(SoundApp::new(orion_engine::Engine::default(), None, Services::default()))
 }
 
 /// `app` with a MIDI clip of three notes open in the editor: (58, 0), (62, 300) and (66, 500).
@@ -91,7 +91,7 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
     let mut h = Harness::builder()
         .with_context_setup(|ctx| {
             ctx.set_os(OperatingSystem::Windows);
-            soundcraft_ui_egui::framework::install_headless(ctx);
+            orion_ui_egui::framework::install_headless(ctx);
         })
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
@@ -145,7 +145,7 @@ fn history_key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
     h.step();
 }
 
-fn notes(app: &SoundApp, clip: ClipId) -> &[soundcraft_midi::Note] {
+fn notes(app: &SoundApp, clip: ClipId) -> &[orion_midi::Note] {
     let content = &app.engine.session().find_clip(clip).unwrap().1.content;
     let ClipContent::Midi { sequence } = content else { panic!("MIDI clip required") };
     &sequence.notes
@@ -254,7 +254,7 @@ fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
 /// The velocity button `label` steps the selected note to `stepped`; a click on it that lands
 /// after the editor switched clips edits neither clip.
 fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.ui.show_midi_editor = true;
     let mut clips = Vec::new();
     for name in ["A", "B"] {
@@ -268,7 +268,7 @@ fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
     let mut h = Harness::builder()
         .with_context_setup(|ctx| {
             ctx.set_os(OperatingSystem::Windows);
-            soundcraft_ui_egui::framework::install_headless(ctx);
+            orion_ui_egui::framework::install_headless(ctx);
         })
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
@@ -686,11 +686,11 @@ fn a_command_that_leaves_the_notes_alone_leaves_the_selection_and_gestures_alone
 #[test]
 fn the_selection_follows_notes_changed_through_the_control_channel() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()).with_control(rx);
+    let app = SoundApp::new(orion_engine::Engine::default(), None, Services::default()).with_control(rx);
     let (mut h, clip) = midi_harness(app);
     click_note(&mut h, 66, 500);
     let params = json!({"clip": clip.0, "pitch": 60, "start_ticks": 100, "length_ticks": 140});
-    let (request, reply) = soundcraft_ui_egui::ControlRequest::new("engine.execute", json!({"command": "midi.note_add", "params": params}));
+    let (request, reply) = orion_ui_egui::ControlRequest::new("engine.execute", json!({"command": "midi.note_add", "params": params}));
     tx.send(request).unwrap();
     h.step();
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
@@ -760,7 +760,7 @@ fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
             h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
             h.step();
         }
-        let on_view = h.ctx.memory(|m| m.focused()) == Some(soundcraft_ui_egui::framework::session_view_id(true));
+        let on_view = h.ctx.memory(|m| m.focused()) == Some(orion_ui_egui::framework::session_view_id(true));
         assert_ne!(on_view, tab_focused, "the press gave the session view the focus, and the tab took it");
         history_key(&mut h, Key::Escape, Modifiers::NONE);
         assert_eq!(state(&h), before, "Escape puts every velocity, the selection and the history back (tab focused: {tab_focused})");

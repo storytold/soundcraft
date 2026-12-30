@@ -5,8 +5,8 @@
 use super::{SoundApp, Tokens, in_mix};
 use crate::localization::text;
 use egui::{Rect, Ui, vec2};
+use orion_model::{Route, Session, Track, TrackId, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_model::{Route, Session, Track, TrackId, TrackKind};
 
 /// The heading's buttons, the room between them, and the least a spill's button takes beside the field.
 const BUTTON: egui::Vec2 = vec2(18.0, 18.0);
@@ -106,7 +106,7 @@ pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, 
         app.mix_find.spill = None;
         return Ok(json!({"track": null}));
     }
-    let named = soundcraft_engine::cmd::track_param(&app.engine, id, p, "track").map_err(|e| e.to_string())?;
+    let named = orion_engine::cmd::track_param(&app.engine, id, p, "track").map_err(|e| e.to_string())?;
     let session = app.engine.session();
     let into = named
         .or_else(|| session.edit.selected_tracks.first().copied())
@@ -152,7 +152,7 @@ fn sources(s: &Session, into: &Track) -> std::collections::HashSet<TrackId> {
             }
         }
     }
-    if soundcraft_mix::reads_bus(into)
+    if orion_mix::reads_bus(into)
         && let Route::Bus(bus) = into.mixer.input
     {
         let feeds = |t: &&Track| {

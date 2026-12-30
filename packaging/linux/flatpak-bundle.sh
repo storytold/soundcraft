@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
-# Repackage a SoundCraft Linux tarball as a single-file Flatpak bundle:
+# Repackage a Orion-Studio Linux tarball as a single-file Flatpak bundle:
 #
-#   $DIST/soundcraft-<version>-linux-<arch>.flatpak
+#   $DIST/orion-<version>-linux-<arch>.flatpak
 #
 # Usage: packaging/linux/flatpak-bundle.sh [--no-test] [TARBALL]
 #
-# TARBALL defaults to $DIST/soundcraft-<version>-linux-<arch>.tar.gz from package.sh. The bundle
+# TARBALL defaults to $DIST/orion-<version>-linux-<arch>.tar.gz from package.sh. The bundle
 # is built for the host architecture (x86_64 or aarch64), which must match the tarball's.
 # Needs flatpak, flatpak-builder and the SVG pixbuf loader (librsvg2-common) for the host's
 # `appstreamcli compose`; the freedesktop runtime and SDK named in the manifest are
 # installed per-user from Flathub. Unless --no-test, the bundle is then installed per-user and
-# `soundcraft-cli --version` is run inside the sandbox as a smoke test.
-# Manifest: packaging/linux/flatpak/ai.storyteller.soundcraft.bundle.yml.
+# `orion-cli --version` is run inside the sandbox as a smoke test.
+# Manifest: packaging/linux/flatpak/io.github.declic29.orion-studio.bundle.yml.
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/linux"
-APP_ID=ai.storyteller.soundcraft
+APP_ID=io.github.declic29.orion-studio
 FLATPAK_ID="$APP_ID"
 # The remote indexes both app IDs on the stable ref branch; IDs isolate installations.
 FLATPAK_BRANCH=stable
-if [[ "${SOUNDCRAFT_BUILD_CHANNEL:-}" == nightly-v1 || "$VERSION" == *-nightly* ]]; then
+if [[ "${ORION_BUILD_CHANNEL:-}" == nightly-v1 || "$VERSION" == *-nightly* ]]; then
   FLATPAK_ID="$APP_ID.nightly"
 fi
 FLATHUB=https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -44,14 +44,14 @@ case "$ARCH" in
   aarch64 | arm64) ARCH=aarch64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
-BASENAME="soundcraft-$VERSION-linux-$ARCH"
+BASENAME="orion-$VERSION-linux-$ARCH"
 TARBALL="${TARBALL:-$DIST/$BASENAME.tar.gz}"
 [[ -f "$TARBALL" ]] || { echo "error: $TARBALL not found (run packaging/linux/package.sh --formats tar first)" >&2; exit 1; }
 for tool in flatpak flatpak-builder; do
   command -v "$tool" >/dev/null || { echo "error: $tool not found (apt install flatpak flatpak-builder librsvg2-common)" >&2; exit 1; }
 done
 
-echo "==> SoundCraft $VERSION Flatpak bundle for $ARCH from $(basename "$TARBALL")"
+echo "==> Orion-Studio $VERSION Flatpak bundle for $ARCH from $(basename "$TARBALL")"
 
 # The packaged app unpacks to tens of MB; an archive that lists far more would fill the build
 # host's disk before anything here could check it.
@@ -63,53 +63,53 @@ WORK="$CARGO_TARGET_DIR/flatpak-bundle"
 rm -rf "$WORK"
 mkdir -p "$WORK/stage"
 tar -xzf "$TARBALL" -C "$WORK/stage" --strip-components=1
-[[ -x "$WORK/stage/bin/soundcraft" ]] || { echo "error: $TARBALL has no bin/soundcraft" >&2; exit 1; }
+[[ -x "$WORK/stage/bin/orion-studio" ]] || { echo "error: $TARBALL has no bin/orion-studio" >&2; exit 1; }
 if [[ "$FLATPAK_ID" != "$APP_ID" ]]; then
-  # The Nightly tarball already separates the launcher (bin/soundcraft) from the GUI
-  # (bin/soundcraft-bin); this bundle installs its own wrapper in bin/soundcraft and the GUI in
-  # /app/bin/soundcraft-bin, which starts with the Launcher's private profile. Inside the sandbox
+  # The Nightly tarball already separates the launcher (bin/orion-studio) from the GUI
+  # (bin/orion-bin); this bundle installs its own wrapper in bin/orion-studio and the GUI in
+  # /app/bin/orion-bin, which starts with the Launcher's private profile. Inside the sandbox
   # $XDG_CONFIG_HOME is this app id's own folder, so the profile never meets stable's.
-  if [[ ! -e "$WORK/stage/bin/soundcraft-bin" ]]; then
-    mv "$WORK/stage/bin/soundcraft" "$WORK/stage/bin/soundcraft-bin"
+  if [[ ! -e "$WORK/stage/bin/orion-bin" ]]; then
+    mv "$WORK/stage/bin/orion-studio" "$WORK/stage/bin/orion-bin"
   fi
-  rm -f "$WORK/stage/bin/soundcraft"
-  cat >"$WORK/stage/bin/soundcraft" <<'WRAPPER'
+  rm -f "$WORK/stage/bin/orion-studio"
+  cat >"$WORK/stage/bin/orion-studio" <<'WRAPPER'
 #!/bin/sh
 set -eu
-bin=/app/bin/soundcraft-bin
-profile="${XDG_CONFIG_HOME:-${HOME:-}/.config}/soundcraft-nightly"
+bin=/app/bin/orion-bin
+profile="${XDG_CONFIG_HOME:-${HOME:-}/.config}/orion-nightly"
 # The Launcher's protocol, and a bare version query, pass through untouched.
 case "${1-}" in
   --launch-profile | --profile-root | --version | -V) exec "$bin" "$@" ;;
 esac
 exec "$bin" --launch-profile nightly-v1 --profile-root "$profile" -- "$@"
 WRAPPER
-  chmod 755 "$WORK/stage/bin/soundcraft"
+  chmod 755 "$WORK/stage/bin/orion-studio"
   sed -e "s|^Icon=$APP_ID$|Icon=$FLATPAK_ID|" \
-      -e "s|^Name=SoundCraft$|Name=SoundCraft Nightly|" \
-      -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.soundcraft.nightly-v1|' \
+      -e "s|^Name=Orion-Studio$|Name=Orion-Studio Nightly|" \
+      -e 's|^StartupWMClass=.*|StartupWMClass=io.github.declic29.orion-studio.nightly-v1|' \
       -e '/^MimeType=/d' \
       "$WORK/stage/share/applications/$APP_ID.desktop" >"$WORK/stage/share/applications/$FLATPAK_ID.desktop"
   rm -f "$WORK/stage/share/applications/$APP_ID.desktop"
   sed -e "s|<id>$APP_ID</id>|<id>$FLATPAK_ID</id>|g" \
-      -e "s|<name>SoundCraft</name>|<name>SoundCraft Nightly</name>|g" \
+      -e "s|<name>Orion-Studio</name>|<name>Orion-Studio Nightly</name>|g" \
       -e "s|<launchable type=\"desktop-id\">$APP_ID.desktop</launchable>|<launchable type=\"desktop-id\">$FLATPAK_ID.desktop</launchable>|g" \
       -e "s|<icon type=\"stock\">$APP_ID</icon>|<icon type=\"stock\">$FLATPAK_ID</icon>|g" \
       -e '/<mediatype>/d' \
       "$WORK/stage/share/metainfo/$APP_ID.metainfo.xml" >"$WORK/stage/share/metainfo/$FLATPAK_ID.metainfo.xml"
   rm -f "$WORK/stage/share/metainfo/$APP_ID.metainfo.xml"
   mv "$WORK/stage/share/mime/packages/$APP_ID.xml" "$WORK/stage/share/mime/packages/$FLATPAK_ID.xml"
-  NIGHTLY_ICON="$ROOT/assets/app-icon/soundcraft-nightly.png"
+  NIGHTLY_ICON="$ROOT/assets/app-icon/orion-nightly.png"
   [[ -f "$NIGHTLY_ICON" ]] || NIGHTLY_ICON="$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png"
   rm -rf "$WORK/stage/share/icons/hicolor"
   install -Dm644 "$NIGHTLY_ICON" \
     "$WORK/stage/share/icons/hicolor/256x256/apps/$FLATPAK_ID.png"
-  # The shared manifest installs bin/soundcraft (= this wrapper); the Nightly bundle also installs
+  # The shared manifest installs bin/orion-studio (= this wrapper); the Nightly bundle also installs
   # the GUI beside it. The line is added here so the stable bundle's manifest stays untouched.
-  sed -e "s|ai\.storyteller\.soundcraft|$FLATPAK_ID|g" \
-      -e "s|^      - install -Dm755 bin/soundcraft /app/bin/soundcraft\$|&\n      - install -Dm755 bin/soundcraft-bin /app/bin/soundcraft-bin|" \
+  sed -e "s|ai\.storyteller\.orion-studio|$FLATPAK_ID|g" \
+      -e "s|^      - install -Dm755 bin/orion-studio /app/bin/orion-studio\$|&\n      - install -Dm755 bin/orion-bin /app/bin/orion-bin|" \
       "$HERE/flatpak/$APP_ID.bundle.yml" >"$WORK/$FLATPAK_ID.yml"
-  grep -qx '      - install -Dm755 bin/soundcraft-bin /app/bin/soundcraft-bin' "$WORK/$FLATPAK_ID.yml" || {
+  grep -qx '      - install -Dm755 bin/orion-bin /app/bin/orion-bin' "$WORK/$FLATPAK_ID.yml" || {
     echo "error: could not add the Nightly GUI to the Flatpak manifest" >&2
     exit 1
   }
@@ -136,7 +136,7 @@ fi
 if [[ "$TEST" = 1 ]]; then
   flatpak install --user -y --noninteractive --reinstall "$OUT"
   flatpak info --user "$FLATPAK_ID"
-  flatpak run --command=soundcraft-cli "$FLATPAK_ID" --version
+  flatpak run --command=orion-cli "$FLATPAK_ID" --version
   if [[ "$FLATPAK_ID" != "$APP_ID" ]]; then
     # The Nightly bundle starts through its wrapper, which answers a version query before any window.
     flatpak run "$FLATPAK_ID" --version

@@ -3,9 +3,9 @@
 
 use super::{CommandSpec, bad, clip_ids_param, has_selection};
 use crate::{Engine, Result, cmd, edit};
+use orion_model::{Clip, ClipId, FadeShape, Session, TrackId};
+use orion_time::{Range, Samples};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, FadeShape, Session, TrackId};
-use soundcraft_time::{Range, Samples};
 
 const ALIGN: &str = "clip.align_beats";
 
@@ -122,7 +122,7 @@ pub fn attacks_in(s: &Session, track: TrackId, clip: &Clip, sensitivity: f64) ->
         list.clips = vec![bare];
     }
     let hits = crate::io::transients_in(&alone, track, clip.range(), sensitivity as f32)?;
-    let sound = crate::io::render_track_checked(&alone, track, clip.range(), &clip.name, soundcraft_mix::render_clips)?;
+    let sound = crate::io::render_track_checked(&alone, track, clip.range(), &clip.name, orion_mix::render_clips)?;
     let long = s.sample_rate.samples(0.03);
     let loud = |at: Samples| {
         let from = usize::try_from(at - clip.start).unwrap_or(0);
@@ -132,7 +132,7 @@ pub fn attacks_in(s: &Session, track: TrackId, clip: &Clip, sensitivity: f64) ->
     let hits: Vec<(Samples, f32)> = hits.into_iter().filter(|h| (clip.start..clip.end()).contains(h)).map(|h| (h, loud(h))).collect();
     let loudest = hits.iter().fold(0.0_f32, |m, h| m.max(h.1));
     // 20 to 60 dB softer.
-    let least = loudest * soundcraft_dsp::db_to_gain(-20.0 - 40.0 * sensitivity as f32);
+    let least = loudest * orion_dsp::db_to_gain(-20.0 - 40.0 * sensitivity as f32);
     Ok(hits.into_iter().filter(|h| h.1 >= least).map(|h| h.0).collect())
 }
 
@@ -273,7 +273,7 @@ fn steady(at: &[f64], period: f64) -> f64 {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
+    use orion_model::{ChannelFormat, FileFormat, TrackKind};
 
     const LATE: [f64; 16] = [0.0, 0.03, -0.02, 0.04, -0.035, 0.02, 0.045, -0.03, 0.01, -0.04, 0.03, 0.02, -0.02, 0.035, -0.01, 0.04];
 
@@ -298,7 +298,7 @@ mod tests {
     }
 
     fn heard(e: &Engine, t: TrackId) -> Vec<f32> {
-        soundcraft_mix::render_clips(e.session(), t, Range::new(0, 8 * 48_000)).swap_remove(0)
+        orion_mix::render_clips(e.session(), t, Range::new(0, 8 * 48_000)).swap_remove(0)
     }
 
     #[test]

@@ -3,10 +3,10 @@
 
 use super::{CommandSpec, always, bad, clip_id, i64_or, spectral::source_sound};
 use crate::{Engine, Result, cmd};
+use orion_dsp::tempo;
+use orion_model::{ClipId, EditMode, Session};
+use orion_time::{SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
 use serde_json::{Value, json};
-use soundcraft_dsp::tempo;
-use soundcraft_model::{ClipId, EditMode, Session};
-use soundcraft_time::{SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
 
 const DETECT: &str = "clip.detect_tempo";
 const FOLLOW: &str = "event.tempo_from_beats";
@@ -104,7 +104,7 @@ impl Beats<'_> {
     }
 
     /// Writes the tempos from the first bar on, which is at `tick`.
-    fn write(&self, map: &mut TempoMap, tick: i64) -> std::result::Result<(), soundcraft_time::TimeError> {
+    fn write(&self, map: &mut TempoMap, tick: i64) -> std::result::Result<(), orion_time::TimeError> {
         if let Some(bpm) = self.bpm {
             // Not again where it is the tempo already.
             return if map.tempo_at_tick(tick) == bpm { Ok(()) } else { map.set_tempo(tick, bpm) };
@@ -133,7 +133,7 @@ fn follow(e: &mut Engine, p: &Value) -> Result<Value> {
     let beats = Beats { at: &at, first, per_bar, bpm, rate };
     let begins = *at.get(first).ok_or_else(|| wrong("`first` must be one of the beats"))?;
     let overall = beats.overall().filter(|b| b.is_finite() && *b > 0.0).ok_or_else(|| wrong("the tempo must be above 0"))?;
-    let out = |err: soundcraft_time::TimeError| bad(FOLLOW, err.to_string());
+    let out = |err: orion_time::TimeError| bad(FOLLOW, err.to_string());
     let beat = rate.as_f64() * 60.0 / overall;
     let clip = clip_id(p, FOLLOW).ok();
     let (mut map, by) = if let Some(id) = clip {
@@ -194,8 +194,8 @@ fn leading(beats: &Beats, begins: Samples, beat: f64) -> Option<TempoMap> {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::Clip;
-    use soundcraft_time::BarBeat;
+    use orion_model::Clip;
+    use orion_time::BarBeat;
 
     fn found(beats: Vec<Samples>, first: usize) -> Found {
         Found { clip: ClipId(1), bpm: 100.0, steady: true, range: (100.0, 100.0), beats, first, sure: 1.0 }
@@ -232,7 +232,7 @@ mod tests {
         let t = e.execute("track.new", &json!({"kind": "audio", "name": "Song"})).unwrap()["tracks"][0].as_u64().unwrap();
         let id = ClipId(e.session_mut().alloc());
         let clip = Clip::audio(id, "song", source, 0, 5_000, 475_000);
-        e.session_mut().track_mut(soundcraft_model::TrackId(t)).unwrap().playlist_mut().unwrap().clips.push(clip);
+        e.session_mut().track_mut(orion_model::TrackId(t)).unwrap().playlist_mut().unwrap().clips.push(clip);
         e.session_mut().edit.edit_mode = EditMode::Grid;
         let done = e.execute("event.tempo_from_beats", &json!({"beats": beats, "first": 1, "bpm": 100.0, "clip": id.0})).unwrap();
         let moved = done["moved"].as_i64().unwrap();

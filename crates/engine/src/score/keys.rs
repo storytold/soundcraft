@@ -1,7 +1,7 @@
 //! Keys: which one, how each pitch is spelled in it, and which notes need a sign.
 
 use super::{Bar, Played, Voice};
-use soundcraft_model::Session;
+use orion_model::Session;
 use std::collections::BTreeMap;
 
 /// A key signature.

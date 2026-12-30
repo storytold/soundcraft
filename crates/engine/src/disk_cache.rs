@@ -2,8 +2,8 @@
 //! app, kept in the settings folder because it suits the computer, not the session.
 use crate::cmd::bad;
 use crate::{Engine, EngineError, Result};
+use orion_mix::{STREAM_CACHE_MAX, STREAM_CACHE_MIN, set_stream_cache_limit, stream_cache_default, stream_cache_limit, stream_cache_used};
 use serde_json::{Value, json};
-use soundcraft_mix::{STREAM_CACHE_MAX, STREAM_CACHE_MIN, set_stream_cache_limit, stream_cache_default, stream_cache_limit, stream_cache_used};
 use std::path::Path;
 
 const FILE: &str = "disk-cache.json";

@@ -1,4 +1,4 @@
-//! Compatibility facade for SoundCraft's shared session document crate.
+//! Compatibility facade for Orion-Studio's shared session document crate.
 //!
 //! Engine and UI adapters depend on this name, while the wire schema, JSON reader/writer,
 //! validation, and bundle format live in `craft-scraft-format`.

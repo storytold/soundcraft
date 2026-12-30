@@ -3,8 +3,8 @@
 
 use crate::pan::{Matrix, apply_matrix};
 use crate::{MAX_CHANNELS, main_channels};
-use soundcraft_dsp::db_to_gain;
-use soundcraft_model::{ChannelFormat, Session, Speaker};
+use orion_dsp::db_to_gain;
+use orion_model::{ChannelFormat, Session, Speaker};
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 /// The speakers a mix is folded down to.
@@ -15,7 +15,7 @@ pub enum Downmix {
     Surround71,
 }
 
-/// The [`EditState`](soundcraft_model::EditState) value with the number of channels the main output is listened to in; 0
+/// The [`EditState`](orion_model::EditState) value with the number of channels the main output is listened to in; 0
 /// for the mix as it is.
 pub const MONITOR: &str = "downmix.monitor";
 /// How the stereo fold-down takes the center and the LFE channel, in dB; the LFE is left out by default.

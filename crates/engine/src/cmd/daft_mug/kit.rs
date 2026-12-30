@@ -4,10 +4,10 @@ use super::xml::{Tag, escape, tags};
 use super::{Pad, Pads, colour, file_name, held, held_mut, make_instrument, pad_required, put_param, read_source, track, write_wav};
 use crate::cmd::{CommandSpec, bad, has_selection, str_param};
 use crate::{Engine, EngineError, Result, cmd};
+use orion_dsp::ParamInfo;
+use orion_dsp::plugins::daft_mug::{INFO, PADS, pad_param, pad_params};
+use orion_model::{Insert, SourceId, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::ParamInfo;
-use soundcraft_dsp::plugins::daft_mug::{INFO, PADS, pad_param, pad_params};
-use soundcraft_model::{Insert, SourceId, TrackId};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -222,7 +222,7 @@ fn open_pad(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if let Some((source, file)) = sample {
         let renamed = matches!(whole.attribute("sample_renamed"), "1" | "true");
-        let name = if renamed { whole.attribute("sample_name").to_string() } else { soundcraft_dsp::plugins::daft_mug::tools::pad_name(&file) };
+        let name = if renamed { whole.attribute("sample_name").to_string() } else { orion_dsp::plugins::daft_mug::tools::pad_name(&file) };
         let was = pads.0[pad].clone();
         pads.0[pad] = Pad { source: Some(source), original: None, name, renamed, bpm, target_bpm: 0.0, ..was };
     }
@@ -243,7 +243,7 @@ fn write_samples(e: &Engine, path: &str, sources: &[SourceId]) -> Result<HashMap
     for source in sources {
         let name = s.source(*source).map(|x| x.name.clone()).unwrap_or_default();
         let audio = s.pool.get(*source).ok_or_else(|| bad(KIT_SAVE, format!("`{name}` has no audio in this session")))?;
-        let audio = soundcraft_mix::whole(audio).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
+        let audio = orion_mix::whole(audio).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
         let clean = file_name(&name);
         let taken = |f: &str| named.values().any(|v: &String| v.eq_ignore_ascii_case(&format!("{beside}/{f}")));
         let file = std::iter::once(format!("{clean}.wav")).chain((2..).map(|n| format!("{clean} {n}.wav"))).find(|f| !taken(f)).unwrap_or_default();
@@ -355,7 +355,7 @@ fn open_kit(e: &mut Engine, p: &Value) -> Result<Value> {
         retune(e, t, pad, target);
     }
     // Another kit is another start for what plays.
-    e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
+    e.replace_plugin_state(t, orion_mix::INSTRUMENT_SLOT);
     Ok(json!({"track": t, "missing": files.missing}))
 }
 

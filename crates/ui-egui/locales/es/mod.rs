@@ -662,9 +662,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Amp Decay" => "Decay de amplitud",
         "Amp Release" => "Release de amplitud",
         "Amp Sustain" => "Sustain de amplitud",
-        "An open-source digital audio workstation, based on SoundCraft by the ArtCraft team." => {
-            "Una estación de trabajo de audio digital de código abierto, basada en SoundCraft del equipo ArtCraft."
-        }
         "Analyses the edit selection on the selected tracks." => "Analiza la selección de edición en las pistas seleccionadas.",
         "Analyze" => "Analizar",
         "Appearance" => "Apariencia",

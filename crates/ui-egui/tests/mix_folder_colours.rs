@@ -9,9 +9,9 @@ use egui::epaint::Shape;
 use egui::{Color32, Key, Rect, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::theme::Tokens;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::theme::Tokens;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 static PALETTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -20,7 +20,7 @@ const DRUMS: [u8; 3] = [230, 170, 40];
 
 /// Keys and Bass at the top level; Drums (Kick, Snare) inside Rhythm with Bass.
 fn mix() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Snare", "Bass", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
     }
@@ -30,7 +30,7 @@ fn mix() -> Harness<'static, SoundApp> {
     app.run("track.color", json!({"tracks": ["Drums"], "color": DRUMS})).unwrap();
     app.run("window.mix", json!({})).unwrap();
     app.engine.session_mut().edit.selected_tracks.clear();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);

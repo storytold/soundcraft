@@ -6,8 +6,8 @@ use crate::ffi::{
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
-use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
+use orion_dsp::plugin_activity::{Action, note};
+use orion_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -973,7 +973,7 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
-/// Maps a VST3 unit label to a SoundCraft display unit.
+/// Maps a VST3 unit label to a Orion-Studio display unit.
 pub(crate) fn unit_from_label(units: &str) -> Unit {
     match units.trim().to_ascii_lowercase().as_str() {
         "db" => Unit::Db,
@@ -1391,7 +1391,7 @@ mod tests {
             id: "vst3:test",
             name: "Test",
             short_name: "Test",
-            category: soundcraft_dsp::Category::Eq,
+            category: orion_dsp::Category::Eq,
             params: &[],
             is_instrument: false,
             audiosuite: false,
@@ -1429,7 +1429,7 @@ mod tests {
             name: "Fixed".into(),
             vendor: String::new(),
             version: String::new(),
-            category: soundcraft_dsp::Category::Other,
+            category: orion_dsp::Category::Other,
             is_instrument: false,
             ara: false,
             path: path.clone(),
@@ -1450,7 +1450,7 @@ mod tests {
             name: id.into(),
             vendor: String::new(),
             version: String::new(),
-            category: soundcraft_dsp::Category::Other,
+            category: orion_dsp::Category::Other,
             is_instrument: false,
             ara: false,
             path: path.to_path_buf(),
@@ -1730,7 +1730,7 @@ mod tests {
             id: "vst3:p",
             name: "P",
             short_name: "P",
-            category: soundcraft_dsp::Category::Other,
+            category: orion_dsp::Category::Other,
             params: &[],
             is_instrument: false,
             audiosuite: false,

@@ -42,7 +42,7 @@ Omit `tracks` to use the selected tracks, or pass a single `track` ID/name. Do n
 Repeated references to the same track are rejected, including name/ID aliases.
 Resolve names before applying; IDs avoid ambiguity in the existing case-insensitive lookup fallback.
 Pass the preview's revision back as `expected_revision` to reject stale application. The revision
-counts changes within one running SoundCraft engine and does not identify it: discard a preview, and
+counts changes within one running Orion-Studio engine and does not identify it: discard a preview, and
 preview again, after a restart, a reconnection that may reach another window or process, or a switch to
 another one. Preview returns `valid`, `changed`, `revision` and rows containing `track`, `old`, `name`
 and `error`; it does not journal.

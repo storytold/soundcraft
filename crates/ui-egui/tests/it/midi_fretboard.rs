@@ -8,9 +8,9 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_engine::cmd::fret_pitch;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::cmd::fret_pitch;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The demo with an empty MIDI clip on Keys at the session start, the insertion point at its
 /// start, and the editor on the Fretboard view.
@@ -19,13 +19,13 @@ fn harness() -> (Harness<'static, SoundApp>, u64) {
 }
 
 fn harness_sized(width: f32) -> (Harness<'static, SoundApp>, u64) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 192_000})).unwrap()["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("transport.locate", json!({"at": 0})).unwrap();
     app.run("midi.editor_view", json!({"view": "fretboard"})).unwrap();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -45,9 +45,9 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
 
 /// The pitches in `clip`, in order.
 fn pitches(h: &Harness<'_, SoundApp>, clip: u64) -> Vec<u8> {
-    let notes = h.state().engine.session().find_clip(soundcraft_model::ClipId(clip)).map(|(_, c)| c.content.clone());
+    let notes = h.state().engine.session().find_clip(orion_model::ClipId(clip)).map(|(_, c)| c.content.clone());
     match notes {
-        Some(soundcraft_model::ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| n.pitch).collect(),
+        Some(orion_model::ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| n.pitch).collect(),
         _ => Vec::new(),
     }
 }
@@ -163,7 +163,7 @@ fn a_written_fret_keeps_the_piano_rolls_selection_on_the_same_note() {
     // The piano roll opens the clip and selects the later note.
     h.state_mut().run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
     h.run_steps(3);
-    assert_eq!(h.state().midi.clip, Some(soundcraft_model::ClipId(clip)));
+    assert_eq!(h.state().midi.clip, Some(orion_model::ClipId(clip)));
     h.state_mut().midi.selected = vec![1];
     h.state_mut().run("midi.editor_view", json!({"view": "fretboard"})).unwrap();
     h.run_steps(3);
@@ -273,7 +273,7 @@ fn a_fret_note_keeps_its_string_when_its_velocity_or_length_is_edited() {
 fn two_equal_fret_notes_keep_their_own_strings_when_one_is_undone() {
     let (mut h, _) = harness();
     let at_start = |h: &mut Harness<'_, SoundApp>| {
-        h.state_mut().engine.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        h.state_mut().engine.session_mut().edit.selection = orion_time::Range::point(0);
         h.run_steps(2);
     };
     // The same E4 at the same tick, twice: on string 2 fret 5, then on the open high E.
@@ -315,14 +315,14 @@ fn near_the_insertion_point_reaches_back_a_bar_of_the_meter() {
     let pitch = fret_pitch(6, 3).unwrap();
     h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": 240})).unwrap();
     let near_in = |h: &mut Harness<'_, SoundApp>, beats: u32| {
-        h.state_mut().engine.session_mut().tempo = soundcraft_time::TempoMap::new(120.0, beats, 4).unwrap();
+        h.state_mut().engine.session_mut().tempo = orion_time::TempoMap::new(120.0, beats, 4).unwrap();
         // Three and a half quarter notes after the note starts: inside a 4/4 bar, past a 3/4 one.
         let at = {
             let s = h.state().engine.session();
-            s.tempo.tick_to_samples(soundcraft_time::TICKS_PER_QUARTER * 7 / 2, s.sample_rate)
+            s.tempo.tick_to_samples(orion_time::TICKS_PER_QUARTER * 7 / 2, s.sample_rate)
         };
         // The insertion point (the clip is selected in the harness, so a locate would not move it).
-        h.state_mut().engine.session_mut().edit.selection = soundcraft_time::Range::point(at);
+        h.state_mut().engine.session_mut().edit.selection = orion_time::Range::point(at);
         h.run_steps(3);
         fret_button(h, 6, 3).accesskit_node().label().unwrap_or_default().contains("near the insertion point")
     };

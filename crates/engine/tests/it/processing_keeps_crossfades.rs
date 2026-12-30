@@ -2,9 +2,9 @@
 //! neighbour: the neighbour keeps its overlap and its fade, so the edit does not dip to silence.
 //! Where the processed clip reaches past its old edges, it still overwrites what is there.
 
+use orion_engine::Engine;
+use orion_model::{Clip, ClipId, Fade, FadeShape, Source, SourceAudio, SourceId, TrackId};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_model::{Clip, ClipId, Fade, FadeShape, Source, SourceAudio, SourceId, TrackId};
 use std::sync::Arc;
 
 fn source(id: u64, name: &str) -> Source {
@@ -15,7 +15,7 @@ fn source(id: u64, name: &str) -> Source {
         channels: 1,
         frames: 20_000,
         sample_rate: 48_000,
-        format: soundcraft_model::FileFormat::Wav,
+        format: orion_model::FileFormat::Wav,
         media_identity: None,
         original_media_identity: None,
         reference: Default::default(),
@@ -132,14 +132,14 @@ fn processing_both_crossfade_clips_preserves_rendered_overlap() {
     for reverse_order in [false, true] {
         for (process, sign) in [("reverse", 1.0f32), ("invert", -1.0f32)] {
             let (mut e, t, a, b) = crossfade();
-            let range = soundcraft_time::Range::new(1000, 1200);
-            let before = soundcraft_mix::render_clips(e.session(), t, range);
+            let range = orion_time::Range::new(1000, 1200);
+            let before = orion_mix::render_clips(e.session(), t, range);
             assert!(before.iter().flatten().all(|sample| sample.abs() > 0.1));
             let ids = if reverse_order { vec![b.0, a.0] } else { vec![a.0, b.0] };
             let result = e.execute("audiosuite.process", &json!({"process": process, "clips": ids})).unwrap();
             assert_eq!(result["processed"], 2);
             assert_eq!(layout(&e, t), vec![(0, 1200, 0, 200), (1000, 3000, 200, 0)]);
-            let after = soundcraft_mix::render_clips(e.session(), t, range);
+            let after = orion_mix::render_clips(e.session(), t, range);
             assert_eq!(after.len(), before.len());
             for (actual, expected) in after.iter().zip(&before) {
                 assert_eq!(actual.len(), expected.len());

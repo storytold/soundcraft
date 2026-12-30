@@ -7,9 +7,9 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+use orion_ui_egui::{Services, SoundApp, localization, panels};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
-use soundcraft_ui_egui::{Services, SoundApp, localization, panels};
 
 #[test]
 fn the_focused_clip_filter_announces_its_name_and_search_text() {
@@ -18,11 +18,11 @@ fn the_focused_clip_filter_announces_its_name_and_search_text() {
     let kick = Clip::audio(session.new_clip_id(), "Granite Kick", SourceId(1), 0, 0, 100);
     let snare = Clip::audio(session.new_clip_id(), "Silver Snare", SourceId(1), 0, 100, 100);
     session.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([kick, snare]);
-    let app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+    let app = SoundApp::new(orion_engine::Engine::new(session), None, Services::default());
     let mut h = Harness::builder()
         .with_context_setup(|ctx| {
-            soundcraft_ui_egui::framework::install_headless(ctx);
-            soundcraft_ui_egui::fonts::install(ctx, false);
+            orion_ui_egui::framework::install_headless(ctx);
+            orion_ui_egui::fonts::install(ctx, false);
         })
         .with_size(vec2(420.0, 300.0))
         .build_ui_state(
@@ -67,19 +67,18 @@ fn the_focused_clip_filter_announces_its_name_and_search_text() {
 }
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let first = app.engine.session().tracks.first().map(|t| t.id.0).unwrap_or_default();
     app.run("track.group", json!({"name": "Rhythm", "tracks": [first]})).unwrap();
     app.engine.session_mut().edit.selected_tracks.clear();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
@@ -138,7 +137,7 @@ fn highlighted(h: &Harness<'static, SoundApp>, row: egui::Rect) -> bool {
             _ => false,
         }
     }
-    let fill = soundcraft_ui_egui::theme::Tokens::current().row_selected;
+    let fill = orion_ui_egui::theme::Tokens::current().row_selected;
     h.output().shapes.iter().any(|s| walk(&s.shape, fill, row.center()))
 }
 
@@ -153,7 +152,7 @@ fn ringed(h: &Harness<'static, SoundApp>, row: egui::Rect) -> bool {
             _ => false,
         }
     }
-    let ink = soundcraft_ui_egui::theme::Tokens::current().text;
+    let ink = orion_ui_egui::theme::Tokens::current().text;
     h.output().shapes.iter().any(|s| walk(&s.shape, ink, row))
 }
 

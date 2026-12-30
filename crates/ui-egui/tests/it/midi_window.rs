@@ -7,14 +7,14 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_midi::{CtrlEvent, CtrlKind, Note};
+use orion_model::{ClipContent, ClipId};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
-use soundcraft_model::{ClipContent, ClipId};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The window over a clip of two bars with three notes of one pitch, the last one apart, and one of another.
 fn harness() -> (Harness<'static, SoundApp>, u64) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
     let clip = app.run("midi.new_clip", json!({"track": track, "start": 0, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
     for (pitch, start) in [(60, 0), (60, 960), (60, 3840), (64, 1920)] {
@@ -23,7 +23,7 @@ fn harness() -> (Harness<'static, SoundApp>, u64) {
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("window.midi_editor_window", json!({"value": true})).unwrap();
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1700.0, 1050.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -38,7 +38,7 @@ fn harness() -> (Harness<'static, SoundApp>, u64) {
 }
 
 fn roll(h: &Harness<'_, SoundApp>) -> Rect {
-    h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-midi-roll"))).unwrap()
+    h.ctx.data(|d| d.get_temp(egui::Id::unique("orion-midi-roll"))).unwrap()
 }
 
 fn sequence(h: &Harness<'_, SoundApp>, clip: u64) -> (Vec<Note>, Vec<CtrlEvent>) {
@@ -319,7 +319,7 @@ fn the_drum_grid_adds_removes_and_paints_hits() {
     h.get_by_role_and_label(Role::CheckBox, "Mute Closed Hi-Hat").click();
     h.run_steps(3);
     let s = h.state().engine.session();
-    assert_eq!(soundcraft_engine::cmd::midi_drum_rows(s, track, &[]).iter().filter(|d| d.mute).map(|d| d.pitch).collect::<Vec<_>>(), [42]);
+    assert_eq!(orion_engine::cmd::midi_drum_rows(s, track, &[]).iter().filter(|d| d.mute).map(|d| d.pitch).collect::<Vec<_>>(), [42]);
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn select_all_takes_the_notes_of_every_clip_shown() {
 #[test]
 fn the_mute_tool_and_its_key_mute_notes_and_let_them_play_again() {
     let (mut h, clip) = harness();
-    let muted = |h: &Harness<'_, SoundApp>| sequence(h, clip).0.iter().map(soundcraft_midi::is_muted).collect::<Vec<_>>();
+    let muted = |h: &Harness<'_, SoundApp>| sequence(h, clip).0.iter().map(orion_midi::is_muted).collect::<Vec<_>>();
     tool(&mut h, "mute");
     let at = on_note(&h, 64, 2100.0);
     click(&mut h, at);

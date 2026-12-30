@@ -1,8 +1,8 @@
 use egui::{Color32, FullOutput, Pos2, RawInput, Rect, Shape, pos2, vec2};
+use orion_model::{ChannelFormat, Clip, TrackId, TrackKind};
+use orion_ui_egui::theme::Tokens;
+use orion_ui_egui::{Services, SoundApp, edit_window};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Clip, TrackId, TrackKind};
-use soundcraft_ui_egui::theme::Tokens;
-use soundcraft_ui_egui::{Services, SoundApp, edit_window};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp) -> FullOutput {
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
@@ -26,9 +26,9 @@ fn near(a: [i32; 3], b: Color32) -> bool {
 /// Numeric Grid lines retain their stacking order over clips in both themes.
 #[test]
 fn grid_lines_are_drawn_over_clips_while_shown() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     for theme in ["dark", "light"] {
         for shown in [true, false] {
             app.run("ui.theme", json!({"mode": theme})).unwrap();
@@ -75,9 +75,9 @@ fn grid_lines_are_drawn_over_clips_while_shown() {
 /// Clips/Markers grid lines reach the timeline at memory-location boundaries.
 #[test]
 fn clips_markers_grid_draws_a_line_at_a_memory_location() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     let kick = app.engine.session().track_by_name("Kick").unwrap();
     let clip = &kick.clips()[0];
     let marker = clip.start + clip.length / 3;
@@ -120,7 +120,7 @@ fn line_on_track(out: &FullOutput, app: &SoundApp, track: TrackId, at: i64) -> b
 /// Shared frame lines reflect visible children, edited boundaries, scrolling and zoom on every lane.
 #[test]
 fn clips_markers_lines_refresh_across_lanes_and_hidden_open_folders() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     let s = engine.session_mut();
     let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
     let child = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
@@ -130,12 +130,12 @@ fn clips_markers_lines_refresh_across_lanes_and_hidden_open_folders() {
     let clip = Clip::midi(s.new_clip_id(), "Visible", 1_200, 5_000, Default::default());
     let clip_id = clip.id;
     s.track_mut(child).unwrap().playlist_mut().unwrap().clips.push(clip);
-    s.add_marker("Boundary", soundcraft_model::MarkerKind::Marker, 9_000, 9_000);
+    s.add_marker("Boundary", orion_model::MarkerKind::Marker, 9_000, 9_000);
     s.edit.grid_clips_markers = true;
     s.edit.grid_lines = true;
     let mut app = SoundApp::new(engine, None, Services::default());
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
 
     for (start, marker, scroll, zoom) in [(1_200, 9_000, 0, 20.0), (3_000, 11_000, 0, 20.0), (3_000, 11_000, 1_000, 40.0)] {
         let s = app.engine.session_mut();

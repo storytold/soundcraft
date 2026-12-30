@@ -6,10 +6,10 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, regular};
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_engine::cmd::MidiEditorTool;
+use orion_midi::{CtrlEvent, CtrlKind, Sequence};
+use orion_model::ClipId;
 use serde_json::json;
-use soundcraft_engine::cmd::MidiEditorTool;
-use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
-use soundcraft_model::ClipId;
 use std::collections::BTreeMap;
 
 /// A lane's height, with the gap above it.

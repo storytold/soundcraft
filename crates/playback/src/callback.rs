@@ -5,10 +5,10 @@ use super::{
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
-use soundcraft_dsp::ParamAdmission;
-use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
-use soundcraft_model::{TrackKind, TrackPlugins};
+use orion_dsp::ParamAdmission;
+use orion_dsp::offline::LiveKernel;
+use orion_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
+use orion_model::{TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
 /// How the audio output is doing, for the UI.
@@ -208,7 +208,7 @@ impl Publication {
             retired: Vec::with_capacity(slots),
             synced_retired: Vec::with_capacity(slots),
             left_retired: Vec::with_capacity(slots),
-            synced_parts: soundcraft_mix::offers(),
+            synced_parts: orion_mix::offers(),
             parts,
             mix,
             meters,
@@ -303,7 +303,7 @@ pub(crate) struct AudioState {
     hardware: bool,
     returns: record::HardwareReader,
     /// A measurement that begins once what comes back is heard.
-    ping: Option<(TrackId, usize, Arc<soundcraft_dsp::plugins::relay::Ping>)>,
+    ping: Option<(TrackId, usize, Arc<orion_dsp::plugins::relay::Ping>)>,
     /// [`Shared::dropouts`] when input and output were last put in step.
     dropouts: u32,
     /// Where a bounce in real time gets the main mix.
@@ -509,7 +509,7 @@ impl AudioState {
             unsent: MeterSnapshot::default(),
             #[cfg(test)]
             forget_shared: Vec::new(),
-            meters_due: Vec::with_capacity(soundcraft_mix::MAX_OFFERS),
+            meters_due: Vec::with_capacity(orion_mix::MAX_OFFERS),
         }
     }
 
@@ -1545,9 +1545,9 @@ impl AudioState {
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(&self.session, t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
-        let audio_monitoring = self.input.is_some() && soundcraft_mix::hears_audio_input(&self.session);
+        let audio_monitoring = self.input.is_some() && orion_mix::hears_audio_input(&self.session);
         // At another speed the frames that go out don't match those that come in.
-        let hardware = audio_monitoring && speed == 1.0 && soundcraft_mix::uses_hardware(&self.session);
+        let hardware = audio_monitoring && speed == 1.0 && orion_mix::uses_hardware(&self.session);
         if std::mem::replace(&mut self.hardware, hardware) != hardware {
             self.returns.unlock();
         }
@@ -1937,7 +1937,7 @@ pub(crate) enum Refused {
 impl Refused {
     fn unchanged_since_open(&self, plugin: &str, live: &[u8]) -> bool {
         let Self::Opened { state, edited, .. } = self else { return false };
-        state == live || !edited && soundcraft_mix::same_settings(plugin, state, live)
+        state == live || !edited && orion_mix::same_settings(plugin, state, live)
     }
 
     /// Only the close itself may have changed the settings. Keep the old comparison if either read fails.
@@ -1966,8 +1966,8 @@ impl Refused {
 /// Gives a plugin that refused its stored state the parameters stored beside it, before the audio thread has it. CLAP and
 /// VST3 plugins take them with a block only, and only so many with one. So its state is the one it plays with before its
 /// editor can open, before the user has had a chance to change it.
-pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &soundcraft_mix::InstanceSpec) {
-    let slot = u8::try_from(spec.slot).unwrap_or(soundcraft_model::INSTRUMENT_AUTO_SLOT);
+pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &orion_mix::InstanceSpec) {
+    let slot = u8::try_from(spec.slot).unwrap_or(orion_model::INSTRUMENT_AUTO_SLOT);
     let mut left: Vec<_> = s.track(spec.track).and_then(|t| t.plugin_at(slot)).into_iter().flat_map(|ins| &ins.params).collect();
     loop {
         let before = left.len();
@@ -1987,7 +1987,7 @@ pub(crate) struct Side {
     keyed: HashSet<(TrackId, usize)>,
     /// The impulse response each of those was made with, for built-ins that play one: the decoded
     /// audio itself, since another session can have other audio under the same source id.
-    impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
+    impulses: HashMap<(TrackId, usize), std::sync::Weak<orion_model::SourceAudio>>,
     /// The state generation each slot's instance was made for (see [`StateGenerations`]).
     made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
@@ -2247,7 +2247,7 @@ impl Side {
     }
 
     /// Lets the open editor windows run their timers and paint, in turn: once [`WINDOWS_FOR`] is used
-    /// up, the rest waits for the next call, which goes on after the window served last. SoundCraft
+    /// up, the rest waits for the next call, which goes on after the window served last. Orion-Studio
     /// answers nothing meanwhile, so many or slow windows must not all run in one UI frame.
     pub(crate) fn service_windows(&mut self) {
         let mut open: Vec<_> = self.editors.iter().filter(|(_, e)| e.is_open()).map(|(&key, _)| key).collect();
@@ -2438,12 +2438,12 @@ impl Side {
     /// current. A width change keeps the slot: the instance is still that plugin, and its state
     /// reader still holds edits the session may not have yet.
     pub(crate) fn forget_removed(&mut self, s: &Session) {
-        self.forget_stale(&soundcraft_mix::instance_specs(s), false);
+        self.forget_stale(&orion_mix::instance_specs(s), false);
     }
 
     /// Forgets every slot whose plugin is no longer the one in `specs` (also when only its channel
     /// count changed, with `by_width`: it is recreated for the new width).
-    fn forget_stale(&mut self, specs: &[soundcraft_mix::InstanceSpec], by_width: bool) {
+    fn forget_stale(&mut self, specs: &[orion_mix::InstanceSpec], by_width: bool) {
         let stale: Vec<(TrackId, usize)> = self
             .shadow
             .iter()
@@ -2557,7 +2557,7 @@ impl Side {
 
     /// The engine may have as many offers waiting as it keeps, and refuse the next one with its larger tables.
     fn fit_room(&self, maker: Option<&mut PartsMaker>) {
-        if self.publications.len() >= soundcraft_mix::MAX_OFFERS
+        if self.publications.len() >= orion_mix::MAX_OFFERS
             && let Some(maker) = maker
         {
             maker.forget_room();
@@ -2619,9 +2619,9 @@ impl Side {
     /// replace (`None` for a slot with none), for a plugin that refuses the settings of now.
     fn with_live_settings(
         &mut self,
-        mut specs: Vec<soundcraft_mix::InstanceSpec>,
+        mut specs: Vec<orion_mix::InstanceSpec>,
         gens: &StateGenerations,
-    ) -> (Vec<soundcraft_mix::InstanceSpec>, HashMap<(TrackId, usize), Option<Vec<u8>>>) {
+    ) -> (Vec<orion_mix::InstanceSpec>, HashMap<(TrackId, usize), Option<Vec<u8>>>) {
         let mut stored = HashMap::new();
         for spec in &mut specs {
             let key = (spec.track, spec.slot);
@@ -2640,11 +2640,11 @@ impl Side {
     }
 
     fn plan(&mut self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
-        soundcraft_mix::follow_rigs(s);
+        orion_mix::follow_rigs(s);
         let rate = s.sample_rate.as_f64() as f32;
         let same_rate = (rate - self.rate).abs() <= 0.5;
         let mut plan = PreparedSlots { rate, keep: HashSet::new(), handles: Vec::new(), instances: Vec::new(), failed: Vec::new() };
-        let specs = soundcraft_mix::instance_specs(s);
+        let specs = orion_mix::instance_specs(s);
         // A rate change makes every instance anew, so there is nothing live to read settings from.
         let (specs, stored) = if same_rate { self.with_live_settings(specs, gens) } else { (specs, HashMap::new()) };
         for spec in specs {
@@ -2672,14 +2672,14 @@ impl Side {
             }
             // On a rate change the whole old engine goes in the same envelope.
             let was_live = same_rate && same_slot && self.shadow.get(&key).is_some_and(|(_, _, made)| *made);
-            let mut made = soundcraft_mix::create_spec_instance(&spec, s, rate, BLOCK);
+            let mut made = orion_mix::create_spec_instance(&spec, s, rate, BLOCK);
             if made.as_ref().is_some_and(|m| m.refused_state)
                 && let Some(was) = stored.get(&key)
             {
                 // The plugin refused its settings of now: it starts from what the session holds, that
                 // state or, with none, its defaults.
-                let again = soundcraft_mix::InstanceSpec { state: was.clone(), ..spec.clone() };
-                made = soundcraft_mix::create_spec_instance(&again, s, rate, BLOCK).or(made);
+                let again = orion_mix::InstanceSpec { state: was.clone(), ..spec.clone() };
+                made = orion_mix::create_spec_instance(&again, s, rate, BLOCK).or(made);
             }
             let mut slot = PreparedSlot {
                 key,
@@ -2697,7 +2697,7 @@ impl Side {
                 plan.failed.push(key);
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
-            if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
+            if let Some(orion_mix::NewInstance { mut plugin, refused_state }) = made {
                 if refused_state {
                     play_stored_params(&mut *plugin, s, &spec);
                     slot.refused = Some(Refused::Unopened(plugin.info().params.iter().map(|p| p.id).collect()));
@@ -2713,16 +2713,16 @@ impl Side {
 
     /// Tells the ARA plugin on `spec`'s slot, if that is one, what its track holds now, and plans the instances that play
     /// it when they must be others.
-    fn update_ara(&mut self, s: &Session, spec: &soundcraft_mix::InstanceSpec, plan: &mut PreparedSlots) {
+    fn update_ara(&mut self, s: &Session, spec: &orion_mix::InstanceSpec, plan: &mut PreparedSlots) {
         let key = (spec.track, spec.slot);
         let Some(e) = self.editors.get_mut(&key).filter(|e| e.is_ara()) else { return };
         let Some(t) = s.track(spec.track) else { return };
-        if let Some(plugin) = e.update_ara(&soundcraft_mix::ara_track(s, t)) {
+        if let Some(plugin) = e.update_ara(&orion_mix::ara_track(s, t)) {
             plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id.clone(), ch: spec.ch, plugin });
         }
     }
 
-    fn restore_ara(&mut self, s: &Session, spec: &soundcraft_mix::InstanceSpec) -> bool {
+    fn restore_ara(&mut self, s: &Session, spec: &orion_mix::InstanceSpec) -> bool {
         let Some(state) = spec.state.as_deref() else { return false };
         s.track(spec.track).is_some() && self.editors.get_mut(&(spec.track, spec.slot)).is_some_and(|e| e.is_ara() && e.restore_ara(state))
     }
@@ -2769,7 +2769,7 @@ struct PreparedSlot {
     ch: usize,
     keyed: bool,
     generation: u64,
-    impulse: Option<Weak<soundcraft_model::SourceAudio>>,
+    impulse: Option<Weak<orion_model::SourceAudio>>,
     editor: Option<Box<dyn PluginEditor>>,
     state: Option<Box<dyn PluginStateReader>>,
     refused: Option<Refused>,

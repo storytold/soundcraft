@@ -7,9 +7,9 @@ use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use egui::{DroppedFile, Event, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use orion_model::TrackId;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,19 +34,18 @@ fn harness(picked: Option<PathBuf>) -> (Harness<'static, SoundApp>, TrackId) {
 }
 
 fn harness_with(services: Services) -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": "ir_reverb"})).unwrap();
     app.ui.plugin_windows.push((kick, 0));
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(6);
     (h, kick)
 }
@@ -158,10 +157,10 @@ fn an_audio_file_dropped_on_the_window_becomes_the_response() {
 
 #[test]
 fn the_picture_dims_what_length_leaves_out() {
-    let mut ins = soundcraft_model::Insert::new("ir_reverb");
-    assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 1.0).abs() < 1e-6, "all of it by default");
+    let mut ins = orion_model::Insert::new("ir_reverb");
+    assert!((orion_ui_egui::panels::impulse_window::heard_share(&ins) - 1.0).abs() < 1e-6, "all of it by default");
     ins.params.insert("length".into(), 25.0);
-    assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 0.25).abs() < 1e-6);
+    assert!((orion_ui_egui::panels::impulse_window::heard_share(&ins) - 0.25).abs() < 1e-6);
 }
 
 #[test]
@@ -198,9 +197,9 @@ fn next_and_previous_load_the_neighbour() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(loaded(&h, kick), None);
     // The folder is this computer's, not part of a window layout.
-    let layout = serde_json::to_value(soundcraft_ui_egui::UiState::default()).unwrap();
+    let layout = serde_json::to_value(orion_ui_egui::UiState::default()).unwrap();
     let folder = h.state().ui.impulse_folder.clone();
-    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    orion_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
     assert_eq!((h.state().ui.impulse_folder.as_str(), Path::new(&folder)), (folder.as_str(), dir.as_path()));
     let _ = std::fs::remove_dir_all(dir);
 }

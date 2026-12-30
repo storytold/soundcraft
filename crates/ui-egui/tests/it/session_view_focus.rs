@@ -6,27 +6,26 @@ use std::cell::{Cell, RefCell};
 use egui::accesskit::Role;
 use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, ViewportInfo, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::{ClipId, Tool};
+use orion_ui_egui::framework::session_view_id;
+use orion_ui_egui::{Services, SoundApp, edit_window, menus};
 use serde_json::json;
-use soundcraft_model::{ClipId, Tool};
-use soundcraft_ui_egui::framework::session_view_id;
-use soundcraft_ui_egui::{Services, SoundApp, edit_window, menus};
 
 type AppHarness = Harness<'static, SoundApp>;
 
 fn harness() -> AppHarness {
-    harness_of(soundcraft_engine::demo::demo_engine())
+    harness_of(orion_engine::demo::demo_engine())
 }
 
-fn harness_of(engine: soundcraft_engine::Engine) -> AppHarness {
+fn harness_of(engine: orion_engine::Engine) -> AppHarness {
     let app = SoundApp::new(engine, None, Services::default());
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(5);
     h
 }
@@ -213,7 +212,7 @@ fn a_closed_search_gives_the_focus_back_to_the_session_view() {
 
 #[test]
 fn a_session_made_from_a_dialog_takes_the_focus() {
-    let mut h = harness_of(soundcraft_engine::Engine::default());
+    let mut h = harness_of(orion_engine::Engine::default());
     h.get_by_label("Trim (F6)").focus();
     h.run_steps(2);
     assert_ne!(focused(&h), edit_view());
@@ -237,7 +236,7 @@ thread_local! {
 /// input leaves out.
 fn windows() -> egui::ViewportIdMap<ViewportInfo> {
     let mix = ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() };
-    [(ViewportId::ROOT, ViewportInfo::default()), (ViewportId::from_hash_of("soundcraft.mix"), mix)].into_iter().collect()
+    [(ViewportId::ROOT, ViewportInfo::default()), (ViewportId::from_hash_of("orion-studio.mix"), mix)].into_iter().collect()
 }
 
 /// Draws the Mix window as a native one: its pass runs inside the main window's, as eframe's does.
@@ -275,10 +274,10 @@ fn mix_frames(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) -> Op
 #[test]
 fn tab_and_shift_tab_leave_the_session_view_of_a_separate_mix_window() {
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     ctx.set_embed_viewports(false);
     egui::Context::set_immediate_viewport_renderer(render_mix);
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("edit.select", json!({"tracks": ["Kick"], "start": 0})).unwrap();
     app.run("window.mix_separate", json!({"value": true})).unwrap();
     let view = Some(session_view_id(false));

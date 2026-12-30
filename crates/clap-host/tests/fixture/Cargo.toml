@@ -1,5 +1,5 @@
-# A tiny CLAP plugin used only by SoundCraft's integration tests. Not part of the
-# SoundCraft workspace (the empty [workspace] table makes it its own root); the test builds it
+# A tiny CLAP plugin used only by Orion-Studio's integration tests. Not part of the
+# Orion-Studio workspace (the empty [workspace] table makes it its own root); the test builds it
 # with `cargo build` and loads the resulting library. Never shipped.
 [package]
 name = "clap-fixture"

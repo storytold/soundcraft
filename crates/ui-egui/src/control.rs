@@ -16,7 +16,7 @@
 //!
 //! An agent's request (one with an [`AgentScope`]) runs inside its
 //! agent folders: every file its commands read or write goes through the engine's folder checks
-//! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
+//! (`orion_engine::file_access`), and so does what the input it queues runs until a UI pass
 //! has applied it. A screenshot path is checked before the capture, and again when the capture writes it
 //! after the frame, under the same folders.
 //!
@@ -28,8 +28,8 @@ use crate::SoundApp;
 use crate::capture::CaptureSlot;
 pub use craft_automation::control::{Dispatch, expired_error};
 use craft_ui::runtime::windows::WindowHost;
+use orion_engine::file_access::{self, AutomationRoots};
 use serde_json::{Value, json};
-use soundcraft_engine::file_access::{self, AutomationRoots};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use web_time::Instant;
@@ -55,7 +55,7 @@ pub struct AgentScope {
     pub folders: Value,
 }
 
-/// The control method `soundcraft-cli mcp`'s `agent_folders` tool calls.
+/// The control method `orion-cli mcp`'s `agent_folders` tool calls.
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
@@ -94,7 +94,7 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         "engine.execute" | "command" => p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).map(str::to_string),
         "ui.menu.invoke" => p.get("id").and_then(Value::as_str).map(str::to_string).or_else(|| {
             let path = p.get("path").and_then(Value::as_str)?;
-            soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases())
+            orion_engine::catalog::implemented_by(path, &crate::menus::ui_aliases())
         }),
         _ => None,
     };
@@ -619,7 +619,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.commands" => command_list(app, p),
         "engine.parity" => ok(crate::menus::parity()),
         "session.inspect" | "document.inspect" => {
-            ok(soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full")))
+            ok(orion_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full")))
         }
         "audio.health" => match &app.player {
             Some(player) => {
@@ -637,7 +637,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                         .collect();
                     let silent_inputs: Vec<_> = silence
                         .iter()
-                        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
+                        .filter(|(_, silent)| *silent >= orion_playback::record::SILENT_AFTER)
                         .map(|(channel, _)| format!("In {}", channel + 1))
                         .collect();
                     json!({
@@ -676,9 +676,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             ok(v)
         }
         "ui.menu.list" => ok(json!(
-            soundcraft_engine::catalog::catalog()
+            orion_engine::catalog::catalog()
                 .iter()
-                .map(|e| json!({"path": e, "command": soundcraft_engine::catalog::implemented_by(e, &crate::menus::ui_aliases())}))
+                .map(|e| json!({"path": e, "command": orion_engine::catalog::implemented_by(e, &crate::menus::ui_aliases())}))
                 .collect::<Vec<_>>()
         )),
         "ui.menu.invoke" => {
@@ -688,7 +688,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string)
-                .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
+                .or_else(|| orion_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
@@ -1078,7 +1078,7 @@ pub fn png_bytes(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
 }
 
 /// Encode a completed screenshot, writing it to `path` or returning base64, and report the image size and request
-/// token. The file is written as every export is (`soundcraft_engine::io::write_file`): checked against the roots in
+/// token. The file is written as every export is (`orion_engine::io::write_file`): checked against the roots in
 /// force, and never through a dangling link, into a file that isn't a regular one, or a hard link.
 fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
     let bytes = match png_bytes(img) {
@@ -1086,7 +1086,7 @@ fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
         Err(e) => return err(e),
     };
     match path {
-        Some(p) => match soundcraft_engine::io::write_file(p, &bytes) {
+        Some(p) => match orion_engine::io::write_file(p, &bytes) {
             Ok(()) => ok(json!({"request": token, "path": p, "width": img.size[0], "height": img.size[1]})),
             Err(e) => err(e),
         },

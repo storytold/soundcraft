@@ -7,21 +7,20 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 type AppHarness = Harness<'static, SoundApp>;
 
 fn harness() -> AppHarness {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(5);
     h
 }
@@ -89,7 +88,7 @@ fn search_takes_the_escape_before_the_windows() {
 
 #[test]
 fn the_crash_notice_takes_the_escape_before_the_windows() {
-    use soundcraft_dsp::plugin_activity::{Action, Note};
+    use orion_dsp::plugin_activity::{Action, Note};
     let mut h = harness();
     open_two(&mut h);
     h.state_mut().plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];

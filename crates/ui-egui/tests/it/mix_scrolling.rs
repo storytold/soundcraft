@@ -2,22 +2,19 @@ use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, MouseWheelUnit, Pos2, Vec2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 pub(super) fn mix(size: Vec2, count: usize) -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     for n in 1..=count {
         engine.execute("track.new", &json!({"name": format!("Channel {n}"), "format": "stereo"})).unwrap();
     }
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
     app.run("view.mix_section", json!({"section": "all"})).unwrap();
-    let mut h = Harness::builder()
-        .with_size(size)
-        .with_step_dt(1.0 / 60.0)
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
-        .build_ui_state(
+    let mut h =
+        Harness::builder().with_size(size).with_step_dt(1.0 / 60.0).with_context_setup(orion_ui_egui::framework::install_headless).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
                 app.ui(ui);
@@ -128,7 +125,7 @@ fn tab_reveals_a_clipped_mix_control_without_changing_horizontal_scroll() {
 #[test]
 fn a_tall_mix_still_scrolls_horizontally_when_the_strips_overflow() {
     // Tall enough for a strip with every view on (All), so only the width overflows.
-    let further_sections = soundcraft_engine::cmd::INSERT_SECTIONS.len() - 2;
+    let further_sections = orion_engine::cmd::INSERT_SECTIONS.len() - 2;
     let size = vec2(1000.0, 1400.0 + 110.0 * further_sections as f32);
     let mut h = mix(size, 14);
     let first = h.get_by_label("Insert A for Channel 1").rect().center();

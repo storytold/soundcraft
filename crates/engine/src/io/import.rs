@@ -27,14 +27,14 @@ thread_local! {
 }
 
 /// The most frames per channel an in-memory rate conversion gives
-/// ([`soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES`]; less in a test). Audio that would be longer
+/// ([`orion_dsp::offline::MAX_OFFLINE_SAMPLES`]; less in a test). Audio that would be longer
 /// at the session rate is never converted in memory, where the rest would be cut off.
 fn resample_cap() -> usize {
     #[cfg(test)]
     if let Some(n) = TEST_RESAMPLE_CAP.with(std::cell::Cell::get) {
         return n;
     }
-    soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES
+    orion_dsp::offline::MAX_OFFLINE_SAMPLES
 }
 
 /// Whether `frames` per channel of `channels` at `from` Hz fit in memory at `rate`: within
@@ -124,7 +124,7 @@ pub(crate) fn at_rate(mut buf: AudioBuffer, rate: u32, limit: usize) -> std::res
         return Err(RateError::TooLarge);
     }
     if from != rate {
-        buf.channels = soundcraft_dsp::offline::resample(&buf.channels, from, rate);
+        buf.channels = orion_dsp::offline::resample(&buf.channels, from, rate);
         buf.sample_rate = rate;
     }
     Ok(buf)
@@ -155,7 +155,7 @@ fn unique_audio_rel(s: &Session, stem: &str) -> String {
 pub fn add_source(s: &mut Session, name: &str, mut buf: AudioBuffer, path: Option<&str>, format: FileFormat) -> SourceId {
     let sr = s.sample_rate.hz();
     if buf.sample_rate != sr && buf.sample_rate > 0 {
-        buf.channels = soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, sr);
+        buf.channels = orion_dsp::offline::resample(&buf.channels, buf.sample_rate, sr);
         buf.sample_rate = sr;
     }
     add_source_audio(s, name, Arc::new(SourceAudio::new(buf)), path, format)
@@ -175,7 +175,7 @@ pub(super) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAud
         path: stored,
         channels: audio.buffer.num_channels(),
         // (a file played from disk holds no samples in memory: its length comes from the file)
-        frames: soundcraft_mix::source_frames(&audio) as u64,
+        frames: orion_mix::source_frames(&audio) as u64,
         sample_rate: s.sample_rate.hz(),
         format,
         media_identity: None,
@@ -321,8 +321,8 @@ fn store_rendered(folder: &LargeImport, name: &str, buf: &AudioBuffer, taken: &d
         .push_chunked(&buf.channels, &folder.cancel)
         .and_then(|()| sink.finish())
         .and_then(|()| path.to_str().map(str::to_owned).ok_or_else(|| "its folder's name isn't valid Unicode".to_string()))
-        .and_then(|stored| match soundcraft_mix::open_streamed(&path, buf.sample_rate, 0)? {
-            Some(audio) if soundcraft_mix::source_frames(&audio) == buf.frames() => Ok((stored, audio)),
+        .and_then(|stored| match orion_mix::open_streamed(&path, buf.sample_rate, 0)? {
+            Some(audio) if orion_mix::source_frames(&audio) == buf.frames() => Ok((stored, audio)),
             _ => Err("the file written can't be played from disk".to_string()),
         });
     let stored = stored.map_err(io)?;
@@ -387,7 +387,7 @@ pub(crate) struct Link {
     /// Its full path.
     pub(super) path: String,
     /// Only recordings with an embedded identity in a Media Folder can be relocated.
-    identity: Option<soundcraft_model::MediaIdentity>,
+    identity: Option<orion_model::MediaIdentity>,
     digest: [u8; 32],
 }
 
@@ -396,7 +396,7 @@ impl Link {
     #[cfg(any(unix, windows))]
     pub(super) fn to_wave(wave: &craft_media_catalog::PublishedWave) -> Result<Link> {
         let path = Self::storable(&wave.path)?;
-        Ok(Link { path: path.to_owned(), identity: Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid)), digest: wave.digest })
+        Ok(Link { path: path.to_owned(), identity: Some(orion_model::MediaIdentity::BroadcastWave(wave.umid)), digest: wave.digest })
     }
 
     /// `file` as a session stores a link to it, or why a session couldn't open the same file
@@ -474,7 +474,7 @@ impl DecodedImport {
 
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
-        soundcraft_mix::source_frames(&self.audio)
+        orion_mix::source_frames(&self.audio)
     }
 }
 
@@ -656,7 +656,7 @@ pub struct PreparedMovie {
     pub(crate) rate: u32,
     /// The file's [`movie_stamp`](super::movie_stamp) before it was read: an offer is placed only while the file still has it.
     pub(crate) stamp: Option<super::MovieStamp>,
-    pub(crate) picture: std::result::Result<soundcraft_video::MovieInfo, String>,
+    pub(crate) picture: std::result::Result<orion_video::MovieInfo, String>,
     /// The soundtrack as an audio import decodes it: in memory, or converted to a file when it is too long for that.
     pub(crate) audio: Result<DecodedImport>,
 }
@@ -708,13 +708,13 @@ pub fn prepare_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Resu
 }
 
 /// A movie's picture, and its soundtrack decoded.
-type MovieParts = (soundcraft_video::Result<soundcraft_video::Movie>, Result<DecodedImport>);
+type MovieParts = (orion_video::Result<orion_video::Movie>, Result<DecodedImport>);
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<MovieParts> {
     // One handle for both, so the sound is never of another file than the picture.
     let file = Arc::new(super::open_read(Path::new(path))?);
-    let picture = soundcraft_video::Movie::open_source(Arc::clone(&file) as soundcraft_video::SharedSource);
+    let picture = orion_video::Movie::open_source(Arc::clone(&file) as orion_video::SharedSource);
     let name = soundtrack_name(path);
     // A movie without a soundtrack says so. The decoder would read all of it into memory to find that out.
     let decoded = if picture.as_ref().is_ok_and(|m| !m.info().has_audio) {
@@ -751,7 +751,7 @@ fn read_movie(path: &str, rate: u32, _: Option<&LargeImport>) -> Result<MoviePar
         link: None,
         converted: None,
     });
-    Ok((soundcraft_video::Movie::open(bytes), audio))
+    Ok((orion_video::Movie::open(bytes), audio))
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
@@ -856,7 +856,7 @@ const CANCELLED: &str = "import cancelled";
 struct WavSink {
     path: PathBuf,
     enc: craft_audio::FileEncoder<std::io::BufWriter<super::OpenFile>>,
-    rs: soundcraft_dsp::offline::StreamResampler,
+    rs: orion_dsp::offline::StreamResampler,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -878,7 +878,7 @@ impl WavSink {
         // file clamps decoded audio that goes over full scale, which a short import keeps.
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
         match craft_audio::FileEncoder::new(std::io::BufWriter::new(f), &opts, rate, width) {
-            Ok(enc) => Ok(WavSink { path, enc, rs: soundcraft_dsp::offline::StreamResampler::new(channels, from, rate) }),
+            Ok(enc) => Ok(WavSink { path, enc, rs: orion_dsp::offline::StreamResampler::new(channels, from, rate) }),
             Err(e) => {
                 super::remove_written(&path);
                 Err(EngineError::Io(format!("{name}: {e}")))
@@ -1034,8 +1034,8 @@ fn decode_blocks(
     let opened = run
         .and_then(|()| check())
         .and_then(|()| s.finish().map_err(io))
-        .and_then(|()| match soundcraft_mix::open_streamed_until(&out, rate, 0, &cancelled) {
-            Ok(Some(a)) if soundcraft_mix::source_frames(&a) > 0 => Ok(a),
+        .and_then(|()| match orion_mix::open_streamed_until(&out, rate, 0, &cancelled) {
+            Ok(Some(a)) if orion_mix::source_frames(&a) > 0 => Ok(a),
             Ok(Some(_)) => Err(io("no audio".into())),
             Ok(None) => Err(io("the converted file cannot be played from disk".into())),
             Err(_) if cancelled() => Err(io(CANCELLED.into())),

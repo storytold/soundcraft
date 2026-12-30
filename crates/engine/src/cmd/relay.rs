@@ -1,13 +1,13 @@
-//! The built-in RELAY insert, which plays a track through outboard hardware ([`soundcraft_dsp::plugins::relay`]). Its
+//! The built-in RELAY insert, which plays a track through outboard hardware ([`orion_dsp::plugins::relay`]). Its
 //! channels, levels and round trip are parameters (`mix.insert_params`); here is the rest: what the unit is, notes on how
 //! its knobs stand and a photo of them (`mix.relay_describe`), and the round trip once the app has measured it
 //! (`mix.relay_measured`).
 use super::{CommandSpec, bad, bool_or, has_selection, str_param};
 
 use crate::{Engine, Result, cmd};
+use orion_dsp::plugins::relay::{ID, MAX_ROUND_TRIP};
+use orion_model::{INSERT_SLOTS, Insert, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::plugins::relay::{ID, MAX_ROUND_TRIP};
-use soundcraft_model::{INSERT_SLOTS, Insert, TrackId};
 
 const DESCRIBE: &str = "mix.relay_describe";
 const MEASURED: &str = "mix.relay_measured";

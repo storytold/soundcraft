@@ -1,9 +1,9 @@
 //! What a MIDI clip starts with is played, also when the clip starts between two ticks.
 
-use soundcraft_dsp::{Plugin, PluginInfo};
-use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
-use soundcraft_mix::{INSTRUMENT_SLOT, MixEngine, PreparedInstance};
-use soundcraft_model::{ChannelFormat, Clip, Insert, Session, TrackKind};
+use orion_dsp::{Plugin, PluginInfo};
+use orion_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+use orion_mix::{INSTRUMENT_SLOT, MixEngine, PreparedInstance};
+use orion_model::{ChannelFormat, Clip, Insert, Session, TrackKind};
 use std::sync::{Arc, Mutex};
 
 /// Samples in a tick at 120 BPM and 48 kHz.
@@ -76,7 +76,7 @@ impl Rig {
         let id = s.new_clip_id();
         s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", start, 24_000, sequence));
         let (pos, heard) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(Vec::new())));
-        let log = Log { inner: soundcraft_dsp::create("gain").unwrap(), pos: Arc::clone(&pos), heard: Arc::clone(&heard) };
+        let log = Log { inner: orion_dsp::create("gain").unwrap(), pos: Arc::clone(&pos), heard: Arc::clone(&heard) };
         let mut eng = MixEngine::new(48_000.0, 512);
         eng.set_external_instances(true);
         eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.log".into(), ch: 2, plugin: Box::new(log) }]);

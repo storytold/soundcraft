@@ -2,24 +2,23 @@ use egui::accesskit::{Role, Toggled};
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The demo with the Keys track selected, so its MIDI clip is in the MIDI Editor.
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     app.ui.show_tracks_list = true;
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     for _ in 0..3 {
         h.step();
     }
@@ -29,7 +28,7 @@ fn harness() -> Harness<'static, SoundApp> {
 fn lead_shown(h: &Harness<'_, SoundApp>) -> bool {
     let s = h.state().engine.session();
     let lead = s.track_by_name("Lead").unwrap().id;
-    soundcraft_engine::cmd::midi_reference_tracks(s).contains(&lead)
+    orion_engine::cmd::midi_reference_tracks(s).contains(&lead)
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The mixer strip of the track that Merge into Stereo makes: what the two mono tracks have in common.
 
+use orion_model::{AutoParam, AutomationLane, AutomationMode, Mixer, SendSlot, SurroundPan, Track};
 use serde::Serialize;
-use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, Mixer, SendSlot, SurroundPan, Track};
 
 /// What the two tracks had set differently, so that the new track starts with its default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

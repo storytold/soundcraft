@@ -1,9 +1,9 @@
 //! Dragging rows in the Tracks list reorders the tracks (#170); a click still selects.
 
 use egui::{DragAndDrop, Event, PointerButton, Pos2, RawInput, Rect, Shape, ViewportId, ViewportInfo, epaint::ClippedShape, pos2, vec2};
+use orion_model::TrackId;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 struct Rig {
     ctx: egui::Context,
@@ -18,7 +18,7 @@ impl Rig {
     }
 
     fn with_tracks(count: usize) -> Self {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": count})).unwrap();
         let mut r = Rig {
             ctx: egui::Context::default(),
@@ -26,7 +26,7 @@ impl Rig {
             shapes: Vec::new(),
             modifiers: Default::default(),
         };
-        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        orion_ui_egui::framework::install_headless(&r.ctx);
         for _ in 0..4 {
             r.frame(vec![]);
         }
@@ -44,7 +44,7 @@ impl Rig {
     }
 
     fn tracks_frame(&mut self, viewport_id: ViewportId, focused: bool, events: Vec<Event>) {
-        let mix = ViewportId::from_hash_of("soundcraft.mix");
+        let mix = ViewportId::from_hash_of("orion-studio.mix");
         let viewports = [(ViewportId::ROOT, ViewportInfo::default()), (mix, ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() })]
             .into_iter()
             .collect();
@@ -56,7 +56,7 @@ impl Rig {
             events,
             ..Default::default()
         };
-        let mut out = self.ctx.run_ui(raw, |ui| soundcraft_ui_egui::panels::tracks_and_groups(&mut self.app, ui, MainWindow::Edit));
+        let mut out = self.ctx.run_ui(raw, |ui| orion_ui_egui::panels::tracks_and_groups(&mut self.app, ui, MainWindow::Edit));
         out.textures_delta.clear();
         self.shapes = out.shapes;
     }
@@ -67,15 +67,15 @@ impl Rig {
         let mut out = self.ctx.run_ui(raw, |ui| {
             let edit_rect = Rect::from_min_size(ui.min_rect().min, vec2(620.0, 400.0));
             let mut edit_ui = ui.new_child(egui::UiBuilder::new().id_salt("edit").max_rect(edit_rect));
-            soundcraft_ui_egui::docking::show(&mut self.app, &mut edit_ui, MainWindow::Edit);
+            orion_ui_egui::docking::show(&mut self.app, &mut edit_ui, MainWindow::Edit);
             let mix = egui::ViewportBuilder::default().with_title("Mix");
             // Use egui's embedded viewport window, with fixed geometry to separate the two sets of rows.
-            egui::Window::from_viewport(ViewportId::from_hash_of("soundcraft.mix"), mix)
+            egui::Window::from_viewport(ViewportId::from_hash_of("orion-studio.mix"), mix)
                 .fixed_pos(pos2(720.0, 80.0))
                 .fixed_size(vec2(620.0, 420.0))
                 .show(ui.ctx(), |ui| {
                     assert_eq!(ui.ctx().viewport_id(), ViewportId::ROOT);
-                    soundcraft_ui_egui::docking::show(&mut self.app, ui, MainWindow::Mix);
+                    orion_ui_egui::docking::show(&mut self.app, ui, MainWindow::Mix);
                 });
         });
         out.textures_delta.clear();
@@ -167,7 +167,7 @@ fn dragging_a_track_list_row_moves_the_track_to_the_gap_it_is_dropped_in() {
 #[test]
 fn the_other_tracks_viewport_leaves_the_source_drag_alone() {
     let edit = ViewportId::ROOT;
-    let mix = ViewportId::from_hash_of("soundcraft.mix");
+    let mix = ViewportId::from_hash_of("orion-studio.mix");
     for (origin_loses_focus, releases_in_mix) in [(false, false), (true, false), (false, true)] {
         let mut r = Rig::new();
         // `track.new` selects the tracks it makes, and a selected row brings the whole selection.
@@ -299,12 +299,12 @@ impl Rig {
     }
 
     fn assert_drop_marker_inside(&self, view: Rect) {
-        let accent = soundcraft_ui_egui::theme::Tokens::current().accent;
+        let accent = orion_ui_egui::theme::Tokens::current().accent;
         assert!(
             self.shapes.iter().any(|c| match &c.shape {
                 Shape::LineSegment { points: [a, b], stroke } => {
                     stroke.color == accent
-                        && stroke.width == soundcraft_ui_egui::DROP_MARKER_WIDTH
+                        && stroke.width == orion_ui_egui::DROP_MARKER_WIDTH
                         && b.x - a.x > 100.0
                         && (a.x - view.min.x).abs() < 2.0
                         && view.y_range().contains(a.y)

@@ -5,9 +5,9 @@
 use super::{CommandSpec, always, bad, spectral::source_sound, str_param};
 use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
+use orion_model::{Clip, ClipContent, ClipId, Fade, FadeShape, Session, TrackId};
+use orion_time::Samples;
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, ClipId, Fade, FadeShape, Session, TrackId};
-use soundcraft_time::Samples;
 
 /// The longest clip that can be edited, in seconds.
 const LONGEST: f64 = 3600.0;
@@ -192,7 +192,7 @@ fn cut(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// `copied` with as many channels as the clip, at its rate.
 fn fitting(copied: CopiedSound, channels: usize, rate: u32) -> Channels {
-    let sound = if copied.rate == rate { copied.channels } else { soundcraft_dsp::offline::resample(&copied.channels, copied.rate, rate) };
+    let sound = if copied.rate == rate { copied.channels } else { orion_dsp::offline::resample(&copied.channels, copied.rate, rate) };
     let had = sound.len().max(1);
     if channels == 1 && had > 1 {
         let len = sound.iter().map(Vec::len).min().unwrap_or(0);
@@ -281,13 +281,13 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut joined = true;
     match name {
         "silence" => gain(&mut part, 0.0),
-        "gain" => gain(&mut part, soundcraft_dsp::db_to_gain(number("db", 0.0).clamp(-144.0, 48.0))),
+        "gain" => gain(&mut part, orion_dsp::db_to_gain(number("db", 0.0).clamp(-144.0, 48.0))),
         "normalize" => {
             let peak = part.iter().flatten().fold(0.0_f32, |m, x| m.max(x.abs()));
             if peak <= 1e-7 {
                 return Err(bad(ID, "there is only silence there"));
             }
-            gain(&mut part, soundcraft_dsp::db_to_gain(number("target_db", -0.1).clamp(-60.0, 0.0)) / peak);
+            gain(&mut part, orion_dsp::db_to_gain(number("target_db", -0.1).clamp(-60.0, 0.0)) / peak);
         }
         "reverse" => part.iter_mut().for_each(|c| c.reverse()),
         "invert" => gain(&mut part, -1.0),
@@ -339,11 +339,11 @@ fn remove_fade(e: &mut Engine, p: &Value) -> Result<Value> {
 pub fn zero_crossing(s: &Session, clip: ClipId, at: Samples) -> Samples {
     let Some((track, c)) = s.find_clip(clip) else { return at };
     let near = s.sample_rate.samples(0.01);
-    let range = soundcraft_time::Range::new((at - near).max(c.start), (at + near).min(c.end()));
+    let range = orion_time::Range::new((at - near).max(c.start), (at + near).min(c.end()));
     if range.len() < 2 {
         return at;
     }
-    let sound = soundcraft_mix::render_clips(s, track, range);
+    let sound = orion_mix::render_clips(s, track, range);
     let level = |i: usize| sound.iter().filter_map(|c| c.get(i)).sum::<f32>();
     let crossings = (1..range.len() as usize).filter(|i| level(*i) == 0.0 || (level(i - 1) < 0.0) != (level(*i) < 0.0));
     crossings.map(|i| range.start + i as Samples).min_by_key(|x| (x - at).abs()).unwrap_or(at)
@@ -353,8 +353,8 @@ pub fn zero_crossing(s: &Session, clip: ClipId, at: Samples) -> Samples {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
-    use soundcraft_time::Range;
+    use orion_model::{ChannelFormat, FileFormat, TrackKind};
+    use orion_time::Range;
 
     /// A clip of 12,000 samples at 1000 whose sound rises from 0 to 1, and one after it at 20,000.
     fn ramp() -> (Engine, TrackId, u64) {
@@ -372,7 +372,7 @@ mod tests {
     }
 
     fn sound(e: &Engine, t: TrackId) -> Vec<f32> {
-        soundcraft_mix::render_clips(e.session(), t, Range::new(1000, 20_000)).swap_remove(0)
+        orion_mix::render_clips(e.session(), t, Range::new(1000, 20_000)).swap_remove(0)
     }
 
     fn clip(e: &Engine, id: u64) -> Clip {
@@ -455,7 +455,7 @@ mod tests {
         let stereo = s.new_clip_id();
         crate::edit::place_clip(s, t, Clip::audio(stereo, "S", source, 0, 0, 9000));
         e.execute("clip.audio_paste", &json!({"clip": stereo.0, "at": 3000, "mix": true})).unwrap();
-        let now = soundcraft_mix::render_clips(e.session(), t, Range::new(0, 9000));
+        let now = orion_mix::render_clips(e.session(), t, Range::new(0, 9000));
         assert!((now[0][4000] - 0.75).abs() < 1e-3 && (now[1][4000] - 0.25).abs() < 1e-3, "{} {}", now[0][4000], now[1][4000]);
         assert_eq!((now[0].len(), now[0][8000]), (9000, 0.25));
     }

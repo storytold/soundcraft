@@ -4,7 +4,7 @@
 use super::layout::{sample_at, x_of};
 use super::{Color32, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, pos2, regular, rgb};
 use egui::Pos2;
-use soundcraft_model::{MarkerId, MemoryLocation, TrackId};
+use orion_model::{MarkerId, MemoryLocation, TrackId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

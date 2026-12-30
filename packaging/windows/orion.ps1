@@ -20,9 +20,11 @@ function Invoke-Native([string] $What, [scriptblock] $Block) {
 # Le numéro n'est écrit dans Cargo.toml que le temps de construire.
 $Clean = -not (git status --porcelain -- Cargo.toml Cargo.lock)
 try {
+  $env:ORION_RELEASE = '1'
   Invoke-Native 'version' { cargo xtask version set $Version }
-  Invoke-Native 'construction' { cargo build --release -p soundcraft --features asio }
+  Invoke-Native 'construction' { cargo build --release -p orion-studio --features asio }
 } finally {
+  Remove-Item Env:ORION_RELEASE -ErrorAction SilentlyContinue
   if ($Clean) { git checkout --quiet -- Cargo.toml Cargo.lock }
 }
 
@@ -31,7 +33,7 @@ $Dist = Join-Path $Root 'dist\release'
 $Stage = Join-Path $Root "dist\Orion-Studio-$Version"
 Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Dist, $Stage | Out-Null
-Copy-Item (Join-Path $TargetDir 'release\soundcraft.exe') (Join-Path $Stage 'Orion-Studio.exe')
+Copy-Item (Join-Path $TargetDir 'release\orion-studio.exe') (Join-Path $Stage 'Orion-Studio.exe')
 foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md') { Copy-Item (Join-Path $Root $f) $Stage }
 
 # Les bibliothèques de Visual C++, pour un PC qui ne les a pas.

@@ -3,7 +3,7 @@
 use crate::parse_id;
 use std::path::PathBuf;
 
-/// Magic of SoundCraft's state container: `SCV3` + u32 LE component length + component state +
+/// Magic of Orion-Studio's state container: `SCV3` + u32 LE component length + component state +
 /// u32 LE controller length + controller state.
 pub(crate) const STATE_MAGIC: &[u8; 4] = b"SCV3";
 

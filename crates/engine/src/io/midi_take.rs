@@ -1,9 +1,9 @@
 //! MIDI played during a record pass, turned into MIDI clips.
 
 use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
-use soundcraft_midi::ops::QuantizeOptions;
-use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
-use soundcraft_model::{ClipId, MidiInput, Route};
+use orion_midi::ops::QuantizeOptions;
+use orion_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+use orion_model::{ClipId, MidiInput, Route};
 use std::collections::HashMap;
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
@@ -64,7 +64,7 @@ pub fn records_midi(e: &Engine) -> bool {
     e.session().tracks.iter().any(records_midi_on)
 }
 
-fn records_midi_on(t: &soundcraft_model::Track) -> bool {
+fn records_midi_on(t: &orion_model::Track) -> bool {
     t.mixer.record_arm && !t.inactive && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)
 }
 
@@ -121,8 +121,8 @@ pub struct MidiTakeBuilder {
     /// Whether a release earlier on the timeline than its press says that the loop went round.
     inferred: bool,
     /// What it was made for: see [`Self::made_for`].
-    sample_rate: soundcraft_time::SampleRate,
-    tempo: soundcraft_time::TempoMap,
+    sample_rate: orion_time::SampleRate,
+    tempo: orion_time::TempoMap,
     /// The tick of the start of the range, worked out once ([`Self::tick`]).
     origin: i64,
     /// The round of the loop being played: it goes up at every `WRAP`.
@@ -425,7 +425,7 @@ pub fn midi_record_inputs(e: &Engine) -> Vec<MidiRecordInput> {
     let s = e.session();
     let filter = midi_filter(s);
     let quantize = crate::cmd::event_more::input_quantize_options(s);
-    let input = |t: &soundcraft_model::Track| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter, quantize };
+    let input = |t: &orion_model::Track| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter, quantize };
     s.tracks.iter().filter(|t| records_midi_on(t)).map(input).collect()
 }
 
@@ -441,7 +441,7 @@ fn input_quantized(s: &Session, range: Range, opts: &QuantizeOptions, seq: &mut 
     let played = seq.clone();
     let on_grid = |n: &Note| {
         let mut moved = Note { start: n.start.saturating_add(base), ..*n };
-        soundcraft_midi::ops::quantize(std::slice::from_mut(&mut moved), opts);
+        orion_midi::ops::quantize(std::slice::from_mut(&mut moved), opts);
         moved.start = moved.start.saturating_sub(base);
         if n.start == 0 || !(0..length).contains(&moved.start) {
             return *n;
@@ -564,8 +564,8 @@ pub fn add_midi_recording_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orion_model::ClipContent;
     use serde_json::json;
-    use soundcraft_model::ClipContent;
 
     fn armed(e: &mut Engine, name: &str, input: &str) -> TrackId {
         let id = e.execute("track.new", &json!({"name": name, "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
@@ -935,7 +935,7 @@ mod tests {
         assert!(!b.made_for(&s, &input, Range::new(0, 120_000), MidiPass::Linear));
         assert!(!b.made_for(&s, &input, range, MidiPass::Loop { stopped: None, marked: true }));
         let mut faster = s.clone();
-        faster.tempo = soundcraft_time::TempoMap::new(140.0, 4, 4).unwrap();
+        faster.tempo = orion_time::TempoMap::new(140.0, 4, 4).unwrap();
         assert!(!b.made_for(&faster, &input, range, MidiPass::Linear));
         let mut filtered = s.clone();
         filtered.edit.flags.insert("midi.filter.cc".to_string());
@@ -1235,7 +1235,7 @@ mod tests {
     #[test]
     fn notes_keep_their_musical_place_at_any_tempo_and_sample_rate() {
         for (hz, bpm) in [(44_100u32, 120.0), (48_000, 90.0), (96_000, 60.0), (192_000, 174.5)] {
-            let mut s = Session::new("t", soundcraft_time::SampleRate::new(hz).unwrap());
+            let mut s = Session::new("t", orion_time::SampleRate::new(hz).unwrap());
             s.tempo.set_tempo(0, bpm).unwrap();
             // The pass starts one quarter note in and lasts four.
             let q = (f64::from(hz) * 60.0 / bpm).round() as i64;

@@ -7,9 +7,9 @@
 use super::{CommandSpec, bad, has_selection, str_param};
 
 use crate::{Engine, EngineError, Result, cmd};
+use orion_dsp::plugins::convolution::MAX_IMPULSE_SECONDS;
+use orion_model::{INSERT_SLOTS, Insert, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS;
-use soundcraft_model::{INSERT_SLOTS, Insert, TrackId};
 use std::path::Path;
 
 const REVERB: &str = "ir_reverb";
@@ -87,7 +87,7 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
-    let src = crate::io::add_source(s, &name, buf, Some(path), soundcraft_model::FileFormat::of(&file));
+    let src = crate::io::add_source(s, &name, buf, Some(path), orion_model::FileFormat::of(&file));
     if let (Some(called), Some(new)) = (called, s.sources.last_mut()) {
         new.name = called.to_string();
     }
@@ -124,8 +124,8 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use crate::Engine;
     use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
+    use orion_time::Range;
     use serde_json::json;
-    use soundcraft_time::Range;
     use std::path::{Path, PathBuf};
 
     /// A scratch folder for one test.
@@ -164,7 +164,7 @@ mod tests {
 
     /// Where the loudest sample of the first channel of the first `secs` seconds is.
     fn loudest(e: &Engine, secs: i64) -> (usize, f32) {
-        let out = soundcraft_mix::render_range(e.session(), Range::new(0, 48_000 * secs), 512);
+        let out = orion_mix::render_range(e.session(), Range::new(0, 48_000 * secs), 512);
         out[0].iter().copied().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap()
     }
 
@@ -265,7 +265,7 @@ mod tests {
         wav(&room, 48_000, vec![click(24_000, 12_000, 0.8)]);
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
         e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "pre_delay", "value": 10.0})).unwrap();
-        let before = soundcraft_mix::render_range(e.session(), Range::new(0, 48_000), 512);
+        let before = orion_mix::render_range(e.session(), Range::new(0, 48_000), 512);
         let path = d.join("film.scraft");
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
         // The session keeps its own copy: the file the response came from can go.
@@ -275,7 +275,7 @@ mod tests {
         let ins = again.session().tracks.last().unwrap().mixer.inserts[0].clone().unwrap();
         assert_eq!(ins.plugin, "ir_reverb");
         assert_eq!(ins.sample.and_then(|id| again.session().source(id)).map(|s| s.name.as_str()), Some("room"));
-        let after = soundcraft_mix::render_range(again.session(), Range::new(0, 48_000), 512);
+        let after = orion_mix::render_range(again.session(), Range::new(0, 48_000), 512);
         assert_eq!(loudest(&again, 1).0, 13_480, "the room, and the pre-delay of 10 ms");
         let diff = before[0].iter().zip(&after[0]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(diff < 1e-5, "same audio after reopening: {diff}");
@@ -355,7 +355,7 @@ mod tests {
 
     /// The names of the responses that the reverbs in the first and the last slot of track `t` hold.
     fn held(e: &Engine, t: u64) -> [Option<&str>; 2] {
-        let inserts = &e.session().track(soundcraft_model::TrackId(t)).unwrap().mixer.inserts;
+        let inserts = &e.session().track(orion_model::TrackId(t)).unwrap().mixer.inserts;
         [0, 9].map(|slot| inserts[slot].as_ref()?.sample.and_then(|id| e.session().source(id)).map(|s| s.name.as_str()))
     }
 
@@ -443,15 +443,15 @@ mod tests {
     }
 
     /// The stream of the source called `name`, if the session streams it from its file.
-    fn stream(e: &Engine, name: &str) -> Option<std::sync::Arc<soundcraft_mix::StreamedAudio>> {
+    fn stream(e: &Engine, name: &str) -> Option<std::sync::Arc<orion_mix::StreamedAudio>> {
         let source = e.session().sources.iter().find(|s| s.name == name).unwrap();
-        soundcraft_mix::streamed(e.session().pool.get(source.id).unwrap())
+        orion_mix::streamed(e.session().pool.get(source.id).unwrap())
     }
 
     /// A session at 96 kHz that streams `room`, a file at that rate, for a clip: with its track, and the file it streams.
     fn streaming_room(d: &Path, room: &Path) -> (Engine, u64, PathBuf) {
         let mut e = Engine::default();
-        e.session_mut().sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        e.session_mut().sample_rate = orion_time::SampleRate::new(96_000).unwrap();
         e.execute("file.import_audio", &json!({"path": room.to_string_lossy()})).unwrap();
         let session = d.join("96000.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": session})).unwrap();
@@ -511,7 +511,7 @@ mod tests {
         }
         let at = |rate: u32, files: [&Path; 2]| {
             let mut e = Engine::default();
-            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.session_mut().sample_rate = orion_time::SampleRate::new(rate).unwrap();
             for _ in 0..2 {
                 e.execute("track.new", &json!({"count": 1})).unwrap();
             }

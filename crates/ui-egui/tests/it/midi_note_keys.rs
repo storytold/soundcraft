@@ -3,25 +3,24 @@
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_model::{Clip, ClipContent, ClipId};
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{Clip, ClipContent, ClipId};
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The Keys track's MIDI clip in the editor with its first two notes selected.
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     for _ in 0..3 {
         h.step();
     }
@@ -49,7 +48,7 @@ fn clip(h: &Harness<'_, SoundApp>) -> (Clip, usize) {
     (clip.clone(), s.track(track).unwrap().clips().len())
 }
 
-fn notes(clip: &Clip) -> &[soundcraft_midi::Note] {
+fn notes(clip: &Clip) -> &[orion_midi::Note] {
     match &clip.content {
         ClipContent::Midi { sequence } => &sequence.notes,
         _ => panic!("not MIDI"),
@@ -187,7 +186,7 @@ fn note_keys_edit_nothing_behind_a_dialog() {
 fn right_clicking_the_roll_opens_the_note_menu() {
     let mut h = harness();
     // A point inside the piano roll.
-    let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+    let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("orion-midi-body"))).unwrap();
     let pos = body.center();
     send(&mut h, Event::PointerMoved(pos));
     h.step();
@@ -236,7 +235,7 @@ fn the_keyboards_note_menu_focuses_its_first_enabled_item() {
 
 /// The piano roll, as the editor last drew it.
 fn roll(h: &Harness<'_, SoundApp>) -> egui::Rect {
-    h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-midi-roll"))).unwrap()
+    h.ctx.data(|d| d.get_temp(egui::Id::unique("orion-midi-roll"))).unwrap()
 }
 
 #[test]

@@ -1,0 +1,33 @@
+[package]
+name = "orion-web"
+description = "Orion-Studio in the browser (eframe web runner, WebGPU with WebGL2 fallback, WebAudio playback)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "orion-web"
+path = "src/main.rs"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+orion-engine = { workspace = true }
+craft-audio.workspace = true
+orion-ui-egui.workspace = true
+# The page command API (storytold/craft-libs#413): window.orion-studio over the control channel.
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016", version = "0.1.0" }
+orion-playback = { workspace = true }
+orion-model = { workspace = true }
+egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
+log = { workspace = true }
+serde_json = { workspace = true }
+rfd = { workspace = true }
+js-sys = "0.3"
+# `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Location", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "CssStyleDeclaration"] }

@@ -267,7 +267,7 @@ try {
       if ((Test-ControlVisible $text) -ne ($scope -eq '1')) { throw 'The welcome-page scope text must follow the selected scope.' }
     }
   }
-  if ($policy.id -in 'deckcraft','filmcraft','soundcraft') {
+  if ($policy.id -in 'deckcraft','filmcraft','orion-studio') {
     foreach ($route in @(@('WelcomeDlg','Next','InstallDirDlg'),@('InstallDirDlg','Back','WelcomeDlg'))) {
       $dialog = $route[0]; $control = $route[1]
       $routes = @(Read-Rows $database "SELECT ``Argument``, ``Condition`` FROM ``ControlEvent`` WHERE ``Dialog_`` = '$dialog' AND ``Control_`` = '$control' AND ``Event`` = 'NewDialog' ORDER BY ``Ordering``" 2)
@@ -277,41 +277,41 @@ try {
       if ($destination -ne $route[2]) { throw 'Skipping the licence page must work in both navigation directions.' }
     }
   }
-  if ($policy.id -eq 'soundcraft') {
-    $component = @(Read-Rows $database 'SELECT `Condition`, `KeyPath`, `Attributes` FROM `Component` WHERE `Component` = ''SoundcraftDesktop''' 3)
+  if ($policy.id -eq 'orion-studio') {
+    $component = @(Read-Rows $database 'SELECT `Condition`, `KeyPath`, `Attributes` FROM `Component` WHERE `Component` = ''OrionDesktop''' 3)
     if ($component.Count -ne 1) { throw 'Missing desktop component.' }
     # Component 0x100 and RegLocator 0x10 select the 64-bit registry view.
     if ([int]$component[0][2] -band 0x100) { throw 'Desktop consent must be written to the 32-bit registry view on every architecture.' }
     $desktopSearches = @(Read-Rows $database 'SELECT `Signature_`, `Root`, `Key`, `Name`, `Type` FROM `RegLocator`' 5 |
-      Where-Object { $_[0] -in 'SoundcraftUserDesktop', 'SoundcraftMachineDesktop' } |
+      Where-Object { $_[0] -in 'OrionUserDesktop', 'OrionMachineDesktop' } |
       ForEach-Object { $_ -join '|' })
     $desktopProperties = @(Read-Rows $database 'SELECT `Property`, `Signature_` FROM `AppSearch`' 2 |
       Where-Object { $_[0] -in 'SC_USER_DESKTOP', 'SC_MACHINE_DESKTOP' } |
       ForEach-Object { $_ -join '|' })
     if ($desktopSearches.Count -ne 2 -or
-        'SoundcraftUserDesktop|1|Software\SoundCraft|DesktopShortcut|2' -notin $desktopSearches -or
-        'SoundcraftMachineDesktop|2|Software\SoundCraft|DesktopShortcut|2' -notin $desktopSearches -or
+        'OrionUserDesktop|1|Software\Orion-Studio|DesktopShortcut|2' -notin $desktopSearches -or
+        'OrionMachineDesktop|2|Software\Orion-Studio|DesktopShortcut|2' -notin $desktopSearches -or
         $desktopProperties.Count -ne 2 -or
-        'SC_USER_DESKTOP|SoundcraftUserDesktop' -notin $desktopProperties -or
-        'SC_MACHINE_DESKTOP|SoundcraftMachineDesktop' -notin $desktopProperties) {
+        'SC_USER_DESKTOP|OrionUserDesktop' -notin $desktopProperties -or
+        'SC_MACHINE_DESKTOP|OrionMachineDesktop' -notin $desktopProperties) {
       throw 'Desktop consent searches must read the same 32-bit registry view as the component and match the selected hive.'
     }
     $key = @(Read-Rows $database ("SELECT ``Root``, ``Key``, ``Name``, ``Value`` FROM ``Registry`` WHERE ``Registry`` = '{0}'" -f $component[0][1]) 4)
-    if ($key.Count -ne 1 -or ($key[0] -join '|') -ne '-1|Software\SoundCraft|DesktopShortcut|#1') {
+    if ($key.Count -ne 1 -or ($key[0] -join '|') -ne '-1|Software\Orion-Studio|DesktopShortcut|#1') {
       throw 'Desktop consent must use a context-sensitive registry key path.'
     }
-    $shortcut = @(Read-Rows $database 'SELECT `Directory_`, `Target`, `WkDir` FROM `Shortcut` WHERE `Component_` = ''SoundcraftDesktop''' 3)
-    if ($shortcut.Count -ne 1 -or ($shortcut[0] -join '|') -ne 'DesktopFolder|[#SoundcraftExe]|INSTALLFOLDER') {
+    $shortcut = @(Read-Rows $database 'SELECT `Directory_`, `Target`, `WkDir` FROM `Shortcut` WHERE `Component_` = ''OrionDesktop''' 3)
+    if ($shortcut.Count -ne 1 -or ($shortcut[0] -join '|') -ne 'DesktopFolder|[#OrionExe]|INSTALLFOLDER') {
       throw 'Desktop shortcut must target the installed app.'
     }
-    $check = @($controls | Where-Object { $_[0] -eq 'SoundcraftDesktopDlg' -and $_[1] -eq 'Desktop' -and $_[2] -eq 'CheckBox' })
-    if ($check.Count -ne 1 -or $properties.ContainsKey('SOUNDCRAFT_DESKTOP')) { throw 'Desktop consent must default to unchecked.' }
-    $binding = @(Read-Rows $database 'SELECT `Property` FROM `Control` WHERE `Dialog_` = ''SoundcraftDesktopDlg'' AND `Control` = ''Desktop''' 1)
-    $value = @(Read-Rows $database 'SELECT `Value` FROM `CheckBox` WHERE `Property` = ''SOUNDCRAFT_DESKTOP''' 1)
-    if ($binding.Count -ne 1 -or $binding[0][0] -ne 'SOUNDCRAFT_DESKTOP' -or $value.Count -ne 1 -or $value[0][0] -ne '1') {
+    $check = @($controls | Where-Object { $_[0] -eq 'OrionDesktopDlg' -and $_[1] -eq 'Desktop' -and $_[2] -eq 'CheckBox' })
+    if ($check.Count -ne 1 -or $properties.ContainsKey('ORION_DESKTOP')) { throw 'Desktop consent must default to unchecked.' }
+    $binding = @(Read-Rows $database 'SELECT `Property` FROM `Control` WHERE `Dialog_` = ''OrionDesktopDlg'' AND `Control` = ''Desktop''' 1)
+    $value = @(Read-Rows $database 'SELECT `Value` FROM `CheckBox` WHERE `Property` = ''ORION_DESKTOP''' 1)
+    if ($binding.Count -ne 1 -or $binding[0][0] -ne 'ORION_DESKTOP' -or $value.Count -ne 1 -or $value[0][0] -ne '1') {
       throw 'Desktop checkbox must set the consent property.'
     }
-    $sequence = @(Read-Rows $database 'SELECT `Sequence`, `Condition` FROM `InstallUISequence` WHERE `Action` = ''SoundcraftDesktopDlg''' 2)
+    $sequence = @(Read-Rows $database 'SELECT `Sequence`, `Condition` FROM `InstallUISequence` WHERE `Action` = ''OrionDesktopDlg''' 2)
     if ($sequence.Count -ne 1 -or -not ($ui['FindRelatedProducts'] -lt [int]$sequence[0][0] -and [int]$sequence[0][0] -lt $ui['CostInitialize'])) {
       throw 'Desktop consent must follow upgrade detection and precede costing.'
     }
@@ -328,7 +328,7 @@ try {
       @('', '5', '1', '1', '', '', '', $false)
     )) {
       foreach ($i in 0..6) {
-        $name = @('Installed','UILevel','SOUNDCRAFT_DESKTOP','WIX_UPGRADE_DETECTED','ALLUSERS','SC_MACHINE_DESKTOP','SC_USER_DESKTOP')[$i]
+        $name = @('Installed','UILevel','ORION_DESKTOP','WIX_UPGRADE_DETECTED','ALLUSERS','SC_MACHINE_DESKTOP','SC_USER_DESKTOP')[$i]
         Set-SessionProperty $session $name $case[$i]
       }
       $actual = $session.EvaluateCondition($component[0][0])

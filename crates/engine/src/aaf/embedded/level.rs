@@ -268,7 +268,7 @@ mod tests {
     }
     /// The amplitude the session plays at `rel`.
     fn plays(l: &Level, rel: i64) -> f64 {
-        use soundcraft_model::{Clip, ClipId, SourceId};
+        use orion_model::{Clip, ClipId, SourceId};
         let mut clip = Clip::audio(ClipId(1), "c", SourceId(1), 0, 0, 1_000_000);
         clip.gain_env = l.line.clone();
         10f64.powf(f64::from(l.db + clip.env_db_at(rel)) / 20.0)

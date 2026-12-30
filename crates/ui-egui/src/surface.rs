@@ -7,12 +7,12 @@ pub(crate) mod window;
 use crate::localization::text;
 use crate::mix_window as mix;
 use crate::{Gesture, SoundApp};
+use orion_model::{AutomationMode, TrackId, TrackKind};
+use orion_playback::mcu::{self, Event, Ring, STRIPS, key};
+use orion_playback::midi::{MidiIn, input_ports};
+use orion_playback::sync::{MidiOut, output_ports};
+use orion_time::TimeFormat;
 use serde_json::{Value, json};
-use soundcraft_model::{AutomationMode, TrackId, TrackKind};
-use soundcraft_playback::mcu::{self, Event, Ring, STRIPS, key};
-use soundcraft_playback::midi::{MidiIn, input_ports};
-use soundcraft_playback::sync::{MidiOut, output_ports};
-use soundcraft_time::TimeFormat;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -63,7 +63,7 @@ enum Target {
     Volume(TrackId),
     Pan(TrackId, usize),
     Send(TrackId, usize),
-    Param(TrackId, usize, &'static soundcraft_dsp::ParamInfo),
+    Param(TrackId, usize, &'static orion_dsp::ParamInfo),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,7 +188,7 @@ pub(crate) struct Surface {
     repeats: Option<(u8, f64)>,
     metered_at: f64,
     /// The page of parameters on the knobs, with their values as text.
-    parameters: (f64, Vec<(&'static soundcraft_dsp::ParamInfo, f32, String)>),
+    parameters: (f64, Vec<(&'static orion_dsp::ParamInfo, f32, String)>),
 }
 
 impl Surface {
@@ -260,7 +260,7 @@ fn send_level(app: &SoundApp, id: TrackId, slot: usize) -> Option<f32> {
     if !app.is_playing() || app.touched_sends.contains(&(id, slot)) || app.surface.holds_send(id, slot) && app.gesture.is_some() {
         return Some(stored);
     }
-    let lane = track.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty());
+    let lane = track.lane(&orion_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty());
     Some(lane.map_or(stored, |l| l.value_at(app.position(), stored)))
 }
 
@@ -302,9 +302,9 @@ fn set_pan(app: &mut SoundApp, id: TrackId, side: usize, pan: f32) {
     let _ = app.engine.execute_merged("mix.pan", &set, &format!("pan:{}:{side}", id.0));
 }
 
-fn set_param(app: &mut SoundApp, id: TrackId, slot: usize, info: &'static soundcraft_dsp::ParamInfo, value: f32) {
+fn set_param(app: &mut SoundApp, id: TrackId, slot: usize, info: &'static orion_dsp::ParamInfo, value: f32) {
     let value = info.clamp(value);
-    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+    if slot == orion_mix::INSTRUMENT_SLOT {
         let set = json!({"track": id.0, "slot": "instrument", "param": info.id, "value": value});
         let _ = app.engine.execute_merged("mix.insert_param", &set, &format!("instrument_param:{}:{}", id.0, info.id));
     } else {
@@ -335,7 +335,7 @@ fn turn(app: &mut SoundApp, target: &Target, steps: i32) {
         }
         Target::Pan(id, side) => set_pan(app, *id, *side, way * 2.0 - 1.0 + steps * 0.02),
         Target::Param(id, slot, info) => {
-            use soundcraft_dsp::Unit as U;
+            use orion_dsp::Unit as U;
             let value = if matches!(info.unit, U::Toggle | U::Choice) {
                 info.from_normalized(way) + steps.signum()
             } else {
@@ -374,7 +374,7 @@ fn read_parameters(app: &mut SoundApp) {
         return;
     }
     let count = app.surface.links.len() * STRIPS;
-    let asked_slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
+    let asked_slot = if slot == orion_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
     let found = selected(app).and_then(|t| {
         let asked = json!({"track": t.0, "slot": asked_slot, "offset": page * count, "limit": count.max(1), "probe": true});
         app.engine.execute("mix.plugin_params", &asked).ok()
@@ -402,10 +402,9 @@ fn next_plugin(app: &mut SoundApp, instrument: bool, equalizer: bool) {
     };
     let after = if let Knobs::Plugin(slot, _) = app.surface.knobs { slot + 1 } else { 0 };
     let slot = if instrument {
-        track.instrument.as_ref().map(|_| soundcraft_mix::INSTRUMENT_SLOT)
+        track.instrument.as_ref().map(|_| orion_mix::INSTRUMENT_SLOT)
     } else {
-        let fits =
-            |i: &soundcraft_model::Insert| !equalizer || mix::plugin_info(&i.plugin).is_some_and(|p| p.category == soundcraft_dsp::Category::Eq);
+        let fits = |i: &orion_model::Insert| !equalizer || mix::plugin_info(&i.plugin).is_some_and(|p| p.category == orion_dsp::Category::Eq);
         let used: Vec<usize> = track.mixer.inserts.iter().enumerate().filter(|(_, i)| i.as_ref().is_some_and(fits)).map(|(i, _)| i).collect();
         used.iter().find(|s| **s >= after).or(used.first()).copied()
     };
@@ -422,7 +421,7 @@ fn next_plugin(app: &mut SoundApp, instrument: bool, equalizer: bool) {
 fn next_send(app: &mut SoundApp) {
     let after = if let Knobs::Send(slot) = app.surface.knobs { slot + 1 } else { 0 };
     let used = |slot: &usize| app.engine.session().tracks.iter().any(|t| t.mixer.sends.get(*slot).is_some_and(Option::is_some));
-    let most = soundcraft_model::SEND_SLOTS;
+    let most = orion_model::SEND_SLOTS;
     app.surface.knobs = Knobs::Send((after..most).chain(0..after.min(most)).find(used).unwrap_or(0));
 }
 

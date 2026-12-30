@@ -6,8 +6,8 @@ use crate::localization::text;
 use crate::theme::{Tokens, mono};
 use crate::widgets::icon_button;
 use egui::{Color32, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::score::{Clef, FINEST, KEY_NAMES, ScoreSetup, clef_of};
 use serde_json::json;
-use soundcraft_engine::score::{Clef, FINEST, KEY_NAMES, ScoreSetup, clef_of};
 
 const KEY: egui::Vec2 = vec2(28.0, 26.0);
 
@@ -213,7 +213,7 @@ fn clef_name(c: Option<Clef>) -> &'static str {
 }
 
 /// The clef of the track last clicked in, or of the first one.
-fn clef(app: &mut SoundApp, ui: &mut Ui, s: &soundcraft_model::Session) {
+fn clef(app: &mut SoundApp, ui: &mut Ui, s: &orion_model::Session) {
     let parts = &app.score.shown.score.parts;
     let Some(track) = app.score.caret.map(|c| c.0).filter(|t| parts.iter().any(|p| p.track == *t)).or_else(|| parts.first().map(|p| p.track)) else {
         return;
@@ -238,10 +238,10 @@ fn clef(app: &mut SoundApp, ui: &mut Ui, s: &soundcraft_model::Session) {
     }
 }
 
-fn key(app: &mut SoundApp, ui: &mut Ui, s: &soundcraft_model::Session) {
+fn key(app: &mut SoundApp, ui: &mut Ui, s: &orion_model::Session) {
     let named = crate::dialogs::key_name;
     let now = app.score.shown.score.bars.first().map(|b| b.key).unwrap_or_default();
-    let of = |k: soundcraft_engine::score::Key| {
+    let of = |k: orion_engine::score::Key| {
         let names = KEY_NAMES.get((k.fifths + 7).clamp(0, 14) as usize).copied().unwrap_or(("C", "A"));
         named(if k.minor { names.1 } else { names.0 }, k.minor)
     };

@@ -2,9 +2,9 @@
 use super::{CommandSpec, always, bool_or};
 
 use crate::{Engine, Result, TransportRequest, cmd};
+use orion_model::{Clip, ClipContent, Session, SourceAudio, TrackId};
+use orion_time::{Range, SampleRate, Samples};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, Session, SourceAudio, TrackId};
-use soundcraft_time::{Range, SampleRate, Samples};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Transients are found in fixed blocks of each clip, so a long clip costs a block per press and
@@ -183,11 +183,11 @@ fn analysed(s: &Session, t: TrackId, around: Range) -> Vec<Samples> {
 mod tests {
     use crate::Engine;
     use craft_audio::AudioBuffer;
+    use orion_midi::{Note, Sequence};
+    use orion_model::FileFormat;
+    use orion_model::{ChannelFormat, Clip, Session, TrackId, TrackKind};
+    use orion_time::{SampleRate, TICKS_PER_QUARTER};
     use serde_json::json;
-    use soundcraft_midi::{Note, Sequence};
-    use soundcraft_model::FileFormat;
-    use soundcraft_model::{ChannelFormat, Clip, Session, TrackId, TrackKind};
-    use soundcraft_time::{SampleRate, TICKS_PER_QUARTER};
 
     const SR: f64 = 48_000.0;
 

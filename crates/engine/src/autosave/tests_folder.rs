@@ -45,7 +45,7 @@ fn replace(dir: &Path, other: &Path) -> bool {
 #[test]
 fn a_discard_deletes_only_what_is_in_the_claimed_folder() {
     for parent in [false, true] {
-        let (_base, dir, other) = start("soundcraft-claimed");
+        let (_base, dir, other) = start("orion-claimed");
         let claim = Claim::take(&dir).unwrap();
         let replaced = if parent { replace(dir.parent().unwrap(), other.parent().unwrap()) } else { replace(&dir, &other) };
         assert!(replaced, "parent: {parent}");
@@ -57,7 +57,7 @@ fn a_discard_deletes_only_what_is_in_the_claimed_folder() {
 #[test]
 fn an_opened_folder_stays_the_same_one() {
     for parent in [false, true] {
-        let (_base, dir, other) = start("soundcraft-opened");
+        let (_base, dir, other) = start("orion-opened");
         let claim = Claim::take(&dir).unwrap();
         let folder = Folder::open(&dir, &claim.lock).unwrap();
         let replaced = if parent { replace(dir.parent().unwrap(), other.parent().unwrap()) } else { replace(&dir, &other) };
@@ -70,7 +70,7 @@ fn an_opened_folder_stays_the_same_one() {
 /// The way to it may be a link, the folder itself is none.
 #[test]
 fn a_link_to_a_folder_is_not_opened() {
-    let (base, dir, other) = start("soundcraft-linked");
+    let (base, dir, other) = start("orion-linked");
     let way = base.path().join("way");
     assert!(replace(&dir, &other) && link(other.parent().unwrap(), &way));
     let claim = Claim::take(&way.join("work")).unwrap();
@@ -80,7 +80,7 @@ fn a_link_to_a_folder_is_not_opened() {
 
 #[test]
 fn a_discard_deletes_all_of_a_folder_and_follows_no_link_in_it() {
-    let (_base, dir, other) = start("soundcraft-whole");
+    let (_base, dir, other) = start("orion-whole");
     assert!(link(&other, &dir.join("Audio Files").join("link")) && link(&other, &dir.join("link")));
     std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
     assert!(Claim::take(&dir).unwrap().discard());
@@ -89,7 +89,7 @@ fn a_discard_deletes_all_of_a_folder_and_follows_no_link_in_it() {
 
 #[test]
 fn a_session_that_cannot_be_deleted_keeps_its_audio() {
-    let (_base, dir, _) = start("soundcraft-stuck");
+    let (_base, dir, _) = start("orion-stuck");
     std::fs::remove_file(dir.join(SESSION)).unwrap();
     // (a folder can't be deleted as a file)
     std::fs::create_dir_all(dir.join(SESSION).join("inside")).unwrap();
@@ -100,7 +100,7 @@ fn a_session_that_cannot_be_deleted_keeps_its_audio() {
 /// Claimed while a folder on the way was a link that leads out of the automation roots.
 #[test]
 fn a_folder_outside_the_roots_is_not_emptied() {
-    let (base, dir, other) = start("soundcraft-roots");
+    let (base, dir, other) = start("orion-roots");
     let root = base.path().join("root");
     let roots = AutomationRoots::new(&[&root], &[&root]).unwrap();
     confine(roots.as_ref(), || {

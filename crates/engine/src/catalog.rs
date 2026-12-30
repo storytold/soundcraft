@@ -91,7 +91,7 @@ pub fn is_placeholder(path: &str) -> bool {
 /// `headless` is `no` or `partial`; `reach` is `window` (needs a desktop window, dialog or pointer),
 /// `os` (needs an OS or online service the engine doesn't wrap) or `engine-gap` (could be an engine
 /// command, isn't one yet). `yes` is never written here: a leaf is `yes` only when the engine registry
-/// that `soundcraft-cli` and the MCP server load implements it. UI-layer ids (`parity_with`'s
+/// that `orion-cli` and the MCP server load implements it. UI-layer ids (`parity_with`'s
 /// `extra`) don't count. An unmarked missing leaf is `unknown`. [`headless_errors`] rejects marks
 /// that match nothing or only hide a `yes`.
 pub const HEADLESS: &[(&str, &str, &str, &str)] = &[

@@ -1,10 +1,10 @@
-//! Commands consult [`soundcraft_model::LivePlugins`] before they create a temporary plugin.
+//! Commands consult [`orion_model::LivePlugins`] before they create a temporary plugin.
 
 #[cfg(test)]
 mod tests {
     use crate::Engine;
+    use orion_model::{Insert, LivePlugins, TrackId};
     use serde_json::json;
-    use soundcraft_model::{Insert, LivePlugins, TrackId};
 
     /// One live slot. It knows one parameter, `param`: other ids get no answer. Its display
     /// for a value is `LIVE <value>`, so the text depends on the value it was asked to render, and
@@ -86,7 +86,7 @@ mod tests {
                 Answer {
                     plugin: "subtractive_synth",
                     track: instrument,
-                    slot: soundcraft_mix::INSTRUMENT_SLOT,
+                    slot: orion_mix::INSTRUMENT_SLOT,
                     param: "cutoff",
                     parses: true,
                     value: Some(440.0),
@@ -141,7 +141,7 @@ mod tests {
                 Answer {
                     plugin: "clap:does.not.exist",
                     track: instrument,
-                    slot: soundcraft_mix::INSTRUMENT_SLOT,
+                    slot: orion_mix::INSTRUMENT_SLOT,
                     param: "tone",
                     parses: true,
                     value: Some(0.25),

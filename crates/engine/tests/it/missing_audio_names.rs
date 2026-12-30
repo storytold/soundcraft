@@ -2,18 +2,18 @@
 //! would play the new audio in its place.
 
 use craft_audio::AudioBuffer;
-use serde_json::json;
 #[cfg(unix)]
-use soundcraft_engine::file_access::{AutomationRoots, confine};
-use soundcraft_engine::{Engine, io};
-use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
+use orion_engine::file_access::{AutomationRoots, confine};
+use orion_engine::{Engine, io};
+use orion_model::{ChannelFormat, FileFormat, TrackKind};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Folder {
-        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Folder(dir)

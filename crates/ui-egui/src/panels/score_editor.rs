@@ -12,10 +12,10 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::Tokens;
 use egui::{TextureHandle, Ui};
+use orion_engine::score::{Head, NoteRef, Score, ScoreSetup, UNIT, layout, musicxml};
+use orion_engrave::{Page, Paper};
+use orion_model::{Session, TrackId};
 use serde_json::{Value, json};
-use soundcraft_engine::score::{Head, NoteRef, Score, ScoreSetup, UNIT, layout, musicxml};
-use soundcraft_engrave::{Page, Paper};
-use soundcraft_model::{Session, TrackId};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -125,7 +125,7 @@ impl Default for ScoreEditor {
 impl ScoreEditor {
     /// The chosen value, in score units.
     fn length(&self) -> i64 {
-        let whole = 4 * soundcraft_engine::score::QUARTER / i64::from(self.part.max(1));
+        let whole = 4 * orion_engine::score::QUARTER / i64::from(self.part.max(1));
         if self.triplet {
             whole * 2 / 3
         } else if self.dotted {
@@ -142,7 +142,7 @@ impl ScoreEditor {
 }
 
 pub(crate) fn viewport() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("soundcraft.score_editor")
+    egui::ViewportId::from_hash_of("orion-studio.score_editor")
 }
 
 pub(crate) fn pass_is_own(app: &SoundApp) -> bool {
@@ -200,7 +200,7 @@ fn follow(selected: &mut Vec<NoteRef>, reply: &Value) {
 
 /// Runs `id` on the selected notes of every clip, as one step.
 fn on_selected(app: &mut SoundApp, id: &str, p: &Value) {
-    let clips = soundcraft_engine::cmd::score::by_clip(&app.score.selected);
+    let clips = orion_engine::cmd::score::by_clip(&app.score.selected);
     for (clip, indices) in clips {
         let mut p = p.clone();
         p["clip"] = json!(clip.0);
@@ -255,8 +255,8 @@ fn refresh(app: &mut SoundApp, ctx: &egui::Context) {
     ed.xml = xml;
 }
 
-pub(super) fn note(s: &Session, n: NoteRef) -> Option<soundcraft_midi::Note> {
-    let soundcraft_model::ClipContent::Midi { sequence } = &s.find_clip(n.clip)?.1.content else { return None };
+pub(super) fn note(s: &Session, n: NoteRef) -> Option<orion_midi::Note> {
+    let orion_model::ClipContent::Midi { sequence } = &s.find_clip(n.clip)?.1.content else { return None };
     sequence.notes.get(n.index).copied()
 }
 
@@ -395,7 +395,7 @@ fn ticks(units: i64) -> i64 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundcraft_model::ClipId;
+    use orion_model::ClipId;
 
     #[test]
     fn selected_notes_are_followed() {

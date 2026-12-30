@@ -1,6 +1,6 @@
 //! Reading a typed parameter value back from text (`ParamInfo::parse`).
 
-use soundcraft_dsp::{ParamInfo, Unit, plugins};
+use orion_dsp::{ParamInfo, Unit, plugins};
 
 fn param(unit: Unit) -> &'static ParamInfo {
     plugins().iter().flat_map(|p| p.params).find(|p| p.unit == unit && p.min < p.max).unwrap_or_else(|| panic!("no built-in {unit:?} parameter"))

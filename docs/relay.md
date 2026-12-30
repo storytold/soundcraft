@@ -49,7 +49,7 @@ Toute carte convient si elle a assez d'entrées et de sorties sur **un même pé
 | macOS, Core Audio | toutes les sorties |
 | Linux, ALSA | autant de canaux que la session en demande |
 
-ASIO n'est pas compilé par défaut : il faut LLVM, puis `cargo run --release -p soundcraft --features asio`. Le pilote ASIO se
+ASIO n'est pas compilé par défaut : il faut LLVM, puis `cargo run --release -p orion-studio --features asio`. Le pilote ASIO se
 choisit ensuite dans Configuration › Moteur de lecture.
 
 ## Dans le code

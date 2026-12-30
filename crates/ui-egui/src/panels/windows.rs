@@ -3,10 +3,10 @@
 use crate::theme::{Tokens, mono};
 use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
+use orion_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
+use orion_playback::AudioConfig;
+use orion_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use serde_json::{Value, json};
-use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
-use soundcraft_playback::AudioConfig;
-use soundcraft_playback::devices::{AudioSystem, DeviceInfo, open_name};
 use std::sync::{Arc, OnceLock};
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -27,7 +27,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     clip_effects(app, ctx);
     crate::suite::show(app, ctx);
     #[cfg(not(target_arch = "wasm32"))]
-    crate::unmix::show(app, ctx);
     crate::transcribe::show(app, ctx);
 }
 
@@ -112,7 +111,7 @@ fn disk_allocation(app: &mut SoundApp, ctx: &egui::Context) {
             egui::Grid::new("disk_allocation_rows").num_columns(4).striped(true).show(ui, |ui| {
                 chosen = folder_row(app, ui, None, text("All tracks"), root.as_deref(), text("The session's folder"));
                 let session = app.engine.session_arc();
-                for t in session.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio) {
+                for t in session.tracks.iter().filter(|t| t.kind == orion_model::TrackKind::Audio) {
                     let own = session.edit.flags.iter().find_map(|f| f.strip_prefix(&format!("disk.track.{}=", t.id.0)));
                     if let Some(c) = folder_row(app, ui, Some(t.id.0), &t.name, own, text("As for all tracks")) {
                         chosen = Some(c);
@@ -237,7 +236,7 @@ fn load_pct(load: f32) -> String {
 
 /// The plugins a session runs: every insert, plus each instrument track's hosted or built-in
 /// instrument, which runs as a plugin too.
-fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
+fn active_plugin_instances(session: &orion_model::Session) -> usize {
     session.tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count() + usize::from(t.instrument.is_some())).sum()
 }
 
@@ -276,7 +275,7 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
                 ("Clips", s.tracks.iter().map(|t| t.clips().len()).sum::<usize>().to_string()),
                 ("Audio files", s.sources.len().to_string()),
                 ("Markers", s.markers.len().to_string()),
-                ("Length", s.format_position(s.content_end(), soundcraft_time::TimeFormat::MinSecs)),
+                ("Length", s.format_position(s.content_end(), orion_time::TimeFormat::MinSecs)),
             ] {
                 ui.label(crate::localization::text(k));
                 ui.label(v);
@@ -318,7 +317,7 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.end_row();
                 for (i, n) in notes.iter().enumerate() {
                     ui.label(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
-                    ui.label(soundcraft_midi::note_name(n.pitch));
+                    ui.label(orion_midi::note_name(n.pitch));
                     let mut v = i64::from(n.velocity);
                     let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
                     let step = || format!("event_velocity:{}:{i}", cid.0);
@@ -391,11 +390,11 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Step input from the MIDI keyboard: add note `pitch` to clip `cid` at the insertion point and move
 /// the insertion past it, as an edit of the insertion (during a record pass recording goes on).
-pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitch: u8) {
+pub(crate) fn step_input(app: &mut SoundApp, cid: orion_model::ClipId, pitch: u8) {
     let s = app.engine.session();
     let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
     let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
-    let len = soundcraft_time::TICKS_PER_QUARTER / 2;
+    let len = orion_time::TICKS_PER_QUARTER / 2;
     let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
     let s = app.engine.session();
     let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
@@ -653,7 +652,7 @@ fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<A
     if !refresh && let Some(s) = cached {
         return s;
     }
-    let s = Arc::new(soundcraft_playback::devices::audio_systems());
+    let s = Arc::new(orion_playback::devices::audio_systems());
     ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&s)));
     s
 }
@@ -669,7 +668,7 @@ fn chosen_system<'a>(systems: &'a [AudioSystem], cfg: &AudioConfig) -> Option<&'
 
 /// The device a config means (by name, else the system default).
 fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'a DeviceInfo> {
-    name.and_then(|n| soundcraft_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
+    name.and_then(|n| orion_playback::devices::saved_device(devices, n)).or_else(|| devices.iter().find(|d| d.is_default))
 }
 
 /// Device picker with a Default entry and channel counts, labelled for accessibility.
@@ -707,7 +706,7 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
     let size = |mb: u64| {
         if mb.is_multiple_of(1024) { crate::localized_format!("{n} GB", n = mb / 1024) } else { crate::localized_format!("{n} MB", n = mb) }
     };
-    let now = soundcraft_mix::stream_cache_limit() / MB;
+    let now = orion_mix::stream_cache_limit() / MB;
     let mut limit = now;
     let name = crate::localization::text("Memory for files played from disk");
     ui.horizontal(|ui| {
@@ -718,7 +717,7 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
             }
         });
         combo.response.accessible_name(name);
-        let used = soundcraft_mix::stream_cache_used().div_ceil(MB);
+        let used = orion_mix::stream_cache_used().div_ceil(MB);
         ui.label(crate::localized_format!("{n} MB in use", n = used));
     });
     if limit != now {
@@ -735,9 +734,9 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 /// What a MIDI message is, for the "last received" readout.
-fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
+fn midi_event_text(e: &orion_mix::LiveMidi) -> String {
     let ch = e.channel() + 1;
-    let note = || soundcraft_midi::note_name(e.data1);
+    let note = || orion_midi::note_name(e.data1);
     match e.status & 0xF0 {
         0x90 if e.data2 > 0 => {
             crate::localized_format!("note {note} on, velocity {velocity}, channel {ch}", note = note(), velocity = e.data2, ch = ch)
@@ -883,7 +882,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+    let waiting = app.player().is_some_and(orion_playback::Player::output_pending);
     let systems = audio_systems(ctx, false, waiting);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
@@ -923,7 +922,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             let wanted = [draft.sample_rate.unwrap_or(session), session];
             let buffers = out
                 .map(|d| d.buffer_sizes(d.opening_rate(&wanted).unwrap_or(session)))
-                .unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
+                .unwrap_or_else(|| orion_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
         });
@@ -1061,7 +1060,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_playback_engine = open;
 }
 
-/// `ui.audio_load`: `{reset?: bool}` → the audio callback's load (`soundcraft_playback::AudioLoad`):
+/// `ui.audio_load`: `{reset?: bool}` → the audio callback's load (`orion_playback::AudioLoad`):
 /// render time over buffer duration, averaged (`average`) and at its heaviest (`peak`) over the
 /// last half second, the heaviest (`worst`) and the callbacks that ran past their buffer (`late`,
 /// dropouts) and the dropouts the output device reported (`xruns`) since the stream opened.
@@ -1071,7 +1070,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// Without an audio device `measured` is false.
 pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let Some(player) = &app.player else {
-        return serde_json::to_value(soundcraft_playback::AudioLoad::default()).map_err(|e| e.to_string());
+        return serde_json::to_value(orion_playback::AudioLoad::default()).map_err(|e| e.to_string());
     };
     let reset = p.get("reset").and_then(serde_json::Value::as_bool) == Some(true);
     let load = if reset { player.take_audio_load() } else { player.audio_load() };
@@ -1149,21 +1148,21 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         // Not while the output device has not answered: the audio system may be stuck, and
         // listing asks it on the UI thread. `systems` is null until the device has answered.
-        let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
-        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
+        let pending = app.player().is_some_and(orion_playback::Player::output_pending);
+        out["systems"] = if pending { Value::Null } else { json!(orion_playback::devices::audio_systems()) };
     }
     Ok(out)
 }
 
 /// The latency the backend reports for the open output and input, each as (frames at that
 /// device's rate, milliseconds): the typical full-period report of the last half to one second
-/// (see `soundcraft_playback::latency`), since WASAPI's input report varies from one callback to
+/// (see `orion_playback::latency`), since WASAPI's input report varies from one callback to
 /// the next. The one source for the latency row, `ui.audio_device` and `setup.playback_engine`.
 /// `None` where nothing is open, nothing was reported yet, the report was zero (the backend did
 /// not know) or the stream was lost (and for WASAPI's output, see `latency::report_of`).
 fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) {
     let measure = |latency: Option<std::time::Duration>, rate: u32| {
-        soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
+        orion_playback::latency::shown(latency).map(|l| (orion_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
     };
     let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.recent_output_latency(), p.device_rate));
     let input = app.recorder.as_ref().and_then(|r| measure(r.recent_input_latency(), r.sample_rate));
@@ -1194,24 +1193,19 @@ fn latency_json(app: &SoundApp) -> serde_json::Value {
 }
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
-fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
+fn buffer_note(app: &SoundApp) -> Option<orion_playback::devices::BufferNote> {
     let player = app.player.as_ref().filter(|p| !p.silent)?;
-    soundcraft_playback::devices::buffer_note(
-        app.ui.audio.buffer_size,
-        player.device_buffer,
-        player.device_buffer_range,
-        player.device_buffer_running,
-    )
+    orion_playback::devices::buffer_note(app.ui.audio.buffer_size, player.device_buffer, player.device_buffer_range, player.device_buffer_running)
 }
 
 /// The same for the open input.
-fn input_buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
+fn input_buffer_note(app: &SoundApp) -> Option<orion_playback::devices::BufferNote> {
     app.recorder.as_ref()?.buffer_note(app.ui.audio.buffer_size)
 }
 
-/// The window's wording of a [`soundcraft_playback::devices::BufferNote`].
-fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
-    use soundcraft_playback::devices::BufferNote;
+/// The window's wording of a [`orion_playback::devices::BufferNote`].
+fn buffer_note_text(note: orion_playback::devices::BufferNote) -> String {
+    use orion_playback::devices::BufferNote;
     match note {
         BufferNote::OutsideRange { min, max, .. } if min == max => crate::localized_format!("The device runs only at {} samples.", min),
         BufferNote::OutsideRange { min, max, running: Some(n) } => {
@@ -1278,7 +1272,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
-        "pending": app.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending),
+        "pending": app.player.as_ref().is_some_and(orion_playback::Player::output_pending),
         "device": device,
         // Which one is open when two have that name, or when the default replaced the chosen one.
         "device_id": app.player.as_ref().map(|player| &player.device_id),
@@ -1340,7 +1334,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             let main_label = ui.label(crate::localization::text("Main output"));
             let format =
                 egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
+                    for f in orion_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
                         if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
                             let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
                         }
@@ -1357,7 +1351,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     let paths = app.engine.session().outputs.clone();
     let (new_output, default) = ui
         .horizontal(|ui| {
@@ -1499,9 +1493,9 @@ fn lfe_corner_label(hz: f32) -> String {
 
 /// The session's LFE low-pass (`mix.lfe_lowpass`): what surround panners send to the LFE passes
 /// it first. Shown when the main output has an LFE channel, or while the setting is on.
-fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model::ChannelFormat) {
-    let now = soundcraft_mix::lfe_lowpass_hz(app.engine.session());
-    if now == 0.0 && !main.speakers().contains(&soundcraft_model::Speaker::Lfe) {
+fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: orion_model::ChannelFormat) {
+    let now = orion_mix::lfe_lowpass_hz(app.engine.session());
+    if now == 0.0 && !main.speakers().contains(&orion_model::Speaker::Lfe) {
         return;
     }
     let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
@@ -1564,7 +1558,7 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
             ui.columns(2, |cols| {
                 for (col, (title, plugin, prefix)) in cols.iter_mut().zip([("EQ", "eq_7band", "eq."), ("Dynamics", "compressor", "comp.")]) {
                     col.label(egui::RichText::new(title).strong());
-                    let Some(info) = soundcraft_dsp::plugin_info(plugin) else { continue };
+                    let Some(info) = orion_dsp::plugin_info(plugin) else { continue };
                     for p in info.params {
                         let key = format!("{prefix}{}", p.id);
                         let mut v = get(app, &key, p.default);
@@ -1572,7 +1566,7 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                         let mut wide = f64::from(v);
                         let slider = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
                             .text(p.name)
-                            .logarithmic(p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0)
+                            .logarithmic(p.taper == orion_dsp::Taper::Log && p.min > 0.0)
                             .default_value(f64::from(p.default))
                             .show(col);
                         v = wide as f32;
@@ -1649,7 +1643,7 @@ mod active_plugin_tests {
 
     #[test]
     fn an_instrument_counts_as_an_active_plugin_instance() {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         e.execute("track.new", &json!({})).unwrap();
         let audio = e.session().tracks[0].id;
         assert_eq!(super::active_plugin_instances(e.session()), 0);
@@ -1824,7 +1818,7 @@ mod workspace_tests {
 
     /// The Workspace window on `dir`, once the folder has been read.
     fn window_showing(dir: &std::path::Path) -> Harness<'static, SoundApp> {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.ui.show_workspace = true;
         app.ui.workspace_dir = dir.to_str().unwrap().to_owned();
         // The bundled fonts, all a test has, lack the ⬆ of the button.
@@ -1847,7 +1841,7 @@ mod latency_tests {
     fn the_latency_row_says_the_input_is_not_open_before_one_is_opened() {
         // No recorder yet: the input opens on the first record or monitor, so there is no input
         // stream that could have reported anything.
-        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         assert_eq!(latency_line(&app), "output not reported · input not open");
     }
 

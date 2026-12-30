@@ -4,14 +4,14 @@
 //! process, so the folder's lock and files are exactly what a crash leaves. The kill comes after the
 //! autosave is complete: one in the middle of a write, or edits not yet written, are not covered.
 
+use orion_engine::Engine;
+use orion_engine::autosave::{Autosaver, leftovers, recover};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{Autosaver, leftovers, recover};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ROOT: &str = "SOUNDCRAFT_KILL_TEST_ROOT";
+const ROOT: &str = "ORION_KILL_TEST_ROOT";
 const CHILD: &str = "autosave_kill::the_process_the_kill_test_ends";
 
 /// The edits of an editing session, the same in the process that is killed and in the check.

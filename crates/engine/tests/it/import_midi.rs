@@ -1,9 +1,9 @@
 //! MIDI parts that come in with Import Session Data play, and can be restored, as in the session they come from.
 
+use orion_engine::Engine;
+use orion_engine::demo::demo_engine;
+use orion_model::{Clip, ClipContent, Track};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_engine::demo::demo_engine;
-use soundcraft_model::{Clip, ClipContent, Track};
 use std::path::Path;
 
 /// Saves `donor` in `dir` and imports its `tracks` into `e`.
@@ -17,7 +17,7 @@ fn track<'a>(e: &'a Engine, name: &str) -> &'a Track {
     e.session().track_by_name(name).unwrap()
 }
 
-fn notes(clip: &Clip) -> &soundcraft_midi::Sequence {
+fn notes(clip: &Clip) -> &orion_midi::Sequence {
     let ClipContent::Midi { sequence } = &clip.content else { panic!("{} is a MIDI clip", clip.name) };
     sequence
 }
@@ -34,7 +34,7 @@ fn an_imported_clip_can_go_back_to_its_performance() {
 
     let mut e = demo_engine();
     let reply = import(&mut e, &mut donor, dir.path(), &["Keys"]);
-    let id = soundcraft_model::TrackId(reply["tracks"][0].as_u64().unwrap());
+    let id = orion_model::TrackId(reply["tracks"][0].as_u64().unwrap());
     let imported = e.session().track(id).unwrap().clips()[0].clone();
     assert_ne!(notes(&imported), &played);
     e.execute("event.restore_performance", &json!({"clips": [imported.id]})).unwrap();

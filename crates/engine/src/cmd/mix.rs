@@ -6,11 +6,11 @@ use super::{
 
 use super::track::output_path_route;
 use crate::{Engine, EngineError, Result, cmd, record_safe as safe};
-use serde_json::{Value, json};
-use soundcraft_model::{
+use orion_model::{
     AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, PLUGIN_SLOTS, PREAMP_SLOT, Route, SEND_SLOTS, SendSlot, Session, TrackId,
     TrackPlugins,
 };
+use serde_json::{Value, json};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Plugin",
             [],
             None,
-            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: index from 0 | letter from a, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} → one track: {track, slot, plugin, widened}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}. A mono aux becomes stereo (`widened`) with a mono-in, stereo-out plugin. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot (one track only), and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Unknown keys and invalid values are errors; two keys that resolve to the same id are an error and nothing is stored.",
+            "{track? | tracks?: [ids] | \"selected\" | \"all\", slot?: index from 0 | letter from a, plugin: id, params?: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}} → one track: {track, slot, plugin, widened}; tracks: {plugin, slot, inserted: [{track, name, slot, format}], skipped: [{track, name, reason}]}. A mono aux becomes stereo (`widened`) with a mono-in, stereo-out plugin. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot (one track only), and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`orion-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Unknown keys and invalid values are errors; two keys that resolve to the same id are an error and nothing is stored.",
             has_selection,
             insert
         ),
@@ -152,7 +152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Plugin Parameter",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works)}. The session stores the id.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", param: id, number, or name (case-insensitive; ids win), value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`orion-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works)}. The session stores the id.",
             has_selection,
             insert_param
         ),
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Plugin Parameters",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", params: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}, preset?: name}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Every key is resolved before anything is stored. Unknown keys, invalid values and two keys that resolve to the same id are errors; nothing is stored if any key fails.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", params: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}, preset?: name}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`orion-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Every key is resolved before anything is stored. Unknown keys, invalid values and two keys that resolve to the same id are errors; nothing is stored if any key fails.",
             has_selection,
             insert_params
         ),
@@ -253,8 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if e.session().outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name.trim())) {
                     return Err(bad("mix.new_bus", format!("an output path named `{name}` exists")));
                 }
-                let fmt =
-                    str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id).unwrap_or(soundcraft_model::ChannelFormat::Stereo);
+                let fmt = str_param(p, "format").and_then(orion_model::ChannelFormat::from_id).unwrap_or(orion_model::ChannelFormat::Stereo);
                 let id = e.session_mut().add_bus(&name, fmt);
                 Ok(json!({"bus": id}))
             }
@@ -459,7 +458,7 @@ fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
 }
 
 /// Apply a change to `t` and its active mix-group siblings.
-fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcraft_model::Track)) {
+fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut orion_model::Track)) {
     for id in grouped_ids(s, t, attr) {
         if let Some(tr) = s.track_mut(id) {
             f(tr);
@@ -468,7 +467,7 @@ fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcra
 }
 
 /// Apply a change to `t`'s active mix-group siblings only, for a change `t` already took.
-fn set_siblings(s: &mut Session, t: TrackId, attr: &str, mut f: impl FnMut(&mut soundcraft_model::Track)) {
+fn set_siblings(s: &mut Session, t: TrackId, attr: &str, mut f: impl FnMut(&mut orion_model::Track)) {
     for id in grouped_ids(s, t, attr) {
         if id != t
             && let Some(tr) = s.track_mut(id)
@@ -478,7 +477,7 @@ fn set_siblings(s: &mut Session, t: TrackId, attr: &str, mut f: impl FnMut(&mut 
     }
 }
 
-fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, bool), get: fn(&soundcraft_model::Track) -> bool) -> Result<Value> {
+fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, bool), get: fn(&orion_model::Track) -> bool) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
@@ -581,8 +580,8 @@ fn toggle_runtime(
     p: &Value,
     cmd: &str,
     attr: &str,
-    set: fn(&mut soundcraft_model::Track, bool),
-    get: fn(&soundcraft_model::Track) -> bool,
+    set: fn(&mut orion_model::Track, bool),
+    get: fn(&orion_model::Track) -> bool,
 ) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
     // `"false"` read as the default would change tracks the caller meant to leave out.
@@ -731,7 +730,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
 fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut tracks = tracks_required(e, "mix.pan", p)?;
     // A track without a pan is passed over among others.
-    tracks.retain(|t| e.session().track(*t).is_some_and(|tr| soundcraft_mix::has_pan_and_sends(tr.kind)));
+    tracks.retain(|t| e.session().track(*t).is_some_and(|tr| orion_mix::has_pan_and_sends(tr.kind)));
     if tracks.is_empty() {
         return Err(bad("mix.pan", "no pan on this kind of track"));
     }
@@ -909,7 +908,7 @@ const MAX_PARAM_TEXT_CHARS: usize = 256;
 pub(super) fn plugin_slot_index(slot: PluginSlot) -> usize {
     match slot {
         PluginSlot::Insert(index) => index,
-        PluginSlot::Instrument => soundcraft_mix::INSTRUMENT_SLOT,
+        PluginSlot::Instrument => orion_mix::INSTRUMENT_SLOT,
     }
 }
 
@@ -926,7 +925,7 @@ pub(super) struct ParameterValueResolver<'a> {
     cmd: &'static str,
     insert: Insert,
     sample_rate: f32,
-    instance: Option<Box<dyn soundcraft_dsp::Plugin>>,
+    instance: Option<Box<dyn orion_dsp::Plugin>>,
     tried_instance: bool,
     track: TrackId,
     slot: usize,
@@ -950,7 +949,7 @@ impl<'a> ParameterValueResolver<'a> {
         live.plugin_id(self.track, self.slot).as_deref() == Some(self.insert.plugin.as_str())
     }
 
-    fn live_value_from_text(&mut self, param: &soundcraft_dsp::ParamInfo, text: &str) -> LiveParse {
+    fn live_value_from_text(&mut self, param: &orion_dsp::ParamInfo, text: &str) -> LiveParse {
         if !self.live_matches() {
             return LiveParse::Unavailable;
         }
@@ -964,14 +963,14 @@ impl<'a> ParameterValueResolver<'a> {
         if live.value_text(at, param.id, param.default).is_some() { LiveParse::Rejected } else { LiveParse::Unavailable }
     }
 
-    fn live_display(&mut self, param: &soundcraft_dsp::ParamInfo, value: f32) -> String {
+    fn live_display(&mut self, param: &orion_dsp::ParamInfo, value: f32) -> String {
         let at = crate::LiveSlot { track: self.track, slot: self.slot, plugin: &self.insert.plugin };
         self.live.as_mut().and_then(|live| live.value_text(at, param.id, value)).map_or_else(|| param.format(value), |text| shown_text(&text))
     }
 
     /// One temporary instance per resolver. Created only when a string needs the plugin's parser,
     /// then reused for every later string in the same command. Stored parameters are applied first.
-    fn instance(&mut self) -> Result<&mut (dyn soundcraft_dsp::Plugin + 'static)> {
+    fn instance(&mut self) -> Result<&mut (dyn orion_dsp::Plugin + 'static)> {
         if !self.may_load && self.instance.is_none() {
             let plugin = &self.insert.plugin;
             return Err(bad(
@@ -984,7 +983,7 @@ impl<'a> ParameterValueResolver<'a> {
         if !self.tried_instance {
             self.tried_instance = true;
             let state = self.insert.state_bytes();
-            if let Some(mut created) = soundcraft_mix::create_instance(&self.insert.plugin, state.as_deref(), self.sample_rate, 512, 2) {
+            if let Some(mut created) = orion_mix::create_instance(&self.insert.plugin, state.as_deref(), self.sample_rate, 512, 2) {
                 for (id, value) in &self.insert.params {
                     created.plugin.set_param(id, *value);
                 }
@@ -1000,15 +999,15 @@ impl<'a> ParameterValueResolver<'a> {
     /// temporary instance of one would only cost time: their strings go to the plain-number
     /// fallback. Hosted plugins, and an instance already at hand, are asked.
     fn uses_plugin_text(&self) -> bool {
-        self.instance.is_some() || soundcraft_mix::is_third_party(&self.insert.plugin)
+        self.instance.is_some() || orion_mix::is_third_party(&self.insert.plugin)
     }
 
     /// Every command stores values the same way: clamped, toggles and choices rounded.
-    fn store(&self, param: &soundcraft_dsp::ParamInfo, value: f32) -> f32 {
+    fn store(&self, param: &orion_dsp::ParamInfo, value: f32) -> f32 {
         param.clamp(value)
     }
 
-    pub(super) fn resolve(&mut self, param: &soundcraft_dsp::ParamInfo, value: &Value) -> Result<f32> {
+    pub(super) fn resolve(&mut self, param: &orion_dsp::ParamInfo, value: &Value) -> Result<f32> {
         if let Some(number) = value.as_f64().filter(|number| number.is_finite()) {
             return Ok(self.store(param, number as f32));
         }
@@ -1034,7 +1033,7 @@ impl<'a> ParameterValueResolver<'a> {
                 // A temporary CLAP or VST3 instance parses text on the main thread only. Anywhere
                 // else it can only say "no value", which would read as a typo in the user's text
                 // (rule 15). Only reached when no live instance answered.
-                if soundcraft_mix::is_third_party(&self.insert.plugin) && !soundcraft_mix::param_text_on_this_thread(&self.insert.plugin) {
+                if orion_mix::is_third_party(&self.insert.plugin) && !orion_mix::param_text_on_this_thread(&self.insert.plugin) {
                     let (shown, id, plugin) = (shown_text(text), param.id, &self.insert.plugin);
                     return Err(bad(
                         self.cmd,
@@ -1048,7 +1047,7 @@ impl<'a> ParameterValueResolver<'a> {
                 }
             }
         }
-        if !soundcraft_mix::is_third_party(&self.insert.plugin)
+        if !orion_mix::is_third_party(&self.insert.plugin)
             && let Some(parsed) = built_in_display_value(param, trimmed)
         {
             return Ok(self.store(param, parsed));
@@ -1056,7 +1055,7 @@ impl<'a> ParameterValueResolver<'a> {
         Err(self.invalid_text(param, text, true))
     }
 
-    fn invalid_text(&mut self, param: &soundcraft_dsp::ParamInfo, text: &str, allow_instance: bool) -> EngineError {
+    fn invalid_text(&mut self, param: &orion_dsp::ParamInfo, text: &str, allow_instance: bool) -> EngineError {
         let examples = self.examples(param, allow_instance);
         let shown = shown_text(text);
         bad(self.cmd, format!("`{shown}` is not a value of {}; examples: {examples}", param_label(param)))
@@ -1065,7 +1064,7 @@ impl<'a> ParameterValueResolver<'a> {
     /// `value_from_text` succeeded. Accept `parsed` only when `text` round-trips through the
     /// plugin's display, or report a range error when `text` is a number outside that display.
     /// A live instance supplies that display; otherwise the temporary instance does.
-    fn accept_plugin_text(&mut self, param: &soundcraft_dsp::ParamInfo, text: &str, parsed: f32) -> Result<f32> {
+    fn accept_plugin_text(&mut self, param: &orion_dsp::ParamInfo, text: &str, parsed: f32) -> Result<f32> {
         let rendered = self.rendered_text(param, parsed)?;
         let min_text = self.rendered_text(param, param.min)?;
         let max_text = self.rendered_text(param, param.max)?;
@@ -1081,8 +1080,8 @@ impl<'a> ParameterValueResolver<'a> {
     }
 
     /// Plugin display for `value`: the live instance when it is this plugin, otherwise the
-    /// temporary instance, or [`soundcraft_dsp::ParamInfo::format`] when neither has text.
-    fn rendered_text(&mut self, param: &soundcraft_dsp::ParamInfo, value: f32) -> Result<String> {
+    /// temporary instance, or [`orion_dsp::ParamInfo::format`] when neither has text.
+    fn rendered_text(&mut self, param: &orion_dsp::ParamInfo, value: f32) -> Result<String> {
         if self.live_matches() {
             return Ok(self.live_display(param, value));
         }
@@ -1094,8 +1093,8 @@ impl<'a> ParameterValueResolver<'a> {
 
     /// Display text at min, default and max: the live instance when it is this plugin, otherwise
     /// the plugin's own text when a temporary instance already exists or this failure is allowed
-    /// to create one, otherwise SoundCraft's formatting.
-    fn examples(&mut self, param: &soundcraft_dsp::ParamInfo, allow_instance: bool) -> String {
+    /// to create one, otherwise Orion-Studio's formatting.
+    fn examples(&mut self, param: &orion_dsp::ParamInfo, allow_instance: bool) -> String {
         let min = param.min;
         let default = param.default;
         let max = param.max;
@@ -1118,7 +1117,7 @@ impl<'a> ParameterValueResolver<'a> {
 
     /// Test seam: the next string parse uses `instance` instead of loading the insert's plugin.
     #[cfg(test)]
-    fn with_instance(cmd: &'static str, insert: &Insert, sample_rate: f32, instance: Box<dyn soundcraft_dsp::Plugin>) -> Self {
+    fn with_instance(cmd: &'static str, insert: &Insert, sample_rate: f32, instance: Box<dyn orion_dsp::Plugin>) -> Self {
         Self {
             cmd,
             insert: insert.clone(),
@@ -1134,14 +1133,14 @@ impl<'a> ParameterValueResolver<'a> {
 }
 
 /// `Name (id)` for errors and results that echo a parameter.
-fn param_label(param: &soundcraft_dsp::ParamInfo) -> String {
+fn param_label(param: &orion_dsp::ParamInfo) -> String {
     format!("{} ({})", param.name, param.id)
 }
 
 /// Toggle labels are Off/On (and true/false). Choice labels are the parameter's `choices`.
-fn labelled_value(param: &soundcraft_dsp::ParamInfo, text: &str) -> Option<f32> {
+fn labelled_value(param: &orion_dsp::ParamInfo, text: &str) -> Option<f32> {
     match param.unit {
-        soundcraft_dsp::Unit::Toggle => {
+        orion_dsp::Unit::Toggle => {
             if text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("false") {
                 Some(0.0)
             } else if text.eq_ignore_ascii_case("on") || text.eq_ignore_ascii_case("true") {
@@ -1150,17 +1149,17 @@ fn labelled_value(param: &soundcraft_dsp::ParamInfo, text: &str) -> Option<f32> 
                 None
             }
         }
-        soundcraft_dsp::Unit::Choice => param.choices.iter().position(|choice| text.eq_ignore_ascii_case(choice)).map(|index| index as f32),
+        orion_dsp::Unit::Choice => param.choices.iter().position(|choice| text.eq_ignore_ascii_case(choice)).map(|index| index as f32),
         _ => None,
     }
 }
 
-/// A built-in's value read from the text its `display` shows ([`soundcraft_dsp::ParamInfo::format`]):
+/// A built-in's value read from the text its `display` shows ([`orion_dsp::ParamInfo::format`]):
 /// a number, optionally followed by that unit's suffix (`-3 dB`, `1.2 kHz`, `50%`, `2.0:1`).
 /// So a string means the same thing for every plugin: the value in the units `display` shows.
 /// A built-in's display units are its stored units, except kHz.
-fn built_in_display_value(param: &soundcraft_dsp::ParamInfo, text: &str) -> Option<f32> {
-    use soundcraft_dsp::Unit;
+fn built_in_display_value(param: &orion_dsp::ParamInfo, text: &str) -> Option<f32> {
+    use orion_dsp::Unit;
     let lower = text.to_lowercase();
     if param.unit == Unit::Db && matches!(lower.as_str(), "-inf" | "-inf db" | "\u{2212}inf db") {
         return Some(param.min);
@@ -1399,16 +1398,16 @@ fn text_outside_display_range(text: &str, min_text: &str, max_text: &str) -> boo
 }
 
 /// One parameter key: an id, a whole number, or a name. The result is the parameter to store.
-pub(super) fn lookup_param<'a>(cmd: &str, info: &'a soundcraft_dsp::PluginInfo, key: &str) -> Result<&'a soundcraft_dsp::ParamInfo> {
+pub(super) fn lookup_param<'a>(cmd: &str, info: &'a orion_dsp::PluginInfo, key: &str) -> Result<&'a orion_dsp::ParamInfo> {
     super::param_key::resolve_param(info, key).map_err(|err| bad(cmd, err.to_string()))
 }
 
 /// Every key of a `params` object, resolved before any value is parsed or stored.
 pub(super) fn bind_param_values<'a>(
     cmd: &str,
-    info: &'a soundcraft_dsp::PluginInfo,
+    info: &'a orion_dsp::PluginInfo,
     obj: &'a serde_json::Map<String, Value>,
-) -> Result<Vec<(&'a soundcraft_dsp::ParamInfo, &'a Value)>> {
+) -> Result<Vec<(&'a orion_dsp::ParamInfo, &'a Value)>> {
     let bound = super::param_key::resolve_unique_params(info, obj.keys().map(String::as_str)).map_err(|err| bad(cmd, err.to_string()))?;
     let mut out = Vec::with_capacity(bound.len());
     for (key, param) in bound {
@@ -1453,12 +1452,12 @@ fn insert_targets(e: &Engine, p: &Value) -> Result<InsertTargets> {
 }
 
 /// Whether a track has inserts: one that sounds, and a MIDI track, whose own instrument plays through them.
-fn has_inserts(tr: &soundcraft_model::Track) -> bool {
-    tr.kind.is_audio_path() || tr.kind == soundcraft_model::TrackKind::Midi
+fn has_inserts(tr: &orion_model::Track) -> bool {
+    tr.kind.is_audio_path() || tr.kind == orion_model::TrackKind::Midi
 }
 
 /// Why a track can't take `info` in an insert slot, or `None` when it can.
-fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::PluginInfo) -> Option<&'static str> {
+fn insert_unsuitable(tr: &orion_model::Track, info: &orion_dsp::PluginInfo) -> Option<&'static str> {
     if !has_inserts(tr) {
         Some("no inserts on this kind of track")
     } else if info.is_instrument {
@@ -1469,8 +1468,8 @@ fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::Plugin
     }
 }
 
-fn is_mono_aux(tr: &soundcraft_model::Track) -> bool {
-    tr.kind == soundcraft_model::TrackKind::Aux && tr.format == soundcraft_model::ChannelFormat::Mono
+fn is_mono_aux(tr: &orion_model::Track) -> bool {
+    tr.kind == orion_model::TrackKind::Aux && tr.format == orion_model::ChannelFormat::Mono
 }
 
 /// The insert slots of the mono aux tracks that `mix.insert` or `mix.insert_transfer` would make stereo: every plugin
@@ -1493,7 +1492,7 @@ fn slots_widened(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
             // Only the tracks that take the plugin: one the insert skips or refuses keeps its instances.
             let tracks = match targets {
                 InsertTargets::One(t) => {
-                    let takes = |tr: &soundcraft_model::Track| {
+                    let takes = |tr: &orion_model::Track| {
                         insert_unsuitable(tr, info).is_none() && (explicit.is_some() || tr.mixer.inserts.iter().any(Option::is_none))
                     };
                     s.track(t).filter(|tr| takes(tr)).map(|tr| tr.id).into_iter().collect()
@@ -1521,17 +1520,17 @@ fn slots_widened(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
 
 /// A mono aux that takes a mono-in, stereo-out plugin (a reverb) becomes stereo, or the plugin's
 /// stereo would be folded back to mono. Says whether it did.
-fn widen_mono_aux(tr: &mut soundcraft_model::Track, mono_to_stereo: bool) -> bool {
+fn widen_mono_aux(tr: &mut orion_model::Track, mono_to_stereo: bool) -> bool {
     let widen = mono_to_stereo && is_mono_aux(tr);
     if widen {
-        super::track::set_width(tr, soundcraft_model::ChannelFormat::Stereo);
+        super::track::set_width(tr, orion_model::ChannelFormat::Stereo);
     }
     widen
 }
 
 /// With no `slot` given, the slot free on the most of `tracks` (the lowest such one), so every
 /// track that can take the plugin counts; `None` when none of them has a free slot.
-fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track>) -> Option<usize> {
+fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a orion_model::Track>) -> Option<usize> {
     let mut free = [0usize; INSERT_SLOTS];
     for tr in tracks {
         for (n, ins) in free.iter_mut().zip(&tr.mixer.inserts) {
@@ -1546,7 +1545,7 @@ fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track
 /// The plugin with its default parameters and any `params` given, checked before anything changes.
 /// `at` is the one track and slot it goes to; parameter text is then parsed by the live instance
 /// there when the app has the same plugin loaded. Many tracks have no single instance to ask.
-fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate: f32, at: Option<(TrackId, usize)>) -> Result<Insert> {
+fn new_insert(e: &mut Engine, p: &Value, info: &orion_dsp::PluginInfo, rate: f32, at: Option<(TrackId, usize)>) -> Result<Insert> {
     let mut ins = Insert::new(info.id);
     for pi in info.params {
         ins.params.insert(pi.id.to_string(), pi.default);
@@ -1575,12 +1574,12 @@ fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate
 fn plan_many<'a>(
     s: &'a Session,
     ids: &[TrackId],
-    info: &soundcraft_dsp::PluginInfo,
+    info: &orion_dsp::PluginInfo,
     explicit: Option<usize>,
-) -> (Option<usize>, Vec<(&'a soundcraft_model::Track, Option<&'static str>)>) {
-    let tracks: Vec<&soundcraft_model::Track> = ids.iter().filter_map(|t| s.track(*t)).collect();
+) -> (Option<usize>, Vec<(&'a orion_model::Track, Option<&'static str>)>) {
+    let tracks: Vec<&orion_model::Track> = ids.iter().filter_map(|t| s.track(*t)).collect();
     let slot = explicit.or_else(|| shared_free_slot(tracks.iter().copied().filter(|tr| insert_unsuitable(tr, info).is_none())));
-    let skipped = |tr: &soundcraft_model::Track| {
+    let skipped = |tr: &orion_model::Track| {
         let full = tr.mixer.inserts.iter().all(Option::is_some);
         insert_unsuitable(tr, info).or(match slot {
             Some(k) if tr.mixer.inserts.get(k).is_some_and(Option::is_none) => None,
@@ -1640,7 +1639,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let (slot, tracks) = plan_many(s, &ids, info, explicit);
     // Decide every track first, so a call that skips them all leaves the document (and undo) alone.
-    let main = soundcraft_mix::main_channels(s);
+    let main = orion_mix::main_channels(s);
     let (mut fill, mut inserted, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (tr, reason) in tracks {
         match reason {
@@ -1649,7 +1648,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 fill.push(tr.id);
                 let mut after = (*tr).clone();
                 widen_mono_aux(&mut after, wide);
-                let format = soundcraft_mix::strip_processing_format(&after, main);
+                let format = orion_mix::strip_processing_format(&after, main);
                 inserted.push(json!({"track": tr.id, "name": tr.name, "slot": slot, "format": format.label()}));
             }
         }
@@ -1693,7 +1692,7 @@ pub(super) fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Takes the plugin out of an insert slot, and its automation with it. A slot that is empty already has nothing taken
 /// out: a curve a script wrote for it stays.
-pub(super) fn empty_insert_slot(tr: &mut soundcraft_model::Track, slot: usize) {
+pub(super) fn empty_insert_slot(tr: &mut orion_model::Track, slot: usize) {
     if tr.mixer.inserts.get_mut(slot).is_some_and(|s| s.take().is_some()) {
         drop_insert_lanes(tr, slot);
     }
@@ -1705,7 +1704,7 @@ pub(super) fn empty_insert_slot(tr: &mut soundcraft_model::Track, slot: usize) {
 /// Takes the send out of a send slot, and its automation with it. A slot that is empty already has nothing taken out:
 /// a curve a script wrote for it stays. Returns whether a send was taken out: the caller then marks the slot with
 /// [`Engine::replace_send`], so a send that comes into it is not taken for this one.
-pub(super) fn empty_send_slot(tr: &mut soundcraft_model::Track, slot: usize) -> bool {
+pub(super) fn empty_send_slot(tr: &mut orion_model::Track, slot: usize) -> bool {
     let emptied = tr.mixer.sends.get_mut(slot).is_some_and(|s| s.take().is_some());
     if emptied {
         drop_lanes(tr, |a| send_transfer::send_of(a).map(usize::from) == Some(slot));
@@ -1715,14 +1714,14 @@ pub(super) fn empty_send_slot(tr: &mut soundcraft_model::Track, slot: usize) -> 
 
 /// Takes a slot's automation away with what it drove, or whatever comes into the slot next would follow a curve that
 /// was drawn for something else. A lane on show gives way to the volume's, as in a transfer.
-pub(super) fn drop_lanes(tr: &mut soundcraft_model::Track, of_slot: impl Fn(&AutoParam) -> bool) {
+pub(super) fn drop_lanes(tr: &mut orion_model::Track, of_slot: impl Fn(&AutoParam) -> bool) {
     tr.automation.retain(|l| !of_slot(&l.param));
-    if soundcraft_model::parse_auto_param(&tr.view).is_some_and(|a| of_slot(&a)) {
+    if orion_model::parse_auto_param(&tr.view).is_some_and(|a| of_slot(&a)) {
         tr.view = "volume".into();
     }
 }
 
-fn drop_insert_lanes(tr: &mut soundcraft_model::Track, slot: usize) {
+fn drop_insert_lanes(tr: &mut orion_model::Track, slot: usize) {
     drop_lanes(tr, |a| matches!(a, AutoParam::Plugin { slot: s, .. } if usize::from(*s) == slot));
 }
 
@@ -1841,8 +1840,8 @@ fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The track or bus `mix.insert_key` names in `key`.
-fn key_named(s: &Session, p: &Value, key: &str) -> Result<Option<soundcraft_mix::KeySource>> {
-    use soundcraft_mix::KeySource;
+fn key_named(s: &Session, p: &Value, key: &str) -> Result<Option<orion_mix::KeySource>> {
+    use orion_mix::KeySource;
     const CMD: &str = "mix.insert_key";
     let track = key == "source_track";
     let (id, name) = match p.get(key) {
@@ -1858,7 +1857,7 @@ fn key_named(s: &Session, p: &Value, key: &str) -> Result<Option<soundcraft_mix:
 }
 
 fn insert_key(e: &mut Engine, p: &Value) -> Result<Value> {
-    use soundcraft_mix::KeySource;
+    use orion_mix::KeySource;
     const CMD: &str = "mix.insert_key";
     let t = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
     let slot = slot_of(p, "slot", INSERT_SLOTS).ok_or_else(|| slot_error(CMD, INSERT_SLOTS))?;
@@ -1871,24 +1870,24 @@ fn insert_key(e: &mut Engine, p: &Value) -> Result<Value> {
     let ins = tr.mixer.inserts.get(slot).and_then(Option::as_ref).ok_or_else(|| bad(CMD, "empty slot"))?;
     let mut unheard = Vec::new();
     if let Some(source) = source {
-        if !soundcraft_mix::takes_key(&ins.plugin) {
+        if !orion_mix::takes_key(&ins.plugin) {
             return Err(bad(CMD, format!("`{}` has no sidechain input", ins.plugin)));
         }
-        if !soundcraft_mix::can_listen(s, tr, source) {
+        if !orion_mix::can_listen(s, tr, source) {
             return Err(bad(CMD, "an insert can't listen to its own track, a master fader or a VCA"));
         }
-        if soundcraft_mix::makes_a_loop(s, tr, source) {
+        if orion_mix::makes_a_loop(s, tr, source) {
             return Err(bad(CMD, "that sound already depends on this track: the two would wait for each other"));
         }
-        unheard = soundcraft_mix::unheard_auxes(s, tr, source).iter().filter_map(|id| s.track(*id).map(|t| t.name.clone())).collect();
+        unheard = orion_mix::unheard_auxes(s, tr, source).iter().filter_map(|id| s.track(*id).map(|t| t.name.clone())).collect();
     }
     let named = source.map(|k| match k {
         KeySource::Track(id) => json!({"track": id.0, "name": s.track(id).map(|t| t.name.clone())}),
         KeySource::Bus(id) => json!({"bus": id.0, "name": s.bus(id).map(|b| b.name.clone())}),
     });
-    if soundcraft_mix::key_source(ins) != source {
+    if orion_mix::key_source(ins) != source {
         let ins = e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut);
-        if !ins.is_some_and(|ins| soundcraft_mix::set_key_source(ins, source)) {
+        if !ins.is_some_and(|ins| orion_mix::set_key_source(ins, source)) {
             return Err(bad(CMD, "that track or bus can't be used as a sidechain"));
         }
     }
@@ -2044,7 +2043,7 @@ fn insert_audition(e: &mut Engine, p: &Value) -> Result<Value> {
             let solo = info
                 .params
                 .iter()
-                .find(|x| x.id == soundcraft_mix::AUDITION_PARAM)
+                .find(|x| x.id == orion_mix::AUDITION_PARAM)
                 .ok_or_else(|| bad(CMD, format!("`{}` has no bands to audition", info.id)))?;
             let b = v
                 .as_f64()
@@ -2070,7 +2069,7 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
                 (Ok(ins), PluginSlot::Insert(slot)) => {
                     std::iter::once(t).chain(linked_plugin_tracks(e.session(), t, slot, &ins.plugin).0).map(|t| (t, slot)).collect()
                 }
-                (Ok(_), PluginSlot::Instrument) => vec![(t, soundcraft_mix::INSTRUMENT_SLOT)],
+                (Ok(_), PluginSlot::Instrument) => vec![(t, orion_mix::INSTRUMENT_SLOT)],
                 (Err(_), _) => Vec::new(),
             },
             Err(_) => Vec::new(),
@@ -2094,7 +2093,7 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
                 (Some(from), Some(to))
                     if from != to && has_slot(from) && has_slot(to) && has_instrument(from) && super::flag_param(p, id, "copy").is_ok() =>
                 {
-                    vec![(from, soundcraft_mix::INSTRUMENT_SLOT), (to, soundcraft_mix::INSTRUMENT_SLOT)]
+                    vec![(from, orion_mix::INSTRUMENT_SLOT), (to, orion_mix::INSTRUMENT_SLOT)]
                 }
                 _ => Vec::new(),
             }
@@ -2103,7 +2102,7 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     };
     let used = |&(t, k): &(TrackId, usize)| {
         e.session().track(t).is_some_and(|tr| {
-            if k == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
+            if k == orion_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
         })
     };
     for slot in slots_widened(e, id, p) {
@@ -2124,29 +2123,29 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
         },
         "mix.insert_remove" => track_slot(e, p, id, PLUGIN_SLOTS).map(|slot| vec![slot]).unwrap_or_default(),
         "mix.instrument" | "mix.sampler_load" | "mix.pad_load" | "mix.kit_open" => {
-            tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
+            tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, orion_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
         }
         "track.duplicate" | "track.delete" | "track.load_preset" => {
             // A copy without its inserts still has its instrument.
             let inserts = if id == "track.duplicate" && !bool_or(p, "inserts", true) { 0 } else { PLUGIN_SLOTS };
-            let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
+            let slots = |t| (0..inserts).chain([orion_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
         }
         // Only those made for another width: an instrument that plays on isn't asked for its state.
         "track.change_width" => {
-            let format = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id);
-            let main = soundcraft_mix::main_channels(e.session());
+            let format = str_param(p, "format").and_then(orion_model::ChannelFormat::from_id);
+            let main = orion_mix::main_channels(e.session());
             let slots = |t: TrackId| {
                 let (now, format) = (e.session().track(t)?, format?);
-                let then = soundcraft_model::Track { format, ..now.clone() };
+                let then = orion_model::Track { format, ..now.clone() };
                 let made_again =
-                    move |slot: &usize| soundcraft_mix::instance_channels(now, main, *slot) != soundcraft_mix::instance_channels(&then, main, *slot);
-                Some((0..PLUGIN_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
+                    move |slot: &usize| orion_mix::instance_channels(now, main, *slot) != orion_mix::instance_channels(&then, main, *slot);
+                Some((0..PLUGIN_SLOTS).chain([orion_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
             };
             tracks_required(e, id, p).unwrap_or_default().into_iter().filter_map(slots).flatten().collect()
         }
         "setup.main_format" => {
-            let masters = e.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Master).map(|t| t.id);
+            let masters = e.session().tracks.iter().filter(|t| t.kind == orion_model::TrackKind::Master).map(|t| t.id);
             masters.flat_map(|t| (0..PLUGIN_SLOTS).map(move |slot| (t, slot))).collect()
         }
         "edit.undo" => e.plugin_slots_undone(),
@@ -2157,7 +2156,7 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
 
 fn slot_used(e: &Engine, (t, k): (TrackId, usize)) -> bool {
     e.session().track(t).is_some_and(|tr| {
-        if k == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
+        if k == orion_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
     })
 }
 
@@ -2312,7 +2311,7 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let slot = {
         let tr = s.track(t).ok_or_else(|| bad("mix.send", "no track"))?;
-        if !soundcraft_mix::has_pan_and_sends(tr.kind) {
+        if !orion_mix::has_pan_and_sends(tr.kind) {
             return Err(bad("mix.send", NO_SENDS));
         }
         explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?
@@ -2418,7 +2417,7 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn parsed_lane(p: &Value, cmd: &str) -> Result<AutoParam> {
     str_param(p, "param")
-        .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
+        .map_or(Ok(AutoParam::Volume), |s| orion_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
 /// A `plugin:<slot>:<key>` lane against the plugin in that slot: the lane of the parameter whose
@@ -2430,7 +2429,7 @@ fn parsed_lane(p: &Value, cmd: &str) -> Result<AutoParam> {
 /// can still be edited by their id. Every key is capped at
 /// [`super::param_key::MAX_PARAM_KEY_CHARS`]. AU and VST3 have no group separate from the name;
 /// CLAP names already include `Module/Name`.
-pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &AutoParam, cmd: &str) -> Result<AutoParam> {
+pub(super) fn resolve_automation_lane(tr: &orion_model::Track, param: &AutoParam, cmd: &str) -> Result<AutoParam> {
     let AutoParam::Plugin { slot, param: key } = param else {
         return Ok(param.clone());
     };
@@ -2447,8 +2446,8 @@ pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &Auto
 
 /// The view string `tr` stores for `view`. A plugin parameter given by name is stored by its id, the
 /// key its lane has, so the lane on show is the one that gets written.
-pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -> Result<String> {
-    let Some(param @ AutoParam::Plugin { .. }) = soundcraft_model::parse_auto_param(view) else {
+pub(super) fn stored_view(tr: &orion_model::Track, view: &str, cmd: &str) -> Result<String> {
+    let Some(param @ AutoParam::Plugin { .. }) = orion_model::parse_auto_param(view) else {
         return Ok(view.to_string());
     };
     let lane = match resolve_automation_lane(tr, &param, cmd) {
@@ -2457,7 +2456,7 @@ pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -
         resolved => resolved?,
     };
     Ok(match lane {
-        AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param } => format!("plugin:instrument:{param}"),
+        AutoParam::Plugin { slot: orion_model::INSTRUMENT_AUTO_SLOT, param } => format!("plugin:instrument:{param}"),
         AutoParam::Plugin { slot, param } => format!("plugin:{}:{param}", char::from(b'a'.saturating_add(slot))),
         _ => view.to_string(),
     })
@@ -2484,7 +2483,7 @@ fn resolve_automation_lanes(session: &Session, tracks: &[TrackId], param: &AutoP
 /// lets an empty slot through, so without this the lane would be written and silently drive
 /// nothing (rule 15). An unknown parameter is refused by [`resolve_automation_lanes`].
 fn check_instrument_lane(e: &Engine, cmd: &str, tracks: &[TrackId], param: &AutoParam) -> Result<()> {
-    if !matches!(param, AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, .. }) {
+    if !matches!(param, AutoParam::Plugin { slot: orion_model::INSTRUMENT_AUTO_SLOT, .. }) {
         return Ok(());
     }
     for t in tracks {
@@ -2542,7 +2541,7 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The static (non-automated) value of a parameter on a track.
-pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
+pub(crate) fn current_value(tr: &orion_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
         AutoParam::Pan(i) => tr.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
@@ -2657,7 +2656,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
         let params = if all {
             let mut v = vec![AutoParam::Volume, AutoParam::Pan(0), AutoParam::Mute];
             // A stereo track's right panner. A master fader and a VCA aren't panned, so they get no new lane.
-            if tr.mixer.pan.len() > 1 && soundcraft_mix::has_pan_and_sends(tr.kind) {
+            if tr.mixer.pan.len() > 1 && orion_mix::has_pan_and_sends(tr.kind) {
                 v.push(AutoParam::Pan(1));
             }
             v.extend(tr.automation.iter().map(|l| l.param.clone()));
@@ -2665,7 +2664,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             v.dedup();
             v
         } else {
-            let parsed = soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
+            let parsed = orion_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
             // The lane written is the one in the track's view, which can name a parameter the plug-in
             // in that slot has since stopped offering for automation.
             let lane = resolve_automation_lane(tr, &parsed, cmd)?;
@@ -2735,7 +2734,7 @@ impl<'a> EnvLookup<'a> {
 }
 
 /// Fold the volume `lane` into the gain envelope of clip `c` over the selection `r`.
-fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model::AutomationLane, base: f32, r: soundcraft_time::Range) {
+fn bake_volume_into_clip(c: &mut orion_model::Clip, lane: &orion_model::AutomationLane, base: f32, r: orion_time::Range) {
     let delta = |at: i64| lane.value_at(at, base) - base;
     let sel0 = r.start.max(c.start);
     let sel1 = r.end.min(c.end());
@@ -2787,7 +2786,7 @@ fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model
 }
 
 /// Clear the volume lane over `r` when the clips all sit inside it, else hold the fader there.
-fn reset_volume_lane(tr: &mut soundcraft_model::Track, lane: &soundcraft_model::AutomationLane, base: f32, r: soundcraft_time::Range) {
+fn reset_volume_lane(tr: &mut orion_model::Track, lane: &orion_model::AutomationLane, base: f32, r: orion_time::Range) {
     // Clearing the lane is only safe when no audio plays outside the selection; otherwise the
     // held edge values outside would fall back to the fader level.
     let clips_inside = tr.clips().iter().all(|c| c.start >= r.start && c.end() <= r.end);
@@ -2815,7 +2814,7 @@ fn reset_volume_lane(tr: &mut soundcraft_model::Track, lane: &soundcraft_model::
 /// The ones of `tracks` whose clips play their gain: the audio tracks. MIDI clips don't, and a bus has none, so there the
 /// level would change if it moved between the clips and the volume line. Refused when none is left.
 fn tracks_with_clip_gain(s: &Session, cmd: &str, mut tracks: Vec<TrackId>) -> Result<Vec<TrackId>> {
-    tracks.retain(|t| s.track(*t).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Audio));
+    tracks.retain(|t| s.track(*t).is_some_and(|t| t.kind == orion_model::TrackKind::Audio));
     if tracks.is_empty() { Err(bad(cmd, "only audio clips play clip gain: select an audio track")) } else { Ok(tracks) }
 }
 
@@ -2838,18 +2837,18 @@ fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// What playback adds up on a track's fader and stops at [`soundcraft_mix::FADER_MAX_DB`]: the volume line (else the
+/// What playback adds up on a track's fader and stops at [`orion_mix::FADER_MAX_DB`]: the volume line (else the
 /// fader), the trim line and the VCA master's volume.
 pub(super) struct FaderStage {
     /// Each one's line, and its level without one.
-    terms: Vec<(Option<soundcraft_model::AutomationLane>, f32)>,
+    terms: Vec<(Option<orion_model::AutomationLane>, f32)>,
 }
 
 impl FaderStage {
-    pub(super) fn new(s: &Session, t: &soundcraft_model::Track) -> Self {
+    pub(super) fn new(s: &Session, t: &orion_model::Track) -> Self {
         let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
         let mut terms = vec![(t.lane(&AutoParam::Volume).cloned(), t.mixer.volume_db), (t.lane(&trim).cloned(), 0.0)];
-        let vca = t.mixer.vca.and_then(|id| s.tracks.iter().find(|x| x.id.0 == id && x.kind == soundcraft_model::TrackKind::Vca && !x.inactive));
+        let vca = t.mixer.vca.and_then(|id| s.tracks.iter().find(|x| x.id.0 == id && x.kind == orion_model::TrackKind::Vca && !x.inactive));
         if let Some(v) = vca {
             let mode = v.mixer.automation_mode;
             let lane = v.lane(&AutoParam::Volume).filter(|_| mode.reads() && mode != AutomationMode::Write);
@@ -2873,7 +2872,7 @@ impl FaderStage {
 
     /// What is left at `at` before the stage stops.
     fn room(&self, at: i64) -> f32 {
-        soundcraft_mix::FADER_MAX_DB - self.levels(at).sum::<f32>()
+        orion_mix::FADER_MAX_DB - self.levels(at).sum::<f32>()
     }
 
     /// As much of `db` of clip gain as the volume line can take over at `at` and still play: none where the stage is
@@ -2912,9 +2911,9 @@ pub(super) const CLIP_GAIN_SET_MAX_DB: f32 = 36.0;
 
 /// Refuses to move the clip gain in `range` to the volume line of a track that doesn't play that line: the gain would
 /// be gone until the track reads its automation.
-pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackId], range: soundcraft_time::Range) -> Result<()> {
-    let gains = |c: &soundcraft_model::Clip| c.is_audio() && c.range().overlaps(&range) && (c.gain_db != 0.0 || !c.gain_env.is_empty());
-    let silent = |t: &&soundcraft_model::Track| matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write);
+pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackId], range: orion_time::Range) -> Result<()> {
+    let gains = |c: &orion_model::Clip| c.is_audio() && c.range().overlaps(&range) && (c.gain_db != 0.0 || !c.gain_env.is_empty());
+    let silent = |t: &&orion_model::Track| matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write);
     match tracks.iter().filter_map(|t| s.track(*t)).filter(silent).find(|t| t.clips().iter().any(gains)) {
         Some(t) => Err(bad(
             cmd,
@@ -2930,10 +2929,10 @@ pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackI
 /// fit. Only the clips in `range` change: where one of them overlaps a clip that keeps its gain, the shared level is
 /// 0 dB. A muted clip doesn't count for the others, and keeps only what doesn't fit.
 pub(super) fn share_gain_in_overlaps(
-    clips: &mut [&mut soundcraft_model::Clip],
-    range: soundcraft_time::Range,
+    clips: &mut [&mut orion_model::Clip],
+    range: orion_time::Range,
     fader: &FaderStage,
-) -> Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)> {
+) -> Vec<(orion_model::ClipId, Vec<(i64, f32)>)> {
     let (muted, plays): (Vec<usize>, Vec<usize>) =
         (0..clips.len()).filter(|&i| clips.get(i).is_some_and(|c| c.is_audio())).partition(|&i| clips.get(i).is_some_and(|c| c.muted));
     let mut kept = share_gain_among(clips, plays, range, fader);
@@ -2945,11 +2944,11 @@ pub(super) fn share_gain_in_overlaps(
 
 /// [`share_gain_in_overlaps`] for the clips at `order`, as if there were no others.
 fn share_gain_among(
-    clips: &mut [&mut soundcraft_model::Clip],
+    clips: &mut [&mut orion_model::Clip],
     mut order: Vec<usize>,
-    range: soundcraft_time::Range,
+    range: orion_time::Range,
     fader: &FaderStage,
-) -> Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)> {
+) -> Vec<(orion_model::ClipId, Vec<(i64, f32)>)> {
     /// The shared level stays this near the loudest clip where the fader has room, so that it never follows one into
     /// silence.
     const BELOW_LOUDEST: f32 = 24.0;
@@ -2961,9 +2960,9 @@ fn share_gain_among(
     // clips agree but the fader has no room for all of their gain.
     let mut overlaps: Vec<(i64, i64, Vec<(i64, f32)>)> = Vec::new();
     {
-        let lines: Vec<(&soundcraft_model::Clip, EnvLookup)> =
+        let lines: Vec<(&orion_model::Clip, EnvLookup)> =
             order.iter().filter_map(|&i| clips.get(i)).map(|c| (&**c, EnvLookup::new(&c.gain_env))).collect();
-        let (mut playing, mut next): (Vec<&(&soundcraft_model::Clip, EnvLookup)>, _) = (Vec::new(), lines.iter().peekable());
+        let (mut playing, mut next): (Vec<&(&orion_model::Clip, EnvLookup)>, _) = (Vec::new(), lines.iter().peekable());
         for w in edges.windows(2) {
             let &[from, end] = w else { continue };
             let to = end - 1;
@@ -2971,8 +2970,8 @@ fn share_gain_among(
             while let Some(line) = next.next_if(|(c, _)| c.start <= from) {
                 playing.push(line);
             }
-            let set = |(c, env): &(&soundcraft_model::Clip, EnvLookup), at: i64| c.gain_db + env.db(at - c.start);
-            let db = |line: &(&soundcraft_model::Clip, EnvLookup), at: i64| set(line, at).min(CLIP_GAIN_MAX_DB);
+            let set = |(c, env): &(&orion_model::Clip, EnvLookup), at: i64| c.gain_db + env.db(at - c.start);
+            let db = |line: &(&orion_model::Clip, EnvLookup), at: i64| set(line, at).min(CLIP_GAIN_MAX_DB);
             let differs = |at: i64| playing.windows(2).any(|w| matches!(w, [a, b] if (db(a, at) - db(b, at)).abs() > 1e-3));
             let stays = playing.iter().any(|(c, _)| !c.range().overlaps(&range));
             if stays && playing.iter().any(|(c, _)| c.range().overlaps(&range)) {
@@ -2999,7 +2998,7 @@ fn share_gain_among(
                 continue;
             }
             // From the level of the clip that was there first to that of the one that goes on.
-            let level = |of: Option<i64>, key: &dyn Fn(&soundcraft_model::Clip) -> i64, at: i64| {
+            let level = |of: Option<i64>, key: &dyn Fn(&orion_model::Clip) -> i64, at: i64| {
                 playing.iter().filter(|(c, _)| Some(key(c)) == of).map(|l| db(l, at)).fold(f32::NEG_INFINITY, f32::max)
             };
             let first = level(playing.iter().map(|(c, _)| c.start).min(), &|c| c.start, from);
@@ -3063,7 +3062,7 @@ fn share_gain_among(
 }
 
 /// Puts back what [`share_gain_in_overlaps`] kept for the clips themselves.
-pub(super) fn keep_gain_in_overlaps(tr: &mut soundcraft_model::Track, kept: Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)>) {
+pub(super) fn keep_gain_in_overlaps(tr: &mut orion_model::Track, kept: Vec<(orion_model::ClipId, Vec<(i64, f32)>)>) {
     let mut kept: std::collections::HashMap<_, _> = kept.into_iter().collect();
     for c in tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten() {
         let Some(line) = kept.remove(&c.id) else { continue };

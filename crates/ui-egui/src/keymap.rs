@@ -53,7 +53,7 @@ fn current() -> Rc<Rebinds> {
 
 /// Every command that can have a shortcut: id, label, menu path and default shortcut.
 pub fn commands() -> impl Iterator<Item = (&'static str, &'static str, String, Option<&'static str>)> {
-    let engine = soundcraft_engine::command_specs().iter().map(|c| (c.id, c.label, c.menu.join(" > "), c.shortcut));
+    let engine = orion_engine::command_specs().iter().map(|c| (c.id, c.label, c.menu.join(" > "), c.shortcut));
     let windows = crate::menus::UI_COMMANDS.iter().map(|c| (c.0, c.1, if c.2.is_empty() { window_menu(c.0) } else { c.2.to_string() }, c.3));
     engine.chain(windows)
 }
@@ -67,7 +67,7 @@ fn window_menu(id: &str) -> String {
 
 /// The shortcut a command has before any change.
 pub fn default_of(id: &str) -> Option<&'static str> {
-    soundcraft_engine::find_command(id).map_or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
+    orion_engine::find_command(id).map_or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
 }
 
 /// The defaults that stand for several keys, which [`parse`] cannot read, and those keys. "Period + n + Period" is not
@@ -105,7 +105,7 @@ pub fn takes_keys(id: &str) -> bool {
 /// Whether `id` needs a value (Zoom By needs the factor) and nothing asks for one: no dialog opens for it, and it is in
 /// no menu. A command in a menu can have a shortcut, which does what the menu item does.
 fn needs_value(id: &str) -> bool {
-    match soundcraft_engine::find_command(id) {
+    match orion_engine::find_command(id) {
         Some(c) => c.menu.is_empty() && c.shortcut.is_none() && requires_param(c.params) && !crate::menus::wants_dialog(id),
         None => matches!(id, "ui.dock" | "ui.shortcut" | "window.plugin" | "window.plugin_close" | "window.plugin_keep"),
     }
@@ -173,7 +173,7 @@ fn chord_here(id: &str, text: &str, mac: bool) -> Result<String, String> {
 
 /// The id as the registry holds it, for a command that exists.
 fn known(id: &str) -> Option<&'static str> {
-    soundcraft_engine::find_command(id).map(|c| c.id).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.0))
+    orion_engine::find_command(id).map(|c| c.id).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.0))
 }
 
 /// Whether two shortcut strings are the same keys. Strings that name no single chord ("F1-F4")
@@ -542,7 +542,7 @@ pub(crate) fn on_mac(app: &crate::SoundApp) -> bool {
 
 /// The label of a command, in the interface language.
 pub fn label_of(id: &str) -> String {
-    let label = soundcraft_engine::find_command(id).map(|c| c.label).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1));
+    let label = orion_engine::find_command(id).map(|c| c.label).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1));
     crate::localization::text(label.unwrap_or(id)).to_owned()
 }
 
@@ -859,7 +859,7 @@ mod tests {
         assert_eq!(r, Rebinds::default());
         // Any other command that takes keys is the one its menu item runs.
         let items = crate::menus::ui_aliases();
-        for command in soundcraft_engine::command_specs().iter().filter(|c| takes_keys(c.id) && !c.menu.is_empty()) {
+        for command in orion_engine::command_specs().iter().filter(|c| takes_keys(c.id) && !c.menu.is_empty()) {
             let item = [command.menu, &[command.label]].concat().join(" > ");
             let runs = crate::menus::command_for_path(&item, &items);
             // Its own keys import from a session; the menu item of that name imports an AAF.

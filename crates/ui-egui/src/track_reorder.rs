@@ -1,7 +1,7 @@
 use crate::{MainWindow, SoundApp, theme::Tokens};
 use egui::{Context, DragAndDrop, Event, LayerId, Order, PointerButton, Pos2, Rect, Response, Stroke, Ui, ViewportId, pos2};
+use orion_model::TrackId;
 use serde_json::json;
-use soundcraft_model::TrackId;
 
 /// Stroke width of the line that marks the drop gap.
 pub const DROP_MARKER_WIDTH: f32 = 3.0;
@@ -90,7 +90,7 @@ pub(crate) fn begin_held(app: &SoundApp, ui: &Ui, track: TrackId, view: View, he
 /// The tracks in the hand: the one that was taken, or with Ctrl the whole selection when it is part of it. New tracks and
 /// the members of a group are selected together, and taking them all along would leave them in the same order.
 fn in_hand(app: &SoundApp, drag: &TrackDrag) -> Vec<TrackId> {
-    if drag.selection { soundcraft_engine::folders::dragged_tracks(app.engine.session(), drag.track) } else { vec![drag.track] }
+    if drag.selection { orion_engine::folders::dragged_tracks(app.engine.session(), drag.track) } else { vec![drag.track] }
 }
 
 /// Whether `track` is among those in the hand in `view`.
@@ -174,13 +174,13 @@ pub(crate) fn update(
         let needs_moving = folder_target.is_some() || released;
         let moving = needs_moving.then(|| in_hand(app, &drag));
         let invalid = folder_target.as_ref().is_some_and(|(target, _)| {
-            moving.as_ref().is_some_and(|roots| roots.iter().any(|root| *root == *target || soundcraft_engine::folders::is_inside(s, *target, *root)))
+            moving.as_ref().is_some_and(|roots| roots.iter().any(|root| *root == *target || orion_engine::folders::is_inside(s, *target, *root)))
         });
         let gap_to = if released && folder_target.is_none() {
             // Past the last strip the Master still ends the mixer.
-            let main = || s.tracks.iter().rposition(|t| across && t.kind == soundcraft_model::TrackKind::Master && t.folder.is_none());
+            let main = || s.tracks.iter().rposition(|t| across && t.kind == orion_model::TrackKind::Master && t.folder.is_none());
             let gap = before.and_then(|track| s.track_index(track)).or_else(main).unwrap_or(s.tracks.len());
-            moving.as_ref().and_then(|tracks| soundcraft_engine::folders::drop_index(s, tracks, gap))
+            moving.as_ref().and_then(|tracks| orion_engine::folders::drop_index(s, tracks, gap))
         } else {
             None
         };
@@ -275,8 +275,8 @@ mod tests {
     }
 
     #[test]
-    fn same_viewport_release_uses_the_originating_tracks_pane_gap() -> soundcraft_engine::Result<()> {
-        let mut engine = soundcraft_engine::Engine::default();
+    fn same_viewport_release_uses_the_originating_tracks_pane_gap() -> orion_engine::Result<()> {
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 6}))?;
         // `track.new` selects the tracks it makes, and a selected track brings the whole selection.
         engine.session_mut().edit.selected_tracks.clear();
@@ -350,8 +350,8 @@ mod tests {
     }
 
     #[test]
-    fn release_over_a_pane_too_short_for_a_marker_still_drops() -> soundcraft_engine::Result<()> {
-        let mut engine = soundcraft_engine::Engine::default();
+    fn release_over_a_pane_too_short_for_a_marker_still_drops() -> orion_engine::Result<()> {
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 4}))?;
         // `track.new` selects the tracks it makes, and a selected track brings the whole selection.
         engine.session_mut().edit.selected_tracks.clear();
@@ -401,8 +401,8 @@ mod tests {
     }
 
     #[test]
-    fn folder_row_drop_moves_the_selection_into_routing_folder_in_one_undo() -> soundcraft_engine::Result<()> {
-        let mut engine = soundcraft_engine::Engine::default();
+    fn folder_row_drop_moves_the_selection_into_routing_folder_in_one_undo() -> orion_engine::Result<()> {
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 4}))?;
         let folder = engine.execute("track.new", &json!({"kind": "folder", "name": "Routing"}))?["tracks"][0].as_u64().expect("folder id");
         let ids: Vec<TrackId> = engine.session().tracks.iter().map(|track| track.id).collect();
@@ -414,7 +414,7 @@ mod tests {
         let undo_before = app.engine.undo_history().len();
         release_then_move(&mut app, ids[1], drop, pos2(80.0, 1.0));
         let s = app.engine.session();
-        let destination = soundcraft_model::TrackId(folder);
+        let destination = orion_model::TrackId(folder);
         assert_eq!(s.track(ids[1]).unwrap().folder, Some(destination));
         assert_eq!(s.track(ids[2]).unwrap().folder, Some(destination));
         assert_eq!(s.track(ids[1]).unwrap().mixer.output, s.track(destination).unwrap().mixer.input);
@@ -430,8 +430,8 @@ mod tests {
     }
 
     #[test]
-    fn later_motion_neither_retargets_a_gap_drop_nor_rescues_a_self_drop() -> soundcraft_engine::Result<()> {
-        let mut engine = soundcraft_engine::Engine::default();
+    fn later_motion_neither_retargets_a_gap_drop_nor_rescues_a_self_drop() -> orion_engine::Result<()> {
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 3}))?;
         engine.execute("track.new", &json!({"kind": "folder", "name": "Routing"}))?;
         let ids: Vec<TrackId> = engine.session().tracks.iter().map(|track| track.id).collect();

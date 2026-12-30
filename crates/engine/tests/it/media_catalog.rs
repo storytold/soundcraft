@@ -3,14 +3,14 @@
 
 use craft_audio::{AudioBuffer, BwfInfo, BwfUmid, EncodeOptions, encode};
 use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
+use orion_engine::Engine;
+use orion_engine::autosave::{self, Autosaver, PlanKept};
+use orion_engine::file_access::{AutomationRoots, confine};
+use orion_engine::io::{self, Recording, Take};
+use orion_engine::managed::Refresh;
+use orion_model::{Source, TrackId};
+use orion_time::Range;
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_engine::autosave::{self, Autosaver, PlanKept};
-use soundcraft_engine::file_access::{AutomationRoots, confine};
-use soundcraft_engine::io::{self, Recording, Take};
-use soundcraft_engine::managed::Refresh;
-use soundcraft_model::{Source, TrackId};
-use soundcraft_time::Range;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,7 +34,7 @@ fn wave(uid: Option<[u8; 16]>, level: f32) -> Vec<u8> {
 }
 
 fn render(e: &Engine) -> Vec<Vec<f32>> {
-    soundcraft_mix::render_range(e.session(), Range::new(0, 3000), 128)
+    orion_mix::render_range(e.session(), Range::new(0, 3000), 128)
 }
 
 fn scratch() -> (tempfile::TempDir, PathBuf) {
@@ -325,7 +325,7 @@ fn an_import_into_a_media_folder_that_fails_leaves_nothing_there() {
     fs::write(&bad, b"not audio").unwrap();
     let mut e = engine(&dir, &[&media]);
     let track = run(&mut e, "track.new", json!({"kind": "aux"}));
-    let aux = e.session().tracks.iter().find(|t| t.kind != soundcraft_model::TrackKind::Audio).unwrap_or_else(|| panic!("{track}")).id;
+    let aux = e.session().tracks.iter().find(|t| t.kind != orion_model::TrackKind::Audio).unwrap_or_else(|| panic!("{track}")).id;
     let before = e.session_arc();
     for params in [
         json!({"paths": [good, bad], "media_folder": media}),
@@ -339,7 +339,7 @@ fn an_import_into_a_media_folder_that_fails_leaves_nothing_there() {
         assert_eq!(*e.session_arc(), *before, "{params}");
     }
     // Audio the app prepared off the UI thread, and then didn't place.
-    let prepared = soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).unwrap();
+    let prepared = orion_engine::io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).unwrap();
     e.offer_import(prepared);
     e.drop_offered_imports();
     assert_eq!(recordings(&media), Vec::<String>::new());
@@ -614,7 +614,7 @@ fn a_damaged_take_in_a_connected_media_folder_does_not_keep_the_plan() {
 
 /// An engine that recorded into Media Folder `media` on a drive mounted there, now that the drive
 /// is away and an ordinary folder is at its path (what an unmount can leave behind). A test can't
-/// mount a drive, so what SoundCraft remembered of it is put in by hand.
+/// mount a drive, so what Orion-Studio remembered of it is put in by hand.
 fn drive_left_folder(dir: &Path, media: &Path) -> Engine {
     let (mut e, _) = recording_into(dir, media);
     e.media_catalog.mounts.insert(media.to_owned(), media.to_owned());
@@ -735,7 +735,7 @@ fn a_recording_is_not_taken_from_the_folder_a_drive_that_is_away_left_behind() {
         fs::copy(drive.join("take.mxf"), &take).unwrap();
         fs::write(media.join("other.mxf"), mxf("lav", 1)).unwrap();
         let mut e = engine(&dir, &folders);
-        // A test can't mount a drive: what SoundCraft remembered of it is put in by hand.
+        // A test can't mount a drive: what Orion-Studio remembered of it is put in by hand.
         e.media_catalog.mounts.insert(media.clone(), media.clone());
         run(&mut e, "session.open", json!({"path": session}));
         assert!(!online(&e), "opened from the folder left behind");
@@ -776,7 +776,7 @@ fn what_an_away_drive_left_behind_does_not_dispute_a_connected_copy() {
     assert!(missing.contains("conflict") && !online(&connected), "{missing}");
 
     let mut away = engine(&dir, &[&media, &other]);
-    // A test can't mount a drive: what SoundCraft remembered of it is put in by hand.
+    // A test can't mount a drive: what Orion-Studio remembered of it is put in by hand.
     away.media_catalog.mounts.insert(media.clone(), media.clone());
     assert_eq!(run(&mut away, "session.open", json!({"path": session}))["missing"], json!([]));
     assert_eq!(location(&away.session().sources[0]), Ok(copy.as_path()));
@@ -808,7 +808,7 @@ fn a_take_on_a_drive_that_left_a_folder_with_files_keeps_its_plan() {
     assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
 }
 
-/// `/dev` is a mounted file system of its own on the Unix systems SoundCraft runs on.
+/// `/dev` is a mounted file system of its own on the Unix systems Orion-Studio runs on.
 #[cfg(unix)]
 #[test]
 fn a_media_folder_on_a_mounted_drive_is_remembered_and_connected() {
@@ -944,7 +944,7 @@ fn refresh_shares_equivalent_sources_and_restores_cleared_audio_on_undo() {
 
 #[test]
 fn a_worker_keeps_the_callers_folder_scope() {
-    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    use orion_engine::file_access::{AutomationRoots, confine};
     let (_tmp, dir) = scratch();
     let media = folder(&dir, "Media");
     fs::write(media.join("take.wav"), wave(Some([1; 16]), 0.25)).unwrap();
@@ -952,7 +952,7 @@ fn a_worker_keeps_the_callers_folder_scope() {
     run(&mut e, "media.configure", json!({"enabled":true,"folders":[media],"record_to":media}));
     let roots = AutomationRoots::new(&[&media], &[]).unwrap().unwrap();
     confine(Some(&roots), || {
-        assert!(soundcraft_engine::io::record_folder(&e).is_err());
+        assert!(orion_engine::io::record_folder(&e).is_err());
         run(&mut e, "media.refresh", json!({}));
     });
     let refresh = confine(Some(&roots), || Refresh::new(&e)).unwrap();
@@ -1051,7 +1051,7 @@ fn deferred_import_uses_the_destination_rate_through_save_and_reopen() {
         let src = &e.session().sources[0];
         let audio = e.session().pool.get(src.id).unwrap();
         assert_eq!(src.sample_rate, 96_000);
-        assert_eq!(src.frames, soundcraft_mix::source_frames(audio) as u64);
+        assert_eq!(src.frames, orion_mix::source_frames(audio) as u64);
         assert_eq!(src.frames, 8000);
     };
     check(&e);

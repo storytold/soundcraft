@@ -7,8 +7,8 @@ use crate::widgets::{
     rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 use serde_json::json;
-use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 mod delays;
 pub(crate) mod drop_notice;
@@ -72,7 +72,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let builder = place::builder(app, title);
     let id = separate_viewport();
     // A modal dialog in the main window holds back the shortcuts here too (`shortcuts::handle` knows only
-    // SoundCraft's own dialogs).
+    // Orion-Studio's own dialogs).
     let held = app.ui.show_search || crate::framework::modal_open(ctx);
     ctx.show_viewport_immediate(id, builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
@@ -138,7 +138,7 @@ pub(crate) fn dialog_in_main(app: &SoundApp) -> bool {
 
 /// The Mix window's own native window, while Mix is in a separate window.
 pub(crate) fn separate_viewport() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("soundcraft.mix")
+    egui::ViewportId::from_hash_of("orion-studio.mix")
 }
 
 /// Whether the pass under way is that of a Mix window of its own: a key pressed in it is Mix's.
@@ -662,12 +662,12 @@ pub(crate) fn surround_panned(app: &SoundApp, track: &Track) -> bool {
 /// Speaker dots of a format, placed on the panner square.
 fn panner_speakers(fmt: ChannelFormat) -> Vec<PannerSpeaker> {
     let sp = fmt.speakers();
-    let layout: Vec<soundcraft_dsp::pan::SpeakerPos> =
-        sp.iter().map(|s| soundcraft_dsp::pan::SpeakerPos { az: s.azimuth(), el: s.elevation(), lfe: s.is_lfe() }).collect();
+    let layout: Vec<orion_dsp::pan::SpeakerPos> =
+        sp.iter().map(|s| orion_dsp::pan::SpeakerPos { az: s.azimuth(), el: s.elevation(), lfe: s.is_lfe() }).collect();
     sp.iter()
         .filter(|s| !s.is_lfe())
         .map(|s| {
-            let (x, y) = soundcraft_dsp::pan::azimuth_to_puck(&layout, s.azimuth());
+            let (x, y) = orion_dsp::pan::azimuth_to_puck(&layout, s.azimuth());
             PannerSpeaker { label: s.label(), x, y, height: s.is_height() }
         })
         .collect()
@@ -918,7 +918,7 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) ->
     }
     let sec = Rect::from_min_size(pos2(cx.x0, y), vec2(cx.inner_w, 36.0));
     inset(ui.painter(), sec, Tokens::current().strip_section);
-    if soundcraft_engine::cmd::preamp::takes_one(cx.track) {
+    if orion_engine::cmd::preamp::takes_one(cx.track) {
         let label = sec.with_min_x(sec.min.x + 16.0);
         section_label(ui, label, "PREAMP", cx.narrow);
         preamp::controls(app, ui, cx.track, sec);
@@ -989,7 +989,7 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
             continue;
         }
         let heights = [17.0; rows::SLOTS];
-        let has_sends = soundcraft_mix::has_pan_and_sends(track.kind);
+        let has_sends = orion_mix::has_pan_and_sends(track.kind);
         let rows = rows::shown(app, key);
         let sec = rows::section(app, ui, cx, key, y, &heights, |k| {
             if is_send {
@@ -1046,7 +1046,7 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, sample_rate: f32, mut y: f32) -> f
 }
 
 /// Whether the EQ curve draws this insert: an active, unbypassed 7-band or 1-band EQ.
-fn drawn_eq(i: &soundcraft_model::Insert) -> bool {
+fn drawn_eq(i: &orion_model::Insert) -> bool {
     i.active && !i.bypass && matches!(i.plugin.as_str(), "eq_7band" | "eq_1band")
 }
 
@@ -1064,8 +1064,8 @@ fn eq_curve(track: &Track, freqs: &[f32], sample_rate: f32) -> Option<Vec<f32>> 
     for ins in track.mixer.inserts.iter().flatten().filter(|i| drawn_eq(i)) {
         let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let resp = match ins.plugin.as_str() {
-            "eq_7band" => soundcraft_dsp::eq7_response(&params, freqs, sample_rate),
-            "eq_1band" => soundcraft_dsp::eq1_response(&params, freqs, sample_rate),
+            "eq_7band" => orion_dsp::eq7_response(&params, freqs, sample_rate),
+            "eq_1band" => orion_dsp::eq1_response(&params, freqs, sample_rate),
             _ => continue,
         };
         match &mut sum {
@@ -1133,7 +1133,7 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Optio
                 let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
                 let mut out = egui::TextEdit::multiline(&mut c)
                     .id(edit_id)
-                    .char_limit(soundcraft_model::MAX_COMMENT_CHARS)
+                    .char_limit(orion_model::MAX_COMMENT_CHARS)
                     .desired_width(inner_w)
                     .desired_rows(COMMENTS_ROWS)
                     // With Track Color shown the box runs down to meet the colour band.
@@ -1265,15 +1265,15 @@ fn automation_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, am_r:
     let t = Tokens::current();
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(am_r));
     let mode = track.mixer.automation_mode;
-    let colors = if mode == soundcraft_model::AutomationMode::Read {
+    let colors = if mode == orion_model::AutomationMode::Read {
         [t.auto_read; 2]
-    } else if mode == soundcraft_model::AutomationMode::Off {
+    } else if mode == orion_model::AutomationMode::Off {
         [t.text_dim; 2]
     } else {
         [t.auto_write, t.auto_write_hover]
     };
     let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
-    let label = if mode == soundcraft_model::AutomationMode::TouchLatch {
+    let label = if mode == orion_model::AutomationMode::TouchLatch {
         if narrow { "t/l" } else { crate::localization::text(mode.label()) }
     } else if narrow {
         crate::localization::text(mode.label())
@@ -1289,7 +1289,7 @@ fn automation_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, am_r:
         SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
     );
     egui::Popup::menu(&resp).show(|ui| {
-        for m in soundcraft_model::AutomationMode::ALL {
+        for m in orion_model::AutomationMode::ALL {
             if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
                 let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
             }
@@ -1378,7 +1378,7 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f3
         if gesture.clicked && app.engine.merge_key() == Some(merge.as_str()) {
             app.engine.end_merge();
         }
-    } else if !track.mixer.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind) {
+    } else if !track.mixer.pan.is_empty() && orion_mix::has_pan_and_sends(track.kind) {
         let n = track.mixer.pan.len().min(2);
         let ks = if n == 2 { (inner_w / 2.0 - 6.0).min(32.0) } else { 34.0 };
         for i in 0..n {
@@ -1427,7 +1427,7 @@ fn master_keys(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f3
     if text_toggle(&mut key(ui, y - 22.0), size, shown, click, t.input, tip).clicked() {
         let _ = app.run("options.click", json!({"value": !click}));
     }
-    let mono = app.engine.session().edit.flag(soundcraft_mix::mono::MONO_OUTPUT);
+    let mono = app.engine.session().edit.flag(orion_mix::mono::MONO_OUTPUT);
     let shown = match (mono, narrow) {
         (true, _) => crate::localization::text("MONO"),
         (false, false) => crate::localization::text("STEREO"),
@@ -1472,7 +1472,7 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             }
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
-        let safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
+        let safe = orion_engine::record_safe::is_on(app.engine.session(), id);
         let size = vec2(bw, 18.0);
         let record =
             if safe { record_safe_button(&mut row, size, &record_label) } else { rec_toggle(&mut row, size, track.mixer.record_arm, &record_label) };
@@ -1550,7 +1550,7 @@ fn fader_and_its_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f3
         meter_scale(ui.painter(), mr, mr.min.x - 1.0, ink_on(cx.fill));
     }
     let strip_fmt = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
-    let all_chans = strip_fmt.channels().min(soundcraft_mix::MAX_CHANNELS);
+    let all_chans = strip_fmt.channels().min(orion_mix::MAX_CHANNELS);
     let chans = if track.kind == TrackKind::Master { 2 } else { track.channels().min(2) };
     if all_chans > 2 {
         // One bar per channel, labelled (L R C LFE …).
@@ -1605,7 +1605,7 @@ pub(crate) fn level_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, fr: Re
 fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
     if !overrides_automation
         && track.mixer.automation_mode.reads()
-        && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
+        && track.mixer.automation_mode != orion_model::AutomationMode::Write
         && let Some(lane) = track.lane(&AutoParam::Volume)
         && !lane.points.is_empty()
     {
@@ -1660,7 +1660,7 @@ impl<K: Eq + std::hash::Hash> StoppedLevels<K> {
 }
 
 /// The undo step of a move made on `before`, or None if it changed nothing.
-fn step_since(app: &SoundApp, before: &std::sync::Arc<soundcraft_model::Session>) -> Option<u64> {
+fn step_since(app: &SoundApp, before: &std::sync::Arc<orion_model::Session>) -> Option<u64> {
     app.engine.undo_step().filter(|_| !std::sync::Arc::ptr_eq(before, &app.engine.session_arc()))
 }
 
@@ -1688,12 +1688,12 @@ fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
 /// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
 /// own is ridden.
 fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
-    use soundcraft_model::AutomationMode as M;
+    use orion_model::AutomationMode as M;
     let s = app.engine.session();
     // The faders selected with it are ridden along as those of its group, each with its own group.
     let selected = if send.is_none() { fader_select::along_with(app, lead) } else { Vec::new() };
-    let mut ids = soundcraft_engine::cmd::group_members(s, lead, send);
-    for id in selected.into_iter().flat_map(|t| std::iter::once(t).chain(soundcraft_engine::cmd::group_members(s, t, None))) {
+    let mut ids = orion_engine::cmd::group_members(s, lead, send);
+    for id in selected.into_iter().flat_map(|t| std::iter::once(t).chain(orion_engine::cmd::group_members(s, t, None))) {
         if id != lead && !ids.contains(&id) {
             ids.push(id);
         }
@@ -1723,8 +1723,8 @@ pub(crate) fn carried_members(app: &SoundApp, lead: TrackId, send: Option<usize>
 
 /// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
 /// remainder of the pass. Before a Latch fader has been touched, it still follows playback.
-fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationMode, latched: bool) -> bool {
-    grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
+fn fader_overrides_automation(grabbed: bool, mode: orion_model::AutomationMode, latched: bool) -> bool {
+    grabbed || matches!(mode, orion_model::AutomationMode::Latch | orion_model::AutomationMode::TouchLatch) && latched
 }
 
 /// Both Mix displays follow playback while running and the edit insertion while stopped.
@@ -2030,20 +2030,19 @@ mod tests {
     };
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
     use egui_kittest::kittest::Queryable;
+    use orion_model::{AutoParam, AutomationMode, ChannelFormat, Track, TrackId, TrackKind};
     use serde_json::json;
-    use soundcraft_model::{AutoParam, AutomationMode, ChannelFormat, Track, TrackId, TrackKind};
 
-    fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
-        let mut i = soundcraft_model::Insert::new("eq_1band");
+    fn eq(gain_db: f32, bypass: bool) -> orion_model::Insert {
+        let mut i = orion_model::Insert::new("eq_1band");
         i.params.insert("freq".into(), 1000.0);
         i.params.insert("gain".into(), gain_db);
         i.bypass = bypass;
         i
     }
 
-    fn track_with(inserts: Vec<soundcraft_model::Insert>) -> soundcraft_model::Track {
-        let mut t =
-            soundcraft_model::Track::new(soundcraft_model::TrackId(1), "T", TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, [0, 0, 0]);
+    fn track_with(inserts: Vec<orion_model::Insert>) -> orion_model::Track {
+        let mut t = orion_model::Track::new(orion_model::TrackId(1), "T", TrackKind::Audio, orion_model::ChannelFormat::Mono, [0, 0, 0]);
         for (k, i) in inserts.into_iter().enumerate() {
             t.mixer.inserts[k] = Some(i);
         }
@@ -2092,12 +2091,12 @@ mod tests {
     #[test]
     fn eq_curve_adds_a_seven_band_eq_by_its_own_response() {
         let freqs = [100.0, 1000.0, 4000.0, 10_000.0];
-        let mut seven = soundcraft_model::Insert::new("eq_7band");
+        let mut seven = orion_model::Insert::new("eq_7band");
         seven.params.insert("high_mid_gain".into(), -9.0);
         let t = track_with(vec![eq(6.0, false), seven]);
         let curve = super::eq_curve(&t, &freqs, 48_000.0).unwrap();
-        let one = soundcraft_dsp::eq1_response(&[("freq", 1000.0), ("gain", 6.0)], &freqs, 48_000.0);
-        let cut = soundcraft_dsp::eq7_response(&[("high_mid_gain", -9.0)], &freqs, 48_000.0);
+        let one = orion_dsp::eq1_response(&[("freq", 1000.0), ("gain", 6.0)], &freqs, 48_000.0);
+        let cut = orion_dsp::eq7_response(&[("high_mid_gain", -9.0)], &freqs, 48_000.0);
         for (i, f) in freqs.iter().enumerate() {
             assert!((curve[i] - (one[i] + cut[i])).abs() < 1e-3, "at {f} Hz the curve is {} dB, not {} + {} dB", curve[i], one[i], cut[i]);
         }
@@ -2172,7 +2171,7 @@ mod tests {
 
     #[test]
     fn stopped_mixer_displays_follow_the_edit_insertion() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
         let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
         let track = app.engine.session_mut().track_mut(id).unwrap();
         track.mixer.automation_mode = AutomationMode::Read;
@@ -2193,7 +2192,7 @@ mod tests {
 
     #[test]
     fn stopped_manual_volume_remains_visible_until_read_automation_plays() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
         let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
         let track = app.engine.session_mut().track_mut(id).unwrap();
         track.mixer.volume_db = -3.0;
@@ -2227,7 +2226,7 @@ mod tests {
     #[test]
     fn undo_keeps_a_level_set_by_hand_before_the_move_it_takes_back() {
         for start in [0.0, -9.0] {
-            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
             let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
             let track = app.engine.session_mut().track_mut(id).unwrap();
             track.mixer.automation_mode = AutomationMode::Read;
@@ -2272,7 +2271,7 @@ mod tests {
     #[test]
     fn undo_of_a_group_move_keeps_a_member_set_by_hand() {
         for by_hand in [0.0, -6.0] {
-            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
             let [lead, member] = ["Lead", "Member"].map(|name| {
                 let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
                 let track = app.engine.session_mut().track_mut(id).unwrap();
@@ -2299,7 +2298,7 @@ mod tests {
 
     #[test]
     fn replacing_session_discards_stopped_fader_override() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
         let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Old"));
         super::commit_volume(&mut app, id, -9.0);
         assert!(app.stopped_volume_overrides.contains(&id));
@@ -2321,7 +2320,7 @@ mod tests {
     #[test]
     fn grouped_drag_follows_only_the_move_from_the_visible_read_level() {
         for playing in [false, true] {
-            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
             let session = app.engine.session_mut();
             let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
             let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
@@ -2344,7 +2343,7 @@ mod tests {
 
     #[test]
     fn repeated_reset_of_a_playing_read_track_moves_the_group_once() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
         let session = app.engine.session_mut();
         let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
         let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
@@ -2368,7 +2367,7 @@ mod tests {
     fn a_stopped_mix_fader_drag_holds_its_level_until_playback() {
         use egui_kittest::{Harness, kittest::NodeT};
 
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, Default::default());
         let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
         let track = app.engine.session_mut().track_mut(id).unwrap();
         track.mixer.automation_mode = AutomationMode::Read;

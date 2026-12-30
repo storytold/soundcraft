@@ -2,12 +2,12 @@
 //! doesn't depend on the block size: playback at any buffer size and a bounce sound the same.
 
 use craft_audio::AudioBuffer;
-use soundcraft_midi::{Note, Sequence};
-use soundcraft_mix::render_range;
-use soundcraft_model::{
+use orion_midi::{Note, Sequence};
+use orion_mix::render_range;
+use orion_model::{
     AutoParam, AutomationPoint, ChannelFormat, Clip, INSTRUMENT_AUTO_SLOT, Insert, Session, SourceAudio, SourceId, TrackId, TrackKind,
 };
-use soundcraft_time::Range;
+use orion_time::Range;
 use std::sync::Arc;
 
 const LEN: i64 = 12_000;

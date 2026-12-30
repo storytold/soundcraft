@@ -6,9 +6,9 @@ use super::{Cx, View, choose, library, pad_command, set};
 use crate::SoundApp;
 use crate::panels::plugins::{ParamAt, edit_param};
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_dsp::ParamInfo;
+use orion_dsp::plugins::daft_mug::{REVERBS, pad_param};
 use serde_json::json;
-use soundcraft_dsp::ParamInfo;
-use soundcraft_dsp::plugins::daft_mug::{REVERBS, pad_param};
 use std::path::Path;
 
 /// What a parameter is, without the pad it is of.
@@ -22,7 +22,7 @@ fn shown(p: &ParamInfo, v: f32) -> String {
     match what(p) {
         "gain" | "global_master" if v <= -60.0 => "-∞ dB".to_string(),
         "pitch" => format!("{v:.2} st"),
-        "note" => format!("{v:.0}   ({})", soundcraft_midi::note_name(v.round().clamp(0.0, 127.0) as u8)),
+        "note" => format!("{v:.0}   ({})", orion_midi::note_name(v.round().clamp(0.0, 127.0) as u8)),
         "choke" if v < 0.5 => tr("None").to_string(),
         "choke" => format!("{} {v:.0}", tr("Group")),
         "pan" if v.abs() < 0.005 => "C".to_string(),
@@ -44,7 +44,7 @@ fn typed(p: &ParamInfo, text: &str) -> Option<f32> {
     let number = || digits.parse::<f32>().ok();
     match what(p) {
         "note" => (0..=127_u8)
-            .find(|n| soundcraft_midi::note_name(*n).eq_ignore_ascii_case(text.trim()))
+            .find(|n| orion_midi::note_name(*n).eq_ignore_ascii_case(text.trim()))
             .map(f32::from)
             .or_else(|| text.split_whitespace().next()?.parse().ok())
             .map(|n| p.clamp(n)),
@@ -191,7 +191,7 @@ fn control(ui: &mut Ui, p: &'static ParamInfo, name: &str, resp: &egui::Response
 
 fn apply(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, p: &'static ParamInfo, name: &str, resp: &egui::Response, [v, x]: [f32; 2]) {
     if x != v {
-        let at = ParamAt { tid: cx.tid, slot: soundcraft_mix::INSTRUMENT_SLOT, instrument: true, plugin: &cx.ins.plugin };
+        let at = ParamAt { tid: cx.tid, slot: orion_mix::INSTRUMENT_SLOT, instrument: true, plugin: &cx.ins.plugin };
         edit_param(app, ui, &at, p, name, [v, x], None);
     }
     if resp.drag_stopped() || resp.double_clicked() || resp.lost_focus() {

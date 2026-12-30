@@ -3,8 +3,8 @@
 use egui::os::OperatingSystem;
 use egui::{Event, Key, Modifiers, RawInput, vec2};
 use egui_kittest::Harness;
+use orion_ui_egui::{Services, SoundApp, shortcuts};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, shortcuts};
 
 fn press(ctx: &egui::Context, app: &mut SoundApp, key: Key, modifiers: Modifiers) {
     let presses = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
@@ -15,7 +15,7 @@ fn press(ctx: &egui::Context, app: &mut SoundApp, key: Key, modifiers: Modifiers
 fn rig(os: OperatingSystem) -> (egui::Context, SoundApp) {
     let ctx = egui::Context::default();
     ctx.set_os(os);
-    (ctx, SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()))
+    (ctx, SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default()))
 }
 
 fn clips(app: &SoundApp, track: &str) -> usize {
@@ -60,20 +60,19 @@ fn delete_with_nothing_selected_or_in_the_mix_window_changes_nothing() {
 
 #[test]
 fn the_midi_editor_keeps_the_key_for_its_selected_notes() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let end: i64 = 48_000 * 600;
     app.run("edit.select", json!({"tracks": ["Keys"], "start": 0, "end": end})).unwrap();
     let clips_before = clips(&app, "Keys");
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     for _ in 0..3 {
         h.step();
     }
@@ -105,7 +104,7 @@ fn delete_and_backspace_clear_in_the_edit_window_drawn_beside_a_separate_mix_win
     for key in [Key::Delete, Key::Backspace] {
         let (ctx, mut app) = rig(OperatingSystem::Nix);
         app.ui.mix_separate = true;
-        app.ui.window = soundcraft_ui_egui::MainWindow::Mix;
+        app.ui.window = orion_ui_egui::MainWindow::Mix;
         let end: i64 = 48_000 * 600;
         app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": end})).unwrap();
         press(&ctx, &mut app, key, Modifiers::NONE);

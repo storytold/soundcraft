@@ -1,5 +1,5 @@
 //! Setup › Keyboard Shortcuts: the shared Keyboard Shortcuts dialog (`craft_menu::shortcuts`) over
-//! SoundCraft's commands (#2080). It edits a keymap made of the commands and the person's changes
+//! Orion-Studio's commands (#2080). It edits a keymap made of the commands and the person's changes
 //! ([`Rebinds::shared`](keymap::Rebinds::shared)); what is changed there is in force at once, so
 //! the menus show it, and Cancel goes back to the shortcuts as they were when the dialog opened.
 
@@ -76,7 +76,7 @@ pub(crate) fn put_state(app: &mut SoundApp, mut state: crate::UiState, set: bool
 /// Whether what runs now is an agent's, input it queued included (a key pressed in the dialog): the folders it may use are
 /// in force then. The commands a person's keys run have the person's rights, so only the person says which keys run what.
 fn by_agent() -> bool {
-    soundcraft_engine::file_access::current().is_some_and(|roots| !roots.is_local())
+    orion_engine::file_access::current().is_some_and(|roots| !roots.is_local())
 }
 
 /// Whether something was changed in the open dialog, which its Cancel would undo.
@@ -168,7 +168,7 @@ fn fixed(mac: bool) -> Vec<FixedRow> {
         .collect()
 }
 
-/// Refuses keys that SoundCraft could not tell a press of, and any for a command that keeps its own.
+/// Refuses keys that Orion-Studio could not tell a press of, and any for a command that keeps its own.
 fn accept(id: &str, binding: &Binding, mac: bool) -> Result<(), String> {
     if !keymap::takes_keys(id) {
         return Err(keymap::fixed_keys(id));

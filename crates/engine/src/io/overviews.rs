@@ -12,7 +12,7 @@
 use super::{Path, PathBuf};
 use crate::file_access::{self, AutomationRoots};
 use crate::{Engine, EngineError, Result};
-use soundcraft_mix::BuiltOverview;
+use orion_mix::BuiltOverview;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -137,7 +137,7 @@ impl OverviewFile {
     }
 }
 
-impl soundcraft_mix::OverviewStore for OverviewFile {
+impl orion_mix::OverviewStore for OverviewFile {
     /// The first one asked for since the session opened has the folder cleaned up too, off this thread: a part left
     /// beside an overview that is whole would stay, as that one isn't written again.
     fn open(&self) -> Option<super::OpenFile> {
@@ -278,7 +278,7 @@ static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
 fn writer() -> Option<&'static Writer> {
     let start = || {
         let (writer, jobs) = Writer::new(MAX_WAITING);
-        std::thread::Builder::new().name("soundcraft-overviews".into()).spawn(move || run(jobs)).ok().map(|_| writer)
+        std::thread::Builder::new().name("orion-overviews".into()).spawn(move || run(jobs)).ok().map(|_| writer)
     };
     WRITER.get_or_init(start).as_ref()
 }
@@ -326,7 +326,7 @@ pub fn finish_overviews(within: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_mix::OverviewStore;
+    use orion_mix::OverviewStore;
 
     /// Hands every overview to `writer`, whose thread is stuck.
     struct Stuck<'a> {
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_stuck_drive_neither_holds_up_opening_takes_nor_fills_memory() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-overviews-stuck-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-overviews-stuck-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let take = dir.join("Take.wav");
@@ -401,8 +401,8 @@ mod tests {
         };
         let open = |name: &str| {
             let store = Stuck { writer: &writer, file: overviews.file_of(&dir.join(name)) };
-            let opened = soundcraft_mix::open_streamed_kept(&take, 48_000, 1, &store).unwrap().unwrap();
-            assert!(soundcraft_mix::streamed(&opened).unwrap().overview()[0].iter().any(|p| p.1 > 0.4), "the waveform is there");
+            let opened = orion_mix::open_streamed_kept(&take, 48_000, 1, &store).unwrap().unwrap();
+            assert!(orion_mix::streamed(&opened).unwrap().overview()[0].iter().any(|p| p.1 > 0.4), "the waveform is there");
         };
         open("the same.wav");
         let one = held();

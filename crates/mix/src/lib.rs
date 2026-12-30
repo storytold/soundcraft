@@ -1,4 +1,4 @@
-//! The SoundCraft mix engine.
+//! The Orion-Studio mix engine.
 //!
 //! [`MixEngine::render`] produces one block of the main output for a session at a timeline
 //! position: clips (with clip gain and fades) → trim/phase → inserts → pre-fader sends → fader and
@@ -14,11 +14,11 @@
 //! The main mix has the format of the session's main output path ([`Session::main_format`]:
 //! stereo by default, up to 16 channels such as 7.1.4 or 9.1.6) and every bus has its own format.
 //! Channels are in SMPTE / WAV order (L R C LFE Ls Rs …, see
-//! [`ChannelFormat::speakers`](soundcraft_model::ChannelFormat::speakers)). Routing a strip into a
+//! [`ChannelFormat::speakers`](orion_model::ChannelFormat::speakers)). Routing a strip into a
 //! destination builds a gain matrix per block:
 //! - mono/stereo sources into a stereo destination use the stereo pan exactly as before;
 //! - into a multichannel destination they use the track's [`SurroundPan`] (pairwise
-//!   constant-power panner over the speaker layout, see `soundcraft_dsp::pan::surround_gains`),
+//!   constant-power panner over the speaker layout, see `orion_dsp::pan::surround_gains`),
 //!   or go to L/R with the stereo pan when the track has no surround pan;
 //! - sources whose format equals the destination's pass straight through, channel for channel;
 //! - other multichannel sources fold to stereo with ITU-R BS.775 coefficients (C and surrounds at
@@ -55,18 +55,18 @@
 //! instrument (the Sampler) is handed the decoded audio of its insert's
 //! [`Insert::sample`] source straight from the session's pool, shared and never copied.
 //!
-//! [`Insert::state`]: soundcraft_model::Insert::state
-//! [`Insert::sample`]: soundcraft_model::Insert::sample
+//! [`Insert::state`]: orion_model::Insert::state
+//! [`Insert::sample`]: orion_model::Insert::sample
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use soundcraft_dsp::pan::{PanLaw, SpeakerPos, SurroundParams, gains};
-use soundcraft_dsp::{Plugin, SampleSource, Transport, db_to_gain};
-use soundcraft_midi::CtrlKind;
-use soundcraft_model::{
+use orion_dsp::pan::{PanLaw, SpeakerPos, SurroundParams, gains};
+use orion_dsp::{Plugin, SampleSource, Transport, db_to_gain};
+use orion_midi::CtrlKind;
+use orion_model::{
     AutoParam, BusId, ChannelFormat, Clip, ClipContent, INSTRUMENT_AUTO_SLOT, Insert, Route, Session, SourceAudio, Speaker, SurroundPan, Track,
     TrackId, TrackKind,
 };
-use soundcraft_time::{Range, Samples, TICKS_PER_QUARTER};
+use orion_time::{Range, Samples, TICKS_PER_QUARTER};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -237,7 +237,7 @@ pub struct MixEngine {
     lfe_lowpass_hz: f32,
     /// Loudness of the main mix, after the master fader and before the metronome. `None` unless a
     /// host asked for it ([`MixEngine::measure_loudness`]).
-    loudness: Option<soundcraft_dsp::meter::LoudnessMeter>,
+    loudness: Option<orion_dsp::meter::LoudnessMeter>,
     /// What [`MixEngine::measure_loudness`] has measured since the last
     /// [`MixEngine::reset_loudness`]. It builds up across stops and locates.
     pub main_loudness: Loudness,
@@ -386,7 +386,7 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     }
     // The engine drives a plugin lane only when it has points and the track's automation mode reads.
     let reads = t.mixer.automation_mode.reads();
-    let lane = |l: &soundcraft_model::AutomationLane| {
+    let lane = |l: &orion_model::AutomationLane| {
         reads
             && !l.points.is_empty()
             && match l.param {
@@ -664,7 +664,7 @@ impl MixEngine {
     /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
     /// The meter has room for every main format, so a later format change allocates nothing.
     pub fn measure_loudness(&mut self, on: bool) {
-        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_CHANNELS));
+        self.loudness = on.then(|| orion_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_CHANNELS));
         self.weigh_loudness();
         self.main_loudness = Loudness::default();
     }
@@ -919,7 +919,7 @@ impl MixEngine {
                         cx.retire(old);
                         *slot = cx.make(s, t, idx, i, ch);
                         // The preamp's window finds it by its track.
-                        if let Some(made) = slot.as_mut().filter(|_| idx == soundcraft_model::PREAMP_SLOT) {
+                        if let Some(made) = slot.as_mut().filter(|_| idx == orion_model::PREAMP_SLOT) {
                             made.plugin.set_track(t.id.0);
                         }
                     }
@@ -931,7 +931,7 @@ impl MixEngine {
                 }
                 if let (Some(slot), Some(i)) = (slot.as_mut(), ins) {
                     // RELAY's window finds its levels by where it is, also once it was moved.
-                    if i.plugin == soundcraft_dsp::plugins::relay::ID {
+                    if i.plugin == orion_dsp::plugins::relay::ID {
                         slot.plugin.set_place(t.id.0, idx);
                     }
                     sync_impulse(slot, i, s, cx.external);
@@ -1560,9 +1560,9 @@ impl MixEngine {
         }
     }
 
-    /// Measures the round trip of the hardware insert in `slot` of `track` ([`soundcraft_dsp::plugins::relay::Ping`]).
+    /// Measures the round trip of the hardware insert in `slot` of `track` ([`orion_dsp::plugins::relay::Ping`]).
     /// False when there is none, or it is not in the signal path.
-    pub fn ping(&mut self, s: &Session, track: TrackId, slot: usize, ping: &Arc<soundcraft_dsp::plugins::relay::Ping>) -> bool {
+    pub fn ping(&mut self, s: &Session, track: TrackId, slot: usize, ping: &Arc<orion_dsp::plugins::relay::Ping>) -> bool {
         let runs =
             s.track(track).is_some_and(|t| !t.inactive && t.mixer.inserts.get(slot).and_then(Option::as_ref).is_some_and(|i| i.active && !i.bypass));
         let io = self.strips.get_mut(&track).filter(|_| runs).and_then(|st| st.plugins.get_mut(slot)?.as_mut()?.hardware());
@@ -1986,7 +1986,7 @@ fn natural_delay(plan: &key::Plan, targets: &[usize], i: usize, t: &Track, st: &
 }
 
 /// Whether a send waits as a track output to the main mix or an output path does.
-fn waits_as_output(send: &soundcraft_model::SendSlot) -> bool {
+fn waits_as_output(send: &orion_model::SendSlot) -> bool {
     matches!(send.target, Route::Main | Route::Hardware(_))
 }
 
@@ -2094,7 +2094,7 @@ fn output_index(s: &Session, name: &str) -> Option<usize> {
 
 /// Physical channels of a named output path (not the main mix's) on a device of `channels`
 /// outputs, or `None` when it does not fit there: then nothing is played on it.
-fn fitted_channels(path: &soundcraft_model::OutputPath, channels: usize) -> Option<std::ops::Range<usize>> {
+fn fitted_channels(path: &orion_model::OutputPath, channels: usize) -> Option<std::ops::Range<usize>> {
     let width = path.format.channels();
     let first = usize::from(path.first_channel);
     ((1..=MAX_CHANNELS).contains(&width) && first + width <= channels.min(MAX_HARDWARE_CHANNELS)).then_some(first..first + width)

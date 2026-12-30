@@ -2,7 +2,7 @@
 //! first, so a long folder, a slow drive or a damaged file holds up no frame.
 
 use super::Roots;
-use soundcraft_engine::file_access;
+use orion_engine::file_access;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +29,7 @@ impl Stamp {
     pub fn of(path: &Path) -> Option<Self> {
         file_access::check_read(path).ok()?;
         let m = std::fs::metadata(path).ok()?;
-        Some(Stamp { size: m.len(), time: m.modified().ok(), online: soundcraft_engine::io::kept_online(&m) })
+        Some(Stamp { size: m.len(), time: m.modified().ok(), online: orion_engine::io::kept_online(&m) })
     }
 }
 
@@ -397,7 +397,7 @@ mod tests {
     fn a_file_with_nothing_to_hear_is_told_from_a_damaged_one() {
         let dir = tempfile::tempdir().unwrap();
         let (movie, broken) = (dir.path().join("Shot.mov"), dir.path().join("Long.wav"));
-        std::fs::write(&movie, soundcraft_video::synth::prores_mov(2).unwrap()).unwrap();
+        std::fs::write(&movie, orion_video::synth::prores_mov(2).unwrap()).unwrap();
         std::fs::write(&broken, "not audio").unwrap();
         // (larger than is looked into; most of it takes no room on the disk)
         std::fs::OpenOptions::new().write(true).open(&broken).unwrap().set_len(super::super::WHOLE + 1).unwrap();
@@ -450,7 +450,7 @@ mod tests {
         let path = dir.path().join("Take.wav");
         std::fs::write(&path, wav(2, 2)).unwrap();
         let agent = file_access::AutomationRoots::new(&[allowed.path()], &[]).unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.ui.show_workspace = true;
         app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
         let mut h = egui_kittest::Harness::builder()
@@ -556,7 +556,7 @@ mod tests {
         let path = dir.path().join("Take.wav");
         std::fs::write(&path, wav(2, 2)).unwrap();
         let script = file_access::AutomationRoots::new(&[allowed.path()], &[]).unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.ui.show_workspace = true;
         app.ui.workspace_dir = allowed.path().to_str().unwrap().to_owned();
         let mut h = egui_kittest::Harness::builder()

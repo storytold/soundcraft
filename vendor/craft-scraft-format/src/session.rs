@@ -1,7 +1,7 @@
 //! The session: the whole document.
 
 use crate::clip::{bound, bound_sequence};
-use crate::soundcraft_time::{FrameRate, GridScale, GridValue, Range, SampleRate, Samples, TempoMap, TimeFormat};
+use crate::orion_time::{FrameRate, GridScale, GridValue, Range, SampleRate, Samples, TempoMap, TimeFormat};
 use crate::{
     Bus, BusId, ChannelFormat, Clip, ClipId, Group, GroupId, MarkerId, MarkerKind, MemoryLocation, OutputPath, Route, Source, SourceId, SourcePool,
     TRACK_COLORS, Track, TrackId, TrackKind, VideoSource,
@@ -15,9 +15,9 @@ pub const FEET_FRAMES_START: &str = "feet_frames.start";
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SessionError {
-    #[error("not a SoundCraft session: {0}")]
+    #[error("not a Orion-Studio session: {0}")]
     Format(String),
-    #[error("session file version {0} is newer than this SoundCraft supports")]
+    #[error("session file version {0} is newer than this Orion-Studio supports")]
     Version(u32),
     #[error("{0}")]
     Invalid(String),
@@ -377,7 +377,7 @@ pub struct Session {
     /// Original MIDI performances keyed by clip id (Event › MIDI Operations › Restore/Flatten
     /// Performance). Independent of undo so a restore survives later edits.
     #[serde(default)]
-    pub midi_originals: std::collections::BTreeMap<u64, crate::soundcraft_midi::Sequence>,
+    pub midi_originals: std::collections::BTreeMap<u64, crate::orion_midi::Sequence>,
     /// The recorded silence that `edit.room_tone_fill` fills gaps with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_tone: Option<crate::RoomTone>,
@@ -388,7 +388,7 @@ pub struct Session {
     pub folder: Option<std::path::PathBuf>,
 }
 
-/// Older SoundCraft builds repaired an in-range but invalid sample rate after reading a session.
+/// Older Orion-Studio builds repaired an in-range but invalid sample rate after reading a session.
 /// `craft-time` validates `SampleRate` during serde, so keep that file compatibility at this
 /// domain boundary while retaining strict serde validation for direct `SampleRate` use.
 fn sample_rate_or_default<'de, D>(deserializer: D) -> Result<SampleRate, D::Error>
@@ -528,7 +528,7 @@ impl Session {
 
     /// Format a position against this session's timecode and feet+frames references.
     pub fn format_position(&self, at: Samples, fmt: TimeFormat) -> String {
-        crate::soundcraft_time::format_position(
+        crate::orion_time::format_position(
             at,
             fmt,
             self.sample_rate,
@@ -540,8 +540,8 @@ impl Session {
     }
 
     /// Parse a position typed in `fmt` against this session's references.
-    pub fn parse_position(&self, text: &str, fmt: TimeFormat) -> Result<Samples, crate::soundcraft_time::TimeError> {
-        crate::soundcraft_time::parse_position(
+    pub fn parse_position(&self, text: &str, fmt: TimeFormat) -> Result<Samples, crate::orion_time::TimeError> {
+        crate::orion_time::parse_position(
             text,
             fmt,
             self.sample_rate,
@@ -1022,11 +1022,11 @@ mod tests {
     fn clips_markers_grid_uses_visible_clip_edges_and_memory_locations() {
         let mut s = Session::default();
         let track = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
-        let clip = Clip::midi(s.new_clip_id(), "Notes", 1_000, 2_000, crate::soundcraft_midi::Sequence::default());
+        let clip = Clip::midi(s.new_clip_id(), "Notes", 1_000, 2_000, crate::orion_midi::Sequence::default());
         let clip_id = clip.id;
         s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips.push(clip);
         let hidden = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
-        let hidden_clip = Clip::midi(s.new_clip_id(), "Hidden", 3_200, 100, crate::soundcraft_midi::Sequence::default());
+        let hidden_clip = Clip::midi(s.new_clip_id(), "Hidden", 3_200, 100, crate::orion_midi::Sequence::default());
         if let Some(track) = s.track_mut(hidden) {
             track.hidden = true;
             track.playlist_mut().unwrap().clips.push(hidden_clip);
@@ -1056,7 +1056,7 @@ mod tests {
         let outer = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
         let inner = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
         let child = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
-        let clip = Clip::midi(s.new_clip_id(), "Visible", 1_000, 2_000, crate::soundcraft_midi::Sequence::default());
+        let clip = Clip::midi(s.new_clip_id(), "Visible", 1_000, 2_000, crate::orion_midi::Sequence::default());
         s.track_mut(inner).unwrap().folder = Some(outer);
         s.track_mut(inner).unwrap().hidden = true;
         s.track_mut(child).unwrap().folder = Some(inner);
@@ -1092,11 +1092,11 @@ mod tests {
     #[test]
     fn frame_grids_apply_session_counter_origins() {
         let mut s = Session { sample_rate: SampleRate::HZ_48000, frame_rate: FrameRate::Fps30, timecode_start: 1_600, ..Session::default() };
-        s.edit.grid = GridValue::Timecode(crate::soundcraft_time::TimecodeValue::Second);
+        s.edit.grid = GridValue::Timecode(crate::orion_time::TimecodeValue::Second);
         assert_eq!(s.grid_line_at_or_before(47_000), 46_400);
         assert_eq!(s.snap_to_grid(46_400), 46_400);
 
-        s.edit.grid = GridValue::FeetFrames(crate::soundcraft_time::FeetFramesValue::Foot);
+        s.edit.grid = GridValue::FeetFrames(crate::orion_time::FeetFramesValue::Foot);
         s.edit.values.insert(FEET_FRAMES_START.into(), 1.0);
         assert_eq!(s.grid_line_at_or_before(25_000), 24_000);
         assert_eq!(s.snap_to_grid(24_000), 24_000);
@@ -1105,7 +1105,7 @@ mod tests {
     /// Every Feet+Frames increment shares the parser's single rounding at fractional frame rates.
     #[test]
     fn feet_frames_grid_matches_parsed_positions_with_signed_frame_origins() {
-        use crate::soundcraft_time::FeetFramesValue;
+        use crate::orion_time::FeetFramesValue;
         for rate in [FrameRate::Fps23_976, FrameRate::Fps29_97, FrameRate::Fps29_97Drop, FrameRate::Fps59_94Drop] {
             let mut s = Session { sample_rate: SampleRate::HZ_48000, frame_rate: rate, ..Session::default() };
             for origin in [-17, -1, 1, 17] {
@@ -1136,7 +1136,7 @@ mod tests {
                 let sr = SampleRate::HZ_48000;
                 let origin = rate.samples_at_frame(origin_frame, sr);
                 let mut s = Session { sample_rate: sr, frame_rate: rate, timecode_start: origin, ..Session::default() };
-                s.edit.grid = GridValue::Timecode(crate::soundcraft_time::TimecodeValue::Second);
+                s.edit.grid = GridValue::Timecode(crate::orion_time::TimecodeValue::Second);
                 for boundary in [-minute_frame, minute_frame] {
                     let at = rate.samples_at_frame(boundary, sr) - origin;
                     assert_eq!(s.grid_line_at_or_before(at), at, "{rate:?}, origin {origin_frame}");

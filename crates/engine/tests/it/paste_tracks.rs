@@ -1,9 +1,9 @@
 //! Which clipboard track lands on which selected track, and pastes onto tracks that can't hold the clips.
 
+use orion_engine::Engine;
+use orion_engine::edit as ops;
+use orion_model::{ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_engine::edit as ops;
-use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackId, TrackKind};
 
 struct Rig {
     e: Engine,
@@ -25,7 +25,7 @@ fn rig() -> Rig {
         ops::place_clip(&mut s, t, Clip::audio(id, name, SourceId(1), 0, 0, 48_000));
     }
     let id = s.new_clip_id();
-    ops::place_clip(&mut s, keys, Clip::midi(id, "m", 0, 48_000, soundcraft_midi::Sequence::default()));
+    ops::place_clip(&mut s, keys, Clip::midi(id, "m", 0, 48_000, orion_midi::Sequence::default()));
     Rig { e: Engine::new(s), a1, a2, keys, aux }
 }
 
@@ -106,7 +106,7 @@ fn repeat_to_fill_checks_only_the_clips_it_places() {
     // The MIDI clip sits at 40_000..48_000 of the copied range.
     r.e.execute("edit.clear", &json!({"tracks": [r.keys.0], "start": 0, "end": 48_000})).unwrap();
     let id = r.e.session_mut().new_clip_id();
-    ops::place_clip(r.e.session_mut(), r.keys, Clip::midi(id, "m", 40_000, 8_000, soundcraft_midi::Sequence::default()));
+    ops::place_clip(r.e.session_mut(), r.keys, Clip::midi(id, "m", 40_000, 8_000, orion_midi::Sequence::default()));
     r.e.execute("edit.copy", &json!({"tracks": [r.a1.0, r.keys.0], "start": 0, "end": 48_000})).unwrap();
     // Filling 200_000..240_000 ends exactly where the MIDI clip would start (240_000): it isn't placed.
     r.e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [r.a1.0, r.a2.0], "start": 200_000, "end": 240_000})).unwrap();
@@ -203,7 +203,7 @@ fn merge_midi_maps_tracks_like_paste_and_refuses_the_wrong_kind() {
 
 /// The start and pitch of every note a track plays, with starts in ticks from the session's start.
 fn played(e: &Engine, t: TrackId) -> Vec<(i64, u8)> {
-    let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, Some(&[t])).unwrap()).unwrap();
+    let smf = orion_midi::read_smf(&orion_engine::io::export_midi(e, Some(&[t])).unwrap()).unwrap();
     let mut notes: Vec<_> = smf.tracks.iter().flat_map(|t| t.sequence.notes.iter().map(|n| (n.start, n.pitch))).collect();
     notes.sort_unstable();
     notes
@@ -214,9 +214,9 @@ fn played(e: &Engine, t: TrackId) -> Vec<(i64, u8)> {
 #[test]
 fn merge_midi_keeps_every_note_when_clips_begin_after_the_paste_point() {
     let phrase = |pitch: u8, notes: i64| {
-        let mut sequence = soundcraft_midi::Sequence::default();
+        let mut sequence = orion_midi::Sequence::default();
         for i in 0..notes {
-            sequence.notes.push(soundcraft_midi::Note { start: i * 480, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 });
+            sequence.notes.push(orion_midi::Note { start: i * 480, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 });
         }
         sequence
     };
@@ -249,8 +249,8 @@ fn merge_midi_keeps_every_note_when_clips_begin_after_the_paste_point() {
 #[test]
 fn restore_performance_is_in_place_after_merge_midi_moved_the_clips_start() {
     let one = |start: i64, pitch: u8| {
-        let note = soundcraft_midi::Note { start, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 };
-        soundcraft_midi::Sequence { notes: vec![note], ..Default::default() }
+        let note = orion_midi::Note { start, length: 240, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        orion_midi::Sequence { notes: vec![note], ..Default::default() }
     };
     let mut s = Session::default();
     let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
@@ -275,8 +275,8 @@ fn restore_performance_is_in_place_after_merge_midi_moved_the_clips_start() {
 #[test]
 fn merge_midi_leaves_notes_hidden_past_a_clips_end_silent() {
     let phrase = |pitch: u8, length: i64| {
-        let note = |start| soundcraft_midi::Note { start, length, pitch, velocity: 100, release_velocity: 64, channel: 0 };
-        soundcraft_midi::Sequence { notes: vec![note(0), note(960)], ..Default::default() }
+        let note = |start| orion_midi::Note { start, length, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        orion_midi::Sequence { notes: vec![note(0), note(960)], ..Default::default() }
     };
     let mut s = Session::default();
     let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
@@ -287,7 +287,7 @@ fn merge_midi_leaves_notes_hidden_past_a_clips_end_silent() {
     ops::place_clip(&mut s, onto, Clip::midi(there, "there", 0, 24_000, phrase(72, 720)));
     let mut e = Engine::new(s);
     let heard = |e: &Engine| {
-        let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, Some(&[onto])).unwrap()).unwrap();
+        let smf = orion_midi::read_smf(&orion_engine::io::export_midi(e, Some(&[onto])).unwrap()).unwrap();
         let notes = smf.tracks.iter().flat_map(|t| &t.sequence.notes);
         notes.filter(|n| n.pitch == 72).map(|n| (n.start, n.length)).collect::<Vec<_>>()
     };
@@ -305,8 +305,8 @@ fn merge_midi_leaves_notes_hidden_past_a_clips_end_silent() {
 fn merge_midi_beside_a_muted_clip_is_heard() {
     const BAR: i64 = 96_000;
     let phrase = |pitch: u8, bars: i64| {
-        let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch, velocity: 100, release_velocity: 64, channel: 0 };
-        soundcraft_midi::Sequence { notes: (0..bars * 4).map(note).collect(), ..Default::default() }
+        let note = |i| orion_midi::Note { start: i * 960, length: 480, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        orion_midi::Sequence { notes: (0..bars * 4).map(note).collect(), ..Default::default() }
     };
     let mut s = Session::default();
     let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
@@ -324,7 +324,7 @@ fn merge_midi_beside_a_muted_clip_is_heard() {
     let parts: Vec<_> = clips
         .iter()
         .map(|c| {
-            let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { panic!("a MIDI clip") };
+            let orion_model::ClipContent::Midi { sequence } = &c.content else { panic!("a MIDI clip") };
             let pasted: Vec<_> = sequence.notes.iter().filter(|n| n.pitch == 60).map(|n| n.start).collect();
             (c.start / BAR, c.length / BAR, c.muted, pasted, sequence.notes.len())
         })
@@ -338,7 +338,7 @@ fn heard(e: &Engine, t: TrackId) -> Vec<(u8, i64)> {
     let s = e.session();
     let mut notes = Vec::new();
     for c in s.track(t).unwrap().clips().iter().filter(|c| !c.muted) {
-        let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { continue };
+        let orion_model::ClipContent::Midi { sequence } = &c.content else { continue };
         let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
         let ticks = sequence.notes.iter().map(|n| (n.pitch, base + n.start));
         notes.extend(ticks.filter(|(_, tick)| s.tempo.tick_to_samples(*tick, s.sample_rate) < c.end()));
@@ -353,8 +353,8 @@ fn heard(e: &Engine, t: TrackId) -> Vec<(u8, i64)> {
 type There = (i64, i64, u8, bool, bool);
 fn merged_over(there: &[There]) -> (Engine, TrackId, Vec<(u8, i64)>, Vec<(u8, i64)>) {
     let phrase = |pitch: u8, length: i64| {
-        let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch, velocity: 100, release_velocity: 64, channel: 0 };
-        soundcraft_midi::Sequence { notes: (0..(length + 23_999) / 24_000).map(note).collect(), ..Default::default() }
+        let note = |i| orion_midi::Note { start: i * 960, length: 480, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        orion_midi::Sequence { notes: (0..(length + 23_999) / 24_000).map(note).collect(), ..Default::default() }
     };
     let mut s = Session::default();
     let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
@@ -380,7 +380,7 @@ fn merge_midi_leaves_an_edit_locked_clip_over_another_alone() {
     let locked = |start| (start, 48_000, 74, false, true);
     let (e, onto, before, after) = merged_over(&[(0, 96_000, 72, false, false), locked(0), locked(24_000)]);
     for c in e.session().track(onto).unwrap().clips().iter().filter(|c| c.edit_locked) {
-        let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { continue };
+        let orion_model::ClipContent::Midi { sequence } = &c.content else { continue };
         assert!(sequence.notes.iter().all(|n| n.pitch == 74), "the locked clip at {} got notes", c.start);
     }
     assert_eq!(after.len(), before.len() + 12, "every copied note is heard");
@@ -430,8 +430,8 @@ fn merge_midi_beside_a_muted_clip_keeps_the_copied_clip_effects() {
     let mut s = Session::default();
     let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
     let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
-    let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
-    let notes = soundcraft_midi::Sequence { notes: (0..12i64).map(note).collect(), ..Default::default() };
+    let note = |i| orion_midi::Note { start: i * 960, length: 480, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+    let notes = orion_midi::Sequence { notes: (0..12i64).map(note).collect(), ..Default::default() };
     let id = s.new_clip_id();
     ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, notes));
     s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0);
@@ -484,7 +484,7 @@ fn merge_midi_notes_on_a_muted_clip_stay_out_of_the_clip_after_it() {
                 .iter()
                 .filter(|c| c.muted == muted)
                 .map(|c| {
-                    let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return 0 };
+                    let orion_model::ClipContent::Midi { sequence } = &c.content else { return 0 };
                     let base = tempo.samples_to_ticks(c.start, sr);
                     sequence.notes.iter().filter(|n| n.pitch == 60 && base + n.start == 7680).count()
                 })
@@ -500,11 +500,11 @@ fn merge_midi_cuts_a_note_where_the_next_clip_starts_when_they_overlap() {
     let mut s = Session::default();
     let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
     let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
-    let long = soundcraft_midi::Note { start: 2880, length: 2880, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+    let long = orion_midi::Note { start: 2880, length: 2880, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
     let id = s.new_clip_id();
-    ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, soundcraft_midi::Sequence { notes: vec![long], ..Default::default() }));
+    ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, orion_midi::Sequence { notes: vec![long], ..Default::default() }));
     for (start, length) in [(0, 288_000), (96_000, 96_000)] {
-        let clip = Clip::midi(s.new_clip_id(), "there", start, length, soundcraft_midi::Sequence::default());
+        let clip = Clip::midi(s.new_clip_id(), "there", start, length, orion_midi::Sequence::default());
         s.track_mut(onto).unwrap().playlist_mut().unwrap().clips.push(clip);
     }
     let mut e = Engine::new(s);
@@ -512,7 +512,7 @@ fn merge_midi_cuts_a_note_where_the_next_clip_starts_when_they_overlap() {
     e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
     let clips = e.session().track(onto).unwrap().clips();
     let first = clips.iter().find(|c| c.start == 0).unwrap();
-    let soundcraft_model::ClipContent::Midi { sequence } = &first.content else { panic!("a MIDI clip") };
+    let orion_model::ClipContent::Midi { sequence } = &first.content else { panic!("a MIDI clip") };
     let lengths: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.length)).collect();
     assert_eq!(lengths, [(2880, 960)], "cut at tick 3840, where the next clip starts");
 }
@@ -535,8 +535,8 @@ fn merge_midi_keeps_a_held_note_that_outlasts_a_clip_inside_a_longer_one() {
             let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
             let start = if shared_start { 3840 } else { 5760 };
             let (length, plays) = if shared_start { (held + 1920, plays + 1920) } else { (held, plays) };
-            let note = soundcraft_midi::Note { start, length, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
-            let notes = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+            let note = orion_midi::Note { start, length, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+            let notes = orion_midi::Sequence { notes: vec![note], ..Default::default() };
             let id = s.new_clip_id();
             ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, notes));
             for &(start, end, muted) in &there {
@@ -552,7 +552,7 @@ fn merge_midi_keeps_a_held_note_that_outlasts_a_clip_inside_a_longer_one() {
             let s = e.session();
             let mut lengths = Vec::new();
             for c in clips.iter().filter(|c| !c.muted) {
-                let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { continue };
+                let orion_model::ClipContent::Midi { sequence } = &c.content else { continue };
                 let end = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
                 lengths.extend(sequence.notes.iter().map(|n| n.length.min(end - n.start)));
             }
@@ -579,7 +579,7 @@ fn merge_midi_never_writes_into_an_edit_locked_clip() {
         let kept = |e: &Engine| e.session().track(onto).unwrap().clips().iter().find(|c| c.edit_locked).cloned().unwrap();
         let clip = kept(&e);
         assert_eq!(heard(&e, onto).iter().filter(|(pitch, _)| *pitch == 74).count(), 20);
-        let soundcraft_model::ClipContent::Midi { sequence } = &clip.content else { panic!("not MIDI") };
+        let orion_model::ClipContent::Midi { sequence } = &clip.content else { panic!("not MIDI") };
         assert!(sequence.notes.iter().all(|n| n.pitch == 74), "the locked clip got notes");
         assert_eq!(after.len(), before.len() + 12, "every copied note is heard");
         e.execute("edit.undo", &json!({})).unwrap();
@@ -594,14 +594,14 @@ fn merge_midi_over_an_edit_locked_clip_at_a_slower_tempo_is_heard() {
     let mut s = Session::default();
     let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
     let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
-    let note = |i: i64| soundcraft_midi::Note { start: i * 960, length: 480, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+    let note = |i: i64| orion_midi::Note { start: i * 960, length: 480, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
     let id = s.new_clip_id();
     ops::place_clip(
         &mut s,
         from,
-        Clip::midi(id, "copied", 0, 96_000, soundcraft_midi::Sequence { notes: (0..4).map(note).collect(), ..Default::default() }),
+        Clip::midi(id, "copied", 0, 96_000, orion_midi::Sequence { notes: (0..4).map(note).collect(), ..Default::default() }),
     );
-    let mut clip = Clip::midi(s.new_clip_id(), "there", 96_000, 480_000, soundcraft_midi::Sequence::default());
+    let mut clip = Clip::midi(s.new_clip_id(), "there", 96_000, 480_000, orion_midi::Sequence::default());
     clip.edit_locked = true;
     ops::place_clip(&mut s, onto, clip);
     s.tempo.set_tempo(3840, 60.0).unwrap();

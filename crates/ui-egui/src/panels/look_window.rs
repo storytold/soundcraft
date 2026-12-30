@@ -84,7 +84,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
     let section = app.extra.look.section.min(SECTIONS.len() - 1);
     // The sidebar, the footer and the colour rows are the way back from a look that is hard to read, so they keep
-    // SoundCraft's own colours; the preview, General's settings and the rest of the app show the look.
+    // Orion-Studio's own colours; the preview, General's settings and the rest of the app show the look.
     let own = crate::theme::builtin_visuals(crate::look::showing());
     let own_panel = egui::Frame::side_top_panel(ui.style()).fill(own.panel_fill);
     egui::Panel::bottom("look_footer").frame(own_panel).show(ui, |ui| {
@@ -259,7 +259,7 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
 }
 
 /// One colour: its label, a swatch that opens a picker, the hex field (the keyboard's way in) and, when the user has
-/// changed it, the word Custom and a Reset. Warnings under it wrap at `right`. Its words use SoundCraft's own colours,
+/// changed it, the word Custom and a Reset. Warnings under it wrap at `right`. Its words use Orion-Studio's own colours,
 /// so no look can hide them.
 fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, token: ColorToken, label: &'static str, right: f32) {
     let Some(current) = token_color(t, token) else { return };
@@ -528,7 +528,7 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
-    /// SoundCraft's own colours back in force when the test ends, even a failing one. Declare it after the lock.
+    /// Orion-Studio's own colours back in force when the test ends, even a failing one. Declare it after the lock.
     struct BuiltinAfter;
 
     impl Drop for BuiltinAfter {
@@ -542,7 +542,7 @@ mod tests {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
         let ctx = egui::Context::default();
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         // Drafts apply in key order: the refused one comes first, the accepted one after it.
         app.extra.look.drafts.insert((DraftMode::Dark, ColorToken::SurfacePanel.path()), "#gg3456".into());
         app.extra.look.drafts.insert((DraftMode::Dark, ColorToken::TextNormal.path()), "#e0e0e0".into());
@@ -572,7 +572,7 @@ mod tests {
 
     /// An app whose Dark and Light looks each have their own Panels and Track lanes colors.
     fn both_modes_customized() -> SoundApp {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         for (mode, color) in [("dark", "#203040"), ("light", "#d0e0f0")] {
             for token in ["surface.panel", "surface.lane"] {
                 app.run("ui.theme.color", json!({"token": token, "color": color, "mode": mode})).unwrap();
@@ -612,7 +612,7 @@ mod tests {
         let _builtin = BuiltinAfter;
         for section in ["general", "edit"] {
             for button in ["Reset section", "Reset all"] {
-                let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+                let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
                 app.run("ui.reduce_visual_effects", json!({"mode": "always"})).unwrap();
                 app.run("window.ui_customization", json!({"value": true, "section": section})).unwrap();
                 let before = app.ui.reduce_visual_effects;
@@ -633,7 +633,7 @@ mod tests {
     fn a_warning_that_appears_keeps_the_open_picker_and_the_focus() {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.run("ui.theme", json!({"mode": "dark"})).unwrap();
         let mut h = customization_window(app);
         // A dark Text warns under Window background too, which comes first, so the Text row moves down.
@@ -702,7 +702,7 @@ mod tests {
     fn dragging_in_the_picker_across_a_warning_follows_the_pointer() {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.run("ui.theme", json!({"mode": "dark"})).unwrap();
         let mut h = customization_window(app);
         h.get_by_label("Text color").scroll_to_me();
@@ -740,7 +740,7 @@ mod tests {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
         for (section, color, translucent) in [("general", "Text", true), ("general", "Panels", false), ("edit", "Grid lines", true)] {
-            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
             app.run("window.ui_customization", json!({"section": section})).unwrap();
             let mut h = customization_window(app);
             let swatch = format!("{color} color");
@@ -802,7 +802,7 @@ mod tests {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
         let services = Services { pick_open: Some(Box::new(|_, _| None)), pick_save: Some(Box::new(|_, _| None)), ..Services::default() };
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, services);
         app.run("window.ui_customization", json!({"section": "edit"})).unwrap();
         app.run("ui.theme.color", json!({"token": "surface.lane", "color": "#203040", "mode": "dark"})).unwrap();
         let mut h = customization_window(app);
@@ -826,7 +826,7 @@ mod tests {
     fn the_selected_sidebar_entry_reads_in_every_look() {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
-        let mut h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()));
+        let mut h = customization_window(SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default()));
         for mode in ["dark", "light"] {
             h.state_mut().run("ui.theme", json!({"mode": mode})).unwrap();
             for accent in [None, Some("#101010"), Some("#f0f0f0")] {
@@ -843,7 +843,7 @@ mod tests {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
         let services = Services { pick_open: Some(Box::new(|_, _| Some("no such look.json".into()))), ..Services::default() };
-        let mut h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+        let mut h = customization_window(SoundApp::new(orion_engine::demo::demo_engine(), None, services));
         let edge = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Reset all").rect().right_bottom();
         let before = edge(&h);
         h.get_by_role_and_label(Role::Button, "Import…").click();
@@ -863,7 +863,7 @@ mod tests {
         let _builtin = BuiltinAfter;
         let picking = Services { pick_open: Some(Box::new(|_, _| None)), pick_save: Some(Box::new(|_, _| None)), ..Services::default() };
         for (services, off) in [(Services::default(), true), (picking, false)] {
-            let h = customization_window(SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+            let h = customization_window(SoundApp::new(orion_engine::demo::demo_engine(), None, services));
             for button in ["Import…", "Export…"] {
                 assert_eq!(h.get_by_role_and_label(Role::Button, button).accesskit_node().is_disabled(), off, "{button}");
             }
@@ -874,7 +874,7 @@ mod tests {
     fn the_edit_preview_shows_selected_rows_in_the_list_and_not_on_the_track_header() {
         let _palette = lock_test_palette();
         let _builtin = BuiltinAfter;
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.run("window.ui_customization", json!({"section": "edit"})).unwrap();
         app.run("ui.theme.color", json!({"token": "state.selected", "color": "#a02060", "mode": "dark"})).unwrap();
         let h = customization_window(app);

@@ -1,9 +1,9 @@
 //! A keyboard without the hardware: makes a virtual MIDI output port and plays an arpeggio on it,
 //! so MIDI input can be tried (and tested by agents) on a machine with no MIDI device.
 //!
-//! `cargo run -p soundcraft-playback --example midi_keys -- [seconds] [channel 1-16]`
+//! `cargo run -p orion-playback --example midi_keys -- [seconds] [channel 1-16]`
 //!
-//! SoundCraft lists the port as "SoundCraft test keys" in Setup › Playback Engine a moment after
+//! Orion-Studio lists the port as "Orion-Studio test keys" in Setup › Playback Engine a moment after
 //! this starts. Linux and macOS only (Windows has no virtual MIDI ports).
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

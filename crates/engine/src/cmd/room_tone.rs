@@ -5,9 +5,9 @@
 
 use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, range_param, tracks_required};
 use crate::{Engine, Result, cmd};
+use orion_model::{Clip, ClipContent, Fade, FadeShape, RoomTone, Session, TrackId, TrackKind};
+use orion_time::{Range, Samples};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, Fade, FadeShape, RoomTone, Session, TrackId, TrackKind};
-use soundcraft_time::{Range, Samples};
 
 const SET: &str = "edit.room_tone_set";
 const FILL: &str = "edit.room_tone_fill";
@@ -97,7 +97,7 @@ fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     let offset = clip.source_offset().saturating_add(window.start - clip.start);
     let stored = s.source(source).map(|f| f.frames).ok_or_else(|| bad(SET, format!("the audio file of “{}” is missing", clip.name)))?;
     // The stored count isn't refreshed when a session reopens; the decoded audio is what plays.
-    let frames = s.pool.get(source).map_or(stored, |a| soundcraft_mix::source_frames(a) as u64);
+    let frames = s.pool.get(source).map_or(stored, |a| orion_mix::source_frames(a) as u64);
     let tone = RoomTone { source, offset, length: window.len(), gain_db: clip.gain_db }
         .sanitized(frames)
         .ok_or_else(|| bad(SET, format!("“{}” plays no audio from its file", clip.name)))?;
@@ -153,7 +153,7 @@ fn tiles(tone: RoomTone, gap: Range, fade: Samples, edge: Samples, budget: usize
     let mut at = gap.start;
     while at < gap.end && out.len() <= budget {
         let length = tone.length.min(gap.end - at);
-        let mut c = Clip::audio(soundcraft_model::ClipId(0), CLIP_NAME, tone.source, tone.offset, at, length);
+        let mut c = Clip::audio(orion_model::ClipId(0), CLIP_NAME, tone.source, tone.offset, at, length);
         c.gain_db = tone.gain_db;
         let crossfade = Fade { len: fade.min(length), shape: FadeShape::EqualPower, curvature: 0.0 };
         if let Some(prev) = out.last_mut() {
@@ -189,7 +189,7 @@ fn fill(e: &mut Engine, p: &Value) -> Result<Value> {
     // The window was checked against the session file's frame count, which can be stale when the
     // file was replaced by a shorter one: tile only audio that decoded.
     let tone = tone
-        .sanitized(soundcraft_mix::source_frames(audio) as u64)
+        .sanitized(orion_mix::source_frames(audio) as u64)
         .filter(|t| t.length >= s.sample_rate.samples(MIN_TONE_SECONDS))
         .ok_or_else(|| bad(FILL, format!("{name} is now shorter than the room tone; set the room tone again")))?;
     let ms = |k: &str, d: f64| s.sample_rate.samples(f64_or(p, k, d).clamp(0.0, 10_000.0) / 1000.0);
@@ -233,7 +233,7 @@ fn fill(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{ChannelFormat, ClipId, FileFormat, SourceAudio, SourceId};
+    use orion_model::{ChannelFormat, ClipId, FileFormat, SourceAudio, SourceId};
     use std::sync::Arc;
 
     const RATE: Samples = 48_000;
@@ -246,7 +246,7 @@ mod tests {
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Narration"));
         let src = SourceId(s.alloc());
         let frames = 10 * RATE as usize;
-        s.sources.push(soundcraft_model::Source {
+        s.sources.push(orion_model::Source {
             id: src,
             name: "Take".into(),
             path: "Take.wav".into(),
@@ -379,7 +379,7 @@ mod tests {
         let (mut e, t, ids) = engine(&[(0, RATE)]);
         e.execute(SET, &json!({"clip": ids[0].0})).unwrap();
         e.execute(FILL, &json!({"tracks": [t.0], "start": 0, "end": 5 * RATE, "fade_ms": 50})).unwrap();
-        let out = soundcraft_mix::render_range(e.session(), Range::new(0, 5 * RATE), 512);
+        let out = orion_mix::render_range(e.session(), Range::new(0, 5 * RATE), 512);
         let left = &out[0];
         let rms = |a: usize, b: usize| (left[a..b].iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / (b - a) as f64).sqrt();
         let tone = rms(0, RATE as usize);
@@ -485,7 +485,7 @@ mod tests {
             assert_eq!(t.last().map(Clip::end), Some(gap.end));
             assert!(t.iter().all(|c| c.length > 0 && c.fade_in.len + c.fade_out.len <= c.length), "{gap:?} {fade}");
         }
-        let huge = Range::new(0, soundcraft_time::MAX_POSITION);
+        let huge = Range::new(0, orion_time::MAX_POSITION);
         assert!(tiles(tone, huge, 0, 0, MAX_FILL_CLIPS).is_none(), "refused before allocating");
         assert_eq!(tiles(tone, Range::new(0, 9), 0, 0, 3).map(|t| t.len()), Some(3), "exactly the budget is fine");
     }

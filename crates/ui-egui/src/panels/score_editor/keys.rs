@@ -8,8 +8,8 @@ use super::sheet::put;
 use super::{ScoreEditor, Tool, note, on_selected, ticks};
 use crate::SoundApp;
 use egui::{Context, Key, Modifiers};
+use orion_engine::score::{Head, NoteRef};
 use serde_json::json;
-use soundcraft_engine::score::{Head, NoteRef};
 
 const VALUES: [(Key, u32); 6] = [(Key::Num1, 1), (Key::Num2, 2), (Key::Num3, 4), (Key::Num4, 8), (Key::Num5, 16), (Key::Num6, 32)];
 const LETTERS: [(Key, u8); 7] = [(Key::C, 0), (Key::D, 1), (Key::E, 2), (Key::F, 3), (Key::G, 4), (Key::A, 5), (Key::B, 6)];

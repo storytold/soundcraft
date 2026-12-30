@@ -8,8 +8,8 @@ use crate::panels::{palette_outline, palette_swatch};
 use crate::theme::{Tokens, rgb};
 use egui::epaint::{Hsva, Mesh};
 use egui::{Color32, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_model::{PALETTE_COLUMNS, PALETTE_ROWS, Session, Track, TrackId, palette_color};
 use serde_json::{Value, json};
-use soundcraft_model::{PALETTE_COLUMNS, PALETTE_ROWS, Session, Track, TrackId, palette_color};
 
 const WHEEL: f32 = 176.0;
 const SWATCH: f32 = 14.0;

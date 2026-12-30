@@ -3,15 +3,15 @@
 
 use egui::vec2;
 use egui_kittest::kittest::Queryable;
+use orion_model::INSERT_SLOTS;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_model::INSERT_SLOTS;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 type Harness = egui_kittest::Harness<'static, SoundApp>;
 
 /// A track "Vox" with a Gain in every insert slot.
 fn full_track() -> SoundApp {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Vox"})).unwrap();
     let vox = app.engine.session().tracks[0].id.0;
     for slot in 0..INSERT_SLOTS {
@@ -22,14 +22,13 @@ fn full_track() -> SoundApp {
 }
 
 fn harness(app: SoundApp) -> Harness {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1800.0, 1400.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1800.0, 1400.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -72,7 +71,7 @@ fn bypass_inserts_reaches_every_slot_five_at_a_time() {
 /// The console lists its rows in one cell, and a plugin put past them, as the Plugin Browser does, is brought in view.
 #[test]
 fn a_plugin_past_the_rows_shown_comes_in_view() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Vox"})).unwrap();
     app.run("window.mix", json!({})).unwrap();
     let mut h = harness(app);
@@ -89,7 +88,7 @@ fn a_plugin_past_the_rows_shown_comes_in_view() {
 /// With the inserts hidden, a plugin opens nothing: hiding them was a choice.
 #[test]
 fn a_plugin_shows_no_section_where_all_inserts_are_hidden() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Vox"})).unwrap();
     app.run("window.mix", json!({})).unwrap();
     pick(&mut app, "View > Mix Window Views > Minimal");

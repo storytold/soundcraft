@@ -4,18 +4,18 @@ use egui::accesskit::{Role, Toggled};
 use egui::{Event, Modifiers, PointerButton, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 /// Two audio tracks, a VCA Master and a Master Fader.
 fn harness(window: MainWindow) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for (name, kind) in [("Voice A", "audio"), ("Voice B", "audio"), ("Voices", "vca"), ("Sum", "master")] {
         app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
     }
     app.ui.window = window;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(

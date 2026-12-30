@@ -2,8 +2,8 @@
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{Services, SoundApp, plugin_manager};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, plugin_manager};
 
 /// A scan anywhere in this binary tells every open Manager and Browser to read again. Even with the same
 /// matches, that read can replace an action's announcement with the count. Only scans need exclusive access.
@@ -17,26 +17,25 @@ pub(crate) fn stable_hosts() -> std::sync::RwLockReadGuard<'static, ()> {
 /// The scans leave out the machine's installed plugins.
 pub(crate) fn scanning_hosts() -> std::sync::RwLockWriteGuard<'static, ()> {
     let hosts = HOSTS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    soundcraft_clap_host::set_system_folders(false);
-    soundcraft_vst3_host::set_system_folders(false);
+    orion_clap_host::set_system_folders(false);
+    orion_vst3_host::set_system_folders(false);
     hosts
 }
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
 
-fn opened(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
+fn opened(engine: orion_engine::Engine) -> Harness<'static, SoundApp> {
     let mut h = harness(SoundApp::new(engine, None, Services::default()));
     h.state_mut().run("window.plugins", json!({})).unwrap();
     h.run_steps(4);
@@ -46,7 +45,7 @@ fn opened(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
 #[test]
 fn it_opens_with_the_search_focused_and_reads_the_list_once() {
     let _hosts = stable_hosts();
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()));
     let before = h.state().plugin_manager.lists_read();
     assert!(before > 0);
@@ -61,7 +60,7 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plugins.json"), b"{ not json").unwrap();
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.set_settings_dir(&dir);
     let h = opened(engine);
     assert!(h.state().ui.status.contains("plugin favorites not read"), "{}", h.state().ui.status);
@@ -72,9 +71,9 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
 #[test]
 fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
     let _hosts = stable_hosts();
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     h.state_mut().ui.status = "an older result".into();
-    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    let name = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
     // The one row the search leaves, so it is drawn.
     h.state_mut().plugin_manager.search = name.to_string();
     h.run_steps(3);
@@ -89,7 +88,7 @@ fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
 #[test]
 fn reopening_by_docking_reads_the_list_again() {
     let _hosts = stable_hosts();
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     h.state_mut().run("ui.dock", json!({"operation": "close", "panel": "plugins"})).unwrap();
     h.run_steps(3);
     assert!(!h.state().ui.show_plugins);
@@ -101,11 +100,11 @@ fn reopening_by_docking_reads_the_list_again() {
 
 #[test]
 fn a_search_announces_how_many_match() {
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     h.event(egui::Event::Text("zzzzqq".into()));
     h.run_steps(3);
     assert!(h.state().plugin_manager.note.contains("No plugins match"), "{}", h.state().plugin_manager.note);
-    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    let name = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
     for _ in 0..6 {
         h.key_press(egui::Key::Backspace);
     }
@@ -121,8 +120,8 @@ fn a_search_announces_how_many_match() {
 #[test]
 fn a_plugin_command_from_elsewhere_shows_without_reopening() {
     let _hosts = stable_hosts();
-    let mut h = opened(soundcraft_engine::Engine::default());
-    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let mut h = opened(orion_engine::Engine::default());
+    let name = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let before = h.state().plugin_manager.lists_read();
     // As an agent would, through the control channel: not through the window.
     h.state_mut().engine.execute("plugins.set_hidden", &json!({"plugin": name.id, "value": true})).unwrap();
@@ -137,14 +136,14 @@ fn a_plugin_command_from_elsewhere_shows_without_reopening() {
 #[test]
 fn a_scan_run_elsewhere_shows_in_the_open_window() {
     let _hosts = scanning_hosts();
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     h.run_steps(10);
     let before = h.state().plugin_manager.lists_read();
     // As the insert menu's background scan does: the host's list changes, and no `plugins.*` command runs.
     let dir = std::env::temp_dir().join(format!("sc-manager-host-scan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Broken.clap"), b"not a plugin").unwrap();
-    soundcraft_clap_host::add_search_dir(&dir);
+    orion_clap_host::add_search_dir(&dir);
     h.run_steps(3);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(h.state().plugin_manager.lists_read() > before, "the window read the list again");
@@ -160,14 +159,14 @@ fn a_rescan_from_elsewhere_that_finds_the_same_counts_shows_in_the_open_window()
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Swapped.clap");
     std::fs::write(&file, b"not a plugin").unwrap();
-    soundcraft_clap_host::add_search_dir(&dir);
-    let mut h = opened(soundcraft_engine::Engine::default());
+    orion_clap_host::add_search_dir(&dir);
+    let mut h = opened(orion_engine::Engine::default());
     h.run_steps(10);
     let before = h.state().plugin_manager.lists_read();
     // As a script's `engine.clap_plugins {rescan: true}` would: the file fails again, for another reason, so no count
     // moves, and no `plugins.*` command runs.
     std::fs::write(&file, b"still not a plugin, but other bytes").unwrap();
-    assert!(soundcraft_clap_host::rescan_file(&file).is_err());
+    assert!(orion_clap_host::rescan_file(&file).is_err());
     h.run_steps(3);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(h.state().plugin_manager.lists_read() > before, "the window read the list again");
@@ -175,8 +174,8 @@ fn a_rescan_from_elsewhere_that_finds_the_same_counts_shows_in_the_open_window()
 
 #[test]
 fn switching_the_filter_announces_the_new_count() {
-    let mut h = opened(soundcraft_engine::Engine::default());
-    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    let mut h = opened(orion_engine::Engine::default());
+    let name = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
     h.event(egui::Event::Text(name.into()));
     h.run_steps(3);
     assert!(!h.state().plugin_manager.note.contains("No plugins"), "{}", h.state().plugin_manager.note);
@@ -187,11 +186,11 @@ fn switching_the_filter_announces_the_new_count() {
 
 #[test]
 fn a_narrow_window_still_reaches_the_last_columns() {
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     // 320 points wide, as narrow as a side column the docking limits allow.
     h.state_mut().run("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [10.0, 60.0, 320.0, 700.0]})).unwrap();
     h.run_steps(4);
-    let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
+    let name = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;
     h.state_mut().plugin_manager.search = name.to_string();
     h.run_steps(3);
     let hide = format!("Hide {name}");
@@ -211,7 +210,7 @@ fn a_narrow_window_still_reaches_the_last_columns() {
 
 #[test]
 fn a_narrow_window_scrolls_to_a_focused_toolbar_button() {
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     h.state_mut().run("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [10.0, 60.0, 320.0, 700.0]})).unwrap();
     h.run_steps(4);
     for _ in 0..80 {
@@ -232,8 +231,8 @@ fn a_narrow_window_scrolls_to_a_focused_toolbar_button() {
 #[test]
 fn an_outside_change_that_alters_the_rows_is_announced() {
     let _hosts = stable_hosts();
-    let mut h = opened(soundcraft_engine::Engine::default());
-    let p = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    let mut h = opened(orion_engine::Engine::default());
+    let p = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     h.state_mut().plugin_manager.show = plugin_manager::Show::Hidden;
     h.run_steps(2);
     h.event(egui::Event::Text(p.name.into()));
@@ -246,7 +245,7 @@ fn an_outside_change_that_alters_the_rows_is_announced() {
 
 #[test]
 fn a_manager_restored_with_the_layout_reads_on_its_first_draw_without_taking_the_keyboard() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.ui.show_plugins = true;
     let h = harness(app);
     assert!(h.state().plugin_manager.lists_read() > 0, "the restored window has its list");
@@ -255,8 +254,8 @@ fn a_manager_restored_with_the_layout_reads_on_its_first_draw_without_taking_the
 
 #[test]
 fn a_search_finds_the_category_as_shown_in_the_interface_language() {
-    let mut h = opened(soundcraft_engine::Engine::default());
-    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
+    let mut h = opened(orion_engine::Engine::default());
+    h.state_mut().ui.language = orion_ui_egui::localization::Language::PortugueseBrazil;
     h.run_steps(2);
     h.state_mut().plugin_manager.search = "dinâmica".into();
     h.run_steps(4);
@@ -268,9 +267,9 @@ fn a_search_finds_the_category_as_shown_in_the_interface_language() {
 /// reversing the sort.
 #[test]
 fn a_plugins_hide_box_keeps_its_id_when_rows_move() {
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     let mut reverbs: Vec<&str> =
-        soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).map(|p| p.name).collect();
+        orion_dsp::plugins().iter().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).map(|p| p.name).collect();
     reverbs.sort();
     assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
     h.state_mut().plugin_manager.search = "reverb".into();
@@ -292,9 +291,9 @@ fn scans_started_here_say_their_result_here_once() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("manager-scan-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    soundcraft_clap_host::add_search_dir(&dir);
+    orion_clap_host::add_search_dir(&dir);
     std::fs::write(dir.join("Damaged.clap"), b"not a plugin").unwrap();
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     // With VST3 off, the scan loads none of this machine's VST3 plugins.
     h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
     h.state_mut().run("window.plugin_browser", json!({})).unwrap();
@@ -328,7 +327,7 @@ fn scans_started_here_say_their_result_here_once() {
 #[test]
 fn a_search_typed_as_the_scan_ends_keeps_its_result() {
     let _hosts = scanning_hosts();
-    let mut h = opened(soundcraft_engine::Engine::default());
+    let mut h = opened(orion_engine::Engine::default());
     // With VST3 off, the scan loads none of this machine's VST3 plugins.
     h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
     h.run_steps(2);

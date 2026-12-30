@@ -9,10 +9,10 @@ use crate::localization::text as tr;
 use crate::theme::{bold, mono, regular};
 use crate::widgets::{icon_button, rounded_vgradient, show_focus};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_dsp::ParamInfo;
+use orion_dsp::plugins::valvra::{INFO, Live, MODES, Meters, PRESETS, SCOPE, live};
+use orion_model::{Insert, PREAMP_SLOT, TrackId};
 use serde_json::{Value, json};
-use soundcraft_dsp::ParamInfo;
-use soundcraft_dsp::plugins::valvra::{INFO, Live, MODES, Meters, PRESETS, SCOPE, live};
-use soundcraft_model::{Insert, PREAMP_SLOT, TrackId};
 
 pub(super) const SIZE: egui::Vec2 = vec2(900.0, 640.0);
 const GLOW: Color32 = Color32::from_rgb(255, 140, 26);
@@ -168,7 +168,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>) {
 
 fn copy_menu(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>) {
     let s = app.engine.session();
-    let takes = |t: &soundcraft_model::Track| t.id != cx.tid && soundcraft_engine::cmd::preamp::takes_one(t);
+    let takes = |t: &orion_model::Track| t.id != cx.tid && orion_engine::cmd::preamp::takes_one(t);
     let all: Vec<(TrackId, String)> = s.tracks.iter().filter(|t| takes(t)).map(|t| (t.id, t.name.clone())).collect();
     let selected: Vec<u64> = all.iter().filter(|(id, _)| s.edit.selected_tracks.contains(id)).map(|(id, _)| id.0).collect();
     let mut to = None;
@@ -633,7 +633,7 @@ fn unit(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, r: Rect) {
     keys.horizontal_wrapped(|ui| {
         let other = ui.add(egui::Button::new(tr("Another Unit")).small());
         if other.on_hover_text(tr("The same circuit with other tubes and parts: each one sounds a little different")).clicked() {
-            let next = (cx.v("seed").max(0.0) as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % soundcraft_dsp::plugins::valvra::SEEDS;
+            let next = (cx.v("seed").max(0.0) as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % orion_dsp::plugins::valvra::SEEDS;
             set(app, cx, "seed", next as f32);
             app.engine.end_merge();
         }

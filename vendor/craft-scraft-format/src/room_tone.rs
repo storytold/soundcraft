@@ -2,7 +2,7 @@
 //! silence.
 
 use crate::SourceId;
-use crate::soundcraft_time::{MAX_POSITION, Samples};
+use crate::orion_time::{MAX_POSITION, Samples};
 
 /// A window onto an audio source chosen as the session's room tone. Filling a gap places clips
 /// that play this window, so the fill stays ordinary, editable clips on the timeline.

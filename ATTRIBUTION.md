@@ -23,7 +23,7 @@ The demo session's audio (drums, bass, pad) and its MIDI parts are synthesised i
 are bundled.
 
 The CLI test `run_imports_a_midi_file_and_bounces_audible_wav` in
-`apps/soundcraft-cli/tests/it/behaviour.rs` writes an original Standard MIDI File fixture at
+`apps/orion-cli/tests/it/behaviour.rs` writes an original Standard MIDI File fixture at
 runtime. The SoundCraft contributors encoded a single quarter-note middle C by hand in format 0
 (MIT OR Apache-2.0).
 
@@ -35,7 +35,7 @@ OFL-1.1; emoji-icon-font: MIT) and, at runtime, the operating system's own UI fo
 (never redistributed).
 
 The browser cannot reach the operating system's fonts, and egui's bundled faces carry no Han
-glyphs, so a Simplified Chinese interface would draw boxes. `assets/fonts/NotoSansSC-SoundCraftSubset.ttf`
+glyphs, so a Simplified Chinese interface would draw boxes. `assets/fonts/NotoSansSC-OrionSubset.ttf`
 is therefore compiled into the web build alone (`crates/ui-egui/src/fonts.rs`): a subset of the
 Noto Sans SC variable font, pinned at weight 400 and reduced with fontTools to the UI glyph set
 (the zh-Hans catalog, GB 2312 level-1 common characters, ASCII, Latin-1 letters and the UI's
@@ -62,20 +62,20 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `assets/dashboard/` (all files) | Nom d'Orion Studio | tiré du modèle fourni par le propriétaire d'Orion-Studio (declic29) | Orion-Studio |
 | `assets/intro/` (all files) | Animation d'ouverture : fond, emblème et nom | images fournies par le propriétaire d'Orion-Studio (declic29) | Orion-Studio |
 | `assets/relay/relay-256.png` | Logo de RELAY | fourni par le propriétaire d'Orion-Studio (declic29) | Orion-Studio |
-| `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
+| `assets/fonts/NotoSansSC-OrionSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |
 | `assets/app-icon/orion-logo.png` | Logo d'Orion-Studio | fourni par le propriétaire d'Orion-Studio (declic29) | Orion-Studio |
 | `assets/app-icon/icon.svg` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
 | `packaging/macos/dmg/` (all files) | @XusBadia | original (macOS DMG window background and layout, from the app icon; see `packaging/macos/dmg/README.md`) | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft-1024.png` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
-| `assets/app-icon/soundcraft-macos-512.png` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
-| `assets/app-icon/soundcraft.icns` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
-| `assets/app-icon/soundcraft.ico` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/orion-1024.png` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/orion-macos-512.png` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/orion-studio.icns` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/orion-studio.ico` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
 | `assets/app-icon/hicolor/` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
-| `assets/app-icon/soundcraft-nightly.png` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft-nightly-macos-512.png` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft-nightly.icns` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft-nightly.ico` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
+| `assets/app-icon/orion-nightly.png` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
+| `assets/app-icon/orion-nightly-macos-512.png` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
+| `assets/app-icon/orion-nightly.icns` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
+| `assets/app-icon/orion-nightly.ico` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
 | `docs/images/` | Orion-Studio | captures de l'application avec le morceau de démonstration de SoundCraft (synthétisé), et bannière tirée de `assets/intro/` | Orion-Studio |
 
 ## Code

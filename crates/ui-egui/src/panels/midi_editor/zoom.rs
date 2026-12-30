@@ -144,7 +144,7 @@ fn raise(app: &mut SoundApp, by: f32, at: f32) {
 
 /// The size of the roll on the last frame and the length of what it shows, for the buttons.
 fn last(app: &SoundApp, ctx: &egui::Context) -> Option<(Rect, i64)> {
-    let roll = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-roll")))?;
+    let roll = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("orion-midi-roll")))?;
     app.engine.session().find_clip(app.midi.clip?)?;
     Some((roll, app.midi.others.view_len.max(1)))
 }

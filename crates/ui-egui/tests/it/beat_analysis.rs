@@ -4,10 +4,10 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::TrackId;
+use orion_time::Samples;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::{Value, json};
-use soundcraft_model::TrackId;
-use soundcraft_time::Samples;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 type Bounds = (Samples, Samples);
 
@@ -44,7 +44,7 @@ fn clip_starts(h: &Harness<'_, SoundApp>, track: TrackId) -> Vec<Samples> {
 
 fn harness(mut app: SoundApp) -> Harness<'static, SoundApp> {
     menus::invoke_menu(&mut app, "window.beat_detective", "Event > Beat Detective");
-    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -77,7 +77,7 @@ fn polite_capture(h: &Harness<'_, SoundApp>, text: &str) -> Option<NodeId> {
 
 #[test]
 fn captured_range_announces_with_focus_and_enforces_the_duration_limit() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
     let track = app.engine.session().tracks[0].id;
     let limit = app.engine.session().sample_rate.samples(20.0 * 60.0);
@@ -122,7 +122,7 @@ fn captured_range_announces_with_focus_and_enforces_the_duration_limit() {
 
 #[test]
 fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap();
     let track = kick.id;
     let start = kick.clips()[0].start;
@@ -204,7 +204,7 @@ fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
 
 #[test]
 fn reopening_fills_the_range_when_the_first_open_had_no_valid_selection() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
     let track = app.engine.session().tracks[0].id;
     let mut h = harness(app);
@@ -224,7 +224,7 @@ fn reopening_fills_the_range_when_the_first_open_had_no_valid_selection() {
 
 #[test]
 fn manual_clear_is_preserved_when_the_window_reopens() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
     let track = app.engine.session().tracks[0].id;
     let mut h = harness(app);

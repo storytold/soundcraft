@@ -306,11 +306,11 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
 }
 
 /// [`render_clips`] for one clip alone, without the clips that overlap it on its track — Export Clips.
-pub fn render_one_clip(s: &Session, track: TrackId, clip: soundcraft_model::ClipId, range: Range) -> Vec<Vec<f32>> {
+pub fn render_one_clip(s: &Session, track: TrackId, clip: orion_model::ClipId, range: Range) -> Vec<Vec<f32>> {
     render_selected_clips(s, track, range, Some(clip))
 }
 
-fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option<soundcraft_model::ClipId>) -> Vec<Vec<f32>> {
+fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option<orion_model::ClipId>) -> Vec<Vec<f32>> {
     let Some(t) = s.track(track) else { return Vec::new() };
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / t.channels().max(1));
     let mut out = vec![vec![0.0f32; len]; t.channels().max(1)];
@@ -423,7 +423,7 @@ fn pre_fader_session(s: &Session, track: TrackId) -> Session {
     let needed = crate::key::needed_for(s, track);
     // Multichannel tracks render into a main mix of their own format (straight through).
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
-    solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
+    solo.outputs = vec![orion_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
     for t in &mut solo.tracks {
         if t.id == track {
             t.mixer.volume_db = 0.0;

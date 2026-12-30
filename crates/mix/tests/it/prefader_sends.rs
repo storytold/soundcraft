@@ -2,9 +2,9 @@
 //! sends of tracks outside the solo too; their post-fader sends stay out. (The send bus itself
 //! under mute, solo and VCA mute is covered in `tests/send_automation.rs`.)
 use craft_audio::AudioBuffer;
-use soundcraft_mix::render_range;
-use soundcraft_model::{ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, TrackKind};
-use soundcraft_time::Range;
+use orion_mix::render_range;
+use orion_model::{ChannelFormat, Clip, Route, SendSlot, Session, SourceAudio, SourceId, TrackKind};
+use orion_time::Range;
 use std::sync::Arc;
 
 const LEN: usize = 1024;

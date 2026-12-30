@@ -1,6 +1,6 @@
 use super::*;
 use crate::Services;
-use soundcraft_model::{ChannelFormat, Insert, Session, TrackKind};
+use orion_model::{ChannelFormat, Insert, Session, TrackKind};
 use std::{
     path::PathBuf,
     sync::{
@@ -87,7 +87,7 @@ impl Before {
     }
 }
 fn capture(track: TrackId) -> Vec<(TrackId, usize, Vec<u8>)> {
-    vec![(track, 0, b"live insert".to_vec()), (track, soundcraft_mix::INSTRUMENT_SLOT, b"live instrument".to_vec())]
+    vec![(track, 0, b"live insert".to_vec()), (track, orion_mix::INSTRUMENT_SLOT, b"live instrument".to_vec())]
 }
 fn check_states(engine: &Engine, track: TrackId) {
     let tr = engine.session().track(track).unwrap();
@@ -104,7 +104,7 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     let path = dir.path("Copy.scraft");
     copy.execute("session.save_copy", &json!({"path":path})).unwrap();
     let mut reopened = Engine::default();
-    soundcraft_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
+    orion_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
     check_states(&reopened, track);
     before.check(&app);
 }
@@ -112,12 +112,12 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
 fn skipped_captures_keep_saved_state_and_apply_valid_overlays() {
     let (app, track) = fixture();
     let before = Before::new(&app);
-    let mut states = vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])];
+    let mut states = vec![(track, 0, vec![0; orion_model::b64::MAX_DECODED_BYTES + 1])];
     states.push((TrackId(u64::MAX), 0, b"stale".to_vec()));
-    states.push((track, soundcraft_mix::INSTRUMENT_SLOT, b"live instrument".to_vec()));
+    states.push((track, orion_mix::INSTRUMENT_SLOT, b"live instrument".to_vec()));
     let (copy, refused) = detached_engine(&app.engine, states);
     assert!(refused.contains(&(track, 0)), "a state too large to store is told");
-    assert!(!refused.contains(&(track, soundcraft_mix::INSTRUMENT_SLOT)));
+    assert!(!refused.contains(&(track, orion_mix::INSTRUMENT_SLOT)));
     let tr = copy.session().track(track).unwrap();
     assert_eq!(tr.mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"stored insert");
     assert_eq!(tr.instrument.as_ref().unwrap().state_bytes().unwrap(), b"live instrument");
@@ -168,8 +168,8 @@ fn detached_exports_keep_the_current_file_gateway_authority() {
     let before = Before::new(&app);
     let allowed = dir.path("allowed");
     std::fs::create_dir(&allowed).unwrap();
-    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[], &[&allowed]).unwrap();
-    soundcraft_engine::file_access::confine(roots.as_ref(), || {
+    let roots = orion_engine::file_access::AutomationRoots::new(&[], &[&allowed]).unwrap();
+    orion_engine::file_access::confine(roots.as_ref(), || {
         for (id, params) in [
             ("session.save_copy", json!({"path":dir.path("outside.scraft")})),
             ("file.bounce_mix", json!({"path":dir.path("outside.wav"),"start":0,"end":32})),
@@ -235,7 +235,7 @@ fn direct_save_copy_routes_injected_capture_only_into_the_saved_document() {
     let path = dir.path("Captured.scraft");
     app.run("session.save_copy", json!({"path":path})).unwrap();
     let mut reopened = Engine::default();
-    soundcraft_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
+    orion_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
     check_states(&reopened, track);
     before.check(&app);
 }
@@ -264,7 +264,7 @@ fn clean_original_save_copy_keeps_the_original_recovery_folder_open() {
     app.captured_states_for_test = Some(capture(track));
     app.autosaved_rev = app.engine.revision;
     let root = dir.path("Recovery");
-    app.autosaver = Some(soundcraft_engine::autosave::Autosaver::new(root.clone()));
+    app.autosaver = Some(orion_engine::autosave::Autosaver::new(root.clone()));
     let writer = app.autosaver.as_ref().unwrap();
     writer.write(app.engine.session_arc(), None, None);
     writer.flush().unwrap();
@@ -276,10 +276,10 @@ fn clean_original_save_copy_keeps_the_original_recovery_folder_open() {
     let writer = app.autosaver.as_ref().unwrap();
     writer.flush().unwrap();
     assert!(folders[0].is_dir());
-    assert!(soundcraft_engine::autosave::leftovers(&root).is_empty(), "original recovery is still locked by its owner");
+    assert!(orion_engine::autosave::leftovers(&root).is_empty(), "original recovery is still locked by its owner");
     writer.close(true);
     writer.flush().unwrap();
-    assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1);
+    assert_eq!(orion_engine::autosave::leftovers(&root).len(), 1);
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn save_copy_leaves_the_open_session_file_unchanged_even_with_replace() {
     let (mut app, track) = fixture();
     let active = dir.path("Open.scraft");
     app.run("session.save_as", json!({"path":active})).unwrap();
-    let active_file = soundcraft_engine::io::session_file(active.to_str().unwrap());
+    let active_file = orion_engine::io::session_file(active.to_str().unwrap());
     let bytes = std::fs::read(&active_file).unwrap();
     app.captured_states_for_test = Some(capture(track));
     let revision = app.engine.revision;
@@ -306,7 +306,7 @@ fn save_copy_keeps_replacement_state_if_player_capture_is_stale() {
     let dir = Folder::new();
     let (mut app, track) = fixture();
     let old_generation = app.engine.state_generation(track, 0);
-    app.engine.execute("mix.insert_state", &json!({"track":track.0,"slot":0,"state":soundcraft_model::b64::encode(b"replacement state")})).unwrap();
+    app.engine.execute("mix.insert_state", &json!({"track":track.0,"slot":0,"state":orion_model::b64::encode(b"replacement state")})).unwrap();
     assert_ne!(old_generation, app.engine.state_generation(track, 0));
     app.captured_states_for_test = Some(capture(track));
     app.captured_generation_for_test = Some((track, 0, old_generation));
@@ -315,7 +315,7 @@ fn save_copy_keeps_replacement_state_if_player_capture_is_stale() {
     let path = dir.path("Replacement.scraft");
     app.run("session.save_copy", json!({"path":path})).unwrap();
     let mut reopened = Engine::default();
-    soundcraft_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
+    orion_engine::io::open_session(&mut reopened, path.to_str().unwrap()).unwrap();
     let tr = reopened.session().track(track).unwrap();
     assert_eq!(tr.mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"replacement state");
     assert_eq!(tr.instrument.as_ref().unwrap().state_bytes().unwrap(), b"live instrument");
@@ -328,7 +328,7 @@ fn save_copy_refuses_the_open_destination_even_when_its_file_is_missing() {
     let (mut app, _) = fixture();
     let active = dir.path("Moved.scraft");
     app.run("session.save_as", json!({"path":active})).unwrap();
-    let active_file = soundcraft_engine::io::session_file(active.to_str().unwrap());
+    let active_file = orion_engine::io::session_file(active.to_str().unwrap());
     let moved = dir.path("Kept.scraft");
     std::fs::rename(&active_file, &moved).unwrap();
 
@@ -341,18 +341,18 @@ fn save_copy_refuses_the_open_destination_even_when_its_file_is_missing() {
     assert!(moved.is_file());
     let copy = dir.path("Different.scraft");
     app.run("session.save_copy", json!({"path":copy})).unwrap();
-    assert!(soundcraft_engine::io::session_file(copy.to_str().unwrap()).exists());
+    assert!(orion_engine::io::session_file(copy.to_str().unwrap()).exists());
 }
 
 #[test]
 fn export_snapshot_keeps_pending_instrument_values_without_consuming_the_live_queue() {
     let dir = Folder::new();
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     let live_param = |engine: &Engine| engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params["cutoff"];
     app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
     let original_value = live_param(&app.engine);
-    let generation = app.engine.state_generation(keys, soundcraft_mix::INSTRUMENT_SLOT);
+    let generation = app.engine.state_generation(keys, orion_mix::INSTRUMENT_SLOT);
     app.editor_instrument_params.push(crate::QueuedInstrumentParam {
         track: keys,
         param: "cutoff".into(),
@@ -365,7 +365,7 @@ fn export_snapshot_keeps_pending_instrument_values_without_consuming_the_live_qu
     let copy = dir.path("Queue.scraft");
     app.run("session.save_copy", json!({"path":copy})).unwrap();
     let mut reopened = Engine::default();
-    soundcraft_engine::io::open_session(&mut reopened, &copy).unwrap();
+    orion_engine::io::open_session(&mut reopened, &copy).unwrap();
     assert_eq!(live_param(&reopened), 440.0);
     assert_eq!(live_param(&app.engine), original_value);
     assert_eq!(app.editor_instrument_params.len(), 1);
@@ -433,8 +433,7 @@ fn bounce_stems_refuses_the_open_session_even_with_an_audio_extension() {
     let (mut app, track) = fixture();
     let s = app.engine.session();
     let document_name = s.name.clone();
-    let name =
-        format!("{} - {}.wav", soundcraft_engine::io::sanitize_name(&s.name), soundcraft_engine::io::sanitize_name(&s.track(track).unwrap().name));
+    let name = format!("{} - {}.wav", orion_engine::io::sanitize_name(&s.name), orion_engine::io::sanitize_name(&s.track(track).unwrap().name));
     let active = dir.path(&name);
     app.run("session.save_as", json!({"path":active})).unwrap();
     assert_eq!(app.engine.path.as_deref(), active.to_str());
@@ -479,7 +478,7 @@ fn save_copy_refuses_the_open_session_when_its_folder_is_missing() {
 
 #[test]
 fn export_snapshot_keeps_a_tracks_held_values_when_one_is_refused() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     let param = |engine: &Engine, id: &str| engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params.get(id).copied();
     app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
@@ -489,7 +488,7 @@ fn export_snapshot_keeps_a_tracks_held_values_when_one_is_refused() {
             param: id.into(),
             value,
             session_at_queue: param(&app.engine, id),
-            generation: app.engine.state_generation(keys, soundcraft_mix::INSTRUMENT_SLOT),
+            generation: app.engine.state_generation(keys, orion_mix::INSTRUMENT_SLOT),
         });
     }
     assert_eq!(param(&app.export_engine(), "cutoff"), Some(440.0));
@@ -511,7 +510,7 @@ fn control_save_copy_takes_unpolled_editor_values_without_consuming_them() {
     app.engine.execute("mix.volume", &json!({"track":track.0,"db":-3})).unwrap();
     app.engine.execute("mix.volume", &json!({"track":track.0,"db":-6})).unwrap();
     assert!(app.engine.undo());
-    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let slot = orion_mix::INSTRUMENT_SLOT;
     app.store_editor_changes(vec![(track, slot, "cutoff".into(), 440.0)], vec![]);
     let mut reports = vec![(track, slot, "cutoff".into(), 660.0), (track, 0, "gain".into(), -6.0)];
     app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut reports), vec![], vec![])));
@@ -526,7 +525,7 @@ fn control_save_copy_takes_unpolled_editor_values_without_consuming_them() {
         before.check(&app);
         assert_eq!(app.editor_instrument_params[0].value, 440.0);
         let mut reopened = Engine::default();
-        soundcraft_engine::io::open_session(&mut reopened, &path).unwrap();
+        orion_engine::io::open_session(&mut reopened, &path).unwrap();
         let saved = reopened.session().track(track).unwrap();
         assert_eq!(saved.instrument.as_ref().unwrap().params["cutoff"], 660.0);
         assert_eq!(saved.mixer.inserts[0].as_ref().unwrap().params["gain"], -6.0);

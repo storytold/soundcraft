@@ -16,7 +16,7 @@ fn main() {
         std::process::exit(1);
     });
     let extension = path.extension().unwrap_or_default();
-    let mut e = soundcraft_engine::demo::demo_engine();
+    let mut e = orion_engine::demo::demo_engine();
     let mut times = Vec::new();
     let mut last = Value::Null;
     for n in 0..reps {

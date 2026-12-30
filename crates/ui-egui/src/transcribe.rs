@@ -1,13 +1,13 @@
 //! Transcribe: the words of a clip, written under it in the Transcription Lane. A neural network hears them on this computer
-//! (`soundcraft-transcribe`), off the UI thread; its files are downloaded once.
+//! (`orion-transcribe`), off the UI thread; its files are downloaded once.
 
 use crate::SoundApp;
 use crate::localization::text;
 use craft_update::http::{Stop, Transfer, finished};
+use orion_engine::cmd::clip_sound::{CLIP_SOUND, ClipSound, clip_sound};
+use orion_model::ClipId;
+use orion_transcribe::{Error, LANGUAGES, LONGEST, Model, Phrase, Progress, transcribe};
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::unmix::{ClipSound, clip_sound};
-use soundcraft_model::ClipId;
-use soundcraft_transcribe::{Error, LANGUAGES, LONGEST, Model, Phrase, Progress, transcribe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -41,7 +41,7 @@ pub struct Transcriber {
     pub(crate) said: Option<String>,
 }
 
-type Found = Result<soundcraft_transcribe::Transcript, String>;
+type Found = Result<orion_transcribe::Transcript, String>;
 
 struct Running {
     clip: ClipId,
@@ -138,14 +138,14 @@ impl SoundApp {
             return Err(text("A clip is being transcribed already").into());
         }
         let folder: PathBuf =
-            self.unmix.folder.clone().ok_or_else(|| text("There is no settings folder to keep the transcription model in").to_owned())?;
+            self.models_folder.clone().ok_or_else(|| text("There is no settings folder to keep the transcription model in").to_owned())?;
         let s = self.engine.session();
         if s.find_clip(clip).and_then(|(t, _)| s.track(t)).is_some_and(|t| t.channels() > 2) {
             return Err(text("Only mono and stereo sound can be transcribed").into());
         }
         let sound = clip_sound(s, clip, LONGEST).map_err(|e| {
             let why = e.to_string();
-            crate::localization::error_text(why.strip_prefix("bad parameters for `ui.unmix`: ").unwrap_or(&why))
+            crate::localization::error_text(why.strip_prefix(&format!("bad parameters for `{CLIP_SOUND}`: ")).unwrap_or(&why))
         })?;
         let name = s.find_clip(clip).map(|(_, c)| c.name.clone()).unwrap_or_default();
         let (tx, answer) = mpsc::channel();
@@ -264,7 +264,7 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
     let s = app.engine.session();
     let clip = app.transcriber.clip.filter(|c| crate::dialogs::audio_clip(s, *c).is_some());
     let clip = clip.or_else(|| crate::dialogs::selected_audio_clip(&app.engine));
-    let found = clip.and_then(|c| s.find_clip(c)).map(|(_, c)| (c.name.clone(), soundcraft_engine::cmd::transcript::of_clip(s, c)));
+    let found = clip.and_then(|c| s.find_clip(c)).map(|(_, c)| (c.name.clone(), orion_engine::cmd::transcript::of_clip(s, c)));
     match &found {
         Some((name, _)) => ui.strong(name),
         None => ui.label(text("Select an audio clip.")),
@@ -286,9 +286,8 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui.radio_value(&mut app.transcriber.model, model, text(label));
     }
     ui.add_space(6.0);
-    ui.label(egui::RichText::new(text("For a song, unmix it first and transcribe its vocals: many more words are right.")).small());
     let model = app.transcriber.model;
-    let there = app.unmix.folder.as_ref().is_some_and(|d| model.files().iter().all(|f| finished(&d.join(f.name), f.bytes)));
+    let there = app.models_folder.as_ref().is_some_and(|d| model.files().iter().all(|f| finished(&d.join(f.name), f.bytes)));
     if !there {
         let n = model.bytes() / 1_000_000;
         let note = crate::localized_format!("The first time, {n} MB are downloaded. After that it works without the Internet.", n = n);
@@ -357,7 +356,7 @@ mod tests {
 
     #[test]
     fn nothing_begins_without_a_clip_a_language_or_a_folder() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         assert_eq!(command(&mut app, &json!({})).unwrap()["running"], false);
         let clip = app.engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).unwrap().id;
         assert!(command(&mut app, &json!({"clip": clip.0, "language": "xx"})).is_err());

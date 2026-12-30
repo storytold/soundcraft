@@ -1,7 +1,7 @@
 //! Clips: windows onto audio sources or MIDI sequences, placed on a playlist.
 
-use crate::soundcraft_midi::Sequence;
-use crate::soundcraft_time::{MAX_POSITION, Range, Samples};
+use crate::orion_midi::Sequence;
+use crate::orion_time::{MAX_POSITION, Range, Samples};
 use crate::{ClipId, MAX_NAME_CHARS, SourceId, truncate_chars};
 
 /// Fade curve shapes (Pro Tools offers standard, equal-power, S-curve and custom presets).

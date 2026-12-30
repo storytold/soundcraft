@@ -1,28 +1,28 @@
 //! End to end: build the test CLAP plugin in `tests/fixture` (a cdylib outside the workspace),
 //! install it as a `.clap` in a temp folder, then scan → instantiate → process → params → notes.
 
-use soundcraft_dsp::{Category, ParamAdmission, Unit};
+use orion_dsp::{Category, ParamAdmission, Unit};
 
 use crate::common::fixture_dir;
 
-const GAIN: &str = "clap:org.soundcraft.test.gain";
-const SYNTH: &str = "clap:org.soundcraft.test.synth";
+const GAIN: &str = "clap:org.orion-studio.test.gain";
+const SYNTH: &str = "clap:org.orion-studio.test.synth";
 
 #[test]
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
-    let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
+    let found = orion_clap_host::scan_paths(&[dir.to_path_buf()]);
     assert_eq!(found.len(), 12);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
-    assert_eq!(g.vendor, "SoundCraft tests");
+    assert_eq!(g.vendor, "Orion-Studio tests");
     assert_eq!(g.features, vec!["audio-effect", "stereo"]);
     assert_eq!(g.category, Category::Other);
     assert!(!g.is_instrument);
     let s = found.iter().find(|d| d.id == SYNTH).unwrap();
     assert_eq!(s.category, Category::Instrument);
     assert!(s.is_instrument);
-    let global = soundcraft_clap_host::scan();
+    let global = orion_clap_host::scan();
     assert!(global.iter().any(|d| d.id == GAIN) && global.iter().any(|d| d.id == SYNTH));
     if std::env::var_os("CLAP_PATH").is_none() {
         assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
@@ -32,7 +32,7 @@ fn scan_lists_both_fixture_plugins() {
 #[test]
 fn info_exposes_visible_params_with_names() {
     fixture_dir();
-    let info = soundcraft_clap_host::plugin_info(GAIN).unwrap();
+    let info = orion_clap_host::plugin_info(GAIN).unwrap();
     assert_eq!(info.id, GAIN);
     assert_eq!(info.short_name, "Fixture ");
     let ids: Vec<&str> = info.params.iter().map(|p| p.id).collect();
@@ -48,21 +48,21 @@ fn info_exposes_visible_params_with_names() {
     // checked in `editor_main_thread`.
     assert_eq!(mode.choices, &["0", "1", "2"], "test threads are not the main thread");
     // Cached: the same leaked info every time.
-    assert!(std::ptr::eq(info, soundcraft_clap_host::plugin_info(GAIN).unwrap()));
+    assert!(std::ptr::eq(info, orion_clap_host::plugin_info(GAIN).unwrap()));
 }
 
 #[test]
 fn only_a_mono_in_stereo_out_plugin_makes_stereo_from_mono() {
     fixture_dir();
-    assert!(soundcraft_clap_host::mono_to_stereo("clap:org.soundcraft.test.mono_in"));
-    assert!(!soundcraft_clap_host::mono_to_stereo(GAIN), "stereo in and out");
-    assert!(!soundcraft_clap_host::mono_to_stereo(SYNTH), "no input");
+    assert!(orion_clap_host::mono_to_stereo("clap:org.orion-studio.test.mono_in"));
+    assert!(!orion_clap_host::mono_to_stereo(GAIN), "stereo in and out");
+    assert!(!orion_clap_host::mono_to_stereo(SYNTH), "no input");
 }
 
 #[test]
 fn parameter_text_is_refused_off_the_main_thread() {
     fixture_dir();
-    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    let mut p = orion_clap_host::create(GAIN).unwrap();
     // The standard harness never runs tests on the main thread, on any platform. The real round
     // trip is in `editor_main_thread`.
     assert_eq!(p.value_text("3", 1.0), None, "test threads are not the main thread");
@@ -72,7 +72,7 @@ fn parameter_text_is_refused_off_the_main_thread() {
 #[test]
 fn gain_processes_audio_and_follows_params() {
     fixture_dir();
-    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    let mut p = orion_clap_host::create(GAIN).unwrap();
     p.prepare(44_100.0, 256, 2);
     assert_eq!(p.latency(), 3);
     assert_eq!(p.param("7"), Some(1.0));
@@ -110,7 +110,7 @@ fn gain_processes_audio_and_follows_params() {
 #[test]
 fn a_new_latency_counts_after_the_restart_the_plugin_asks_for() {
     fixture_dir();
-    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    let mut p = orion_clap_host::create(GAIN).unwrap();
     p.prepare(48_000.0, 64, 2);
     assert_eq!(p.latency(), 3);
     assert!(p.set_param("3", 2.0), "mode C takes 16 samples");
@@ -131,9 +131,9 @@ fn a_new_latency_counts_after_the_restart_the_plugin_asks_for() {
 #[test]
 fn synth_plays_notes_at_their_offsets() {
     fixture_dir();
-    let info = soundcraft_clap_host::plugin_info(SYNTH).unwrap();
+    let info = orion_clap_host::plugin_info(SYNTH).unwrap();
     assert!(info.is_instrument);
-    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    let mut p = orion_clap_host::create(SYNTH).unwrap();
     p.prepare(48_000.0, 64, 2);
     let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
     p.note_on(10, 60, 127);
@@ -158,7 +158,7 @@ fn synth_plays_notes_at_their_offsets() {
 }
 
 /// Renders one 64-frame stereo block of `p` and returns its left channel.
-fn render_block(p: &mut dyn soundcraft_dsp::Plugin) -> Vec<f32> {
+fn render_block(p: &mut dyn orion_dsp::Plugin) -> Vec<f32> {
     let mut io = vec![vec![0.0f32; 64], vec![0.0f32; 64]];
     p.process(&mut io, 64);
     io.swap_remove(0)
@@ -169,7 +169,7 @@ fn render_block(p: &mut dyn soundcraft_dsp::Plugin) -> Vec<f32> {
 #[test]
 fn reset_delivers_the_releases_of_held_notes() {
     fixture_dir();
-    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    let mut p = orion_clap_host::create(SYNTH).unwrap();
     p.prepare(48_000.0, 64, 2);
     let silent = |b: &[f32]| b.iter().all(|x| x.abs() < 1e-6);
 
@@ -204,7 +204,7 @@ fn reset_delivers_the_releases_of_held_notes() {
 fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
     const REFUSED: f32 = 1_000_000.0;
     fixture_dir();
-    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    let mut p = orion_clap_host::create(SYNTH).unwrap();
     p.prepare(REFUSED, 64, 2);
     // No block runs between this note and the plugin coming back.
     p.note_on(0, 60, 127);
@@ -225,15 +225,15 @@ fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
     // Control: 16 ports of 64 channels, the most a port may have, activates and gets its full layout.
-    let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide16").unwrap();
+    let mut p = orion_clap_host::create("clap:org.orion-studio.test.wide16").unwrap();
     p.prepare(44_100.0, 64, 2);
     assert_eq!(p.latency(), 3);
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
     assert!(io.iter().flatten().all(|&x| x == 1.0), "16x64 layout delivered as advertised: {:?}", &io[0][..4]);
     // 65 ports, or a 65-channel port: never activated, never processed with a cut-down layout.
-    for id in ["clap:org.soundcraft.test.wide65ports", "clap:org.soundcraft.test.wide65ch"] {
-        let mut p = soundcraft_clap_host::create(id).unwrap();
+    for id in ["clap:org.orion-studio.test.wide65ports", "clap:org.orion-studio.test.wide65ch"] {
+        let mut p = orion_clap_host::create(id).unwrap();
         p.prepare(44_100.0, 64, 2);
         assert_eq!(p.latency(), 0, "{id}: not activated");
         let mut io = vec![vec![0.5f32; 64]; 2];
@@ -246,7 +246,7 @@ fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
 #[test]
 fn a_plugin_with_dozens_of_ports_plays() {
     fixture_dir();
-    let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide49ports").unwrap();
+    let mut p = orion_clap_host::create("clap:org.orion-studio.test.wide49ports").unwrap();
     p.prepare(44_100.0, 64, 2);
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
@@ -257,7 +257,7 @@ fn a_plugin_with_dozens_of_ports_plays() {
 fn offline_renders_set_the_render_mode() {
     fixture_dir();
     for (offline, want) in [(false, 1.0), (true, 2.0)] {
-        let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide16").unwrap();
+        let mut p = orion_clap_host::create("clap:org.orion-studio.test.wide16").unwrap();
         p.set_offline(offline);
         p.prepare(44_100.0, 64, 2);
         let mut io = vec![vec![0.5f32; 64]; 2];
@@ -270,8 +270,8 @@ fn offline_renders_set_the_render_mode() {
 fn many_instances_create_and_drop_cleanly() {
     fixture_dir();
     for _ in 0..50 {
-        let mut a = soundcraft_clap_host::create(GAIN).unwrap();
-        let b = soundcraft_clap_host::create(SYNTH).unwrap();
+        let mut a = orion_clap_host::create(GAIN).unwrap();
+        let b = orion_clap_host::create(SYNTH).unwrap();
         let mut io = vec![vec![0.0f32; 32]; 2];
         a.process(&mut io, 32);
         drop(b);
@@ -281,7 +281,7 @@ fn many_instances_create_and_drop_cleanly() {
 #[test]
 fn state_saves_and_restores_into_a_new_instance() {
     fixture_dir();
-    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    let mut p = orion_clap_host::create(GAIN).unwrap();
     p.prepare(48_000.0, 64, 2);
     assert!(p.set_param("7", 1.5));
     assert!(p.set_param("3", 2.0));
@@ -289,7 +289,7 @@ fn state_saves_and_restores_into_a_new_instance() {
     p.process(&mut io, 64);
     let blob = p.save_state().expect("the gain fixture has clap.state");
     assert_eq!(blob.len(), 16);
-    let mut q = soundcraft_clap_host::create(GAIN).unwrap();
+    let mut q = orion_clap_host::create(GAIN).unwrap();
     q.prepare(48_000.0, 64, 2);
     assert_eq!(q.param("7"), Some(1.0));
     assert!(q.load_state(&blob));
@@ -303,7 +303,7 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(!q.load_state(&[0u8; 4096]));
     assert_eq!(q.param("7"), Some(1.5));
     // Plugins without clap.state.
-    let mut s = soundcraft_clap_host::create(SYNTH).unwrap();
+    let mut s = orion_clap_host::create(SYNTH).unwrap();
     assert!(s.save_state().is_none());
     assert!(s.state_reader().is_none());
     assert!(!s.load_state(&blob));
@@ -314,7 +314,7 @@ fn state_saves_and_restores_into_a_new_instance() {
 #[test]
 fn state_reader_reads_while_another_thread_processes() {
     fixture_dir();
-    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    let mut p = orion_clap_host::create(GAIN).unwrap();
     p.prepare(48_000.0, 64, 2);
     assert!(p.set_param("7", 1.5));
     p.process(&mut vec![vec![0.5f32; 64]; 2], 64);
@@ -339,7 +339,7 @@ fn state_reader_reads_while_another_thread_processes() {
 fn editors_refuse_to_open_off_the_main_thread() {
     fixture_dir();
     // Test threads are never the process main thread, on any platform (#901).
-    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    let mut p = orion_clap_host::create(GAIN).unwrap();
     let mut ed = p.editor().expect("the gain fixture has clap.gui");
     assert!(ed.open().unwrap_err().contains("main thread"));
     assert!(p.open_editor().is_err());
@@ -351,14 +351,14 @@ fn editors_refuse_to_open_off_the_main_thread() {
 #[test]
 fn setting_the_user_folders_keeps_folders_added_otherwise() {
     let dir = fixture_dir();
-    soundcraft_clap_host::scan();
+    orion_clap_host::scan();
     let user = PrivateDir::new("sc-clap-user-dirs");
     let user = user.0.clone();
     // The user's folders change (the engine sets them on every read of its marks), with a scan already done.
-    soundcraft_clap_host::set_search_dirs(vec![user.clone()]);
-    soundcraft_clap_host::set_search_dirs(Vec::new());
-    assert!(soundcraft_clap_host::search_dirs().1.iter().any(|d| d == dir), "the added folder is still searched");
-    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "and its plugins still listed");
+    orion_clap_host::set_search_dirs(vec![user.clone()]);
+    orion_clap_host::set_search_dirs(Vec::new());
+    assert!(orion_clap_host::search_dirs().1.iter().any(|d| d == dir), "the added folder is still searched");
+    assert!(orion_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "and its plugins still listed");
 }
 
 /// The plugins an added folder holds stay listed when another file is read again, even when that read fails.
@@ -368,8 +368,8 @@ fn reading_another_file_again_keeps_the_added_folders_plugins() {
     let junk = PrivateDir::new("sc-clap-junk");
     let broken = junk.0.join("Broken.clap");
     std::fs::write(&broken, b"not a plugin").unwrap();
-    assert!(soundcraft_clap_host::rescan_file(&broken).is_err());
-    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "the fixture is still listed");
+    assert!(orion_clap_host::rescan_file(&broken).is_err());
+    assert!(orion_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "the fixture is still listed");
 }
 
 /// A folder only this test can write, made fresh (never one that was already there, which someone else could have
@@ -399,12 +399,12 @@ impl Drop for PrivateDir {
 /// The sidechain goes to the input port that isn't the main one, wherever it is in the list, and only once it is on.
 #[test]
 fn a_sidechain_reaches_its_port_when_it_is_on() {
-    const KEY_IN: &str = "clap:org.soundcraft.test.key_in";
+    const KEY_IN: &str = "clap:org.orion-studio.test.key_in";
     fixture_dir();
-    assert!(soundcraft_clap_host::has_key_input(KEY_IN));
-    assert!(!soundcraft_clap_host::has_key_input(GAIN) && !soundcraft_clap_host::has_key_input(SYNTH), "no second input");
-    assert!(!soundcraft_clap_host::has_key_input("compressor"), "not a CLAP plugin");
-    let mut p = soundcraft_clap_host::create(KEY_IN).unwrap();
+    assert!(orion_clap_host::has_key_input(KEY_IN));
+    assert!(!orion_clap_host::has_key_input(GAIN) && !orion_clap_host::has_key_input(SYNTH), "no second input");
+    assert!(!orion_clap_host::has_key_input("compressor"), "not a CLAP plugin");
+    let mut p = orion_clap_host::create(KEY_IN).unwrap();
     // Longer than the plugin's block, so that it comes in pieces.
     let key: Vec<Vec<f32>> = [0.001, 0.003].iter().map(|g| (0..100).map(|i| i as f32 * g).collect()).collect();
     for (on, factor) in [(false, 0.0), (true, 0.002), (false, 0.0)] {

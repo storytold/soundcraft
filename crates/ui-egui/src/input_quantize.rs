@@ -5,9 +5,9 @@ use crate::theme::{Tokens, bold, mono};
 use crate::widgets::key;
 use crate::{SoundApp, icons};
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_model::Session;
+use orion_time::TICKS_PER_QUARTER;
 use serde_json::json;
-use soundcraft_model::Session;
-use soundcraft_time::TICKS_PER_QUARTER;
 
 const COMMAND: &str = "event.input_quantize";
 /// The grids on offer: the command's name for each, and how many of them make a whole note.

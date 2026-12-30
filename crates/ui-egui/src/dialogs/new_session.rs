@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// The width of the form's rows.
 const WIDTH: f32 = 640.0;
 
-/// The dialog's own theme: SoundCraft's, its buttons the Dashboard's rectangles rather than round-ended.
+/// The dialog's own theme: Orion-Studio's, its buttons the Dashboard's rectangles rather than round-ended.
 pub(super) fn theme_scope() -> craft_ui::runtime::env::ThemeScope {
     let mut theme = (*theme::shared_theme()).clone();
     let plain = craft_theme::ShapeSeed { radius: None, radius_offset: None, button_radius: None, edge: None, knob: None, wells: None };

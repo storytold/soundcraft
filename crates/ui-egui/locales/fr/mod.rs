@@ -424,30 +424,16 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Don't tell me again" => "Ne plus m'avertir",
         "Language of this computer" => "Langue de l'ordinateur",
         "Language of this computer ({name})" => "Langue de l'ordinateur ({name})",
-        "Unmix to Tracks" => "Démixer en pistes",
-        "Unmix to Tracks..." => "Démixer en pistes...",
-        "Unmix" => "Démixer",
         "Vocals" => "Voix",
         "Bass" => "Basse",
         "Guitar" => "Guitare",
         "Piano" => "Piano",
-        "Other instruments" => "Autres instruments",
-        "{n} tracks: {names}" => "{n} pistes : {names}",
-        "Mute the original clip" => "Couper le son du clip d'origine",
         "The first time, {n} MB are downloaded. After that it works without the Internet." => {
             "La première fois, {n} Mo sont téléchargés. Ensuite, cela fonctionne sans Internet."
         }
-        "Downloading the separation model, this once ({n} MB)..." => "Téléchargement du modèle de séparation, une seule fois ({n} Mo)...",
         "You can go on working meanwhile, also with this window closed." => {
             "Vous pouvez continuer à travailler pendant ce temps, même en fermant cette fenêtre."
         }
-        "Unmixing..." => "Démixage en cours...",
-        "Unmixing: less than a minute left" => "Démixage : moins d'une minute restante",
-        "Unmixing: about {n} min left" => "Démixage : environ {n} min restantes",
-        "A clip is being unmixed already" => "Un clip est déjà en cours de démixage",
-        "There is no settings folder to keep the separation model in" => "Aucun dossier de réglages pour conserver le modèle de séparation",
-        "“{name}” is on {n} tracks: {names}." => "« {name} » est réparti sur {n} pistes : {names}.",
-        "Not found in it: {names}." => "Non trouvé dans ce son : {names}.",
         "Cancelled" => "Annulé",
         "MIDI Editor Zoom" => "Zoom de l'éditeur MIDI",
         "Zoom out in time (Ctrl+wheel)" => "Dézoomer les mesures (Ctrl+molette)",
@@ -970,9 +956,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Found automatically" => "Détection automatique",
         "Accurate: fewer mistakes" => "Précis : moins d'erreurs",
         "Fast: about twice as quick" => "Rapide : environ deux fois plus vite",
-        "For a song, unmix it first and transcribe its vocals: many more words are right." => {
-            "Pour une chanson, démixez-la d'abord puis transcrivez la piste de voix : le texte est bien plus juste."
-        }
         "Copy the text" => "Copier le texte",
         "Export..." => "Exporter...",
         "Subtitles (.srt), lyrics (.lrc) or text (.txt)" => "Sous-titres (.srt), paroles (.lrc) ou texte (.txt)",
@@ -1957,6 +1940,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Les autres mesures suivent. Rien ne bouge dans la session : seuls les numéros changent."
         }
         "Bar number now" => "Numéro actuel de la mesure",
+        "Open" => "Ouvrir",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
@@ -1986,9 +1970,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Amp Decay" => "Déclin ampli",
         "Amp Release" => "Relâchement ampli",
         "Amp Sustain" => "Maintien ampli",
-        "An open-source digital audio workstation, based on SoundCraft by the ArtCraft team." => {
-            "Une station audionumérique open source, basée sur SoundCraft de l'équipe ArtCraft."
-        }
         "Analyses the edit selection on the selected tracks." => "Analyse la sélection d'édition sur les pistes sélectionnées.",
         "Analyze" => "Analyser",
         "Appearance" => "Apparence",
@@ -2617,7 +2598,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Mod Rate" => "Vitesse de modulation",
         "Mod Source" => "Source de modulation",
         "Mode" => "Mode",
-        "Model" => "Modèle",
         "Models" => "Modèles",
         "modified" => "modifiée",
         "Modify Group" => "Modifier le groupe",
@@ -2725,7 +2705,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "OK" => "OK",
         "On Grid" => "Sur la grille",
         "Only During Playback" => "Seulement pendant la lecture",
-        "Open" => "Ouvrir",
         "Open folder" => "Ouvrir le dossier",
         "Open Hat Decay" => "Déclin charleston ouvert",
         "Open Plugin Editor" => "Ouvrir l'éditeur du plug-in",
@@ -3779,7 +3758,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Smart Tool Fade Adjustment" => "Réglage des fondus avec l'outil intelligent",
         "Smooth and Thin Data after Pass" => "Lisser et alléger les données après la passe",
         "Solo for {}" => "Solo de {}",
-        "Some" => "Quelques-unes",
         "Orion-Studio failed to start: {}" => "Orion-Studio n'a pas pu démarrer : {}",
         "Orion-Studio Preferences" => "Préférences d'Orion-Studio",
         "Speed Up" => "Accélérer",
@@ -5265,12 +5243,7 @@ error_templates! {
     "{}: only audio tracks are exported" => "{} : seules les pistes audio sont exportées",
     "{}: its audio file is missing" => "{} : son fichier audio est introuvable",
     "cancelled" => "annulé",
-    "there is no sound to unmix" => "il n'y a aucun son à démixer",
-    "only mono and stereo sound can be unmixed" => "seuls les sons mono et stéréo peuvent être démixés",
-    "the separation stopped" => "le démixage s'est arrêté",
-    "the separation model could not be downloaded: check the Internet connection, then try again" => "le modèle de séparation n'a pas pu être téléchargé : vérifiez la connexion Internet, puis réessayez",
     "that clip is gone" => "ce clip n'existe plus",
-    "no clip was unmixed" => "aucun clip n'a été démixé",
     "the session's sample rate was changed meanwhile" => "la fréquence d'échantillonnage de la session a changé entre-temps",
     "`{name}` is a hosted plugin: put it on an insert and run audiosuite.insert" => "`{name}` est un plug-in externe : placez-le dans un insert et lancez audiosuite.insert",
     "`{name}` failed while it processed `{clip}`" => "« {name} » a échoué pendant le traitement de « {clip} »",
@@ -5342,7 +5315,6 @@ error_templates! {
     "that insert is empty" => "cet insert est vide",
     "outboard hardware is recorded, not rendered" => "un appareil externe s'enregistre, il ne peut pas être calculé",
     "too much audio to process in one command" => "trop d'audio à traiter en une seule fois",
-    "`{name}` is too long to unmix (at most {secs} s)" => "`{name}` est trop long à démixer ({secs} s au maximum)",
     "the separation model can't be used: {why}" => "le modèle de séparation est inutilisable : {why}",
     "RELAY plays through outboard hardware: bounce the mix in real time in the app, or bypass RELAY" => "RELAY passe par des appareils externes : faites le bounce du mix en temps réel dans l'application, ou mettez RELAY en bypass",
     "`{name}` plays through outboard hardware: record its output, or bypass RELAY" => "`{name}` passe par des appareils externes : enregistrez sa sortie, ou mettez RELAY en bypass",
@@ -5713,4 +5685,6 @@ error_templates! {
     "couldn't reach GitHub ({why})" => "GitHub est injoignable ({why})",
     "couldn't reach {host} ({why})" => "{host} est injoignable ({why})",
     "the download doesn't match its published checksum, so it wasn't installed" => "le fichier téléchargé ne correspond pas à la somme publiée : il n'a pas été installé",
+    "`{name}` is too long to listen to (at most {secs} s)" => "`{name}` est trop long ({secs} s au maximum)",
+    "only mono and stereo sound can be used" => "seuls les sons mono et stéréo conviennent",
 }

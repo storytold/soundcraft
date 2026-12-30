@@ -1,6 +1,6 @@
 //! Memory locations (markers and stored selections) and mix/edit groups.
 
-use crate::soundcraft_time::Samples;
+use crate::orion_time::Samples;
 use crate::{GroupId, MarkerId, TrackId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]

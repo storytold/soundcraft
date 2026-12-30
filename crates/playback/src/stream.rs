@@ -294,7 +294,7 @@ pub(crate) fn first_open<D, C, S>(
 /// interface (WASAPI lists "Analog (3+4)" apart) or a desktop output that may upmix, and only what
 /// the session plays on opens: the main mix's width, or more for paths and inserts beyond it.
 pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
-    if matches!(host, "CoreAudio" | "ASIO") { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+    if matches!(host, "CoreAudio" | "ASIO") { orion_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
 }
 
 /// Whether audio system `host` calls back for a device's input and output together.
@@ -307,7 +307,7 @@ pub(crate) fn widest(device: &cpal::Device) -> u16 {
     use cpal::traits::DeviceTrait;
     let configs = device.supported_output_configs().map(|configs| configs.collect::<Vec<_>>()).unwrap_or_default();
     let widths = configs.iter().filter(|c| devices::format_rank(c.sample_format()).is_some()).map(cpal::SupportedStreamConfigRange::channels);
-    widths.max().unwrap_or(0).min(soundcraft_mix::MAX_HARDWARE_CHANNELS as u16)
+    widths.max().unwrap_or(0).min(orion_mix::MAX_HARDWARE_CHANNELS as u16)
 }
 
 /// Configure `device` for output at the chosen rate (else the session rate) if possible, in the

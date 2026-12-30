@@ -6,12 +6,12 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use soundcraft_dsp::Plugin;
+    use orion_dsp::Plugin;
 
     const DELAY: &str = "au:aufx:dely:appl";
     const REVERB2: &str = "au:aufx:rvb2:appl";
 
-    let all = soundcraft_au_host::scan();
+    let all = orion_au_host::scan();
     if ![DELAY, REVERB2].iter().all(|id| all.iter().any(|d| d.id == *id)) {
         eprintln!("editor_main_thread: Apple units missing; skipping");
         return;
@@ -26,13 +26,13 @@ fn main() {
 
     // A unit without a Cocoa view has no editor window: its handle only converts parameter text,
     // and the plugin window keeps the generic sliders.
-    let mut reverb = soundcraft_au_host::instantiate_plugin(REVERB2).expect("AUReverb2");
+    let mut reverb = orion_au_host::instantiate_plugin(REVERB2).expect("AUReverb2");
     let mut handle = reverb.editor().expect("parameter handle");
     assert!(!handle.has_window(), "AUReverb2 has no view of its own");
     assert!(handle.open().is_err());
     assert!(reverb.open_editor().is_err());
 
-    let mut p = soundcraft_au_host::instantiate_plugin(DELAY).expect("AUDelay");
+    let mut p = orion_au_host::instantiate_plugin(DELAY).expect("AUDelay");
     let mut ed = p.editor().expect("AUDelay has a Cocoa view");
     assert!(!ed.is_open());
     // The view is Apple's, so its exact size is not ours to pin.

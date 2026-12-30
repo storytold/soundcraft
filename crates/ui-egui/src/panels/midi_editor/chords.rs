@@ -6,12 +6,12 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::cmd::{MidiEditorTool, midi_editor_held_key, midi_editor_key};
+use orion_midi::Note;
+use orion_midi::harmony::{BarSpan, CHORD_TYPES, Key, SCALES, chord_of, chords_in, voicing};
+use orion_model::ClipId;
+use orion_time::{TICKS_PER_QUARTER, TempoMap};
 use serde_json::json;
-use soundcraft_engine::cmd::{MidiEditorTool, midi_editor_held_key, midi_editor_key};
-use soundcraft_midi::Note;
-use soundcraft_midi::harmony::{BarSpan, CHORD_TYPES, Key, SCALES, chord_of, chords_in, voicing};
-use soundcraft_model::ClipId;
-use soundcraft_time::{TICKS_PER_QUARTER, TempoMap};
 
 pub(super) const ROW_H: f32 = 19.0;
 /// The most bars looked at.
@@ -75,7 +75,7 @@ fn look(app: &mut SoundApp, g: &Roll<'_>, tempo: &TempoMap, base: i64) {
         bars.push(BarSpan { start: start - base, end: end - base, beat: tempo.meter_at_tick(start).ticks_per_beat() });
         bar = bar.saturating_add(1);
     }
-    let mut notes: Vec<Note> = g.sequence.notes.iter().filter(|n| n.start < g.len_ticks && !soundcraft_midi::is_muted(n)).copied().collect();
+    let mut notes: Vec<Note> = g.sequence.notes.iter().filter(|n| n.start < g.len_ticks && !orion_midi::is_muted(n)).copied().collect();
     notes.sort_by_key(|n| n.start);
     let chords = chords_in(&notes, &bars);
     app.midi.chords = Found { of: Some(print), chords };

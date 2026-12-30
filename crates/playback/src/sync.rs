@@ -5,7 +5,7 @@
 //! sent by a thread of its own, told by the UI where the playhead is and going by its own time in between, so a slow frame
 //! moves no clock.
 
-use soundcraft_time::{SampleRate, Samples, TempoMap, Timecode};
+use orion_time::{SampleRate, Samples, TempoMap, Timecode};
 use web_time::{Duration, Instant};
 
 /// How fast timecode runs, as a quarter-frame message tells it: 24 stands for 23.976 too, and 30 for 29.97.
@@ -147,7 +147,7 @@ impl ClockOut {
             return;
         }
         let ticks = head.tempo.samples_to_ticks_f(position as Samples, head.sample_rate);
-        let clock = ticks * CLOCKS / soundcraft_time::TICKS_PER_QUARTER as f64;
+        let clock = ticks * CLOCKS / orion_time::TICKS_PER_QUARTER as f64;
         let mut next = match self.next {
             Some(next) => next,
             None => {
@@ -324,7 +324,7 @@ pub fn output_ports() -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_time::FrameRate;
+    use orion_time::FrameRate;
 
     /// The quarter-frame data bytes of `code`.
     fn quarter_frames(code: Timecode, rate: u8) -> [u8; 8] {

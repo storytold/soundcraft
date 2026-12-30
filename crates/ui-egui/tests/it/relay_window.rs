@@ -3,24 +3,23 @@
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use orion_model::{Insert, TrackId};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{Insert, TrackId};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness() -> (Harness<'static, SoundApp>, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     app.run("mix.insert", json!({"track": kick.0, "slot": 0, "plugin": "relay"})).unwrap();
     app.ui.plugin_windows.push((kick, 0));
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(6);
     (h, kick)
 }
@@ -51,7 +50,7 @@ fn the_window_sets_the_unit_with_the_mouse() {
     click(&mut h, "Outboard unit");
     h.event(Event::Text("1176".into()));
     h.run_steps(3);
-    assert_eq!(soundcraft_engine::cmd::relay::unit(&relay(&h, kick)).device, "1176");
+    assert_eq!(orion_engine::cmd::relay::unit(&relay(&h, kick)).device, "1176");
     let _ = h.get_by_label("No audio device is open: RELAY needs one with inputs and outputs.");
     assert!(h.get_by_label("Measure the Round Trip").accesskit_node().is_disabled(), "nowhere to go yet");
 }
@@ -90,12 +89,12 @@ fn a_configuration_is_kept_for_a_unit_and_recalled_on_another_track() {
     click(&mut h, "LA-2A");
     let now = relay(&h, kick);
     assert_eq!((now.params.clone(), now.preset.as_str()), (saved.params.clone(), "LA-2A"));
-    assert_eq!(soundcraft_engine::cmd::relay::unit(&now), soundcraft_engine::cmd::relay::unit(&saved));
+    assert_eq!(orion_engine::cmd::relay::unit(&now), orion_engine::cmd::relay::unit(&saved));
     assert_eq!(h.state().engine.undo_history().len(), steps + 1, "one undo step");
 
     click(&mut h, "Delete");
     click(&mut h, "Configuration");
-    assert!(!dir.join(soundcraft_ui_egui::preset_folder_name("relay")).join("LA-2A.json").exists());
+    assert!(!dir.join(orion_ui_egui::preset_folder_name("relay")).join("LA-2A.json").exists());
     h.get_by_label("Reverb");
     let _ = std::fs::remove_dir_all(dir);
 }

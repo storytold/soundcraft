@@ -8,10 +8,10 @@ use crate::localization::text;
 use crate::theme::{Tokens, mono};
 use crate::widgets::{FineSlider, icon_button};
 use egui::{Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use orion_dsp::warp::Method;
+use orion_model::{Clip, ClipContent, FadeShape, Session, TrackId};
+use orion_time::{Range, Samples};
 use serde_json::json;
-use soundcraft_dsp::warp::Method;
-use soundcraft_model::{Clip, ClipContent, FadeShape, Session, TrackId};
-use soundcraft_time::{Range, Samples};
 
 const SIDE_W: f32 = 236.0;
 const RULER_H: f32 = 34.0;
@@ -19,7 +19,7 @@ const BAR_H: f32 = 16.0;
 const WAVE: Color32 = Color32::from_rgb(120, 176, 255);
 
 pub(crate) fn viewport() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("soundcraft.audio_editor")
+    egui::ViewportId::from_hash_of("orion-studio.audio_editor")
 }
 
 /// Whether the keys are this window's in every pass: where windows are shown inside the main one.
@@ -445,7 +445,7 @@ fn wave(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
     if r.width() < 40.0 || r.height() < 40.0 {
         return;
     }
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-audio-wave"), r));
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("orion-audio-wave"), r));
     app.audio_editor.view.place(r.width(), clip);
     let resp = ui.interact(r, ui.scope_id().with("audio-wave"), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, text("Waveform")));

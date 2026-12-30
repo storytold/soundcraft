@@ -20,24 +20,20 @@ pub(super) const MAX_MIDI_TRACKS: usize = 512;
 /// leniently it would lose the rest without saying so. Something that is not a Standard MIDI File
 /// is refused.
 pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: bool) -> Result<Vec<TrackId>> {
-    let smf = match soundcraft_midi::read_smf(bytes) {
+    let smf = match orion_midi::read_smf(bytes) {
         Ok(smf) => smf,
-        Err(
-            err @ (soundcraft_midi::MidiError::TooManyEvents(_)
-            | soundcraft_midi::MidiError::TooManyTracks(_)
-            | soundcraft_midi::MidiError::SysExTooLarge(_)),
-        ) => {
+        Err(err @ (orion_midi::MidiError::TooManyEvents(_) | orion_midi::MidiError::TooManyTracks(_) | orion_midi::MidiError::SysExTooLarge(_))) => {
             return Err(EngineError::Io(err.to_string()));
         }
         Err(_) => {
-            let read = soundcraft_midi::read_smf_lenient(bytes).map_err(|err| EngineError::Io(err.to_string()))?;
+            let read = orion_midi::read_smf_lenient(bytes).map_err(|err| EngineError::Io(err.to_string()))?;
             // The strict reader stops at the first damage, so a limit further on shows only here.
             if read.over_limit {
                 return Err(EngineError::Io(format!(
                     "MIDI file exceeds a limit of {} events, {} tracks, or {} bytes of SysEx payload",
-                    soundcraft_midi::MAX_EVENTS,
-                    soundcraft_midi::MAX_TRACKS,
-                    soundcraft_midi::MAX_SYSEX_BYTES
+                    orion_midi::MAX_EVENTS,
+                    orion_midi::MAX_TRACKS,
+                    orion_midi::MAX_SYSEX_BYTES
                 )));
             }
             for warning in &read.warnings {
@@ -110,11 +106,11 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
     let mut out = Vec::new();
     for (i, tr, len) in clips {
         let mut name = if tr.name.trim().is_empty() { format!("MIDI {}", i + 1) } else { tr.name.clone() };
-        soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
+        orion_model::truncate_chars(&mut name, orion_model::MAX_NAME_CHARS);
         let id = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some(&name));
         let drums = !tr.sequence.notes.is_empty() && tr.sequence.notes.iter().all(|n| n.channel == 9);
         if let Some(t) = s.track_mut(id) {
-            t.instrument = Some(soundcraft_model::Insert::new(if drums { "drum_synth" } else { "subtractive_synth" }));
+            t.instrument = Some(orion_model::Insert::new(if drums { "drum_synth" } else { "subtractive_synth" }));
         }
         let cid = s.new_clip_id();
         crate::edit::place_clip(s, id, Clip::midi(cid, name, origin, len.max(1), tr.sequence.clone()));
@@ -125,16 +121,16 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
 
 /// Lets go of a sustain pedal still held at `end`, where the last clip of a track ends. Between clips it stays as it is,
 /// as when the track plays.
-fn release_sustain(ctrls: &mut Vec<soundcraft_midi::CtrlEvent>, end: i64) {
-    let mut pedals: Vec<_> = ctrls.iter().filter(|c| c.kind == soundcraft_midi::CtrlKind::Cc(64) && c.tick < end).copied().collect();
+fn release_sustain(ctrls: &mut Vec<orion_midi::CtrlEvent>, end: i64) {
+    let mut pedals: Vec<_> = ctrls.iter().filter(|c| c.kind == orion_midi::CtrlKind::Cc(64) && c.tick < end).copied().collect();
     pedals.sort_by_key(|c| c.tick);
     let last: std::collections::BTreeMap<_, _> = pedals.into_iter().map(|c| (c.channel, c)).collect();
-    ctrls.extend(last.into_values().filter(|c| c.value >= 64).map(|c| soundcraft_midi::CtrlEvent { tick: end, value: 0, ..c }));
+    ctrls.extend(last.into_values().filter(|c| c.value >= 64).map(|c| orion_midi::CtrlEvent { tick: end, value: 0, ..c }));
 }
 
 /// Of notes that start together on one pitch and channel the last is the one a synth plays, and a file keeps only one of
 /// them: gives them all its velocity. `notes` are in order by start and pitch.
-fn play_as_the_last(notes: &mut [soundcraft_midi::Note]) {
+fn play_as_the_last(notes: &mut [orion_midi::Note]) {
     for together in notes.chunk_by_mut(|a, b| (a.start, a.pitch) == (b.start, b.pitch)) {
         let mut last = [None; 16];
         for n in together.iter_mut().rev() {
@@ -148,7 +144,7 @@ fn play_as_the_last(notes: &mut [soundcraft_midi::Note]) {
 /// Export MIDI clips as a format-1 SMF. `only` limits the file to those tracks.
 pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     let s = e.session();
-    let mut smf = soundcraft_midi::Smf {
+    let mut smf = orion_midi::Smf {
         format: 1,
         tracks: Vec::new(),
         tempos: s.tempo.tempos().iter().map(|t| (t.tick, t.bpm)).collect(),
@@ -161,7 +157,7 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
         return Err(EngineError::BadParams("file.export_midi".into(), "none of the requested tracks hold MIDI".into()));
     }
     for t in chosen {
-        let mut seq = soundcraft_midi::Sequence::default();
+        let mut seq = orion_midi::Sequence::default();
         let mut end = 0;
         // A muted clip isn't heard, so it isn't in the file, as in the score export.
         for c in t.clips().iter().filter(|c| !c.muted) {
@@ -176,7 +172,7 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                     seq.sysex.push(event);
                 }
                 // Nor is a muted note.
-                for n in sequence.notes.iter().filter(|n| n.start.saturating_add(base) < clip_end && !soundcraft_midi::is_muted(n)) {
+                for n in sequence.notes.iter().filter(|n| n.start.saturating_add(base) < clip_end && !orion_midi::is_muted(n)) {
                     let mut n = *n;
                     n.start = n.start.saturating_add(base);
                     n.length = n.length.min(clip_end - n.start).max(1);
@@ -193,7 +189,7 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
         release_sustain(&mut seq.ctrls, end);
         crate::cmd::sort_edited_notes(&mut seq);
         play_as_the_last(&mut seq.notes);
-        smf.tracks.push(soundcraft_midi::SmfTrack { name: t.name.clone(), sequence: seq });
+        smf.tracks.push(orion_midi::SmfTrack { name: t.name.clone(), sequence: seq });
     }
-    soundcraft_midi::write_smf(&smf).map_err(|err| EngineError::Io(err.to_string()))
+    orion_midi::write_smf(&smf).map_err(|err| EngineError::Io(err.to_string()))
 }

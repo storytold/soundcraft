@@ -1,20 +1,20 @@
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::TrackId;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_model::TrackId;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 type App<'a> = Harness<'a, SoundApp>;
 
 /// The whole app with an audio track, an instrument and a MIDI track, after Event > MIDI Track Offsets.
 fn window<'a>() -> (App<'a>, TrackId, TrackId) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let [_, synth, drums] = [("audio", "Voice"), ("instrument", "Synth"), ("midi", "Drum Machine")].map(|(kind, name)| {
         app.engine.execute("track.new", &json!({"kind": kind, "name": name})).unwrap();
         app.engine.session().tracks.last().unwrap().id
     });
     menus::invoke_menu(&mut app, "event.midi_track_offsets", "Event > MIDI Track Offsets");
     let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);

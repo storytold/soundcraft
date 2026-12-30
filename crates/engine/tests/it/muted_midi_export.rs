@@ -1,14 +1,14 @@
 //! Export MIDI leaves out the clips that are muted, as playback does.
 
+use orion_engine::Engine;
+use orion_engine::demo::demo_engine;
+use orion_model::ClipContent;
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_engine::demo::demo_engine;
-use soundcraft_model::ClipContent;
 
 /// How many notes the clips of the track called `name` have, of those that aren't muted.
 fn notes(e: &Engine, name: &str) -> usize {
     let clips = e.session().track_by_name(name).map_or(&[][..], |t| t.clips());
-    let count = |c: &soundcraft_model::Clip| match &c.content {
+    let count = |c: &orion_model::Clip| match &c.content {
         ClipContent::Midi { sequence } if !c.muted => sequence.notes.len(),
         _ => 0,
     };
@@ -37,7 +37,7 @@ fn a_muted_midi_clip_is_not_in_the_exported_file() {
 /// The pedal stays down between clips, but not one that only a muted clip pressed.
 #[test]
 fn a_muted_clips_pedal_does_not_hold_the_notes_after_it() {
-    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    use orion_midi::{CtrlEvent, CtrlKind};
     let mut e = Engine::default();
     let made = e.execute("track.new", &json!({"kind": "instrument", "name": "Pedal", "instrument": "subtractive_synth"})).unwrap();
     let new_clip = |e: &mut Engine, start| {
@@ -52,7 +52,7 @@ fn a_muted_clips_pedal_does_not_hold_the_notes_after_it() {
         sequence.ctrls = vec![CtrlEvent { tick: 10, channel: 0, kind: CtrlKind::Cc(64), value: 127 }];
     }
     let pedals = |e: &Engine| {
-        let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, None).unwrap()).unwrap();
+        let smf = orion_midi::read_smf(&orion_engine::io::export_midi(e, None).unwrap()).unwrap();
         smf.tracks[0].sequence.ctrls.iter().filter(|c| c.kind == CtrlKind::Cc(64)).count()
     };
     assert_eq!(pedals(&e), 2, "down, and up at the end");

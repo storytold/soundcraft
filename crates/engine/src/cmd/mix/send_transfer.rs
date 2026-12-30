@@ -2,7 +2,7 @@
 //! track or another.
 
 use super::{Engine, Result, TrackId, Value, bad, json, slot_of, track_param, track_slot};
-use soundcraft_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Session};
+use orion_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Session};
 use std::collections::{HashMap, HashSet};
 
 /// Moves (or copies) a send to another send slot. It keeps its destination, level, pan, pre/post
@@ -25,7 +25,7 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
     let snd = src.mixer.sends.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let dst = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
-    if !soundcraft_mix::has_pan_and_sends(dst.kind) {
+    if !orion_mix::has_pan_and_sends(dst.kind) {
         return Err(bad(CMD, super::NO_SENDS));
     }
     // A move within its track changes no routing: a send that already loops (a feedback delay) or
@@ -106,7 +106,7 @@ pub(super) fn busses_feeding(s: &Session, track: TrackId) -> HashSet<BusId> {
     let mut readers_into: HashMap<BusId, Vec<BusId>> = HashMap::new();
     let mut found = HashSet::new();
     let mut todo = Vec::new();
-    for tr in s.tracks.iter().filter(|tr| soundcraft_mix::reads_bus(tr)) {
+    for tr in s.tracks.iter().filter(|tr| orion_mix::reads_bus(tr)) {
         let Route::Bus(input) = tr.mixer.input else { continue };
         if tr.id == track && found.insert(input) {
             todo.push(input);
@@ -138,7 +138,7 @@ pub(super) fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(Tr
         if !seen.insert(b) {
             continue;
         }
-        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b) && soundcraft_mix::reads_bus(tr)) {
+        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b) && orion_mix::reads_bus(tr)) {
             if tr.id == track {
                 return true;
             }

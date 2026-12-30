@@ -2,10 +2,10 @@
 //! recovery folders are read (or refused) cleanly: no panic, and what they bring in renders to
 //! finite samples.
 
+use orion_engine::{Engine, EngineError, autosave, demo::demo_engine, io};
+use orion_time::MAX_POSITION;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, EngineError, autosave, demo::demo_engine, io};
-use soundcraft_time::MAX_POSITION;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -134,7 +134,7 @@ fn read_audio(e: &mut Engine, command: &str, path: &Path) -> Result<Value, Engin
 /// Without this, the audio sweep would pass with a command that refuses every file or whose audio is not heard.
 #[test]
 fn whole_audio_files_are_read_and_heard() {
-    let render = |e: &Engine| soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 48_000), 512);
+    let render = |e: &Engine| orion_mix::render_range(e.session(), orion_time::Range::new(0, 48_000), 512);
     let before = render(&keys_engine());
     let dir = scratch("whole");
     for ext in craft_audio::ENCODE_EXTENSIONS {
@@ -154,7 +154,7 @@ fn whole_audio_files_are_read_and_heard() {
 
 /// A scratch folder, removed when the guard drops, also when a case fails.
 fn scratch(tag: &str) -> TempDir {
-    tempfile::Builder::new().prefix(&format!("soundcraft-hostile-{tag}-")).tempdir().unwrap()
+    tempfile::Builder::new().prefix(&format!("orion-hostile-{tag}-")).tempdir().unwrap()
 }
 
 fn clip_ids(e: &Engine) -> HashSet<u64> {
@@ -173,7 +173,7 @@ fn renders_finite_for(e: &Engine, before: &HashSet<u64>, frames: i64) -> bool {
     from.sort_unstable();
     from.dedup();
     from.into_iter().all(|at| {
-        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(at, at.saturating_add(frames)), 512);
+        let out = orion_mix::render_range(e.session(), orion_time::Range::new(at, at.saturating_add(frames)), 512);
         // An empty render would pass as finite: a clip at `i64::MAX` gives one.
         !out.is_empty() && out.iter().all(|c| !c.is_empty() && c.iter().all(|x| x.is_finite()))
     })

@@ -107,7 +107,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "All audio clips have loaded media within source bounds." => "所有音频片段已加载的媒体都在源文件范围内。",
         "All devices" => "所有设备",
         "Alt" => "Alt",
-        "An open-source digital audio workstation, based on SoundCraft by the ArtCraft team." => "开源数字音频工作站，基于 ArtCraft 团队的 SoundCraft。",
         "Analyses the captured range on the selected tracks." => "分析所选轨道上捕获的范围。",
         "Analyses the edit selection on the selected tracks." => "分析所选轨道上的编辑选区。",
         "Analyze" => "分析",

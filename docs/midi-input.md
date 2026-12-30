@@ -1,6 +1,6 @@
 # MIDI input: playing and recording a keyboard
 
-SoundCraft plays MIDI keyboards and pads through its instruments and records what is played into
+Orion-Studio plays MIDI keyboards and pads through its instruments and records what is played into
 MIDI clips.
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
@@ -10,19 +10,19 @@ or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
-Plug the device in. SoundCraft opens every MIDI input it finds, and looks for new ones every two
+Plug the device in. Orion-Studio opens every MIDI input it finds, and looks for new ones every two
 seconds, so there is usually nothing to do.
 
 To see the devices, or to switch one off, open **Setup › Playback Engine…** and go to the
 **MIDI inputs** section at the bottom. **Setup › MIDI › MIDI Input Devices…** opens the same
 window.
 
-- Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
+- Each device has a checkbox with its name. Untick it and Orion-Studio stops listening to that device.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
   through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.
 
-On Windows many MIDI drivers let only one program use a device at a time. While SoundCraft has
+On Windows many MIDI drivers let only one program use a device at a time. While Orion-Studio has
 a device open, another program may not be able to use it: untick the device here to give it up.
 
 The switches are app preferences: they are kept on this computer, for every session, and a
@@ -142,7 +142,7 @@ The path from a device to the engine has a fixed size. From all MIDI inputs toge
 with 3072, fewer with a larger one, and more with 256 or less. A short burst above that is played
 late, by up to about a tenth of a second, as long as no more than about 1,000 messages arrive
 during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
-rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
+rate fills the waiting list in the end. When either limit is passed, Orion-Studio drops the excess
 and then ends every note that device is holding, so nothing is left sounding. Press the keys again
 to go on. The same happens when a device is unplugged with keys down. When a device in use is
 unplugged, the status line names it and says the notes held on it were released; when it is plugged
@@ -172,17 +172,17 @@ checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
 
 - Linux: live play was checked with an Akai MPK mini 3; recording used a virtual input.
 - The original macOS timing reproducer in
-  [#1893](https://github.com/storytold/soundcraft/issues/1893#current-behaviour) lists a CoreMIDI
+  #1893 lists a CoreMIDI
   virtual source for MIDI input and a Fireface UFX hardware loopback for audio.
-  [#1994](https://github.com/storytold/soundcraft/pull/1994#platforms) reports the macOS
+  #1994 reports the macOS
   loopback follow-up without naming its MIDI source, and explicitly names teVirtualMIDI
   for the Windows runs. Physical controller results in
-  [#1475](https://github.com/storytold/soundcraft/issues/1475) were reported on candidate builds.
+  #1475 were reported on candidate builds.
 - **2026-12-14, macOS 27.2.1 (Apple silicon):** native desktop build of
-  [`54ea9b82`](https://github.com/storytold/soundcraft/commit/54ea9b8283bc3ddcc6136bcdfc749b9b648cdb4d).
+  `54ea9b82`.
   Audio output was Dolby Audio Bridge at 48 kHz and 512 frames. A virtual CoreMIDI source sent
   nine MIDI 1.0 messages to an instrument track set to channel 1: three note-on/off pairs,
-  CC1, and a channel-2 note-on/off pair as a control. SoundCraft reported nine messages
+  CC1, and a channel-2 note-on/off pair as a control. Orion-Studio reported nine messages
   received and zero dropped. The take and its MIDI export kept only notes 60, 64 and 67,
   their velocities (96, 84 and 72), their note-offs, and CC1 value 50. A disarmed track
   recorded nothing. After disconnecting the source, disarming the track and reopening the

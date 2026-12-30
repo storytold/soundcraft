@@ -3,9 +3,9 @@
 use super::{CommandSpec, bad, flag_param, has_tracks, position_param, track_param};
 use crate::edit as ops;
 use crate::{Engine, Result, cmd};
+use orion_model::{Clip, ClipId, EditMode, Session, TrackId};
+use orion_time::{Range, Samples};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, EditMode, Session, TrackId};
-use soundcraft_time::{Range, Samples};
 use std::collections::HashSet;
 
 /// Clips inside a folder that overlap in time, directly or through one another.
@@ -200,7 +200,7 @@ fn trim_block(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, ClipContent, TrackKind};
+    use orion_model::{ChannelFormat, ClipContent, TrackKind};
 
     /// Folder "Drums" (closed) with Kick, Snare and a folder inside it holding Room; Bass is outside.
     /// Kick 10,000..20,000 and 60,000..70,000; Snare 10,000..24,000; Room 18,000..30,000; Bass 5,000..40,000.
@@ -362,7 +362,7 @@ mod tests {
     fn in_grid_mode_the_blocks_start_lands_on_a_line() {
         let (mut e, drums) = drums();
         e.session_mut().edit.edit_mode = EditMode::Grid;
-        e.session_mut().edit.grid = soundcraft_time::GridValue::Samples(1_000);
+        e.session_mut().edit.grid = orion_time::GridValue::Samples(1_000);
         e.execute("edit.move_block", &json!({"track": drums, "at": 10_000, "to": 12_300})).unwrap();
         assert_eq!(blocks(e.session(), drums)[0].range, Range::new(12_000, 32_000));
     }

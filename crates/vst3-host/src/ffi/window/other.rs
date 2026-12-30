@@ -33,7 +33,7 @@ impl HostWindow {
         false
     }
 
-    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+    pub fn picture(&self) -> Option<orion_dsp::WindowPicture> {
         None
     }
 

@@ -1,8 +1,8 @@
 //! The toolbar's Tap key sets the tempo from the clicks (#1483).
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, vec2};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 struct Rig {
     ctx: egui::Context,
@@ -13,10 +13,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({})).unwrap();
         let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine, None, Services::default()), shapes: Vec::new(), time: 0.0 };
-        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        orion_ui_egui::framework::install_headless(&r.ctx);
         r.frame(vec![]);
         r.frame(vec![]);
         r
@@ -132,7 +132,7 @@ fn tab_reaches_the_tap_key_and_its_focus_ring_shows() {
                 _ => false,
             }
         }
-        let ink = soundcraft_ui_egui::theme::Tokens::current().accent;
+        let ink = orion_ui_egui::theme::Tokens::current().accent;
         r.shapes.iter().any(|c| walk(&c.shape, ink, at))
     };
     assert!(!ringed(&r), "no focus ring before the key has focus");

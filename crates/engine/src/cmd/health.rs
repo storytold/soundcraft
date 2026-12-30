@@ -2,8 +2,8 @@
 use super::{CommandSpec, always};
 
 use crate::{Engine, Result, cmd};
+use orion_model::{ClipContent, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_model::{ClipContent, TrackKind};
 use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -13,19 +13,19 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 struct ClipContext<'a> {
-    track: &'a soundcraft_model::Track,
-    playlist: &'a soundcraft_model::Playlist,
+    track: &'a orion_model::Track,
+    playlist: &'a orion_model::Playlist,
     active: bool,
     session_sample_rate: u32,
 }
 
 fn check_audio_clip(
     ctx: &ClipContext<'_>,
-    clip: &soundcraft_model::Clip,
-    source: soundcraft_model::SourceId,
+    clip: &orion_model::Clip,
+    source: orion_model::SourceId,
     offset: i64,
-    metadata: Option<&soundcraft_model::Source>,
-    audio: Option<&soundcraft_model::SourceAudio>,
+    metadata: Option<&orion_model::Source>,
+    audio: Option<&orion_model::SourceAudio>,
     issues: &mut Vec<Value>,
 ) {
     let mut add = |code: &str, message: &str| {
@@ -43,12 +43,12 @@ fn check_audio_clip(
     if audio.buffer.sample_rate != ctx.session_sample_rate {
         add("sample_rate_mismatch", "Loaded audio differs from the session sample rate. Reimport it to convert to the session rate.");
     }
-    let frames = soundcraft_mix::source_frames(audio);
+    let frames = orion_mix::source_frames(audio);
     if audio.buffer.channels.is_empty() || frames == 0 {
         add("empty_audio", "Loaded audio has no playable frames. Reimport a valid audio file.");
         return;
     }
-    if soundcraft_mix::streamed(audio).is_none() && audio.buffer.channels.iter().any(|channel| channel.len() != frames) {
+    if orion_mix::streamed(audio).is_none() && audio.buffer.channels.iter().any(|channel| channel.len() != frames) {
         add("uneven_channels", "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel.");
     }
     let (channels, width) = (audio.buffer.channels.len(), ctx.track.channels());
@@ -104,7 +104,7 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{Clip, ClipId, SourceAudio, SourceId};
+    use orion_model::{Clip, ClipId, SourceAudio, SourceId};
     use std::sync::Arc;
 
     fn check(e: &mut Engine) -> Value {
@@ -130,7 +130,7 @@ mod tests {
     fn reports_missing_media_in_inactive_takes() {
         let mut e = crate::demo::demo_engine();
         let t = e.session_mut().tracks.first_mut().unwrap();
-        let mut p = soundcraft_model::Playlist::new("Alternate take");
+        let mut p = orion_model::Playlist::new("Alternate take");
         p.clips.push(Clip::audio(ClipId(999), "Lost take", SourceId(999), 0, 0, 10));
         t.playlists.push(p);
         let r = check(&mut e);
@@ -148,7 +148,7 @@ mod tests {
         e.session_mut().pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer::new(sr, 1, 10))));
         let t = e.session_mut().tracks.first_mut().unwrap();
         t.playlists.clear();
-        let mut p = soundcraft_model::Playlist::new("Bounds");
+        let mut p = orion_model::Playlist::new("Bounds");
         let mut c = Clip::audio(ClipId(999), "Stretch", id, 0, 0, 20);
         c.stretch = 2.0;
         p.clips.push(c);
@@ -196,13 +196,13 @@ mod tests {
     /// has to name them, on every playlist.
     #[test]
     fn names_clips_whose_track_plays_fewer_channels() {
-        use soundcraft_model::{ChannelFormat, FileFormat, Session, TrackKind};
+        use orion_model::{ChannelFormat, FileFormat, Session, TrackKind};
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("FX"));
         for (name, channels) in [("Wide", 2), ("Narrow", 1)] {
             let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]; channels] };
             let src = crate::io::add_source(&mut s, name, buf, None, FileFormat::Wav);
-            let mut take = soundcraft_model::Playlist::new(name);
+            let mut take = orion_model::Playlist::new(name);
             take.clips.push(Clip::audio(s.new_clip_id(), name, src, 0, 0, 100));
             s.track_mut(t).unwrap().playlists.push(take);
         }

@@ -6,7 +6,7 @@ use super::{Pos2, Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, js
 /// The tracks the Edit window shows, each with its top in the content and the gutter below it,
 /// and the content's height: the layout the next frame will draw, worked out from the session
 /// rather than from the rows the last frame drew.
-fn content_rows(e: &soundcraft_engine::Engine, view_h: f32) -> (Vec<(&Track, f32, f32)>, f32) {
+fn content_rows(e: &orion_engine::Engine, view_h: f32) -> (Vec<(&Track, f32, f32)>, f32) {
     let s = e.session();
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
     let (above, below) = gutters(s, &shown);
@@ -123,7 +123,7 @@ fn spread(fingers: &Fingers) -> (Pos2, f32) {
 }
 
 /// What is selected, as the calls of `edit.select` that bring it back.
-fn selected(s: &soundcraft_model::Session) -> Vec<serde_json::Value> {
+fn selected(s: &orion_model::Session) -> Vec<serde_json::Value> {
     let edit = &s.edit;
     let (range, played) = (edit.selection, edit.timeline_selection);
     let (tracks, clips, sources) = (&edit.selected_tracks, &edit.selected_clips, &edit.selected_sources);
@@ -242,11 +242,11 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
 
 fn pan(app: &mut SoundApp, px: f64) {
     let z = app.engine.session().edit.zoom;
-    let want = (z.scroll as f64 + app.edit_layout.scroll_carry + px * z.samples_per_px).clamp(0.0, soundcraft_engine::cmd::MAX_POSITION as f64);
+    let want = (z.scroll as f64 + app.edit_layout.scroll_carry + px * z.samples_per_px).clamp(0.0, orion_engine::cmd::MAX_POSITION as f64);
     if want.is_nan() {
         return;
     }
-    let to = soundcraft_time::to_samples(want);
+    let to = orion_time::to_samples(want);
     app.edit_layout.scroll_carry = want - to as f64;
     if to != z.scroll {
         let _ = app.engine.execute("view.scroll", &json!({"to": to}));
@@ -310,7 +310,7 @@ pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
 /// channel) gets the selection inside the height it asked for, as long as that height leaves each
 /// selected track at least the engine's smallest fitted height: below that the engine still fits
 /// each track at its minimum, and the selection runs past the height asked for.
-pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, params: &mut serde_json::Value) {
+pub(crate) fn leave_room_for_gutters(e: &orion_engine::Engine, params: &mut serde_json::Value) {
     let Some(height) = params.get("height_px").and_then(serde_json::Value::as_f64) else { return };
     let s = e.session();
     let (rows, _) = content_rows(e, 0.0);

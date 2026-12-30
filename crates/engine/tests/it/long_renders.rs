@@ -1,12 +1,12 @@
 //! Renders longer than one offline buffer holds are refused, rather than cut short and kept.
 
 use craft_audio::AudioBuffer;
+use orion_dsp::offline::MAX_OFFLINE_SAMPLES;
+use orion_engine::Engine;
+use orion_mix::MAX_RENDER_SAMPLES;
+use orion_model::FileFormat;
+use orion_model::{ChannelFormat, Clip, ClipId, Session, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES;
-use soundcraft_engine::Engine;
-use soundcraft_mix::MAX_RENDER_SAMPLES;
-use soundcraft_model::FileFormat;
-use soundcraft_model::{ChannelFormat, Clip, ClipId, Session, TrackKind};
 
 /// A stereo track "Talk" with one clip `frames` long. Its source is one second: the commands
 /// refuse on the clip's length before they render anything.
@@ -14,9 +14,9 @@ fn long_clip(frames: usize) -> (Engine, ClipId) {
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Talk"));
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]; 2] };
-    let src = soundcraft_engine::io::add_source(&mut s, "talk", buf, None, FileFormat::Wav);
+    let src = orion_engine::io::add_source(&mut s, "talk", buf, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(&mut s, t, Clip::audio(id, "Talk", src, 0, 0, frames as i64));
+    orion_engine::edit::place_clip(&mut s, t, Clip::audio(id, "Talk", src, 0, 0, frames as i64));
     (Engine::new(s), id)
 }
 
@@ -30,7 +30,7 @@ fn refused(e: &mut Engine, cmd: &str, params: &Value) {
 #[test]
 fn clips_longer_than_one_render_are_refused() {
     let (mut e, id) = long_clip(MAX_RENDER_SAMPLES / 2 + 1);
-    let dir = std::env::temp_dir().join(format!("soundcraft-long-renders-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-long-renders-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     refused(&mut e, "clip.gain_render", &json!({"clips": [id.0]}));
     refused(&mut e, "clip.effects_render", &json!({"clips": [id.0]}));
@@ -56,9 +56,9 @@ fn speed_ramp_refuses_mono_clips_longer_than_one_render() {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Talk"));
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
-        let src = soundcraft_engine::io::add_source(&mut s, "talk", buf, None, FileFormat::Wav);
+        let src = orion_engine::io::add_source(&mut s, "talk", buf, None, FileFormat::Wav);
         let id = s.new_clip_id();
-        soundcraft_engine::edit::place_clip(&mut s, t, Clip::audio(id, "Talk", src, 0, 0, frames as i64));
+        orion_engine::edit::place_clip(&mut s, t, Clip::audio(id, "Talk", src, 0, 0, frames as i64));
         let mut e = Engine::new(s);
         refused(&mut e, "audiosuite.process", &json!({"process": "speed_ramp", "params": {"selection": selection}, "clips": [id.0]}));
     }

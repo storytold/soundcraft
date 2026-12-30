@@ -370,10 +370,10 @@ impl HostWindow {
         self.live().is_some() && !self.state.closed.load(Ordering::Relaxed)
     }
 
-    /// Hides the window while SoundCraft asks something, or shows it again without activating it.
+    /// Hides the window while Orion-Studio asks something, or shows it again without activating it.
     /// Windows keeps an owned window above its owner, so it would cover the question. The app
     /// window becomes the active one, which gives the question the keyboard. Hiding the window does
-    /// that by itself only while SoundCraft is in front.
+    /// that by itself only while Orion-Studio is in front.
     /// It comes back above its owner, and not while that is minimized.
     pub fn set_aside(&self, aside: bool) {
         let Some(h) = self.live() else { return };
@@ -403,7 +403,7 @@ impl HostWindow {
 
     /// What the window shows inside its frame. Windows is asked for it as it composes it, with what the plugin draws by
     /// the graphics card; where that gives one flat colour, it is copied from the screen.
-    pub fn picture(&self) -> Option<soundcraft_dsp::WindowPicture> {
+    pub fn picture(&self) -> Option<orion_dsp::WindowPicture> {
         let h = self.live().filter(|_| self.is_open())?;
         let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: a live window of this thread; `c` is writable.
@@ -419,7 +419,7 @@ impl HostWindow {
             Some((rgb, false)) => rgb,
             _ => shot(true).filter(|(_, flat)| !flat)?.0,
         };
-        Some(soundcraft_dsp::WindowPicture { width: c.right as usize, height: c.bottom as usize, rgb })
+        Some(orion_dsp::WindowPicture { width: c.right as usize, height: c.bottom as usize, rgb })
     }
 
     /// Regular service on the main thread (#1447): while the transport plays eframe always keeps a

@@ -1,10 +1,10 @@
 //! Empty MIDI clips from the Pencil, in whole bars, and from the empty MIDI Editor (#282).
 
 use egui::{Event, Id, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use orion_model::ClipContent;
+use orion_time::BarBeat;
+use orion_ui_egui::{Services, SoundApp, edit_window::x_of, midi_editor};
 use serde_json::json;
-use soundcraft_model::ClipContent;
-use soundcraft_time::BarBeat;
-use soundcraft_ui_egui::{Services, SoundApp, edit_window::x_of, midi_editor};
 
 struct Rig {
     ctx: egui::Context,
@@ -13,11 +13,11 @@ struct Rig {
 
 impl Rig {
     fn new(kind: &str) -> Rig {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"kind": kind})).unwrap();
         engine.execute("edit.tool", &json!({"tool": "pencil"})).unwrap();
         let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine, None, Services::default()) };
-        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        orion_ui_egui::framework::install_headless(&r.ctx);
         r.frames(4);
         r
     }
@@ -132,7 +132,7 @@ fn a_click_in_the_empty_midi_editor_adds_a_clip_at_the_insertion_point() {
     r.app.run("edit.select", json!({"tracks": [track], "start": (r.bar(3) + r.bar(4)) / 2})).unwrap();
     r.frames(4);
     assert_eq!(midi_editor::target_clip(&r.app), None);
-    let body = r.ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let body = r.ctx.data(|d| d.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap();
     r.click_at(body.center());
     assert_eq!(r.clips(), vec![(r.bar(3), r.bar(4))]);
     assert_eq!(midi_editor::target_clip(&r.app), Some(r.app.engine.session().tracks[0].clips()[0].id));

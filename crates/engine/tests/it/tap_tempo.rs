@@ -1,7 +1,7 @@
 //! Tapping a beat sets the tempo from the average of the recent intervals (#1483).
 
+use orion_engine::Engine;
 use serde_json::json;
-use soundcraft_engine::Engine;
 
 fn tap(e: &mut Engine, ms: f64) {
     e.execute("event.tap_tempo", &json!({"time_ms": ms})).unwrap();

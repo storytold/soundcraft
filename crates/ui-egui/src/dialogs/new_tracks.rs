@@ -3,8 +3,8 @@
 use crate::dashboard;
 use crate::theme::Tokens;
 use egui::{Color32, Event, Key, Rect, Sense, Stroke, TextStyle, Ui, vec2};
+use orion_model::{ChannelFormat, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, TrackKind};
 
 const MAX_TRACKS: usize = 128;
 const NAME_WIDTH: f32 = 260.0;
@@ -466,7 +466,7 @@ mod tests {
 
     /// Opens a settled New Tracks dialog in a macOS UI harness.
     fn harness() -> Harness<'static, SoundApp> {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
         assert!(app.dialogs.open_for_command(&app.engine, "track.new"));
         let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {

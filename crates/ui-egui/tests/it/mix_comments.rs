@@ -5,9 +5,9 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers, Rangef, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::mix_window::strip_width;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::mix_window::strip_width;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The sections the Mix shows besides its defaults.
 #[derive(Clone, Copy)]
@@ -23,7 +23,7 @@ fn mix(views: Views) -> Harness<'static, SoundApp> {
 }
 
 fn mix_sized(views: Views, height: f32) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
     }
@@ -38,14 +38,13 @@ fn mix_sized(views: Views, height: f32) -> Harness<'static, SoundApp> {
         }
     }
     assert!(app.ui.mix_views.iter().any(|v| v == "color"), "the colour band is on");
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, height)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, height)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
     // The strips' height is measured as they are drawn and used from the next frame on.
     h.run_steps(6);
     h
@@ -210,7 +209,7 @@ fn a_text_pasted_into_the_comments_box_ends_where_a_comment_does_and_the_status_
     h.event(egui::Event::Paste(text.clone()));
     h.run_steps(2);
     let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.comments.clone()).unwrap();
-    assert_eq!(keys.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+    assert_eq!(keys.chars().count(), orion_model::MAX_COMMENT_CHARS);
     assert!(text.starts_with(&keys));
     assert!(h.query_by_role_and_label(Role::Status, "Comments can hold 4096 characters").is_some());
 }
@@ -221,7 +220,7 @@ fn a_key_typed_into_a_full_comments_box_is_not_an_edit() {
     let mut h = mix(Views::Comments);
     h.get_by_label("Comments for Keys").focus();
     h.run_steps(2);
-    h.event(egui::Event::Paste("é".repeat(soundcraft_model::MAX_COMMENT_CHARS)));
+    h.event(egui::Event::Paste("é".repeat(orion_model::MAX_COMMENT_CHARS)));
     h.run_steps(2);
     let app = h.state_mut();
     app.run("track.rename", json!({"track": "Kick", "name": "Kick In"})).unwrap();

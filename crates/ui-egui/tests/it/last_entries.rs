@@ -4,17 +4,17 @@
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::AutoParam;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::AutoParam;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness_with(tracks: usize, services: Services) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, services);
     for i in 0..tracks {
         app.run("track.new", json!({"name": format!("T{i}")})).unwrap();
     }
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1500.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -104,7 +104,7 @@ fn the_trim_playlist_is_drawn_in_place_of_the_volume_and_composite_shows_both() 
     press(&mut h, at, true);
     press(&mut h, at, false);
     let t = h.state().engine.session().tracks[0].clone();
-    let trim = t.lane(&soundcraft_engine::cmd::trim_param()).expect("a trim lane");
+    let trim = t.lane(&orion_engine::cmd::trim_param()).expect("a trim lane");
     assert!(trim.points.iter().any(|p| (p.value - 12.0).abs() < 3.0), "{:?}", trim.points);
     assert_eq!(t.lane(&AutoParam::Volume).unwrap().points.len(), 1, "the volume is left alone");
     assert!(!texts(&h).iter().any(|t| t == "Composite"));
@@ -121,8 +121,8 @@ fn quarter_frames(code: [u8; 4]) -> [u8; 8] {
 #[test]
 fn online_playback_starts_and_stops_with_the_timecode() {
     let mut h = harness(1);
-    h.state_mut().midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Sync".into()]));
-    h.state_mut().engine.session_mut().frame_rate = soundcraft_time::FrameRate::Fps25;
+    h.state_mut().midi_inputs = Some(orion_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Sync".into()]));
+    h.state_mut().engine.session_mut().frame_rate = orion_time::FrameRate::Fps25;
     h.state_mut().ui.show_transport = true;
     run(&mut h, "view.transport_synchronization", json!({"value": true}));
     let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());

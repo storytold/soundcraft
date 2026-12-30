@@ -21,8 +21,8 @@ pub(crate) struct View {
 impl View {
     /// Looks at the MIDI ports again.
     pub(super) fn look(&mut self) {
-        self.inputs = soundcraft_playback::midi::input_ports().unwrap_or_default();
-        self.outputs = soundcraft_playback::sync::output_ports().unwrap_or_default();
+        self.inputs = orion_playback::midi::input_ports().unwrap_or_default();
+        self.outputs = orion_playback::sync::output_ports().unwrap_or_default();
     }
 
     pub(super) fn wait_for_key(&mut self) {

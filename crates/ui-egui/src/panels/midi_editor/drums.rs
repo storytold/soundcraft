@@ -6,11 +6,11 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::cmd::{Drum, midi_drum_rows};
+use orion_midi::Note;
+use orion_model::{ClipContent, ClipId, Session, TrackId};
+use orion_time::TICKS_PER_QUARTER;
 use serde_json::json;
-use soundcraft_engine::cmd::{Drum, midi_drum_rows};
-use soundcraft_midi::Note;
-use soundcraft_model::{ClipContent, ClipId, Session, TrackId};
-use soundcraft_time::TICKS_PER_QUARTER;
 use std::collections::BTreeSet;
 
 /// The width of the column of names.
@@ -101,10 +101,7 @@ pub(super) fn row_height(app: &SoundApp, rows: Option<&Rows>) -> f32 {
 
 /// What a drum is called: its own name, or that of General MIDI in the interface's language, or its note.
 pub(super) fn name_of(d: &Drum) -> String {
-    d.name
-        .clone()
-        .or_else(|| soundcraft_midi::gm_drum_name(d.pitch).map(|n| text(n).to_string()))
-        .unwrap_or_else(|| soundcraft_midi::note_name(d.pitch))
+    d.name.clone().or_else(|| orion_midi::gm_drum_name(d.pitch).map(|n| text(n).to_string())).unwrap_or_else(|| orion_midi::note_name(d.pitch))
 }
 
 fn set(app: &mut SoundApp, track: TrackId, pitch: u8, mut p: serde_json::Value) {
@@ -174,7 +171,7 @@ pub(super) fn names(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, rows: &Rows, 
         if resp.double_clicked() {
             app.midi.rename = Some((d.pitch, name.clone()));
         }
-        let tip = format!("{name} ({})\n{}", soundcraft_midi::note_name(d.pitch), text("Double-click: rename · right-click: velocity, grid"));
+        let tip = format!("{name} ({})\n{}", orion_midi::note_name(d.pitch), text("Double-click: rename · right-click: velocity, grid"));
         let resp = resp.on_hover_text(tip);
         crate::widgets::context_menu(&resp, true, |ui| menu(app, ui, track, d, g.sequence.notes.iter().any(|n| n.pitch == d.pitch)));
     }
@@ -188,7 +185,7 @@ fn rename(app: &mut SoundApp, ui: &mut Ui, at: Rect, track: TrackId, pitch: u8) 
     if field.lost_focus() {
         if !escape {
             // The General MIDI name typed again is no name of its own.
-            let gm = soundcraft_midi::gm_drum_name(pitch).is_some_and(|n| text(n) == typed.trim());
+            let gm = orion_midi::gm_drum_name(pitch).is_some_and(|n| text(n) == typed.trim());
             set(app, track, pitch, json!({"name": if gm { "" } else { typed.trim() }}));
         }
         return;
@@ -200,7 +197,7 @@ fn rename(app: &mut SoundApp, ui: &mut Ui, at: Rect, track: TrackId, pitch: u8) 
 }
 
 fn menu(app: &mut SoundApp, ui: &mut Ui, track: TrackId, d: &Drum, used: bool) {
-    ui.label(egui::RichText::new(format!("{} ({})", name_of(d), soundcraft_midi::note_name(d.pitch))).strong());
+    ui.label(egui::RichText::new(format!("{} ({})", name_of(d), orion_midi::note_name(d.pitch))).strong());
     if ui.button(text("Rename…")).clicked() {
         app.midi.rename = Some((d.pitch, name_of(d)));
         ui.close();
@@ -239,8 +236,8 @@ fn add_menu(app: &mut SoundApp, ui: &mut Ui, track: TrackId) {
     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
         let shown: BTreeSet<u8> = midi_drum_rows(app.engine.session(), track, &[]).iter().map(|d| d.pitch).collect();
         for pitch in (24..=87u8).filter(|p| !shown.contains(p)) {
-            let name = soundcraft_midi::gm_drum_name(pitch).map(text);
-            let label = name.map_or_else(|| soundcraft_midi::note_name(pitch), |n| format!("{n} ({})", soundcraft_midi::note_name(pitch)));
+            let name = orion_midi::gm_drum_name(pitch).map(text);
+            let label = name.map_or_else(|| orion_midi::note_name(pitch), |n| format!("{n} ({})", orion_midi::note_name(pitch)));
             if ui.button(label).clicked() {
                 set(app, track, pitch, json!({"shown": true}));
                 ui.close();

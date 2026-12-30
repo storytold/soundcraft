@@ -1,9 +1,9 @@
 //! What Export Clip Groups writes comes back whole through Import Clip Groups.
 
+use orion_engine::Engine;
+use orion_engine::demo::demo_engine;
+use orion_model::{Clip, ClipContent, ClipId, Session};
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_engine::demo::demo_engine;
-use soundcraft_model::{Clip, ClipContent, ClipId, Session};
 
 /// The clips of the track called `name`.
 fn clips(e: &Engine, name: &str) -> Vec<Clip> {
@@ -219,7 +219,7 @@ fn a_clip_group_brings_only_the_clip_effects_the_mixer_reads() {
     let mut e = demo_engine();
     let kick = clips(&e, "Kick")[0].id;
     export(&mut e, &path, &[kick]);
-    let eq = format!("eq.{}", soundcraft_dsp::plugin_info("eq_7band").unwrap().params[0].id);
+    let eq = format!("eq.{}", orion_dsp::plugin_info("eq_7band").unwrap().params[0].id);
     let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let mut effects = serde_json::Map::new();
     effects.insert("gain".into(), json!(1e9));

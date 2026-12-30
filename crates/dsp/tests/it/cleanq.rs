@@ -1,7 +1,7 @@
 //! CleanQ: its drawn response against the design formulas, the sound against the drawn response,
 //! dynamic bands, and hostile settings.
 
-use soundcraft_dsp::{Plugin, cleanq_band_response, cleanq_response, create};
+use orion_dsp::{Plugin, cleanq_band_response, cleanq_response, create};
 
 const SR: f32 = 48_000.0;
 
@@ -192,7 +192,7 @@ fn stacked_boosts_and_hostile_values_stay_finite() {
 
     // Hostile values on every parameter while audio runs, then sane values again: still finite,
     // and the EQ works again.
-    let info = soundcraft_dsp::plugin_info("cleanq").unwrap();
+    let info = orion_dsp::plugin_info("cleanq").unwrap();
     let mut p = cleanq(&BELL_6DB_1K);
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1e30, 1e30, -0.0] {
         for param in info.params {

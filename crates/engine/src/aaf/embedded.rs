@@ -1,4 +1,4 @@
-//! Map a seekable AAF preview onto editable SoundCraft tracks. Selected tracks share complete decoded sources
+//! Map a seekable AAF preview onto editable Orion-Studio tracks. Selected tracks share complete decoded sources
 //! and each edit retains its original source offset. The caller commits the completely built session in one undo step.
 use super::{bad, selection};
 mod level;
@@ -9,13 +9,13 @@ use craft_aaf::{
     time::Tick,
 };
 use level::{Kept, Level, Levels};
-use serde_json::{Value, json};
-use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex, note_long_names, shorten_name, shorten_names};
-use soundcraft_model::{
+use orion_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex, note_long_names, shorten_name, shorten_names};
+use orion_model::{
     ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerId, MarkerKind, MemoryLocation, Session,
     Source, SourceAudio, SourceId, Track, TrackId, TrackKind,
 };
-use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
+use orion_time::{FrameRate, MAX_POSITION, SampleRate, TimeFormat};
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,

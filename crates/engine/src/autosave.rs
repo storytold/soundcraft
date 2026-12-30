@@ -5,8 +5,8 @@ use crate::io::{Recording, followed_from, name_part, open_session_linked, saniti
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use folder::Folder;
-use soundcraft_model::{Session, SourceAudio, SourceId};
-use soundcraft_time::MAX_POSITION;
+use orion_model::{Session, SourceAudio, SourceId};
+use orion_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ impl Autosaver {
             last: None,
             written: Ok(()),
         };
-        let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
+        let thread = std::thread::Builder::new().name("orion-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
         }
@@ -305,7 +305,7 @@ fn lock_new_folder(dir: &Path) -> std::io::Result<std::fs::File> {
     if lock.is_err() {
         let _ = std::fs::remove_dir_all(dir);
     } else if !dir.join(LOCK).is_file() {
-        // Another SoundCraft took it for an empty leftover and deleted it before it was locked.
+        // Another Orion-Studio took it for an empty leftover and deleted it before it was locked.
         return Err(std::io::ErrorKind::NotFound.into());
     }
     lock
@@ -468,7 +468,7 @@ impl Autosave {
             match lock_new_folder(&dir) {
                 Ok(lock) => return Ok(Autosave { dir, lock, copies: BTreeMap::new(), next: 1, recording: false, anchor: None }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                // Another SoundCraft looking for leftovers held the new lock, or deleted the
+                // Another Orion-Studio looking for leftovers held the new lock, or deleted the
                 // still empty folder: take another one.
                 Err(err) if collisions < 20 && matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotFound) => {
                     collisions += 1;
@@ -542,7 +542,7 @@ impl Autosave {
         crate::io::session_size("the autosave", text.len() as u64, true)?;
         let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<()> {
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
-            let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+            let audio = orion_mix::whole(audio).map_err(EngineError::Io)?;
             let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
             create_folder(&audio_dir).and_then(|()| write_synced(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
         };
@@ -876,7 +876,7 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// before a later one couldn't be read) isn't repaired; when a later file of its take is taken,
 /// so is it, and it is returned with the files already placed: it only holds its place in the
 /// take, for the files after it to go where they were recorded. A take file the plan names that
-/// isn't a take SoundCraft recorded, in a folder it records into (for `e`, in its Media
+/// isn't a take Orion-Studio recorded, in a folder it records into (for `e`, in its Media
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
 /// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
 /// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
@@ -890,7 +890,7 @@ fn unfinished_takes(
     s: &Session,
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
-) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
+) -> Option<(Recording, Vec<(orion_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
     let plan = match unfinished_plan(left) {
         Ok(plan) => plan?,
         Err(err) => {
@@ -974,7 +974,7 @@ fn unfinished_takes(
 /// later: the Media Catalog is off, its folder is there but not one of `media` (the connected
 /// Media Folders in use), or its folder isn't connected. `None` when no later recovery can
 /// repair it: its folder is connected and listed, and the file is there but isn't usable (not a
-/// regular file, or not a take SoundCraft recorded, such as one cut short before its header was
+/// regular file, or not a take Orion-Studio recorded, such as one cut short before its header was
 /// whole), so keeping the plan would only ask again at every launch.
 fn why_kept(e: &Engine, file: &Path, media: &[PathBuf], err: &std::io::Error) -> Option<PlanKept> {
     #[cfg(any(unix, windows))]
@@ -1223,7 +1223,7 @@ fn is_take_header(head: &[u8], block: u64, header: impl Fn(u64) -> std::io::Resu
     data_len.filter(|n| block > 0 && n % block == 0).and_then(|n| header(n / block).ok()).is_some_and(|written| written == head)
 }
 
-/// Delete a leftover autosave; `false` when some of it is still there, or another SoundCraft is
+/// Delete a leftover autosave; `false` when some of it is still there, or another Orion-Studio is
 /// recovering it.
 pub fn discard(left: &Leftover) -> bool {
     claim(left).is_ok_and(Claim::discard)
@@ -1615,7 +1615,7 @@ mod tests {
 
     #[test]
     fn unique_folders_are_new_and_owner_only() {
-        let parent = std::env::temp_dir().join(format!("soundcraft-unique-{}", std::process::id()));
+        let parent = std::env::temp_dir().join(format!("orion-unique-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir_all(&parent).unwrap();
         let (a, b) = (create_unique_folder(&parent, "T").unwrap(), create_unique_folder(&parent, "T").unwrap());
@@ -1631,8 +1631,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&parent);
     }
 
+    use orion_model::{ChannelFormat, Clip, FileFormat, TrackKind};
     use serde_json::json;
-    use soundcraft_model::{ChannelFormat, Clip, FileFormat, TrackKind};
 
     /// Recovery loads document edits without re-enabling live inputs from an autosave.
     #[test]
@@ -1670,7 +1670,7 @@ mod tests {
         let left = leftovers(&root);
         let mut seen = std::collections::HashSet::new();
         for _ in 0..3 {
-            for slot in [2, soundcraft_mix::INSTRUMENT_SLOT] {
+            for slot in [2, orion_mix::INSTRUMENT_SLOT] {
                 assert!(seen.insert((slot, e.state_generation(track, slot))), "slot {slot} goes on with the last session's instance");
             }
             recover(&mut e, &left[0]).unwrap();
@@ -1679,7 +1679,7 @@ mod tests {
     }
 
     fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -1803,13 +1803,13 @@ mod tests {
         record(&mut e, 0.5);
         crate::io::save_session(&mut e, &dir.0.join("Old/Song.scraft").to_string_lossy()).unwrap();
         let src = &mut e.session_mut().sources[0];
-        src.path = r"\\localhost\soundcraft-no-share\linked.wav".into();
+        src.path = r"\\localhost\orion-no-share\linked.wav".into();
         src.reference.external = true;
         let id = SourceId(e.session_mut().alloc());
-        e.session_mut().videos.push(soundcraft_model::VideoSource {
+        e.session_mut().videos.push(orion_model::VideoSource {
             id,
             name: "movie".into(),
-            path: r"\\localhost\soundcraft-no-share\movie.mov".into(),
+            path: r"\\localhost\orion-no-share\movie.mov".into(),
             width: 0,
             height: 0,
             frame_rate: 0.0,
@@ -1817,7 +1817,7 @@ mod tests {
             codec: String::new(),
             offline: None,
         });
-        let saved_to = r"\\localhost\soundcraft-no-share\Song.scraft";
+        let saved_to = r"\\localhost\orion-no-share\Song.scraft";
         e.path = Some(saved_to.into());
 
         let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
@@ -1827,7 +1827,7 @@ mod tests {
         let missing = recover(&mut r, &leftovers(&dir.0.join("Autosave"))[0]).unwrap();
         assert_eq!(missing.len(), 2, "{missing:?}");
         let refused = missing.iter().any(|m| m.contains("another computer"));
-        let there = crate::io::stored_path(r"\\localhost\soundcraft-no-share\movie.mov", Path::new(saved_to));
+        let there = crate::io::stored_path(r"\\localhost\orion-no-share\movie.mov", Path::new(saved_to));
         assert_eq!(refused, there.is_err(), "{missing:?}");
 
         // The session file can't be checked, so the recovery has none: another crash before it is
@@ -2084,8 +2084,8 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn recovered_bounce_preserves_the_original_relative_recording() {
+        use orion_model::FileFormat;
         use serde_json::json;
-        use soundcraft_model::FileFormat;
 
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("Project");
@@ -2115,7 +2115,7 @@ mod tests {
         assert_eq!(recovered.session().sources[0].path, "Audio Files/Take.wav");
         let source = &recovered.session().sources[0];
         assert!(!crate::io::linked(source));
-        assert!(soundcraft_mix::streamed(recovered.session().pool.get(source.id).unwrap()).is_none());
+        assert!(orion_mix::streamed(recovered.session().pool.get(source.id).unwrap()).is_none());
         let args = |path: &Path| json!({"path": path, "start": 0, "end": 1024, "replace": true});
         let error = recovered.execute("file.bounce_mix", &args(&take)).unwrap_err();
         assert!(error.to_string().contains("used by session media"), "{error}");
@@ -2133,7 +2133,7 @@ mod tests {
         let (src, audio) = (s.sources[0].clone(), s.pool.get(s.sources[0].id).cloned().unwrap());
         for _ in 0..9 {
             let id = SourceId(s.alloc());
-            s.sources.push(soundcraft_model::Source { id, ..src.clone() });
+            s.sources.push(orion_model::Source { id, ..src.clone() });
             s.pool.insert(id, audio.clone());
         }
         let mut a = Autosave::create(&dir.join("Autosave"), "Song").unwrap();
@@ -2222,7 +2222,7 @@ mod tests {
             use crate::io::Take;
             let mut t = Engine::default();
             let track =
-                soundcraft_model::TrackId(t.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+                orion_model::TrackId(t.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
             let song = dir.join("AUX/Vox.scraft").to_string_lossy().into_owned();
             crate::io::save_session(&mut t, &song).unwrap();
             backdate(Path::new(&song));
@@ -2564,8 +2564,7 @@ mod tests {
         let dir = folder("autosave-take");
         let root = dir.join("Autosave");
         let mut e = Engine::default();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
@@ -2639,7 +2638,7 @@ mod tests {
         let mut e = Engine::default();
         e.execute("session.new", &json!({"name": "AUX"})).unwrap();
         let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
-        let track = soundcraft_model::TrackId(track);
+        let track = orion_model::TrackId(track);
         let take = root.join("AUX/Audio Files/Vox_01.wav");
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 480).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
@@ -2669,7 +2668,7 @@ mod tests {
             let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
             let mut e = Engine::default();
             let track =
-                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+                orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
             let origin = from.map(file);
             let take = take_folder(&root, &e.session().name, origin.as_deref()).join("Vox_01.wav");
             std::fs::create_dir_all(take.parent().unwrap()).unwrap();
@@ -2711,8 +2710,7 @@ mod tests {
         let root = dir.0.join("Autosave");
         let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
         let mut e = Engine::default();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let plan = |folder: &str| {
             let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2753,8 +2751,7 @@ mod tests {
         let root = dir.0.join("Autosave");
         let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
         let mut e = Engine::default();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let plan = |folder: &str| Recording {
             punches: None,
             start: 0,
@@ -2790,8 +2787,7 @@ mod tests {
         let root = dir.0.join("Autosave");
         let file = |folder: &str| dir.0.join(folder).join("Song.scraft").to_string_lossy().into_owned();
         let mut e = Engine::default();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let plan = |folder: &str| {
             let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2886,8 +2882,7 @@ mod tests {
         let dir = folder("autosave-take-files");
         let root = dir.join("Autosave");
         let mut e = Engine::default();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         e.session_mut().timecode_start = 100_000;
         let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
@@ -2927,8 +2922,7 @@ mod tests {
         let dir = folder("autosave-punch-part");
         let root = dir.join("Autosave");
         let mut e = Engine::default();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         let audio = |n: usize| (0..n).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect::<Vec<u8>>();
@@ -2938,7 +2932,7 @@ mod tests {
             punches: None,
             start: 48_000,
             pass: None,
-            punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
+            punch: Some(orion_time::Range::new(48_400, 48_550)),
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
@@ -2973,8 +2967,7 @@ mod tests {
             e
         };
         let mut e = engine();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let take = crate::io::take_into(&media, Path::new("Vox_01.wav"));
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         // The last second of the take isn't in its header yet.
@@ -3039,8 +3032,7 @@ mod tests {
             e
         };
         let mut e = engine();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let take = crate::io::take_into(&media, Path::new("Vox_01.wav"));
         let audio: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
         for (path, part) in [(take.clone(), &audio[..1_200]), (take_part(&take, 2), &audio[1_200..])] {
@@ -3122,7 +3114,7 @@ mod tests {
         };
         let mut e = engine();
         let mut track = |name: &str| {
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap())
+            orion_model::TrackId(e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap())
         };
         let (vox, gtr) = (track("Vox"), track("Gtr"));
         let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
@@ -3188,8 +3180,7 @@ mod tests {
                 e
             };
             let mut e = engine();
-            let vox =
-                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let vox = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
             let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
             let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]);
             let plan = Recording {
@@ -3236,7 +3227,7 @@ mod tests {
             let mut e = Engine::default();
             e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
             let mut track = |name: &str| {
-                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap())
+                orion_model::TrackId(e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap())
             };
             let (vox, gtr) = (track("Vox"), track("Gtr"));
             let audio: Vec<f32> = (0..500).map(|i| i as f32 / 500.0).collect();
@@ -3278,10 +3269,9 @@ mod tests {
         std::fs::create_dir_all(&media).unwrap();
         let mut e = Engine::default();
         e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
-        let vox =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let vox = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
-        for punch in [Some(soundcraft_time::Range::new(5_000, 6_000)), None] {
+        for punch in [Some(orion_time::Range::new(5_000, 6_000)), None] {
             let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
             let plan = Recording {
                 punches: None,
@@ -3314,8 +3304,7 @@ mod tests {
             e
         };
         let mut e = engine();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
         let plan = Recording {
@@ -3360,7 +3349,7 @@ mod tests {
             let root = dir.join("Autosave");
             let mut e = Engine::default();
             let track =
-                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+                orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
             let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(take.parent().unwrap()).unwrap();
             let audio = |n: usize| (0..n).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect::<Vec<u8>>();
@@ -3394,8 +3383,7 @@ mod tests {
         let dir = folder("autosave-hostile-take");
         let root = dir.join("Autosave");
         let mut e = Engine::default();
-        let track =
-            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let track = orion_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let takes = root.join(sanitize_name(&e.session().name)).join("Audio Files");
         std::fs::create_dir_all(&takes).unwrap();
         let wav = [craft_audio::wav_float_header(48_000, 1, 0).unwrap(), vec![0; 4_000]].concat();
@@ -3630,7 +3618,7 @@ mod tests {
         std::fs::remove_file(dir.join(SESSION)).unwrap();
         assert!(leftovers(&root).is_empty());
         assert!(dir.join("Audio Files").is_dir(), "a start keeps it");
-        // The end of `soundcraft-cli mcp`: `Recovery` is dropped.
+        // The end of `orion-cli mcp`: `Recovery` is dropped.
         e.recovery.folder = Some(root.clone());
         e.recovery.keeper = crate::recovery::Keeper::Commands;
         crate::recovery::keep_changes(&mut e);

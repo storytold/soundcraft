@@ -1,10 +1,10 @@
-//! `ClapPlugin`: a loaded CLAP instance behind the safe `soundcraft_dsp::Plugin` trait.
+//! `ClapPlugin`: a loaded CLAP instance behind the safe `orion_dsp::Plugin` trait.
 
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Hosted, Instance, NotePort, PortBuffers, ProcessInput, key_port, main_port};
 use clap_sys::events::{CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
-use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
+use orion_dsp::plugin_activity::{Action, note};
+use orion_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -610,7 +610,7 @@ impl Plugin for ClapPlugin {
         Some(Box::new(ClapEditor { link: self.inst.link(), info: self.info, ids: self.ids.clone(), window }))
     }
 
-    fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
+    fn state_reader(&mut self) -> Option<Box<dyn orion_dsp::PluginStateReader>> {
         let link = self.inst.state_link()?;
         let name = self.info.name;
         Some(Box::new(move || {
@@ -756,7 +756,7 @@ impl PluginEditor for ClapEditor {
         self.link.picture_asked()
     }
 
-    fn picture(&mut self) -> Option<soundcraft_dsp::WindowPicture> {
+    fn picture(&mut self) -> Option<orion_dsp::WindowPicture> {
         self.link.picture()
     }
 

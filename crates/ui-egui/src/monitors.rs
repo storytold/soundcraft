@@ -5,19 +5,19 @@ use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, bold};
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_mix::LiveMidi;
+use orion_model::{Session, TrackId};
+use orion_time::Samples;
 use serde_json::json;
-use soundcraft_mix::LiveMidi;
-use soundcraft_model::{Session, TrackId};
-use soundcraft_time::Samples;
 
 // --- MIDI Input Display
 
 /// "C3 100 · channel 1" of a message.
 fn midi_text(m: &LiveMidi) -> String {
     let what = match m.status >> 4 {
-        0x9 if m.data2 > 0 => crate::localized_format!("{note}, velocity {n}", note = soundcraft_midi::note_name(m.data1), n = m.data2),
-        0x8 | 0x9 => crate::localized_format!("{note} released", note = soundcraft_midi::note_name(m.data1)),
-        0xA => crate::localized_format!("{note}, pressure {n}", note = soundcraft_midi::note_name(m.data1), n = m.data2),
+        0x9 if m.data2 > 0 => crate::localized_format!("{note}, velocity {n}", note = orion_midi::note_name(m.data1), n = m.data2),
+        0x8 | 0x9 => crate::localized_format!("{note} released", note = orion_midi::note_name(m.data1)),
+        0xA => crate::localized_format!("{note}, pressure {n}", note = orion_midi::note_name(m.data1), n = m.data2),
         0xB => format!("CC {} = {}", m.data1, m.data2),
         0xC => crate::localized_format!("Program {n}", n = u32::from(m.data1) + 1),
         0xD => crate::localized_format!("Pressure {n}", n = m.data1),
@@ -165,13 +165,13 @@ pub(crate) fn play_marker(app: &mut SoundApp, ui: &mut Ui, rulers: Rect, x_of: i
 mod tests {
     use super::*;
     use crate::Services;
-    use soundcraft_time::Range;
+    use orion_time::Range;
 
     #[test]
     fn messages_are_said_in_words() {
         let _english = crate::localization::enter(crate::localization::Language::English);
         let m = |status, data1, data2| midi_text(&LiveMidi { status, data1, data2, ..LiveMidi::default() });
-        assert_eq!(m(0x90, 60, 100), format!("{}, velocity 100 · channel 1", soundcraft_midi::note_name(60)));
+        assert_eq!(m(0x90, 60, 100), format!("{}, velocity 100 · channel 1", orion_midi::note_name(60)));
         assert_eq!(m(0xB2, 7, 90), "CC 7 = 90 · channel 3");
         assert_eq!(m(0xE0, 0, 64), "Pitch bend 0 · channel 1");
     }
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn dynamic_transport_plays_from_its_marker_whatever_is_selected() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.run("edit.select", json!({"start": 96_000, "end": 192_000})).unwrap();
         app.run("transport.play_marker", json!({"at": 24_000})).unwrap();
         assert_eq!(play_start(app.engine.session()), None);

@@ -6,9 +6,9 @@ use super::word as tr;
 use super::{Cx, View, pads};
 use crate::SoundApp;
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
+use orion_dsp::plugins::daft_mug::pad_param;
+use orion_model::SourceAudio;
 use serde_json::json;
-use soundcraft_dsp::plugins::daft_mug::pad_param;
-use soundcraft_model::SourceAudio;
 use std::sync::Arc;
 
 const RULER: f32 = 20.0;

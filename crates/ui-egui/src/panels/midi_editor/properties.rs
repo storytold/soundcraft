@@ -2,8 +2,8 @@
 
 use super::Roll;
 use crate::SoundApp;
+use orion_model::ClipId;
 use serde_json::json;
-use soundcraft_model::ClipId;
 
 /// What the window edits. A field is sent only if it differs from what it showed on opening, so a
 /// mixed selection keeps its own values for everything left untouched.
@@ -12,7 +12,7 @@ pub struct NoteProperties {
     /// The notes the window was opened for: it closes if the selection moves on.
     notes: Vec<usize>,
     /// Those notes as they were: an undo or another edit can put other notes at the same indices.
-    originals: Vec<soundcraft_midi::Note>,
+    originals: Vec<orion_midi::Note>,
     shown: Values,
     typed: Values,
 }
@@ -38,7 +38,7 @@ pub(super) fn open(app: &mut SoundApp, g: &Roll<'_>) {
         start,
         pitch: n.pitch,
         velocity: n.velocity,
-        release_velocity: soundcraft_midi::release_velocity(n),
+        release_velocity: orion_midi::release_velocity(n),
         length: n.length,
         channel: n.channel.saturating_add(1),
     };
@@ -49,9 +49,7 @@ pub(super) fn open(app: &mut SoundApp, g: &Roll<'_>) {
 pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
     let Some(mut state) = app.midi.properties.take() else { return };
     let unchanged = match app.engine.session().find_clip(cid).map(|(_, c)| &c.content) {
-        Some(soundcraft_model::ClipContent::Midi { sequence }) => {
-            state.notes.iter().filter_map(|&i| sequence.notes.get(i)).eq(state.originals.iter())
-        }
+        Some(orion_model::ClipContent::Midi { sequence }) => state.notes.iter().filter_map(|&i| sequence.notes.get(i)).eq(state.originals.iter()),
         _ => false,
     };
     if state.notes != app.midi.selected || !unchanged {
@@ -75,10 +73,8 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
                     ui.end_row();
                 };
                 field(ui, crate::localization::text("Start (ticks)"), egui::DragValue::new(&mut v.start).range(0..=i64::MAX));
-                let pitch = egui::DragValue::new(&mut v.pitch)
-                    .range(0..=127)
-                    .custom_formatter(|p, _| soundcraft_midi::note_name(p as u8))
-                    .custom_parser(pitch_of);
+                let pitch =
+                    egui::DragValue::new(&mut v.pitch).range(0..=127).custom_formatter(|p, _| orion_midi::note_name(p as u8)).custom_parser(pitch_of);
                 field(ui, crate::localization::text("Pitch"), pitch);
                 field(ui, crate::localization::text("Velocity"), egui::DragValue::new(&mut v.velocity).range(1..=127));
                 field(ui, crate::localization::text("Release Velocity"), egui::DragValue::new(&mut v.release_velocity).range(0..=127));
@@ -147,7 +143,7 @@ fn apply_values(app: &mut SoundApp, cid: ClipId, state: &NoteProperties) {
 /// The pitch a typed note name (as the field shows it) or MIDI number means.
 pub(super) fn pitch_of(text: &str) -> Option<f64> {
     let text = text.trim();
-    text.parse().ok().or_else(|| (0..=127u8).find(|p| soundcraft_midi::note_name(*p).eq_ignore_ascii_case(text)).map(f64::from))
+    text.parse().ok().or_else(|| (0..=127u8).find(|p| orion_midi::note_name(*p).eq_ignore_ascii_case(text)).map(f64::from))
 }
 
 #[cfg(test)]
@@ -156,7 +152,7 @@ mod tests {
 
     #[test]
     fn a_change_the_engine_refuses_is_said() {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
         let shown = Values { start: 0, pitch: 60, velocity: 100, release_velocity: 64, length: 240, channel: 1 };
         for typed in [Values { velocity: 90, ..shown }, Values { start: 240, ..shown }] {
             app.ui.status.clear();
@@ -169,7 +165,7 @@ mod tests {
     #[test]
     fn a_pitch_is_typed_by_the_name_it_is_shown_with_or_by_its_number() {
         for p in 0..=127u8 {
-            assert_eq!(super::pitch_of(&soundcraft_midi::note_name(p).to_lowercase()), Some(f64::from(p)));
+            assert_eq!(super::pitch_of(&orion_midi::note_name(p).to_lowercase()), Some(f64::from(p)));
             assert_eq!(super::pitch_of(&p.to_string()), Some(f64::from(p)));
         }
         assert_eq!(super::pitch_of("nothing"), None);

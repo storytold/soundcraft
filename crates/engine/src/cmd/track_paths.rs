@@ -3,8 +3,8 @@
 use super::{CommandSpec, bad, has_tracks};
 
 use crate::{Engine, Result, cmd};
+use orion_model::{BusId, Route, Session, Track, TrackId};
 use serde_json::{Value, json};
-use soundcraft_model::{BusId, Route, Session, Track, TrackId};
 use std::collections::{HashMap, HashSet};
 
 /// Returns the track path command specifications exposed to UI and automation clients.
@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn renaming_one_of_two_buses_differing_in_case_to_the_others_name_is_refused() {
         let mut e = Engine::default();
-        let fmt = soundcraft_model::ChannelFormat::Stereo;
+        let fmt = orion_model::ChannelFormat::Stereo;
         let upper = e.session_mut().add_bus("Verb", fmt);
         // `add_bus` refuses a case variant, as a loaded file need not: set the name directly.
         let lower = e.session_mut().add_bus("Other", fmt);
@@ -590,7 +590,7 @@ mod tests {
     /// file gives them makes no sound.
     #[test]
     fn tracks_without_an_audio_path_do_not_use_the_main_output() {
-        use soundcraft_model::{ChannelFormat, Insert, SendSlot, TrackKind};
+        use orion_model::{ChannelFormat, Insert, SendSlot, TrackKind};
         let (mut e, [_, _, verb, vox, pad]) = engine();
         let bus = e.session().bus_by_name("Drums").unwrap().id;
         let extra = [TrackKind::Video, TrackKind::Vca].map(|kind| e.session_mut().add_track(kind, ChannelFormat::Mono, None));

@@ -1,13 +1,13 @@
 //! The status line says what Merge into Stereo could not take over.
 
+use orion_model::{ChannelFormat, TrackKind};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, TrackKind};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 #[test]
 fn merging_into_stereo_says_what_did_not_come_along() {
     for (volume, plugin) in [(-6.0, true), (-6.0, false), (0.0, true), (0.0, false)] {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         let s = app.engine.session_mut();
         let from = s.tracks.iter().find(|t| t.kind == TrackKind::Audio && t.format == ChannelFormat::Mono && !t.clips().is_empty()).unwrap().clone();
         let tracks = ["A", "B"].map(|name| {

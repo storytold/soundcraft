@@ -4,7 +4,7 @@ use super::view::Frame;
 use super::{Document, Tool};
 use crate::SoundApp;
 use egui::{CursorIcon, PointerButton, Pos2, Rect, Response, Ui};
-use soundcraft_dsp::spectral::{Selection, Shape, Spot, alike};
+use orion_dsp::spectral::{Selection, Shape, Spot, alike};
 
 /// A selection being drawn.
 pub(super) struct Drag {

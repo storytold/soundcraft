@@ -4,9 +4,9 @@ use super::{CommandSpec, bad, clip_ids_param, has_selection, str_param};
 
 use super::more_util::{render_stretched, replace_clip};
 use crate::{Engine, Result, cmd};
+use orion_model::{Clip, ClipContent, ClipId, Session, TrackId};
+use orion_time::{Range, Samples};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
-use soundcraft_time::{Range, Samples};
 use std::collections::{HashMap, HashSet};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -244,7 +244,7 @@ fn effects_set(e: &mut Engine, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|(k, v)| v.as_f64().filter(|x| x.is_finite()).map(|x| (k.chars().take(64).collect(), x)))
         .map(|(k, v)| {
-            let v = if k == "gain" { v.clamp(f64::from(soundcraft_dsp::MIN_DB), f64::from(soundcraft_mix::CLIP_FX_MAX_GAIN_DB)) } else { v };
+            let v = if k == "gain" { v.clamp(f64::from(orion_dsp::MIN_DB), f64::from(orion_mix::CLIP_FX_MAX_GAIN_DB)) } else { v };
             (k, v)
         })
         .collect();
@@ -495,7 +495,7 @@ fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, SourceId, TrackKind};
 
     fn engine_with(clips: &[(Samples, Samples, Samples)]) -> (Engine, TrackId, Vec<ClipId>) {
         let mut s = Session::default();
@@ -554,8 +554,8 @@ mod tests {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
         let id = s.new_clip_id();
-        let mut seq = soundcraft_midi::Sequence::default();
-        seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 240 });
+        let mut seq = orion_midi::Sequence::default();
+        seq.notes.push(orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 240 });
         crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 100, seq));
         s.edit.selected_tracks = vec![t];
         (Engine::new(s), t, id)
@@ -656,8 +656,8 @@ mod tests {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
         let id = s.new_clip_id();
-        let mut seq = soundcraft_midi::Sequence::default();
-        seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 240 });
+        let mut seq = orion_midi::Sequence::default();
+        seq.notes.push(orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 240 });
         crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 101, seq));
         let mut e = Engine::new(s);
         e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
@@ -673,9 +673,9 @@ mod tests {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
         let id = s.new_clip_id();
-        let mut seq = soundcraft_midi::Sequence::default();
+        let mut seq = orion_midi::Sequence::default();
         for start in [0, 960] {
-            seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
+            seq.notes.push(orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
         }
         crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 48_001, seq));
         let mut e = Engine::new(s);
@@ -693,9 +693,9 @@ mod tests {
             let mut s = Session::default();
             let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
             let id = s.new_clip_id();
-            let mut seq = soundcraft_midi::Sequence::default();
+            let mut seq = orion_midi::Sequence::default();
             for start in [0, 960] {
-                seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
+                seq.notes.push(orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
             }
             crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 48_000, seq));
             let mut e = Engine::new(s);
@@ -848,7 +848,7 @@ mod tests {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; length]] };
-        let src = crate::io::add_source(&mut s, "steady", buf, None, soundcraft_model::FileFormat::Wav);
+        let src = crate::io::add_source(&mut s, "steady", buf, None, orion_model::FileFormat::Wav);
         let id = s.new_clip_id();
         crate::edit::place_clip(&mut s, t, Clip::audio(id, "steady", src, 0, 0, length as Samples));
         (Engine::new(s), t, id)
@@ -859,7 +859,7 @@ mod tests {
     }
 
     fn loudest(e: &Engine, t: TrackId) -> f32 {
-        soundcraft_mix::render_clips(e.session(), t, Range::new(0, 400_000)).iter().flatten().fold(0.0, |m, x| m.max(x.abs()))
+        orion_mix::render_clips(e.session(), t, Range::new(0, 400_000)).iter().flatten().fold(0.0, |m, x| m.max(x.abs()))
     }
 
     #[test]
@@ -1010,7 +1010,7 @@ mod tests {
             let clips = ids(&e, t);
             let before = spans(&e, t);
             let quietest = |e: &Engine| {
-                let out = soundcraft_mix::render_clips(e.session(), t, soundcraft_time::Range::new(90_000, 102_000));
+                let out = orion_mix::render_clips(e.session(), t, orion_time::Range::new(90_000, 102_000));
                 out[0].iter().fold(f32::MAX, |m, x| m.min(x.abs()))
             };
             let level = quietest(&e);
@@ -1128,7 +1128,7 @@ mod tests {
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let loud = |i: usize| if (i / 24_000).is_multiple_of(2) { 0.5 } else { 0.0 };
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![(0..192_000).map(loud).collect()] };
-        let src = crate::io::add_source(&mut s, "gaps", buf, None, soundcraft_model::FileFormat::Wav);
+        let src = crate::io::add_source(&mut s, "gaps", buf, None, orion_model::FileFormat::Wav);
         let id = s.new_clip_id();
         crate::edit::place_clip(&mut s, t, Clip::audio(id, "gaps", src, 0, 0, 192_000));
         let mut e = Engine::new(s);
@@ -1274,7 +1274,7 @@ mod tests {
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let tone: Vec<f32> = (0..12_000).map(|i| (i as f32 * 0.07).sin() * 0.5).collect();
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-        let src = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_model::FileFormat::Wav);
+        let src = crate::io::add_source(&mut s, "tone", buf, None, orion_model::FileFormat::Wav);
         let id = s.new_clip_id();
         let mut c = Clip::audio(id, "tone", src, 0, 0, 18_000);
         c.stretch = 1.5;
@@ -1307,7 +1307,7 @@ mod tests {
                 let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
                 let tone: Vec<f32> = (0..9_600).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
                 let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-                let src = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_model::FileFormat::Wav);
+                let src = crate::io::add_source(&mut s, "tone", buf, None, orion_model::FileFormat::Wav);
                 let id = s.new_clip_id();
                 crate::edit::place_clip(&mut s, t, Clip::audio(id, "tone", src, 0, 0, 9_600));
                 s.edit.selected_clips = vec![id];
@@ -1318,12 +1318,12 @@ mod tests {
                     e.execute("clip.effects_set", &json!({"clip": id.0, "params": {"gain": 3.0}})).unwrap();
                 }
                 let range = e.session().find_clip(id).unwrap().1.range();
-                let before = soundcraft_mix::render_clips(e.session(), t, range);
+                let before = orion_mix::render_clips(e.session(), t, range);
                 e.execute(command, &json!({"clip": id.0})).unwrap();
                 let c = e.session().find_clip(id).unwrap().1.clone();
                 assert!((c.stretch - 1.0).abs() < 1e-9, "{command} ratio {ratio} left stretch {}", c.stretch);
                 assert_eq!(c.gain_db, 0.0);
-                let after = soundcraft_mix::render_clips(e.session(), t, range);
+                let after = orion_mix::render_clips(e.session(), t, range);
                 let diff = max_abs_diff(&before, &after);
                 assert!(diff < 1e-5, "{command} ratio {ratio} changed the audio by {diff}");
                 if ratio < 1.0 {
@@ -1338,7 +1338,7 @@ mod tests {
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let tone: Vec<f32> = (0..9_600).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-        let src = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_model::FileFormat::Wav);
+        let src = crate::io::add_source(&mut s, "tone", buf, None, orion_model::FileFormat::Wav);
         let id = s.new_clip_id();
         crate::edit::place_clip(&mut s, t, Clip::audio(id, "tone", src, 0, 0, 9_600));
         s.edit.selected_clips = vec![id];
@@ -1346,12 +1346,12 @@ mod tests {
         e.execute("clip.elastic_properties", &json!({"clip": id.0, "ratio": 0.5})).unwrap();
         e.execute("clip.gain", &json!({"clip": id.0, "db": -6.0})).unwrap();
         let range = e.session().find_clip(id).unwrap().1.range();
-        let before = soundcraft_mix::render_clips(e.session(), t, range);
+        let before = orion_mix::render_clips(e.session(), t, range);
         e.execute("clip.gain_render", &json!({"clip": id.0})).unwrap();
         let c = e.session().find_clip(id).unwrap().1.clone();
         assert_eq!(c.length, 9_600);
         assert!((c.stretch - 1.0).abs() < 1e-9);
-        let after = soundcraft_mix::render_clips(e.session(), t, range);
+        let after = orion_mix::render_clips(e.session(), t, range);
         assert!(max_abs_diff(&before, &after) < 1e-5);
     }
 
@@ -1366,17 +1366,17 @@ mod tests {
             let mut s = Session::default();
             let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
             let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4_800]] };
-            let src = crate::io::add_source(&mut s, "steady", buf, None, soundcraft_model::FileFormat::Wav);
+            let src = crate::io::add_source(&mut s, "steady", buf, None, orion_model::FileFormat::Wav);
             let id = s.new_clip_id();
             crate::edit::place_clip(&mut s, t, Clip::audio(id, "steady", src, 0, 0, 4_800));
             let mut e = Engine::new(s);
             e.execute("clip.effects_set", &json!({"clip": id.0, "params": {"gain": -6.0}})).unwrap();
-            let range = soundcraft_time::Range::new(0, 4_800);
-            let before = soundcraft_mix::render_clips(e.session(), t, range);
+            let range = orion_time::Range::new(0, 4_800);
+            let before = orion_mix::render_clips(e.session(), t, range);
             params["clips"] = json!([id.0]);
             e.execute(command, &params).unwrap();
             assert_ne!(e.session().track(t).unwrap().clips()[0].source(), Some(src), "{command} {params} makes new audio");
-            let after = soundcraft_mix::render_clips(e.session(), t, range);
+            let after = orion_mix::render_clips(e.session(), t, range);
             let diff = max_abs_diff(&before, &after);
             assert!(diff < 1e-5, "{command} {params} changed the audio by {diff}");
             assert!(e.session().edit.values.contains_key(&format!("clip_fx.{}.gain", id.0)), "{command} {params}: the clip has its effects");

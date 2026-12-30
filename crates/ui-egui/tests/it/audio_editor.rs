@@ -5,15 +5,15 @@ use craft_audio::AudioBuffer;
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackKind};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, TrackKind};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 const RATE: usize = 48_000;
 
 /// The window over a clip of four seconds with a hit near each half second.
 fn harness() -> (Harness<'static, SoundApp>, u64) {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let s = app.engine.session_mut();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Drums"));
     let mut sound = vec![0.0_f32; 4 * RATE];
@@ -24,15 +24,15 @@ fn harness() -> (Harness<'static, SoundApp>, u64) {
         }
     }
     let buffer = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![sound] };
-    let source = soundcraft_engine::io::add_source(s, "drums.wav", buffer, None, FileFormat::Wav);
+    let source = orion_engine::io::add_source(s, "drums.wav", buffer, None, FileFormat::Wav);
     let id = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Drums", source, 0, 0, 4 * RATE as i64));
+    orion_engine::edit::place_clip(s, track, Clip::audio(id, "Drums", source, 0, 0, 4 * RATE as i64));
     app.run("edit.select", json!({"clips": [id.0]})).unwrap();
     app.run("view.grid", json!({"value": "1/4"})).unwrap();
     app.run("window.audio_editor", json!({})).unwrap();
     app.run("ui.audio_editor", json!({"zero": false})).unwrap();
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1700.0, 1050.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -56,7 +56,7 @@ fn clip(h: &Harness<'_, SoundApp>, id: u64) -> Clip {
 
 /// A place in the waveform: seconds into the session, and 0 (the bottom) to 1.
 fn place(h: &mut Harness<'_, SoundApp>, at: f64, up: f32) -> Pos2 {
-    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-audio-wave"))).unwrap();
+    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("orion-audio-wave"))).unwrap();
     let view = state(h)["view"].clone();
     let (from, to) = (view[0].as_f64().unwrap(), view[1].as_f64().unwrap());
     egui::pos2(r.min.x + r.width() * ((at * RATE as f64 - from) / (to - from)) as f32, r.max.y - r.height() * up)
@@ -139,7 +139,7 @@ fn a_part_is_selected_cut_pasted_and_taken_back() {
 #[test]
 fn fades_and_volume_points_are_drawn_with_the_pointer() {
     let (mut h, id) = harness();
-    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("soundcraft-audio-wave"))).unwrap();
+    let r: Rect = h.ctx.data(|d| d.get_temp(egui::Id::unique("orion-audio-wave"))).unwrap();
     let top = |p: Pos2| egui::pos2(p.x, r.min.y + 6.0);
     let (a, b) = (place(&mut h, 0.0, 1.0), place(&mut h, 0.5, 1.0));
     drag(&mut h, top(a), top(b));
@@ -241,7 +241,7 @@ fn an_attack_is_dragged_elsewhere_and_the_others_stay() {
     attacks(&mut h);
     let sound = |h: &Harness<'_, SoundApp>| {
         let s = h.state().engine.session();
-        soundcraft_mix::render_clips(s, s.tracks[0].id, soundcraft_time::Range::new(0, 4 * RATE as i64)).swap_remove(0)
+        orion_mix::render_clips(s, s.tracks[0].id, orion_time::Range::new(0, 4 * RATE as i64)).swap_remove(0)
     };
     // The first loud sample from a time on.
     let next =
@@ -330,10 +330,10 @@ fn the_song_tempo_window_finds_the_tempo_and_puts_the_session_on_it() {
         }
     }
     let buffer = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![sound] };
-    let source = soundcraft_engine::io::add_source(s, "song.wav", buffer, None, FileFormat::Wav);
+    let source = orion_engine::io::add_source(s, "song.wav", buffer, None, FileFormat::Wav);
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Song"));
     let song = s.new_clip_id();
-    soundcraft_engine::edit::place_clip(s, track, Clip::audio(song, "Song", source, 0, 0, 24 * RATE as i64));
+    orion_engine::edit::place_clip(s, track, Clip::audio(song, "Song", source, 0, 0, 24 * RATE as i64));
     app.run("edit.select", json!({"clips": [song.0]})).unwrap();
     app.run("window.song_tempo", json!({})).unwrap();
     let look = |h: &mut Harness<'_, SoundApp>| h.state_mut().run("ui.song_tempo", json!({})).unwrap();

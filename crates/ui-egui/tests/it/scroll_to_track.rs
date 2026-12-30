@@ -3,18 +3,18 @@
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{Services, SoundApp, menus};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 /// Twenty tracks, more than fit in the window, with the dialog open. The third one is called "Take 15".
 fn dialog() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for i in 1..=20 {
         let name = if i == 3 { "Take 15".into() } else { format!("T{i:02}") };
         app.run("track.new", json!({"name": name})).unwrap();
     }
     menus::invoke_menu(&mut app, "track.scroll_to", "Track > Scroll to Track...");
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1400.0, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -150,7 +150,7 @@ fn the_list_follows_a_choice_that_moved_to_another_row() {
 
 #[test]
 fn a_session_without_tracks_says_so_instead_of_opening_an_empty_list() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     menus::invoke_menu(&mut app, "track.scroll_to", "Track > Scroll to Track...");
     assert!(app.dialogs.open.is_none());
     assert!(app.ui.status.contains("no tracks"), "{}", app.ui.status);

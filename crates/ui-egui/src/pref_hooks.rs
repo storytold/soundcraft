@@ -1,8 +1,8 @@
 //! What the preferences (Setup › Preferences) change in the app's own commands and windows. Those that change an engine
 //! command are in the engine, and those of one window beside what they change.
 
+use orion_model::TrackId;
 use serde_json::{Value, json};
-use soundcraft_model::TrackId;
 
 use crate::SoundApp;
 use crate::localization::text;
@@ -103,7 +103,7 @@ pub(crate) fn follow(app: &mut SoundApp, ctx: &egui::Context) {
     }
     crate::meter_look::follow(&app.engine.prefs);
     VELOCITY_COLORS.set(app.engine.prefs.on("note_velocity_colors"));
-    soundcraft_midi::set_middle_c(3 + app.engine.prefs.choice("middle_c") as i32);
+    orion_midi::set_middle_c(3 + app.engine.prefs.choice("middle_c") as i32);
     tool_tips(app, ctx);
     let recording = app.engine.transport.recording;
     if std::mem::replace(&mut app.followed.recording, recording) && !recording {
@@ -216,7 +216,7 @@ fn write_backup(app: &SoundApp, path: &std::path::Path, kept: usize) -> Result<(
     let next = have.last().map_or(1, |(n, _)| n.saturating_add(1));
     let name = path.file_stem().and_then(std::ffi::OsStr::to_str).ok_or("the session's file has no name")?;
     let to = path.with_file_name(format!("{name}.backup-{next:03}.scraft"));
-    soundcraft_engine::io::save_copy(&app.engine, &to.to_string_lossy()).map_err(|e| e.to_string())?;
+    orion_engine::io::save_copy(&app.engine, &to.to_string_lossy()).map_err(|e| e.to_string())?;
     for (_, old) in have.iter().take((have.len() + 1).saturating_sub(kept.max(1))) {
         std::fs::remove_file(old).map_err(|e| e.to_string())?;
     }
@@ -234,10 +234,10 @@ pub fn write_backup_for_test(app: &SoundApp) {
 /// `ui.preference`: `{name, value?}` reads or sets one preference; without a name, every one is read.
 pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let Some(name) = p.get("name").and_then(Value::as_str) else {
-        let all = soundcraft_engine::prefs::PREFS.iter().map(|p| (p.key.to_string(), json!(app.ui.prefs.number(p.key))));
+        let all = orion_engine::prefs::PREFS.iter().map(|p| (p.key.to_string(), json!(app.ui.prefs.number(p.key))));
         return Ok(Value::Object(all.collect()));
     };
-    if soundcraft_engine::prefs::pref(name).is_none() {
+    if orion_engine::prefs::pref(name).is_none() {
         return Err(format!("no preference `{name}`"));
     }
     if let Some(value) = p.get("value") {
@@ -271,7 +271,7 @@ pub(crate) fn act(app: &mut SoundApp, act: Act) {
         Act::SaveLogs => crate::services::save_logs(app),
         Act::ResetMeters => {
             for key in ["meters_linked", "track_meters", "master_meters", "meter_decay", "meter_high", "meter_low", "peak_hold", "clip_hold"] {
-                if let Some(p) = soundcraft_engine::prefs::pref(key) {
+                if let Some(p) = orion_engine::prefs::pref(key) {
                     app.ui.prefs.set(key, p.default());
                 }
             }

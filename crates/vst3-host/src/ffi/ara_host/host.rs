@@ -3,7 +3,7 @@
 use super::api;
 use super::api::{Bool, FALSE, Ref, Str, TRUE};
 use super::read_string;
-use soundcraft_dsp::ara::{AraAudio, AraMeter, AraRequest, AraTempo};
+use orion_dsp::ara::{AraAudio, AraMeter, AraRequest, AraTempo};
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};

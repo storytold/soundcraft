@@ -5,14 +5,14 @@ use super::{CommandSpec, bad, has_selection, has_tracks, range_param, str_param,
 use super::insert_sections::{FURTHER_SECTIONS, SECTION_SLOTS};
 use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
-use serde_json::{Value, json};
-use soundcraft_dsp::Category;
-use soundcraft_midi::CtrlKind;
-use soundcraft_model::{
+use orion_dsp::Category;
+use orion_midi::CtrlKind;
+use orion_model::{
     AutoParam, AutomationLane, AutomationMode, AutomationPoint, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, SourceId,
     Track, TrackId, TrackKind,
 };
-use soundcraft_time::Samples;
+use orion_time::Samples;
+use serde_json::{Value, json};
 
 /// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
 /// until it is coalesced into the volume lane.
@@ -20,7 +20,7 @@ pub fn trim_param() -> AutoParam {
     AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }
 }
 
-const PRESET_FORMAT: &str = "soundcraft-track-preset";
+const PRESET_FORMAT: &str = "orion-track-preset";
 
 /// Bypass Inserts for the insert sections after F-J, as many as the insert slots fill.
 fn further_bypass_sections() -> impl Iterator<Item = CommandSpec> {
@@ -310,7 +310,7 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let pads: serde_json::Map<String, Value> = tr
         .instrument
         .iter()
-        .flat_map(soundcraft_mix::pads::pad_sources)
+        .flat_map(orion_mix::pads::pad_sources)
         .map(|id| (id.0.to_string(), describe_source(e, id, SAMPLE, &mut incomplete)))
         .collect();
     // One per insert slot, null where the slot plays no source.
@@ -399,10 +399,10 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let text = crate::io::read_text(&path)?;
     let v: Value = serde_json::from_str(&text).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
-    if v.get("format").and_then(Value::as_str) != Some(PRESET_FORMAT) {
+    if !crate::cmd::is_format(&v, PRESET_FORMAT) {
         return Err(EngineError::Io(format!("{path}: not an Orion-Studio track preset")));
     }
-    let mut mixer: soundcraft_model::Mixer =
+    let mut mixer: orion_model::Mixer =
         serde_json::from_value(v.get("mixer").cloned().unwrap_or(Value::Null)).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     mixer.sanitize();
     // An explicit null is a track with no instrument; anything else must read as one, or nothing changes.
@@ -437,9 +437,7 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
     }
     if let Some(ins) = instrument.as_mut().filter(|_| taken) {
-        soundcraft_mix::pads::remap_pads(ins, |id| {
-            found_or_missing(e, v.get("pad_samples").and_then(|p| p.get(id.0.to_string())), SAMPLE, &mut missing)
-        });
+        orion_mix::pads::remap_pads(ins, |id| found_or_missing(e, v.get("pad_samples").and_then(|p| p.get(id.0.to_string())), SAMPLE, &mut missing));
     }
     // The same for the impulse response of each reverb in the insert slots, which every destination takes.
     let described = v.get("insert_samples");
@@ -458,7 +456,7 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
-            let at = |m: &soundcraft_model::Mixer, i: usize| m.inserts.get(i).cloned().flatten();
+            let at = |m: &orion_model::Mixer, i: usize| m.inserts.get(i).cloned().flatten();
             replaced.extend((0..slots).filter(|&i| at(&tr.mixer, i) != at(&mixer, i)).map(|i| (*t, i)));
             // What the preset takes out of a slot takes its automation along, as when it is removed or replaced there.
             for i in 0..slots {
@@ -467,7 +465,7 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
             for i in 0..tr.mixer.sends.len() {
-                let used = |m: &soundcraft_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
+                let used = |m: &orion_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
                 if used(&tr.mixer) && !used(&mixer) && super::mix::empty_send_slot(tr, i) {
                     emptied_sends.push((*t, i));
                 }
@@ -487,7 +485,7 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             // Instrument and MIDI tracks both play `Track::instrument` from their notes.
             if takes_from(tr.kind) {
                 if tr.instrument != instrument {
-                    replaced.push((*t, soundcraft_mix::INSTRUMENT_SLOT));
+                    replaced.push((*t, orion_mix::INSTRUMENT_SLOT));
                 }
                 super::instrument::fill_slot(tr, instrument.clone());
             }
@@ -541,7 +539,7 @@ fn found_or_missing(e: &mut Engine, saved: Option<&Value>, unnamed: &str, missin
         Some((id, audio)) => {
             // What is known of the file goes with the audio, so the next preset doesn't read it again.
             // Streamed audio is at its file's own rate, so what was just read says it.
-            let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
+            let streamed = e.session().pool.get(id).is_some_and(|a| orion_mix::streamed(a).is_some());
             let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
             e.session_mut().pool.insert(id, audio);
             if let Some(file) = file {
@@ -554,7 +552,7 @@ fn found_or_missing(e: &mut Engine, saved: Option<&Value>, unnamed: &str, missin
 }
 
 /// A source of the session, with its audio in memory.
-type FoundAudio = (SourceId, std::sync::Arc<soundcraft_model::SourceAudio>);
+type FoundAudio = (SourceId, std::sync::Arc<orion_model::SourceAudio>);
 
 /// The source in `e`'s session with the audio `saved` describes ([`describe_source`]).
 fn find_source(e: &Engine, saved: &Value) -> Option<FoundAudio> {
@@ -592,10 +590,10 @@ fn audio_fingerprint(channels: &[Vec<f32>], sample_rate: u32) -> String {
 
 /// The sources in `s` with audio of `channels` channels and a length in frames that `fits`: those in
 /// memory first, then those the session streams, whose file has to be read to know their samples.
-fn sources_of_size(s: &Session, channels: usize, fits: impl Fn(usize) -> bool) -> Vec<(SourceId, &std::sync::Arc<soundcraft_model::SourceAudio>)> {
+fn sources_of_size(s: &Session, channels: usize, fits: impl Fn(usize) -> bool) -> Vec<(SourceId, &std::sync::Arc<orion_model::SourceAudio>)> {
     let audio = s.sources.iter().filter_map(|x| Some((x.id, s.pool.get(x.id)?)));
-    let mut found: Vec<_> = audio.filter(|(_, a)| a.buffer.channels.len() == channels && fits(soundcraft_mix::source_frames(a))).collect();
-    found.sort_by_key(|(_, a)| soundcraft_mix::streamed(a).is_some());
+    let mut found: Vec<_> = audio.filter(|(_, a)| a.buffer.channels.len() == channels && fits(orion_mix::source_frames(a))).collect();
+    found.sort_by_key(|(_, a)| orion_mix::streamed(a).is_some());
     found
 }
 
@@ -607,12 +605,12 @@ fn find_audio(e: &Engine, want: &str, frames: usize, channels: usize) -> Option<
 
 /// `a`, source `id`'s audio, in memory if it has fingerprint `want`. Audio the session streams is read for it, and
 /// read again only when it is the one: its fingerprint is kept (`Engine::streamed_audio`).
-fn whole_if(e: &Engine, id: SourceId, a: &std::sync::Arc<soundcraft_model::SourceAudio>, want: &str) -> Option<FoundAudio> {
-    let streamed = soundcraft_mix::streamed(a).is_some();
+fn whole_if(e: &Engine, id: SourceId, a: &std::sync::Arc<orion_model::SourceAudio>, want: &str) -> Option<FoundAudio> {
+    let streamed = orion_mix::streamed(a).is_some();
     if streamed && e.streamed_audio.borrow().get(&id).and_then(|k| k.of(a)).is_some_and(|k| k != want) {
         return None;
     }
-    let all = soundcraft_mix::whole(a).ok()?;
+    let all = orion_mix::whole(a).ok()?;
     let got = audio_fingerprint(&all.buffer.channels, all.buffer.sample_rate);
     let found = got == want;
     if streamed {
@@ -625,17 +623,17 @@ fn whole_if(e: &Engine, id: SourceId, a: &std::sync::Arc<soundcraft_model::Sourc
 /// same audio. The weak reference keeps the audio from being changed in place or its memory reused,
 /// and doesn't keep the samples alive.
 pub(crate) struct Known<T> {
-    played: std::sync::Weak<soundcraft_model::SourceAudio>,
+    played: std::sync::Weak<orion_model::SourceAudio>,
     what: T,
 }
 
 impl<T> Known<T> {
-    fn new(audio: &std::sync::Arc<soundcraft_model::SourceAudio>, what: T) -> Known<T> {
+    fn new(audio: &std::sync::Arc<orion_model::SourceAudio>, what: T) -> Known<T> {
         Known { played: std::sync::Arc::downgrade(audio), what }
     }
 
     /// What is known, if it is about `audio`.
-    fn of(&self, audio: &std::sync::Arc<soundcraft_model::SourceAudio>) -> Option<&T> {
+    fn of(&self, audio: &std::sync::Arc<orion_model::SourceAudio>) -> Option<&T> {
         std::ptr::eq(self.played.as_ptr(), std::sync::Arc::as_ptr(audio)).then_some(&self.what)
     }
 }
@@ -654,7 +652,7 @@ pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u
 /// from it before resampling it to the session's rate into the pool, as the pool holds it now. A
 /// preset saved later needs no second decode of the file. What was kept for audio that Undo can
 /// still bring back stays.
-pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, identity: (String, u64, u32)) {
+pub(crate) fn remember_file_audio(e: &Engine, id: orion_model::SourceId, identity: (String, u64, u32)) {
     let Some(played) = e.session().pool.get(id) else { return };
     let mut kept = e.file_audio.borrow_mut();
     let kept = kept.entry(id).or_default();
@@ -663,7 +661,7 @@ pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, id
 }
 
 /// The identity kept for source `id`'s file, if it is about the audio the pool holds now.
-fn known_file_audio(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+fn known_file_audio(e: &Engine, id: orion_model::SourceId) -> Option<(String, u64, u32)> {
     let played = e.session().pool.get(id)?;
     e.file_audio.borrow().get(&id)?.iter().find_map(|k| k.of(played)).cloned()
 }
@@ -671,12 +669,12 @@ fn known_file_audio(e: &Engine, id: soundcraft_model::SourceId) -> Option<(Strin
 /// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not
 /// resampled, so the same file gives the same one in a session at any rate; with that audio's
 /// length in frames and its rate. None where the file can't be read or decoded, or no longer holds
-/// the audio the session plays from it: the file may have been edited outside SoundCraft since the
+/// the audio the session plays from it: the file may have been edited outside Orion-Studio since the
 /// session loaded it, so it counts only while it still decodes, at the session's rate, to exactly
 /// the samples in the pool. Found once for the audio in the pool (or kept when a sampler loaded
 /// it, [`remember_file_audio`]) and kept for that audio, so saving and loading presets doesn't
 /// decode the file each time, and the file edited later doesn't change what that audio was.
-fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+fn file_fingerprint(e: &Engine, id: orion_model::SourceId) -> Option<(String, u64, u32)> {
     if let Some(known) = known_file_audio(e, id) {
         return Some(known);
     }
@@ -686,7 +684,7 @@ fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(Strin
 }
 
 /// [`file_fingerprint`], reading and decoding the file.
-fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+fn read_file_fingerprint(e: &Engine, id: orion_model::SourceId) -> Option<(String, u64, u32)> {
     let s = e.session();
     let src = s.sources.iter().find(|x| x.id == id)?;
     let audio = s.pool.get(id)?;
@@ -699,14 +697,14 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     let (_, buf) = craft_audio::decode(&bytes, ext.as_deref()).ok()?;
     let frames = buf.frames() as u64;
     let at = s.sample_rate.hz();
-    if buf.channels.len() != audio.buffer.channels.len() || !same_length(frames, buf.sample_rate, soundcraft_mix::source_frames(audio) as u64, at) {
+    if buf.channels.len() != audio.buffer.channels.len() || !same_length(frames, buf.sample_rate, orion_mix::source_frames(audio) as u64, at) {
         return None;
     }
-    let audio = soundcraft_mix::whole(audio).ok()?;
+    let audio = orion_mix::whole(audio).ok()?;
     let played = &audio.buffer.channels;
     // Converted to the session's rate the way loading it was (`io::at_rate`, `io::add_source`).
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
-        same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
+        same_samples(&orion_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
     } else {
         same_samples(&buf.channels, played)
     };
@@ -732,11 +730,11 @@ fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usi
     let s = e.session();
     let at_rate = s.sample_rate.hz();
     sources_of_size(s, channels, |n| same_length(frames, rate, n as u64, at_rate)).into_iter().find_map(|(id, a)| {
-        if soundcraft_mix::streamed(a).is_some() {
+        if orion_mix::streamed(a).is_some() {
             return whole_if(e, id, a, want);
         }
         (file_fingerprint(e, id)?.0 == want).then_some(())?;
-        Some((id, soundcraft_mix::whole(a).ok()?))
+        Some((id, orion_mix::whole(a).ok()?))
     })
 }
 
@@ -749,7 +747,7 @@ fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> 
             .iter()
             .enumerate()
             .filter_map(|(i, x)| x.as_ref().map(|ins| (i, ins)))
-            .filter(|(i, ins)| pick(*i, soundcraft_dsp::plugin_info(&ins.plugin).map(|info| info.category)))
+            .filter(|(i, ins)| pick(*i, orion_dsp::plugin_info(&ins.plugin).map(|info| info.category)))
             .map(|(i, _)| i)
             .collect()
     };
@@ -1480,7 +1478,7 @@ mod tests {
         let (seq, vox, dest) = (id(&e, "Seq"), id(&e, "Vox"), id(&e, "Dest"));
         e.execute("mix.instrument", &json!({"track": seq.0, "plugin": "sampler"})).unwrap();
         // A sample this session doesn't hold, so no destination here can find it.
-        e.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(soundcraft_model::SourceId(9_999));
+        e.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(orion_model::SourceId(9_999));
         e.execute("track.save_preset", &json!({"path": path, "track": seq.0})).unwrap();
         let r = e.execute("track.load_preset", &json!({"path": path, "tracks": [vox.0]})).unwrap();
         assert!(r.get("missing_samples").is_none() && r.get("warning").is_none(), "an audio track takes no instrument: {r}");
@@ -1544,7 +1542,7 @@ mod tests {
         let sound = |e: &Engine, playlist: usize| {
             let mut s = e.session().clone();
             s.track_mut(keys).unwrap().active_playlist = playlist;
-            soundcraft_mix::render_range(&s, soundcraft_time::Range::new(start, start + 96_000), 512)
+            orion_mix::render_range(&s, orion_time::Range::new(start, start + 96_000), 512)
         };
         let plain = sound(&e, 0);
         e.execute("event.midi_rtp", &json!({"transpose": 7, "velocity": -20, "duration": 38, "delay": 100})).unwrap();
@@ -1559,7 +1557,7 @@ mod tests {
     fn a_written_transposition_moves_the_pressure_of_a_key_with_its_note() {
         let mut e = crate::demo::demo_engine();
         let keys = e.session().track_by_name("Keys").unwrap().id;
-        let pressure = |tick, key| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::PolyPressure(key), value: 90 };
+        let pressure = |tick, key| orion_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::PolyPressure(key), value: 90 };
         let clip = &mut e.session_mut().track_mut(keys).unwrap().playlist_mut().unwrap().clips[0];
         let ClipContent::Midi { sequence } = &mut clip.content else { panic!() };
         // One that a start trim has hidden is there too: its note may come back.
@@ -1578,7 +1576,7 @@ mod tests {
 
     #[test]
     fn rtp_delay_shifts_controller_events() {
-        use soundcraft_midi::CtrlEvent;
+        use orion_midi::CtrlEvent;
         let mut e = crate::demo::demo_engine();
         let keys = e.session().track_by_name("Keys").unwrap().id;
         let s = e.session_mut();

@@ -1,6 +1,6 @@
+use orion_engine::Engine;
+use orion_model::{ChannelFormat, Session, TrackKind};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Session, TrackKind};
 
 fn engine_with_keys() -> Engine {
     let mut session = Session::default();

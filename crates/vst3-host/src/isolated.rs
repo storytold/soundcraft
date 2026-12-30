@@ -35,7 +35,7 @@ pub const WORKER_ARG: &str = "--plugin-scan-worker";
 /// The format word after [`WORKER_ARG`] that this crate answers.
 const FORMAT: &str = "vst3";
 /// Marks the result line, so whatever a plugin prints to standard output is ignored.
-const RESULT_PREFIX: &str = "SOUNDCRAFT-PLUGIN-SCAN ";
+const RESULT_PREFIX: &str = "ORION-PLUGIN-SCAN ";
 /// A helper still running after this is killed and its file skipped. Generous on purpose: some
 /// plugins show a licence or activation dialog while they load and wait for it to be answered.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -903,7 +903,7 @@ mod tests {
             name: id.into(),
             vendor: String::new(),
             version: String::new(),
-            category: soundcraft_dsp::Category::Other,
+            category: orion_dsp::Category::Other,
             is_instrument: false,
             ara: false,
             path: path.to_path_buf(),
@@ -1037,7 +1037,7 @@ mod tests {
             CacheEntry { path: NativePath("b.vst3".into()), stamp: Stamp { size: 3, modified_ns: 4 }, outcome: Outcome::TimedOut },
             CacheEntry { path: NativePath("c.vst3".into()), stamp: Stamp { size: 5, modified_ns: 6 }, outcome: Outcome::Found(Vec::new()) },
         ];
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-cache-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-cache-{}", std::process::id()));
         let file = d.join("vst3-scan.json");
         write_cache(&file, entries);
         let back = read_cache(&file);
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn a_damaged_or_older_cache_is_ignored() {
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-badcache-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-badcache-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let file = d.join("vst3-scan.json");
         std::fs::write(&file, "{not json").unwrap();
@@ -1082,14 +1082,14 @@ mod tests {
     #[test]
     fn an_answer_is_used_while_another_process_still_holds_the_pipe_open() {
         // The helper answers and exits; a process it started (a licence agent) keeps its output open.
-        let outcome = sh(r#"sleep 8 & echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'"#);
+        let outcome = sh(r#"sleep 8 & echo 'ORION-PLUGIN-SCAN {"found":[]}'"#);
         assert!(matches!(outcome, Outcome::Found(ref d) if d.is_empty()), "{outcome:?}");
     }
 
     #[cfg(unix)]
     #[test]
     fn an_answer_after_other_output_is_found() {
-        let outcome = sh(r#"echo noise; printf 'partial'; echo; echo 'SOUNDCRAFT-PLUGIN-SCAN {"failed":"nope"}'; echo after"#);
+        let outcome = sh(r#"echo noise; printf 'partial'; echo; echo 'ORION-PLUGIN-SCAN {"failed":"nope"}'; echo after"#);
         assert!(matches!(outcome, Outcome::Failed(ref why) if why == "nope"), "{outcome:?}");
     }
 
@@ -1104,14 +1104,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_answer_counts_even_when_the_helper_then_fails() {
-        let outcome = sh(r#"echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'; exit 3"#);
+        let outcome = sh(r#"echo 'ORION-PLUGIN-SCAN {"found":[]}'; exit 3"#);
         assert!(matches!(outcome, Outcome::Found(_)), "{outcome:?}");
     }
 
     #[cfg(unix)]
     #[test]
     fn an_answer_glued_to_unterminated_plugin_output_is_found() {
-        let outcome = sh(r#"printf 'noise'; echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'"#);
+        let outcome = sh(r#"printf 'noise'; echo 'ORION-PLUGIN-SCAN {"found":[]}'"#);
         assert!(matches!(outcome, Outcome::Found(_)), "{outcome:?}");
     }
 
@@ -1129,7 +1129,7 @@ mod tests {
         assert!(reader_threads() <= before, "the reader thread is still waiting on the pipe");
         // And the answer case still returns promptly while the pipe is held.
         let t = Instant::now();
-        let outcome = sh(r#"sleep 6 & echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'"#);
+        let outcome = sh(r#"sleep 6 & echo 'ORION-PLUGIN-SCAN {"found":[]}'"#);
         assert!(matches!(outcome, Outcome::Found(_)), "{outcome:?}");
         assert!(t.elapsed() < Duration::from_secs(4));
     }
@@ -1158,7 +1158,7 @@ mod tests {
         let plain = PathBuf::from("Plain.vst3");
         let stamp = Stamp { size: 1, modified_ns: 2 };
         let entry = |p: &PathBuf| CacheEntry { path: NativePath(p.clone()), stamp, outcome: Outcome::Found(vec![descriptor("id", p)]) };
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-oddpath-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-oddpath-{}", std::process::id()));
         let file = d.join("scan.json");
         write_cache(&file, vec![entry(&odd), entry(&plain)]);
         let bundles = [odd, plain];
@@ -1176,7 +1176,7 @@ mod tests {
     fn a_cache_another_program_holds_for_a_moment_is_still_saved() {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-heldcache-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-heldcache-{}", std::process::id()));
         let file = d.join("scan.json");
         write_cache(&file, Vec::new());
         let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&file).unwrap();
@@ -1194,7 +1194,7 @@ mod tests {
     /// A cache this account can't write (left by a run with another account) is replaced, as a plain rename did.
     #[test]
     fn a_cache_that_is_read_only_is_replaced() {
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-readonlycache-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-readonlycache-{}", std::process::id()));
         let file = d.join("scan.json");
         write_cache(&file, Vec::new());
         let mut permissions = std::fs::metadata(&file).unwrap().permissions();
@@ -1208,7 +1208,7 @@ mod tests {
 
     #[test]
     fn cache_writes_use_a_temporary_file_of_their_own_and_leave_none_behind() {
-        let d = std::env::temp_dir().join(format!("soundcraft-vst3-tmpname-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("orion-vst3-tmpname-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let file = d.join("scan.json");
         std::fs::write(d.join("scan.json.tmp"), "someone else's half-written file").ok();

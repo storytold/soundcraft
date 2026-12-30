@@ -3,8 +3,8 @@
 use super::{Engine, Result, Value, bad, empty_send_slot, json, str_param};
 use crate::cmd::track::output_path_route;
 use crate::cmd::{flag_param, tracks_required};
-use soundcraft_model::{AutoParam, AutomationMode, OutputPath, Route, SEND_SLOTS, SendSlot, Session, Track, TrackId, TrackKind};
-use soundcraft_time::Samples;
+use orion_model::{AutoParam, AutomationMode, OutputPath, Route, SEND_SLOTS, SendSlot, Session, Track, TrackId, TrackKind};
+use orion_time::Samples;
 use std::collections::HashMap;
 
 const CMD: &str = "mix.headphone_mix";
@@ -106,7 +106,7 @@ fn has_sound(t: &Track) -> bool {
     match t.kind {
         TrackKind::Midi => t.instrument.is_some(),
         TrackKind::Video => false,
-        kind => soundcraft_mix::has_pan_and_sends(kind),
+        kind => orion_mix::has_pan_and_sends(kind),
     }
 }
 
@@ -295,7 +295,7 @@ fn control_at(t: &Track, control: &AutoParam, set: f32, at: Samples) -> f32 {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{Clip, SourceAudio, SourceId};
+    use orion_model::{Clip, SourceAudio, SourceId};
     use std::sync::Arc;
 
     /// A mono Vox and a mono Bass with a steady level each, and an output path "Singer" on channels 3 and 4.
@@ -323,7 +323,7 @@ mod tests {
 
     /// The last sample of the main mix and of the headphone output, left and right.
     fn heard(e: &Engine) -> ([f32; 2], [f32; 2]) {
-        let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
+        let mut mix = orion_mix::MixEngine::new(48_000.0, 512);
         mix.set_hardware_channels(4);
         let mut out = vec![vec![0.0f32; 512]; 2];
         for block in 0..4 {
@@ -378,7 +378,7 @@ mod tests {
         let lane = e.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume);
         lane.set_point(0, 0.0);
         lane.set_point(48_000, -12.0);
-        e.session_mut().edit.selection = soundcraft_time::Range::new(24_000, 24_000);
+        e.session_mut().edit.selection = orion_time::Range::new(24_000, 24_000);
         e.execute("mix.headphone_mix", &json!({"tracks": ["Vox", "Bass"], "output": "Singer"})).unwrap();
         assert!((send(&e, "Vox", 0).level_db + 6.0).abs() < 1e-3);
         assert!(!send(&e, "Vox", 0).mute && send(&e, "Bass", 0).mute);

@@ -1,10 +1,10 @@
 use craft_audio::AudioBuffer;
+use orion_engine::{Engine, io};
+use orion_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+use orion_model::FileFormat;
+use orion_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, ClipId, EditMode, Playlist, Session, TrackId, TrackKind};
+use orion_time::{Range, SampleRate, TimeFormat};
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, io};
-use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
-use soundcraft_model::FileFormat;
-use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, ClipId, EditMode, Playlist, Session, TrackId, TrackKind};
-use soundcraft_time::{Range, SampleRate, TimeFormat};
 use std::sync::Arc;
 
 fn fixture(shuffle: bool, follow: bool) -> (Engine, TrackId, TrackId, TrackId) {
@@ -158,7 +158,7 @@ fn repeated_volume_curve_reaches_the_mixer_and_matches_calculated_pcm() {
         let original = s.clone();
         let mut e = Engine::new(s);
         e.execute("edit.repeat", &json!({"count": 3})).unwrap();
-        let original_pcm = soundcraft_mix::render_range(&original, Range::new(0, 1024), 16);
+        let original_pcm = orion_mix::render_range(&original, Range::new(0, 1024), 16);
         assert_eq!(original_pcm.len(), 2);
         assert!(original_pcm.iter().all(|channel| channel.len() == 1024));
         // Independently calculated from the declared dB ramp, DC amplitudes and documented
@@ -180,7 +180,7 @@ fn repeated_volume_curve_reaches_the_mixer_and_matches_calculated_pcm() {
             }
         }
         for k in 0..=3 {
-            let rendered = soundcraft_mix::render_range(e.session(), Range::new(k * 1024, (k + 1) * 1024), 16);
+            let rendered = orion_mix::render_range(e.session(), Range::new(k * 1024, (k + 1) * 1024), 16);
             assert_eq!(rendered.len(), 2);
             assert!(rendered.iter().all(|channel| channel.len() == 1024));
             for (channel, baseline) in rendered.iter().zip(&original_pcm) {
@@ -190,8 +190,8 @@ fn repeated_volume_curve_reaches_the_mixer_and_matches_calculated_pcm() {
             }
         }
         let after = if shuffle { 7168 } else { 4096 };
-        let outside_before = soundcraft_mix::render_range(&original, Range::new(4096, 5120), 16);
-        let outside_after = soundcraft_mix::render_range(e.session(), Range::new(after, after + 1024), 16);
+        let outside_before = orion_mix::render_range(&original, Range::new(4096, 5120), 16);
+        let outside_after = orion_mix::render_range(e.session(), Range::new(after, after + 1024), 16);
         assert_eq!(outside_before.len(), 2);
         assert!(outside_before.iter().all(|channel| channel.len() == 1024));
         assert_eq!(outside_after.len(), 2);
@@ -218,9 +218,9 @@ fn slip_copies_silence_and_shuffle_preserves_crossing_destination_suffix() {
         let (mut e, audio, _, _) = fixture(shuffle, false);
         let original = e.session().clone();
         e.execute("edit.repeat", &json!({"count": 3})).unwrap();
-        let source = soundcraft_mix::render_clips(&original, audio, Range::new(1000, 3000));
+        let source = orion_mix::render_clips(&original, audio, Range::new(1000, 3000));
         for k in 0..3 {
-            let actual = soundcraft_mix::render_clips(e.session(), audio, Range::new(3000 + k * 2000, 5000 + k * 2000));
+            let actual = orion_mix::render_clips(e.session(), audio, Range::new(3000 + k * 2000, 5000 + k * 2000));
             assert_eq!(source, actual, "copied silence/audio must match for iteration {k}");
         }
         if shuffle {
@@ -228,12 +228,9 @@ fn slip_copies_silence_and_shuffle_preserves_crossing_destination_suffix() {
             assert_eq!(suffix.length, 500);
             assert_eq!(suffix.source_offset(), 600);
         } else {
-            assert!(soundcraft_mix::render_clips(e.session(), audio, Range::new(3600, 4000)).iter().flatten().all(|v| *v == 0.0));
+            assert!(orion_mix::render_clips(e.session(), audio, Range::new(3600, 4000)).iter().flatten().all(|v| *v == 0.0));
         }
-        assert_eq!(
-            soundcraft_mix::render_clips(&original, audio, Range::new(0, 3000)),
-            soundcraft_mix::render_clips(e.session(), audio, Range::new(0, 3000))
-        );
+        assert_eq!(orion_mix::render_clips(&original, audio, Range::new(0, 3000)), orion_mix::render_clips(e.session(), audio, Range::new(0, 3000)));
     }
 }
 
@@ -284,11 +281,11 @@ fn copied_effect_identity_is_exact_and_survives_native_save_reopen() {
     assert_eq!(e.session().edit.values.get("clip_fx.200.custom.{id}"), Some(&4.0));
     assert!(!e.session().edit.flag("clip_fx.bypass.200"));
     assert_eq!(e.session().edit.values.get("clip_fx.123.gain"), Some(&-20.0));
-    let out = soundcraft_mix::render_clips(e.session(), t, Range::new(1000, 2000));
+    let out = orion_mix::render_clips(e.session(), t, Range::new(1000, 2000));
     let expected = 0.5 * 10f32.powf(-6.0 / 20.0);
     assert!((out[0][100] - expected).abs() < 0.00001);
     let directory = std::env::temp_dir().join(format!(
-        "soundcraft-repeat-{}-{}",
+        "orion-repeat-{}-{}",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
@@ -372,8 +369,7 @@ fn hostile_positions_id_exhaustion_and_plan_products_are_atomic() {
                 s.track_mut(audio).unwrap().playlists[1].clips.push(c);
             }
             "budget" => {
-                s.track_mut(audio).unwrap().automation[0].points =
-                    (0..2000).map(|at| soundcraft_model::AutomationPoint { at, value: -1.0 }).collect();
+                s.track_mut(audio).unwrap().automation[0].points = (0..2000).map(|at| orion_model::AutomationPoint { at, value: -1.0 }).collect();
             }
             "point" => s.track_mut(audio).unwrap().automation[0].points[0].value = f32::NAN,
             "pan_index" => s.track_mut(audio).unwrap().automation[0].param = AutoParam::Pan(u8::MAX),
@@ -503,13 +499,13 @@ fn whole_curved_fades_copy_exactly_and_undo_as_one_command() {
             );
             let id = s.new_clip_id();
             let mut clip = Clip::audio(id, "curved", source, 0, 0, 128);
-            clip.fade_in = soundcraft_model::Fade { len: 31, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.5 };
-            clip.fade_out = soundcraft_model::Fade { len: 17, shape: soundcraft_model::FadeShape::EqualPower, curvature: -0.4 };
+            clip.fade_in = orion_model::Fade { len: 31, shape: orion_model::FadeShape::SCurve, curvature: 0.5 };
+            clip.fade_out = orion_model::Fade { len: 17, shape: orion_model::FadeShape::EqualPower, curvature: -0.4 };
             s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip.clone());
             s.edit.selected_tracks = vec![track];
             s.edit.selection = Range::new(0, 128);
             s.edit.edit_mode = if shuffle { EditMode::Shuffle } else { EditMode::Slip };
-            let rendered = soundcraft_mix::render_clips(&s, track, Range::new(0, 128));
+            let rendered = orion_mix::render_clips(&s, track, Range::new(0, 128));
             let mut e = Engine::new(s);
             let before = e.session().clone();
             e.execute(command, &json!({"count": 1})).unwrap();
@@ -518,7 +514,7 @@ fn whole_curved_fades_copy_exactly_and_undo_as_one_command() {
             expected.id = copied.id;
             expected.start = 128;
             assert_eq!(copied, &expected);
-            assert_eq!(soundcraft_mix::render_clips(e.session(), track, Range::new(128, 256)), rendered);
+            assert_eq!(orion_mix::render_clips(e.session(), track, Range::new(128, 256)), rendered);
             assert_eq!(e.undo_history().len(), 1);
             let after = e.session().clone();
             assert!(e.undo());
@@ -569,7 +565,7 @@ fn repeated_headroom_and_effect_metadata_preserve_pcm_without_file_delivery() {
     s.edit.selected_tracks = vec![track];
     s.edit.selected_clips = vec![left, right];
     s.edit.selection = Range::new(0, 64);
-    let rendered = soundcraft_mix::render_clips(&s, track, Range::new(0, 64));
+    let rendered = orion_mix::render_clips(&s, track, Range::new(0, 64));
     assert!(rendered.iter().flatten().any(|x| x.abs() > 1.0));
     let mut e = Engine::new(s);
     let before = e.session().clone();
@@ -583,7 +579,7 @@ fn repeated_headroom_and_effect_metadata_preserve_pcm_without_file_delivery() {
         assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.gain", clip.id.0)), Some(&-6.0));
         assert_eq!(e.session().edit.flag(&format!("clip_fx.bypass.{}", clip.id.0)), clip.start == 96);
     }
-    assert_eq!(soundcraft_mix::render_clips(e.session(), track, Range::new(64, 128)), rendered);
+    assert_eq!(orion_mix::render_clips(e.session(), track, Range::new(64, 128)), rendered);
     assert!(Arc::ptr_eq(e.session().pool.get(source).unwrap(), &data));
     assert_eq!(data.buffer.channels.iter().map(|ch| ch.iter().map(|x| x.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>(), pcm_bits);
     assert_eq!(e.undo_history().len(), 1);
@@ -694,7 +690,7 @@ fn shuffle_tight_gaps_crossfades_and_automation_barrier_collisions_are_atomic() 
                     let first = s.track(track).unwrap().clips()[0].id;
                     let clip = s.find_clip_mut(first).unwrap();
                     clip.length = 120;
-                    clip.fade_out = soundcraft_model::Fade { len: 20, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+                    clip.fade_out = orion_model::Fade { len: 20, shape: orion_model::FadeShape::Linear, curvature: 0.0 };
                     "crossfade"
                 }
                 _ => unreachable!(),
@@ -890,7 +886,7 @@ fn planned_ids_reserve_nonclip_inventory_without_mutating_rejected_plans() {
     for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
         let (mut e, _, _, _) = fixture(false, false);
         let mut extra = e.session().sources[0].clone();
-        extra.id = soundcraft_model::SourceId(50_000);
+        extra.id = orion_model::SourceId(50_000);
         e.session_mut().sources.push(extra);
         let before = e.session().clone();
         let old_ids: Vec<_> = before.all_clips().map(|c| c.id).collect();
@@ -905,7 +901,7 @@ fn planned_ids_reserve_nonclip_inventory_without_mutating_rejected_plans() {
         for high in [50_000, u64::MAX - 1, u64::MAX] {
             let (mut e, audio, _, _) = fixture(false, false);
             let mut extra = e.session().sources[0].clone();
-            extra.id = soundcraft_model::SourceId(high);
+            extra.id = orion_model::SourceId(high);
             e.session_mut().sources.push(extra);
             if high == 50_000 {
                 e.session_mut().track_mut(audio).unwrap().playlist_mut().unwrap().clips[0].gain_db = f32::NAN;
@@ -927,21 +923,21 @@ fn a_selection_through_a_processed_clip_copies_the_piece_like_copy() {
     let id = s.new_clip_id();
     let mut clip = Clip::audio(id, "processed", source, 40, 0, 1000);
     clip.stretch = 1.5;
-    clip.fade_in = soundcraft_model::Fade { len: 100, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
-    clip.fade_out = soundcraft_model::Fade { len: 100, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    clip.fade_in = orion_model::Fade { len: 100, shape: orion_model::FadeShape::Linear, curvature: 0.0 };
+    clip.fade_out = orion_model::Fade { len: 100, shape: orion_model::FadeShape::Linear, curvature: 0.0 };
     clip.gain_env = vec![(0, 0.0), (999, -12.0)];
     s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
     s.edit.selected_tracks = vec![track];
     // The middle of the clip: both edges of the piece are cuts, away from either fade.
     s.edit.selection = Range::new(300, 700);
     let mut e = Engine::new(s);
-    let source_audio = soundcraft_mix::render_clips(e.session(), track, Range::new(300, 700));
+    let source_audio = orion_mix::render_clips(e.session(), track, Range::new(300, 700));
     assert!(source_audio.iter().flatten().any(|x| *x != 0.0));
     e.execute("edit.duplicate", &json!({})).unwrap();
     let copy = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 700 && c.id != id).unwrap().clone();
     assert_eq!(copy.length, 400);
     assert_eq!((copy.fade_in.len, copy.fade_out.len), (0, 0));
-    let copied_audio = soundcraft_mix::render_clips(e.session(), track, Range::new(700, 1100));
+    let copied_audio = orion_mix::render_clips(e.session(), track, Range::new(700, 1100));
     for (a, b) in source_audio.iter().flatten().zip(copied_audio.iter().flatten()) {
         assert!((a - b).abs() < 0.0001, "copied piece {b} != original {a}");
     }
@@ -982,9 +978,9 @@ fn pieces_left_by_separate_on_a_gain_line_still_duplicate() {
     for piece in [Range::new(0, 600), Range::new(600, 1000)] {
         let mut e = Engine::new(e.session().clone());
         e.session_mut().edit.selection = piece;
-        let original = soundcraft_mix::render_clips(e.session(), track, piece);
+        let original = orion_mix::render_clips(e.session(), track, piece);
         e.execute("edit.duplicate", &json!({})).unwrap_or_else(|err| panic!("{piece:?}: {err}"));
-        let copied = soundcraft_mix::render_clips(e.session(), track, Range::new(piece.end, piece.end + piece.len()));
+        let copied = orion_mix::render_clips(e.session(), track, Range::new(piece.end, piece.end + piece.len()));
         for (a, b) in original.iter().flatten().zip(copied.iter().flatten()) {
             assert!((a - b).abs() < 0.0001, "{piece:?}: copy {b} != piece {a}");
         }
@@ -997,8 +993,8 @@ fn a_piece_that_keeps_a_clip_edge_keeps_that_edge_fade() {
     let s = e.session_mut();
     // The first audio clip runs 1200..1600; the selection keeps its start and cuts its end.
     let c = &mut s.track_mut(audio).unwrap().playlist_mut().unwrap().clips[0];
-    c.fade_in = soundcraft_model::Fade { len: 50, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
-    c.fade_out = soundcraft_model::Fade { len: 50, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    c.fade_in = orion_model::Fade { len: 50, shape: orion_model::FadeShape::Linear, curvature: 0.0 };
+    c.fade_out = orion_model::Fade { len: 50, shape: orion_model::FadeShape::Linear, curvature: 0.0 };
     s.edit.selection = Range::new(1100, 1400);
     s.edit.selected_tracks = vec![audio];
     e.execute("edit.duplicate", &json!({})).unwrap();
@@ -1043,7 +1039,7 @@ fn a_piece_of_a_midi_clip_drops_the_events_after_it() {
     let ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(clip).unwrap().content else { panic!("not MIDI") };
     sequence.notes.push(Note { pitch: 64, velocity: 90, release_velocity: 64, channel: 0, start: late, length: 30 });
     sequence.ctrls.push(CtrlEvent { tick: late, channel: 0, kind: CtrlKind::Cc(1), value: 20 });
-    sequence.sysex.push(soundcraft_midi::SysExEvent { tick: late, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] });
+    sequence.sysex.push(orion_midi::SysExEvent { tick: late, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] });
     e.execute("edit.duplicate", &json!({"tracks": [midi], "start": 1000, "end": 2000})).unwrap();
     let copy = e.session().track(midi).unwrap().clips().iter().find(|c| c.start == 2000 && c.id != clip).unwrap().clone();
     assert_eq!(copy.length, 1000);
@@ -1085,7 +1081,7 @@ fn sysex_payloads_count_toward_the_plan_budget() {
     // 256 KiB in one clip, copied 999 times, is far past the 128 MiB a plan may add.
     let mut data = vec![0x7D; 256 * 1024];
     data.push(0xF7);
-    sequence.sysex.push(soundcraft_midi::SysExEvent { tick: 0, status: 0xF0, data });
+    sequence.sysex.push(orion_midi::SysExEvent { tick: 0, status: 0xF0, data });
     assert_refused(e, "edit.repeat", json!({"count": 999}));
 }
 
@@ -1142,8 +1138,8 @@ fn a_hidden_event_of_the_performance_stays_hidden_in_every_copy() {
     // Where the selection starts and ends decides how the copy's start rounds.
     for (start, end) in (0..60).flat_map(|start| (98..128).map(move |end| (start, end))) {
         let (mut e, midi, id) = midi_fixture(48_000, 0, 98, &[1]);
-        let ctrl = soundcraft_midi::CtrlEvent { tick: 4, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(1), value: 1 };
-        let sysex = soundcraft_midi::SysExEvent { tick: 4, status: 0xF0, data: vec![0x7D, 1, 0xF7] };
+        let ctrl = orion_midi::CtrlEvent { tick: 4, channel: 0, kind: orion_midi::CtrlKind::Cc(1), value: 1 };
+        let sysex = orion_midi::SysExEvent { tick: 4, status: 0xF0, data: vec![0x7D, 1, 0xF7] };
         let s = e.session_mut();
         let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
         let mut played = sequence.clone();
@@ -1182,7 +1178,7 @@ fn a_note_of_the_performance_stays_inside_the_copied_piece() {
         let notes = &s.midi_originals[&copy.id.0].notes;
         assert_eq!(notes.len(), 1);
         let base = s.tempo.samples_to_ticks(copy.start, s.sample_rate);
-        let plays = base + soundcraft_mix::delayed_tick(notes[0].start, delay);
+        let plays = base + orion_mix::delayed_tick(notes[0].start, delay);
         assert!(s.tempo.tick_to_samples(plays, s.sample_rate) < copy.end(), "from {start}, delay {delay}: the note is lost");
     }
 }
@@ -1203,7 +1199,7 @@ fn a_note_of_the_performance_plays_in_the_copied_piece_as_in_the_original() {
         e.execute("edit.duplicate", &json!({"start": 0, "end": 23_750})).unwrap();
         let s = e.session();
         let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start == 23_750).unwrap();
-        let tick = soundcraft_mix::delayed_tick(s.midi_originals[&copy.id.0].notes[0].start, delay);
+        let tick = orion_mix::delayed_tick(s.midi_originals[&copy.id.0].notes[0].start, delay);
         let inside = tick * 25 < copy.length;
         assert_eq!(inside.then_some(tick), plays, "played at {played}, delay {delay}");
     }
@@ -1219,9 +1215,8 @@ fn hidden_midi_events_in_a_copy_follow_the_tracks_real_time_delay() {
         e.session_mut().edit.values.insert(format!("rtp.{}.delay", midi.0), delay);
         let plays_inside = |e: &Engine, start: i64, tick: i64| {
             let s = e.session();
-            let at = s
-                .tempo
-                .tick_to_samples(s.tempo.samples_to_ticks(start, s.sample_rate) + soundcraft_mix::delayed_tick(tick, delay as i64), s.sample_rate);
+            let at =
+                s.tempo.tick_to_samples(s.tempo.samples_to_ticks(start, s.sample_rate) + orion_mix::delayed_tick(tick, delay as i64), s.sample_rate);
             at < start + 98
         };
         assert_eq!(plays_inside(&e, 0, tick), audible, "the case under test, delay {delay}");
@@ -1244,9 +1239,9 @@ fn sysex_in_a_copy_ignores_the_tracks_real_time_delay() {
     e.session_mut().edit.values.insert(format!("rtp.{}.delay", midi.0), 1.0);
     let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
     let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
-    sequence.sysex.push(soundcraft_midi::SysExEvent { tick: 3, status: 0xF0, data: vec![0x7D, 1, 0xF7] });
+    sequence.sysex.push(orion_midi::SysExEvent { tick: 3, status: 0xF0, data: vec![0x7D, 1, 0xF7] });
     let exported = |e: &Engine| {
-        let smf = soundcraft_midi::read_smf(&io::export_midi(e, None).unwrap()).unwrap();
+        let smf = orion_midi::read_smf(&io::export_midi(e, None).unwrap()).unwrap();
         smf.tracks.into_iter().map(|t| t.sequence.sysex.len()).sum::<usize>()
     };
     let before = exported(&e);
@@ -1299,7 +1294,7 @@ fn shuffle_assigns_midi_events_to_only_one_side_of_the_split() {
             let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
             for (tick, value) in [(before, 20), (after, 30)] {
                 sequence.ctrls.push(CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(1), value });
-                sequence.sysex.push(soundcraft_midi::SysExEvent { tick, status: 0xF0, data: vec![0x7D, value as u8, 0xF7] });
+                sequence.sysex.push(orion_midi::SysExEvent { tick, status: 0xF0, data: vec![0x7D, value as u8, 0xF7] });
             }
             e.execute(command, &json!({"start": 0, "end": end, "count": copies})).unwrap();
             let clips = e.session().track(midi).unwrap().clips();
@@ -1401,7 +1396,7 @@ fn empty_automation_lanes_do_not_use_up_the_event_budget() {
 
 #[test]
 fn a_sysex_event_before_tick_zero_is_refused_like_a_note_or_controller() {
-    let sysex = || soundcraft_midi::SysExEvent { tick: -1, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] };
+    let sysex = || orion_midi::SysExEvent { tick: -1, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] };
     // A whole-clip copy and a piece copy of a clip holding the event: each is refused with nothing changed, as a
     // negative note or controller tick is. (A saved performance may hold one, which a start trim cut off.)
     for piece in [false, true] {

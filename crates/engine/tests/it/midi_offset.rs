@@ -1,9 +1,9 @@
+use orion_engine::Engine;
+use orion_time::Range;
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_time::Range;
 
 fn render(e: &Engine) -> Vec<Vec<f32>> {
-    soundcraft_mix::render_range(e.session(), Range::new(0, 72_000), 512)
+    orion_mix::render_range(e.session(), Range::new(0, 72_000), 512)
 }
 
 #[test]
@@ -43,8 +43,8 @@ fn export_midi_leaves_out_what_a_trimmed_clip_no_longer_plays() {
     let id = e.session().tracks[0].clips()[0].id;
     e.session_mut().find_clip_mut(id).unwrap().trim_end_to(24_000);
 
-    let bytes = soundcraft_engine::io::export_midi(&e, None).unwrap();
-    let smf = soundcraft_midi::read_smf(&bytes).unwrap();
+    let bytes = orion_engine::io::export_midi(&e, None).unwrap();
+    let smf = orion_midi::read_smf(&bytes).unwrap();
     let notes = &smf.tracks[0].sequence.notes;
     assert_eq!(notes.len(), 2, "only notes starting inside the clip are exported");
     let late = notes.iter().find(|n| n.pitch == 62).unwrap();
@@ -53,7 +53,7 @@ fn export_midi_leaves_out_what_a_trimmed_clip_no_longer_plays() {
 
 #[test]
 fn export_midi_releases_a_sustain_held_past_the_trim() {
-    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    use orion_midi::{CtrlEvent, CtrlKind};
     let mut e = Engine::default();
     let r = e.execute("track.new", &json!({"kind": "instrument", "name": "Sus", "instrument": "subtractive_synth"})).unwrap();
     let track = r["tracks"][0].as_u64().unwrap();
@@ -61,14 +61,14 @@ fn export_midi_releases_a_sustain_held_past_the_trim() {
     let id = e.session().tracks[0].clips()[0].id;
     {
         let clip = e.session_mut().find_clip_mut(id).unwrap();
-        if let soundcraft_model::ClipContent::Midi { sequence } = &mut clip.content {
+        if let orion_model::ClipContent::Midi { sequence } = &mut clip.content {
             let cc = |tick, channel, value| CtrlEvent { tick, channel, kind: CtrlKind::Cc(64), value };
             sequence.ctrls = vec![cc(100, 0, 127), cc(200, 1, 127), cc(300, 1, 0), cc(2000, 0, 0)];
         }
         clip.trim_end_to(24_000);
     }
-    let bytes = soundcraft_engine::io::export_midi(&e, None).unwrap();
-    let smf = soundcraft_midi::read_smf(&bytes).unwrap();
+    let bytes = orion_engine::io::export_midi(&e, None).unwrap();
+    let smf = orion_midi::read_smf(&bytes).unwrap();
     let ctrls = &smf.tracks[0].sequence.ctrls;
     let sus: Vec<_> = ctrls.iter().filter(|c| c.kind == CtrlKind::Cc(64)).collect();
     assert!(sus.iter().any(|c| c.channel == 0 && c.tick == 960 && c.value == 0), "{sus:?}");
@@ -77,7 +77,7 @@ fn export_midi_releases_a_sustain_held_past_the_trim() {
 
 #[test]
 fn export_midi_holds_the_sustain_pedal_across_clips_that_touch() {
-    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    use orion_midi::{CtrlEvent, CtrlKind};
     let pedal = |tick, value| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value };
     // One clip with the pedal down from tick 10 to `up`, or left down.
     let song = |up: Option<i64>| {
@@ -87,17 +87,17 @@ fn export_midi_holds_the_sustain_pedal_across_clips_that_touch() {
             .unwrap();
         e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": 96_000})).unwrap();
         let id = e.session().tracks[0].clips()[0].id;
-        if let soundcraft_model::ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(id).unwrap().content {
+        if let orion_model::ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(id).unwrap().content {
             sequence.ctrls = [Some(pedal(10, 127)), up.map(|tick| pedal(tick, 0))].into_iter().flatten().collect();
         }
         e
     };
     let split = |e: &mut Engine, at| {
         let track = e.session().tracks[0].id;
-        assert_eq!(soundcraft_engine::edit::separate_at(e.session_mut(), track, at), 1);
+        assert_eq!(orion_engine::edit::separate_at(e.session_mut(), track, at), 1);
     };
     let exported = |e: &Engine| -> Vec<(i64, bool)> {
-        let smf = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(e, None).unwrap()).unwrap();
+        let smf = orion_midi::read_smf(&orion_engine::io::export_midi(e, None).unwrap()).unwrap();
         smf.tracks[0].sequence.ctrls.iter().filter(|c| c.kind == CtrlKind::Cc(64)).map(|c| (c.tick, c.value >= 64)).collect()
     };
 
@@ -133,8 +133,8 @@ fn export_midi_keeps_the_notes_of_a_clip_trimmed_at_both_ends_in_place() {
     e.execute("edit.trim_start_to_insertion", &json!({"tracks": [track], "at": 24_000})).unwrap();
     e.execute("edit.trim_end_to_insertion", &json!({"tracks": [track], "at": 72_000})).unwrap();
 
-    let bytes = soundcraft_engine::io::export_midi(&e, None).unwrap();
-    let smf = soundcraft_midi::read_smf(&bytes).unwrap();
+    let bytes = orion_engine::io::export_midi(&e, None).unwrap();
+    let smf = orion_midi::read_smf(&bytes).unwrap();
     let mut notes: Vec<_> = smf.tracks[0].sequence.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
     notes.sort_unstable();
     // The note cut by the start trim is gone; the others keep their place and the last stops at the end.
@@ -144,22 +144,22 @@ fn export_midi_keeps_the_notes_of_a_clip_trimmed_at_both_ends_in_place() {
 /// #1702: an import that replaces the session's tempo says so, and `tempo_map: false` keeps it.
 #[test]
 fn import_midi_reports_when_it_replaces_the_session_tempo() {
-    let smf = soundcraft_midi::Smf {
+    let smf = orion_midi::Smf {
         format: 1,
-        tracks: vec![soundcraft_midi::SmfTrack {
+        tracks: vec![orion_midi::SmfTrack {
             name: "Keys".into(),
-            sequence: soundcraft_midi::Sequence {
-                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+            sequence: orion_midi::Sequence {
+                notes: vec![orion_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
                 ..Default::default()
             },
         }],
         tempos: vec![(0, 100.0)],
         ..Default::default()
     };
-    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-tempo-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-import-midi-tempo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("keys.mid");
-    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+    std::fs::write(&path, orion_midi::write_smf(&smf).unwrap()).unwrap();
     let path = path.to_string_lossy().into_owned();
 
     for (tempo_map, changes) in [(None, true), (Some(false), false)] {
@@ -181,9 +181,9 @@ fn import_midi_reports_when_it_replaces_the_session_tempo() {
     assert_eq!(r["tempo_map_changed"], json!(false), "{r}");
 
     // A meter change alone, at the session's own tempo, also counts as a replacement.
-    let meter_only = soundcraft_midi::Smf { tempos: vec![(0, 60.0)], meters: vec![(0, 6, 8)], ..smf };
+    let meter_only = orion_midi::Smf { tempos: vec![(0, 60.0)], meters: vec![(0, 6, 8)], ..smf };
     let meter_path = dir.join("six-eight.mid");
-    std::fs::write(&meter_path, soundcraft_midi::write_smf(&meter_only).unwrap()).unwrap();
+    std::fs::write(&meter_path, orion_midi::write_smf(&meter_only).unwrap()).unwrap();
     let mut e = Engine::default();
     e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
     let before = e.session().tempo.clone();
@@ -199,7 +199,7 @@ fn midi_bounce_respects_tick_positions_at_different_tempos() {
     use serde_json::json;
 
     for bpm in [60, 120] {
-        let mut e = soundcraft_engine::Engine::default();
+        let mut e = orion_engine::Engine::default();
         e.session_mut().tempo.set_tempo(0, f64::from(bpm)).unwrap();
         let sr = e.session().sample_rate.hz() as usize;
         let ticks_per_second = 960 * bpm / 60;
@@ -212,7 +212,7 @@ fn midi_bounce_respects_tick_positions_at_different_tempos() {
             )
             .unwrap();
         }
-        let dir = std::env::temp_dir().join(format!("soundcraft-midi-timing-{}-{bpm}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-midi-timing-{}-{bpm}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Mix.wav");
         e.execute("file.bounce_mix", &json!({"path": path, "bit_depth": 16, "dither": false, "start": 0, "end": sr * 8})).unwrap();
@@ -231,12 +231,12 @@ fn midi_bounce_respects_tick_positions_at_different_tempos() {
 #[test]
 fn import_midi_at_a_position_moves_the_files_tempo_and_meter_with_its_notes() {
     const BAR: i64 = 4 * 960;
-    let smf = soundcraft_midi::Smf {
+    let smf = orion_midi::Smf {
         format: 1,
-        tracks: vec![soundcraft_midi::SmfTrack {
+        tracks: vec![orion_midi::SmfTrack {
             name: "Keys".into(),
-            sequence: soundcraft_midi::Sequence {
-                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+            sequence: orion_midi::Sequence {
+                notes: vec![orion_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
                 ..Default::default()
             },
         }],
@@ -245,10 +245,10 @@ fn import_midi_at_a_position_moves_the_files_tempo_and_meter_with_its_notes() {
         meters: vec![(0, 4, 4), (BAR, 3, 4)],
         ..Default::default()
     };
-    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-at-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-import-midi-at-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("slows.mid");
-    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+    std::fs::write(&path, orion_midi::write_smf(&smf).unwrap()).unwrap();
 
     let mut e = Engine::default();
     let sr = e.session().sample_rate;
@@ -274,22 +274,22 @@ fn import_midi_at_a_position_moves_the_files_tempo_and_meter_with_its_notes() {
 /// change still start on one tick, and the clip stays within half a tick of `at`.
 #[test]
 fn import_midi_inside_a_tick_starts_the_notes_on_the_files_first_tempo_change() {
-    let smf = soundcraft_midi::Smf {
+    let smf = orion_midi::Smf {
         format: 1,
-        tracks: vec![soundcraft_midi::SmfTrack {
+        tracks: vec![orion_midi::SmfTrack {
             name: "Fast".into(),
-            sequence: soundcraft_midi::Sequence {
-                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+            sequence: orion_midi::Sequence {
+                notes: vec![orion_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
                 ..Default::default()
             },
         }],
         tempos: vec![(0, 1000.0)],
         ..Default::default()
     };
-    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-inside-a-tick-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-import-midi-inside-a-tick-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("fast.mid");
-    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+    std::fs::write(&path, orion_midi::write_smf(&smf).unwrap()).unwrap();
 
     let mut e = Engine::default();
     let sr = e.session().sample_rate;
@@ -309,7 +309,7 @@ fn import_midi_inside_a_tick_starts_the_notes_on_the_files_first_tempo_change() 
 
 #[test]
 fn the_exported_file_plays_the_pedal_after_a_gap() {
-    use soundcraft_midi::{CtrlEvent, CtrlKind};
+    use orion_midi::{CtrlEvent, CtrlKind};
     let mut e = Engine::default();
     let made = e.execute("track.new", &json!({"kind": "instrument", "name": "Pedal", "instrument": "subtractive_synth"})).unwrap();
     let clip = e.execute("midi.new_clip", &json!({"track": made["tracks"][0], "start": 0, "length": 96_000})).unwrap()["clip"].clone();
@@ -317,19 +317,19 @@ fn the_exported_file_plays_the_pedal_after_a_gap() {
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 200})).unwrap();
     }
     let (track, id) = (e.session().tracks[0].id, e.session().tracks[0].clips()[0].id);
-    if let soundcraft_model::ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(id).unwrap().content {
+    if let orion_model::ClipContent::Midi { sequence } = &mut e.session_mut().find_clip_mut(id).unwrap().content {
         sequence.ctrls = [(10, 127), (3700, 0)].map(|(tick, value)| CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(64), value }).to_vec();
     }
     // Cut between the notes, and the second piece a second later: its note is at 4420 to 4620, the pedal goes up at 5620.
-    soundcraft_engine::edit::separate_at(e.session_mut(), track, 48_000);
+    orion_engine::edit::separate_at(e.session_mut(), track, 48_000);
     let second = e.session().tracks[0].clips()[1].id;
     e.execute("edit.move_clips", &json!({"clip": second.0, "by": 48_000})).unwrap();
 
     let mut file = Engine::default();
-    let bytes = soundcraft_engine::io::export_midi(&e, None).unwrap();
-    soundcraft_engine::io::import_midi_bytes(&mut file, &bytes, 0, true).unwrap();
+    let bytes = orion_engine::io::export_midi(&e, None).unwrap();
+    orion_engine::io::import_midi_bytes(&mut file, &bytes, 0, true).unwrap();
     let loud = |e: &Engine| {
-        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 5600 * 25), 512);
+        let out = orion_mix::render_range(e.session(), orion_time::Range::new(0, 5600 * 25), 512);
         out[0][4700 * 25..].iter().fold(0.0f32, |a, x| a.max(x.abs()))
     };
     let (song, file) = (loud(&e), loud(&file));

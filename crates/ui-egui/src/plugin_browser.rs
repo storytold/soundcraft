@@ -22,8 +22,8 @@ use crate::SoundApp;
 use crate::plugin_manager::{category_label, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
+use orion_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked, ScanMode};
 use serde_json::{Value, json};
-use soundcraft_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked, ScanMode};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -70,7 +70,7 @@ impl Plugin {
         let id = v["id"].as_str()?.to_string();
         let (name, vendor, category) = (s("name"), s("vendor"), s("category"));
         // Our own plugins are listed in the interface's language, and found by either name.
-        let shown = if soundcraft_mix::is_third_party(&id) { name.clone() } else { crate::localization::text(&name).to_string() };
+        let shown = if orion_mix::is_third_party(&id) { name.clone() } else { crate::localization::text(&name).to_string() };
         let haystack = format!("{name}\n{shown}\n{vendor}\n{}", category_label(&category)).to_lowercase();
         let name = shown;
         Some(Self {
@@ -213,8 +213,8 @@ pub struct PluginBrowser {
 /// A slot the browser inserts into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
-    Insert(soundcraft_model::TrackId, usize),
-    Instrument(soundcraft_model::TrackId),
+    Insert(orion_model::TrackId, usize),
+    Instrument(orion_model::TrackId),
 }
 
 impl PluginBrowser {
@@ -273,12 +273,12 @@ impl PluginBrowser {
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {
-    egui::Id::unique("soundcraft-plugin-browser-search")
+    egui::Id::unique("orion-plugin-browser-search")
 }
 
 /// A list line's id, by plugin id and preset.
 pub fn line_id(plugin: &str, preset: Option<&str>) -> egui::Id {
-    egui::Id::unique(("soundcraft-plugin-browser-line", plugin, preset))
+    egui::Id::unique(("orion-plugin-browser-line", plugin, preset))
 }
 
 /// The categories, in the order the left pane lists them (and their colours are picked in).
@@ -342,11 +342,11 @@ pub struct PluginDrag {
 #[derive(Debug, Clone, Copy)]
 pub enum DropTarget {
     /// An insert slot of a track.
-    Insert(soundcraft_model::TrackId, usize),
+    Insert(orion_model::TrackId, usize),
     /// An instrument track's instrument slot.
-    Instrument(soundcraft_model::TrackId),
+    Instrument(orion_model::TrackId),
     /// A track as a whole: an effect goes to its first free insert, an instrument becomes its instrument.
-    Track(soundcraft_model::TrackId),
+    Track(orion_model::TrackId),
 }
 
 /// Takes a plugin dropped on `resp` (released over it this frame) and puts it at `target`, outlining `resp` while
@@ -374,7 +374,7 @@ impl Plugin {
 }
 
 fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
-    let name = |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
+    let name = |app: &SoundApp, t: orion_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
     let refused = match (target, drag.instrument) {
         (DropTarget::Insert(..), true) => {
             Some(crate::localized_format!("{plugin} is an instrument: drop it on an instrument track's instrument slot", plugin = drag.name))
@@ -389,8 +389,8 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     }
     let held = match target {
         DropTarget::Insert(t, slot) => Some((t, slot)),
-        DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
-        DropTarget::Track(t) => drag.instrument.then_some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        DropTarget::Instrument(t) => Some((t, orion_mix::INSTRUMENT_SLOT)),
+        DropTarget::Track(t) => drag.instrument.then_some((t, orion_mix::INSTRUMENT_SLOT)),
     };
     if let Some((t, slot)) = held
         && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &drag.plugin)
@@ -422,7 +422,7 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         Ok(v) => {
             warnings.extend(reply_warnings(&v));
             let slot = v["slot"].as_u64().and_then(|slot| usize::try_from(slot).ok());
-            app.defer_open((track, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT)), true, false);
+            app.defer_open((track, slot.unwrap_or(orion_mix::INSTRUMENT_SLOT)), true, false);
             let note = match replaced {
                 Some(old) => {
                     crate::localized_format!("{plugin} inserted on {track}, replacing {old}", plugin = drag.name, track = name(app, track), old = old)
@@ -441,7 +441,7 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
 
 pub(crate) fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
     use crate::mix_window::Kept;
-    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+    if slot == orion_mix::INSTRUMENT_SLOT {
         return match kept {
             Kept::Running => {
                 crate::localized_format!("{plugin} is already the instrument on {track}: its settings are kept", plugin = plugin, track = track)
@@ -488,7 +488,7 @@ pub(crate) fn drag_label(ctx: &egui::Context) {
     let Some(drag) = egui::DragAndDrop::payload::<PluginDrag>(ctx) else { return };
     let Some(at) = ctx.pointer_latest_pos() else { return };
     let t = Tokens::current();
-    egui::Area::new(egui::Id::unique("soundcraft-plugin-drag-label"))
+    egui::Area::new(egui::Id::unique("orion-plugin-drag-label"))
         .order(egui::Order::Tooltip)
         .fixed_pos(at + vec2(14.0, 10.0))
         .interactable(false)
@@ -511,7 +511,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     }
     // Read under other read roots than now (an agent's, another agent's, or none): the preset names it found may not be
     // the ones in reach.
-    let roots = soundcraft_engine::file_access::current();
+    let roots = orion_engine::file_access::current();
     let same_roots = match (&app.plugin_browser.read_roots, &roots) {
         (None, None) => true,
         (Some(was), Some(now)) => now.read_folders().eq(was.iter().map(std::path::PathBuf::as_path)),
@@ -545,7 +545,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
         p.hidden = held.is_hidden(&p.id);
     }
     // Likewise its formats: one switched off here stays out, whatever settings the call that read could see.
-    plugins.retain(|p| soundcraft_engine::plugin_catalog::Format::parse(&p.format).is_none_or(|f| held.format_on(f)));
+    plugins.retain(|p| orion_engine::plugin_catalog::Format::parse(&p.format).is_none_or(|f| held.format_on(f)));
     plugins.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.clone()));
     // The plugins mix.insert / mix.instrument put in lately, newest first.
     let recent: Vec<String> = run_noted(app, "plugins.list", json!({"recent": true}))
@@ -660,9 +660,9 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     // With a preset the pick asks for other settings, so that one goes on.
     let held = match (app.plugin_browser.target, instrument) {
         (Some(Target::Insert(t, slot)), false) if preset.is_none() => Some((t, slot)),
-        (Some(Target::Instrument(t)), true) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        (Some(Target::Instrument(t)), true) => Some((t, orion_mix::INSTRUMENT_SLOT)),
         // `mix.instrument` without a track takes the first of these.
-        (None, true) => app.engine.target_tracks().first().map(|&t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+        (None, true) => app.engine.target_tracks().first().map(|&t| (t, orion_mix::INSTRUMENT_SLOT)),
         _ => None,
     };
     if let Some((t, slot)) = held
@@ -700,7 +700,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
             return false;
         }
     };
-    let track = v["track"].as_u64().map(soundcraft_model::TrackId).or_else(|| app.engine.target_tracks().first().copied());
+    let track = v["track"].as_u64().map(orion_model::TrackId).or_else(|| app.engine.target_tracks().first().copied());
     let track_name = track.and_then(|t| app.engine.session().track(t).map(|t| t.name.clone())).unwrap_or_default();
     let mut note = crate::localized_format!("{plugin} inserted on {track}", plugin = plugin.name, track = track_name);
     if let (Some(name), Some(t), Some(slot)) = (preset, track, v["slot"].as_u64()) {
@@ -751,9 +751,9 @@ fn preset_label(name: &str) -> &str {
 }
 
 /// Load a preset into an insert: the factory default, or one of the user's preset files.
-fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::TrackId, slot: u64, name: &str) -> Result<(), String> {
+fn apply_preset(app: &mut SoundApp, plugin: &str, track: orion_model::TrackId, slot: u64, name: &str) -> Result<(), String> {
     let params: serde_json::Map<String, Value> = if name == FACTORY_DEFAULT {
-        let info = soundcraft_dsp::plugins()
+        let info = orion_dsp::plugins()
             .iter()
             .find(|p| p.id == plugin)
             .ok_or_else(|| crate::localization::text("no factory default for this plugin").to_string())?;
@@ -767,7 +767,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
         let params =
             v.get("params").and_then(Value::as_object).cloned().ok_or_else(|| crate::localization::text("the preset has no settings").to_string())?;
         // Old presets may carry settings a built-in plugin no longer has, or lack ones it has gained.
-        match soundcraft_dsp::plugins().iter().find(|p| p.id == plugin) {
+        match orion_dsp::plugins().iter().find(|p| p.id == plugin) {
             Some(info) => crate::panels::recallable(info, &params),
             None => params,
         }
@@ -779,7 +779,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
 
 /// The plugin's insert on the track the browser inserts into, for Save current.
 /// Aimed at a slot, that slot's insert or none: never the same plugin in another slot, whose settings aren't these.
-fn on_destination(app: &SoundApp, plugin: &str) -> Option<(soundcraft_model::TrackId, usize)> {
+fn on_destination(app: &SoundApp, plugin: &str) -> Option<(orion_model::TrackId, usize)> {
     let track = match app.plugin_browser.target {
         Some(Target::Insert(t, slot)) => {
             let here = app.engine.session().track(t)?.mixer.inserts.get(slot)?.as_ref()?;
@@ -968,7 +968,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
     entries.push((Some(Side::Hidden), crate::localization::text("Hidden").to_string(), count(&Side::Hidden)));
     let current = b.side.clone();
     let mut chosen = None;
-    egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-side").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("orion-plugin-browser-side").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.set_width(ui.available_width());
         for (side, label, n) in entries {
@@ -1055,9 +1055,7 @@ fn toolbar(b: &PluginBrowser, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) -> b
         Some(ScanBlocked::FormatsOff) => {
             Some(crate::localization::text("CLAP and VST3 are switched off. Switch one on in the Plugin Manager to scan."))
         }
-        None if soundcraft_clap_host::scans_in_process() || soundcraft_vst3_host::scans_in_process() => {
-            Some(crate::mix_window::in_process_scan_note())
-        }
+        None if orion_clap_host::scans_in_process() || orion_vst3_host::scans_in_process() => Some(crate::mix_window::in_process_scan_note()),
         None => None,
     };
     if let Some(why) = why {
@@ -1232,7 +1230,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
 
     // Rows touch: the spacing `show_rows` measures with is the one they are drawn with.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let mut area = egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-list").auto_shrink([false, false]);
+    let mut area = egui::ScrollArea::vertical().id_salt("orion-plugin-browser-list").auto_shrink([false, false]);
     let last = app.plugin_browser.shown.clone();
     // The line the keyboard goes to, or the one that has it when the list was read again with more or fewer lines above.
     let moved = focused_line.filter(|_| line.map(|l| l.0) == before.map(|b| b.0) && line != before);
@@ -1468,7 +1466,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
     };
     let selected = app.plugin_browser.selected_preset.clone();
     let own = app.plugin_browser.presets.get(&p.id).cloned().unwrap_or_default();
-    egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-presets").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("orion-plugin-browser-presets").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         // A picked preset's text on the accent, as on every selected item here.
         ui.visuals_mut().selection.stroke.color = t.on_selection;
@@ -1663,7 +1661,7 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
         .and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(crate::panels::preset_params(&i.params))))
         .unwrap_or_default();
     let dir = crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
-    let body = json!({"format": "soundcraft-plugin-preset", "plugin": p.id, "params": params});
+    let body = json!({"format": "orion-plugin-preset", "plugin": p.id, "params": params});
     let clean = crate::panels::save_preset_as(&dir, name, &body)?;
     let _ = app.run("mix.insert_params", json!({"track": track.0, "slot": slot, "params": {}, "preset": clean}));
     Ok(crate::localized_format!("Saved preset {clean}", clean = clean))
@@ -1678,15 +1676,15 @@ mod tests {
     #[test]
     fn a_host_scan_started_outside_the_engine_reads_the_list_again() {
         // Adding a folder with no cached scan scans every root: of the test folders only, never the installed plugins.
-        soundcraft_vst3_host::set_system_folders(false);
+        orion_vst3_host::set_system_folders(false);
         let dir = std::env::temp_dir().join(format!("sc-browser-host-scan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         super::refresh(&mut app);
         let read = app.plugin_browser.reads;
         super::refresh(&mut app);
         assert_eq!(app.plugin_browser.reads, read, "idle while nothing changed");
-        soundcraft_vst3_host::add_search_dir(&dir);
+        orion_vst3_host::add_search_dir(&dir);
         super::refresh(&mut app);
         assert!(app.plugin_browser.reads > read, "the scan has it read again");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1696,17 +1694,17 @@ mod tests {
     /// read outside them lists the user's presets again, then stays idle.
     #[test]
     fn presets_hidden_by_an_agents_roots_come_back_on_the_desktop() {
-        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        use orion_engine::file_access::{AutomationRoots, confine};
         let base = std::env::temp_dir().join(format!("sc-browser-scoped-presets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (presets, elsewhere) = (base.join("presets"), base.join("agent"));
-        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let effect = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
         let folder = presets.join(crate::preset_folder_name(effect));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
         let roots = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.preset_dir = Some(presets.clone());
         confine(Some(&roots), || super::refresh(&mut app));
         assert!(app.plugin_browser.presets.get(effect).is_none(), "the agent's roots leave the presets out");
@@ -1723,18 +1721,18 @@ mod tests {
     /// under other roots that hold it lists the user's presets, then stays idle while those roots stay.
     #[test]
     fn a_second_agents_roots_list_the_presets_they_reach() {
-        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        use orion_engine::file_access::{AutomationRoots, confine};
         let base = std::env::temp_dir().join(format!("sc-browser-two-roots-presets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (presets, elsewhere) = (base.join("presets"), base.join("agent"));
-        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let effect = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
         let folder = presets.join(crate::preset_folder_name(effect));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
         let first = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
         let second = AutomationRoots::new(&[presets.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.preset_dir = Some(presets.clone());
         confine(Some(&first), || super::refresh(&mut app));
         assert!(app.plugin_browser.presets.get(effect).is_none(), "the first agent's roots leave the presets out");
@@ -1754,7 +1752,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("a-file"), b"").unwrap();
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         // A settings folder that can't be made: its path runs through a file.
         engine.set_settings_dir(&base.join("a-file").join("settings"));
         let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
@@ -1765,7 +1763,7 @@ mod tests {
         let note = app.plugin_browser.note.clone();
         assert!(note.contains("inserted") && note.contains("not saved"), "picked: {note}");
         let drag = super::PluginDrag { plugin: p.id.clone(), name: p.name.clone(), instrument: false };
-        super::drop_plugin(&mut app, &drag, super::DropTarget::Track(soundcraft_model::TrackId(t)));
+        super::drop_plugin(&mut app, &drag, super::DropTarget::Track(orion_model::TrackId(t)));
         let note = app.plugin_browser.note.clone();
         assert!(note.contains("inserted") && note.contains("not saved"), "dropped: {note}");
         assert_eq!(app.ui.status, note, "the status line says the same");
@@ -1777,17 +1775,17 @@ mod tests {
     fn a_preset_setting_that_isnt_a_number_is_left_out_and_the_rest_apply() {
         let dir = std::env::temp_dir().join(format!("sc-browser-preset-mixed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let info = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.params.len() >= 2).unwrap();
+        let info = orion_dsp::plugins().iter().find(|p| !p.is_instrument && p.params.len() >= 2).unwrap();
         let (good, bad) = (&info.params[0], &info.params[1]);
         let value = f64::from(good.min + (good.max - good.min) / 2.0);
         let folder = dir.join(crate::preset_folder_name(info.id));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Mixed.json"), json!({"params": {good.id: value, bad.id: "loud"}}).to_string()).unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.preset_dir = Some(dir.clone());
         let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": info.id})).unwrap();
-        let track = soundcraft_model::TrackId(t);
+        let track = orion_model::TrackId(t);
         assert!(super::apply_preset(&mut app, info.id, track, 0, "Mixed").is_ok(), "the number setting applies");
         let got = app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().params[good.id];
         assert!((f64::from(got) - value).abs() < 1e-3, "{got} vs {value}");
@@ -1797,7 +1795,7 @@ mod tests {
     /// Save current refuses a hosted plugin and says why: a preset of its parameters alone would lose its own state.
     #[test]
     fn save_current_says_a_hosted_plugins_preset_isnt_supported() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let p = super::Plugin::from_value(&json!({"id": "clap:x", "name": "X", "format": "clap", "kind": "effect", "category": "eq"})).unwrap();
         let err = super::save_current(&mut app, &p, "Mine").unwrap_err();
         assert!(err.contains("isn't supported"), "{err}");
@@ -1807,11 +1805,11 @@ mod tests {
     fn a_folder_named_like_a_preset_isnt_listed_as_one() {
         let dir = std::env::temp_dir().join(format!("sc-browser-preset-folder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let effect = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
         let folder = dir.join(crate::preset_folder_name(effect));
         std::fs::create_dir_all(folder.join("Room.json")).unwrap();
         std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.preset_dir = Some(dir.clone());
         assert_eq!(super::user_presets(&app, effect), vec!["Hall".to_string()], "the Room.json folder is no preset");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1821,13 +1819,13 @@ mod tests {
     fn a_rename_onto_an_existing_preset_keeps_the_one_selected() {
         let dir = std::env::temp_dir().join(format!("sc-browser-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let plugin = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
         let folder = dir.join(crate::preset_folder_name(plugin));
         std::fs::create_dir_all(&folder).unwrap();
         for name in ["Alpha", "Beta"] {
             std::fs::write(folder.join(format!("{name}.json")), b"{}").unwrap();
         }
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.preset_dir = Some(dir.clone());
         app.plugin_browser.stale = true;
         super::refresh(&mut app);
@@ -1861,7 +1859,7 @@ mod tests {
 
     #[test]
     fn inserting_another_plugin_drops_the_preset_chosen_for_the_first() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.plugin_browser.stale = true;
         super::refresh(&mut app);
         let first = app.plugin_browser.plugins.iter().position(|p| !p.instrument()).unwrap();
@@ -1874,17 +1872,17 @@ mod tests {
 
     #[test]
     fn saved_marks_stay_in_the_window_when_a_refresh_cant_read_the_settings() {
+        use orion_engine::file_access::{AutomationRoots, confine};
         use serde_json::json;
-        use soundcraft_engine::file_access::{AutomationRoots, confine};
         let dir = std::env::temp_dir().join(format!("sc-browser-held-marks-{}", std::process::id()));
         let agent = std::env::temp_dir().join(format!("sc-browser-held-marks-agent-{}", std::process::id()));
         for d in [&dir, &agent] {
             let _ = std::fs::remove_dir_all(d);
             std::fs::create_dir_all(d).unwrap();
         }
-        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
-        std::fs::write(dir.join(soundcraft_engine::plugin_catalog::PREFS_FILE), json!({"favorites": [effect]}).to_string()).unwrap();
-        let mut engine = soundcraft_engine::Engine::default();
+        let effect = orion_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        std::fs::write(dir.join(orion_engine::plugin_catalog::PREFS_FILE), json!({"favorites": [effect]}).to_string()).unwrap();
+        let mut engine = orion_engine::Engine::default();
         engine.set_settings_dir(&dir);
         let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
         app.plugin_browser.stale = true;
@@ -1902,11 +1900,11 @@ mod tests {
     /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
     #[test]
     fn a_read_under_an_agents_roots_is_read_again_outside_them() {
-        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        use orion_engine::file_access::{AutomationRoots, confine};
         let dir = std::env::temp_dir().join(format!("sc-browser-scoped-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         confine(Some(&roots), || super::refresh(&mut app));
         let agents = app.plugin_browser.reads;
         super::refresh(&mut app);
@@ -1922,9 +1920,9 @@ mod tests {
         use serde_json::json;
         let dir = std::env::temp_dir().join(format!("sc-browser-save-aimed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let info = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && !p.params.is_empty()).unwrap();
+        let info = orion_dsp::plugins().iter().find(|p| !p.is_instrument && !p.params.is_empty()).unwrap();
         let param = info.params[0].id;
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.preset_dir = Some(dir.clone());
         let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [t], "start": 0, "end": 48_000})).unwrap();
@@ -1959,7 +1957,7 @@ mod tests {
 
     #[test]
     fn a_browser_never_read_reads_on_its_first_refresh() {
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         // As when the layout restores the window open: nothing marked it stale, and the engine's count is unmoved.
         super::refresh(&mut app);
         assert!(!app.plugin_browser.plugins.is_empty(), "the first refresh lists the plugins");
@@ -1969,14 +1967,14 @@ mod tests {
     }
 
     /// An app with a selected track named Voice, the browser's list read.
-    fn voice_app() -> (crate::SoundApp, soundcraft_model::TrackId) {
+    fn voice_app() -> (crate::SoundApp, orion_model::TrackId) {
         use serde_json::json;
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
         app.run("edit.select", json!({"tracks": [t], "start": 0, "end": 48_000})).unwrap();
         app.plugin_browser.stale = true;
         super::refresh(&mut app);
-        (app, soundcraft_model::TrackId(t))
+        (app, orion_model::TrackId(t))
     }
 
     #[test]
@@ -1993,14 +1991,14 @@ mod tests {
 
     #[test]
     fn a_held_plugin_that_cant_be_loaded_again_keeps_the_browsers_target() {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
         engine.execute("track.new", &serde_json::json!({"name": "Keys", "kind": "instrument"})).unwrap();
         let [voice, keys] = [0, 1].map(|i| engine.session().tracks[i].id);
         engine.execute("mix.insert", &serde_json::json!({"track": voice.0, "slot": 2, "plugin": "gain"})).unwrap();
         engine.execute("mix.instrument", &serde_json::json!({"track": keys.0, "plugin": "sampler"})).unwrap();
         let missing = "au:no.such.plugin";
-        let set_state = |engine: &mut soundcraft_engine::Engine, state: &str| {
+        let set_state = |engine: &mut orion_engine::Engine, state: &str| {
             let s = engine.session_mut();
             let insert = s.track_mut(voice).unwrap().mixer.inserts[2].as_mut().unwrap();
             (insert.plugin, insert.state) = (missing.into(), Some(state.into()));
@@ -2008,7 +2006,7 @@ mod tests {
             (instrument.plugin, instrument.state) = (missing.into(), Some(state.into()));
         };
         set_state(&mut engine, "not base64!");
-        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        let player = orion_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
         let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
         app.plugin_browser.stale = true;
         super::refresh(&mut app);
@@ -2037,13 +2035,13 @@ mod tests {
     fn a_rename_in_one_plugins_folder_leaves_another_plugins_selection() {
         let dir = std::env::temp_dir().join(format!("sc-browser-rename-scope-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let effects: Vec<&str> = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).map(|p| p.id).take(2).collect();
+        let effects: Vec<&str> = orion_dsp::plugins().iter().filter(|p| !p.is_instrument).map(|p| p.id).take(2).collect();
         for id in &effects {
             let folder = dir.join(crate::preset_folder_name(id));
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join("Alpha.json"), b"{\"params\": {}}").unwrap();
         }
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.preset_dir = Some(dir.clone());
         app.plugin_browser.stale = true;
         super::refresh(&mut app);
@@ -2079,11 +2077,11 @@ mod tests {
     fn the_selected_line_is_painted_in_the_on_selection_colour_in_light() {
         use egui::epaint::Shape;
         let _palette = crate::theme::lock_test_palette();
-        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.run("ui.theme", serde_json::json!({"mode": "light"})).unwrap();
         app.run("window.plugin_browser", serde_json::json!({})).unwrap();
         // With no track to aim at, the browser opens on its instruments.
-        let plugin = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+        let plugin = orion_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
         app.plugin_browser.selected = Some(plugin.id.to_string());
         let mut h = egui_kittest::Harness::builder()
             .with_context_setup(crate::framework::install_headless)
@@ -2117,7 +2115,7 @@ mod tests {
     #[test]
     fn a_running_scan_shows_its_progress_and_isnt_started_twice() {
         use egui_kittest::kittest::Queryable;
-        let app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let app = crate::SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         // Drawn without the app's own frame, which would take the engine's word that nothing runs.
         let mut h = egui_kittest::Harness::builder()
             .with_context_setup(|ctx| {

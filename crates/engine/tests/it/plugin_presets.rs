@@ -6,12 +6,12 @@ mod fixture;
 mod preset;
 
 use craft_audio::AudioBuffer;
+use orion_engine::Engine;
+use orion_engine::file_access::{AutomationRoots, confine};
+use orion_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use orion_time::Range;
 use preset::vst3_preset;
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_engine::file_access::{AutomationRoots, confine};
-use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
-use soundcraft_time::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ fn engine_with(plugin: &str, hz: f32) -> Engine {
 }
 
 fn peak(e: &Engine) -> f32 {
-    soundcraft_mix::render_range(e.session(), Range::new(0, 9600), 512)[0][4800..].iter().fold(0.0, |m, x| x.abs().max(m))
+    orion_mix::render_range(e.session(), Range::new(0, 9600), 512)[0][4800..].iter().fold(0.0, |m, x| x.abs().max(m))
 }
 
 fn run(e: &mut Engine, id: &str, mut params: Value) -> Result<Value, String> {
@@ -40,7 +40,7 @@ fn run(e: &mut Engine, id: &str, mut params: Value) -> Result<Value, String> {
 
 fn class_of(name: &str) -> String {
     fixture::fixture_dir();
-    soundcraft_vst3_host::scan().into_iter().find(|d| d.name == name).unwrap().class_id
+    orion_vst3_host::scan().into_iter().find(|d| d.name == name).unwrap().class_id
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn an_audio_unit_preset_changes_the_sound() {
             code(b"aufx"),
             code(subtype),
             code(b"appl"),
-            soundcraft_model::b64::encode(&data)
+            orion_model::b64::encode(&data)
         )
     };
     let dir = tempfile::tempdir().unwrap();

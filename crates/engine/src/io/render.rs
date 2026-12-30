@@ -3,9 +3,9 @@ pub(crate) use super::import::{add_rendered, begin_rendered, end_rendered};
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
-use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
+use orion_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
 
-use soundcraft_model::SourceId;
+use orion_model::SourceId;
 use std::collections::HashSet;
 
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
@@ -16,9 +16,9 @@ pub(crate) fn render_track_checked(
     label: &str,
     render: impl FnOnce(&Session, TrackId, Range) -> Vec<Vec<f32>>,
 ) -> Result<Vec<Vec<f32>>> {
-    let before = soundcraft_mix::track_read_failures(s, track, range);
+    let before = orion_mix::track_read_failures(s, track, range);
     let audio = render(s, track, range);
-    if soundcraft_mix::track_read_failures(s, track, range) > before {
+    if orion_mix::track_read_failures(s, track, range) > before {
         return Err(EngineError::Io(format!("{label}: a streamed source could not be read")));
     }
     Ok(audio)
@@ -42,8 +42,7 @@ pub struct FailedPlugin {
 pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
     for (track, slot) in slots {
         let Some(t) = s.track(*track) else { continue };
-        let insert =
-            if *slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
+        let insert = if *slot == orion_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
         let Some(insert) = insert else { continue };
         let plugin = crate::cmd::clap::plugin_info(&insert.plugin).map_or(insert.plugin.as_str(), |p| p.name);
         let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone(), files: Vec::new(), place: (*track, *slot) };
@@ -69,7 +68,7 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
     let mut out = Vec::new();
     for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
         // The track's notes sound its MIDI Track Offset later, so its MIDI clips are heard where that shifts them to.
-        let offset = soundcraft_mix::midi_offset(s, t);
+        let offset = orion_mix::midi_offset(s, t);
         let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
         let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
         // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
@@ -159,14 +158,14 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     if len <= 0 {
         return Ok(false);
     }
-    let max = soundcraft_mix::MAX_RENDER_SAMPLES / tr.channels().max(1);
+    let max = orion_mix::MAX_RENDER_SAMPLES / tr.channels().max(1);
     if usize::try_from(len).map_or(true, |n| n > max) {
         let secs = max as f64 / s.sample_rate.as_f64();
         return Err(crate::cmd::bad(cmd, format!("selection is too long to consolidate on `{}` (at most {secs:.0} s)", tr.name)));
     }
     let r = Range::new(start, start + len);
     refuse_missing_audio(s, cmd, t, r)?;
-    let audio = render_track_checked(s, t, r, &tr.name, soundcraft_mix::render_clips)?;
+    let audio = render_track_checked(s, t, r, &tr.name, orion_mix::render_clips)?;
     if audio.iter().any(|ch| ch.len() as i64 != len) {
         return Err(EngineError::Internal(cmd.to_string(), "consolidate rendered the wrong length".into()));
     }
@@ -207,7 +206,7 @@ pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId,
     for r in joined {
         let mut channels = Vec::with_capacity(2);
         for t in [left, right] {
-            channels.extend(render_track_checked(s, t, r, name, soundcraft_mix::render_clips)?);
+            channels.extend(render_track_checked(s, t, r, name, orion_mix::render_clips)?);
         }
         if channels.len() != 2 || channels.iter().any(|ch| ch.len() as i64 != r.len()) {
             return Err(EngineError::Internal(cmd.to_string(), "the merge rendered the wrong length".into()));
@@ -215,7 +214,7 @@ pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId,
         rendered.push((r, channels));
     }
     let s = e.session_mut();
-    let track = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+    let track = s.add_track(TrackKind::Audio, orion_model::ChannelFormat::Stereo, Some(name));
     crate::no_input::assign_first_input(s, track);
     let many = rendered.len() > 1;
     for (i, (r, channels)) in rendered.into_iter().enumerate() {
@@ -230,7 +229,7 @@ pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId,
 
 /// The most frames of `channels`-channel audio one offline render holds.
 pub fn render_limit(channels: usize) -> usize {
-    soundcraft_mix::MAX_RENDER_SAMPLES / channels.max(1)
+    orion_mix::MAX_RENDER_SAMPLES / channels.max(1)
 }
 
 /// Refuses `len` frames of `name` past `max`, where a render would cut the audio short.
@@ -244,7 +243,7 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
 
 /// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
 /// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
-pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
+pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: orion_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
     if !c.is_audio() {
@@ -264,7 +263,7 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     if !effects {
         tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
     }
-    let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
+    let audio = render_track_checked(&tmp, t, c.range(), &c.name, orion_mix::render_clips)?;
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
@@ -296,7 +295,7 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     let mut moved = Vec::with_capacity(points.len());
     for (i, &(from, by)) in moves.iter().enumerate() {
         let next = moves.get(i + 1).map(|&(next, _)| next);
-        let last = next.map_or(soundcraft_time::MAX_POSITION, |next| next.saturating_sub(1).min(soundcraft_time::MAX_POSITION));
+        let last = next.map_or(orion_time::MAX_POSITION, |next| next.saturating_sub(1).min(orion_time::MAX_POSITION));
         if from > last {
             continue;
         }
@@ -322,7 +321,7 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
 fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
     let mut lanes = [0, 1].map(|side| AutomationLane { param: AutoParam::Pan(side), points: Vec::new(), ..*lane });
     let mut add = |at: Samples, pan: f32| {
-        for (lane, value) in lanes.iter_mut().zip(soundcraft_mix::mono_instrument_pan(pan)) {
+        for (lane, value) in lanes.iter_mut().zip(orion_mix::mono_instrument_pan(pan)) {
             lane.points.push(AutomationPoint { at, value });
         }
     };
@@ -358,17 +357,17 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     if end <= 0 {
         return Ok(None);
     }
-    if soundcraft_mix::hardware_inserts(s).any(|(on, ..)| on == t) {
+    if orion_mix::hardware_inserts(s).any(|(on, ..)| on == t) {
         return Err(EngineError::BadParams(
             "track.commit".into(),
             format!("`{}` plays through outboard hardware: record its output, or bypass RELAY", tr.name),
         ));
     }
     let fmt = tr.format;
-    if fmt.channels() > soundcraft_mix::MAX_CHANNELS {
+    if fmt.channels() > orion_mix::MAX_CHANNELS {
         return Err(EngineError::BadParams(
             "track.commit".into(),
-            format!("track commit supports at most {} channels; cannot render {}", soundcraft_mix::MAX_CHANNELS, fmt.label()),
+            format!("track commit supports at most {} channels; cannot render {}", orion_mix::MAX_CHANNELS, fmt.label()),
         ));
     }
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
@@ -376,11 +375,11 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     let frames = usize::try_from(end).map_err(|_| too_long())?;
     // The shared renderer uses a stereo main mix for a mono track, too, and may fold it back to mono.
     // Reject requests it would truncate before rendering or replacing the source track.
-    if frames > soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
+    if frames > orion_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
         return Err(too_long());
     }
     // An instrument plays in stereo on a mono track, too.
-    let fmt = soundcraft_mix::strip_processing_format(tr, fmt.channels());
+    let fmt = orion_mix::strip_processing_format(tr, fmt.channels());
     let range = Range::new(0, end);
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
@@ -391,7 +390,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     let mut late = Vec::new();
     let mut slots = Vec::new();
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
-        let render = soundcraft_mix::render_track_pre_fader(s, t, range);
+        let render = orion_mix::render_track_pre_fader(s, t, range);
         late = render.late;
         slots = render.failed;
         render.audio
@@ -409,7 +408,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         move_curve(lane, &late);
     }
     if fmt.channels() > tr.channels() {
-        mixer.pan = soundcraft_mix::mono_instrument_pan(mixer.pan.first().copied().unwrap_or(0.0)).to_vec();
+        mixer.pan = orion_mix::mono_instrument_pan(mixer.pan.first().copied().unwrap_or(0.0)).to_vec();
         let pan = automation.iter().find(|lane| lane.param == AutoParam::Pan(0)).map(stereo_pan_lanes);
         automation.retain(|lane| !matches!(lane.param, AutoParam::Pan(_)));
         automation.extend(pan.into_iter().flatten());
@@ -440,8 +439,8 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     }
     // So does what listens to the old one: the new one sounds the same.
     for ins in s.tracks.iter_mut().flat_map(|tr| tr.mixer.inserts.iter_mut().flatten()) {
-        if soundcraft_mix::key_source(ins) == Some(soundcraft_mix::KeySource::Track(t)) {
-            soundcraft_mix::set_key_source(ins, Some(soundcraft_mix::KeySource::Track(nt)));
+        if orion_mix::key_source(ins) == Some(orion_mix::KeySource::Track(t)) {
+            orion_mix::set_key_source(ins, Some(orion_mix::KeySource::Track(nt)));
         }
     }
     if let Some(old) = s.track_mut(t) {
@@ -550,7 +549,7 @@ mod name_tests {
     /// A track named for what it is, an aux, keeps its bounced audio when the session is opened again.
     #[test]
     fn audio_of_a_track_named_like_a_device_opens_again() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-device-names-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-device-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Song.scraft");
         let mut s = Session::default();
@@ -571,7 +570,7 @@ mod name_tests {
     /// when the session is opened again, there too, and a name the file has room for stays as it is.
     #[test]
     fn audio_with_a_name_too_long_for_a_file_opens_again() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-long-names-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-long-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("Song.scraft");
         let mut s = Session::default();
@@ -597,26 +596,26 @@ mod name_tests {
 
     #[test]
     fn a_midi_track_name_is_cut_to_a_length_that_can_be_drawn() {
-        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
-        let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: "n".repeat(1_000_000), sequence }], ..Default::default() };
+        let note = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = orion_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = orion_midi::Smf { tracks: vec![orion_midi::SmfTrack { name: "n".repeat(1_000_000), sequence }], ..Default::default() };
         let mut e = Engine::default();
-        let ids = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, false).unwrap();
+        let ids = import_midi_bytes(&mut e, &orion_midi::write_smf(&smf).unwrap(), 0, false).unwrap();
         let track = e.session().track(ids[0]).unwrap();
-        assert_eq!((track.name.len(), track.clips()[0].name.len()), (soundcraft_model::MAX_NAME_CHARS, soundcraft_model::MAX_NAME_CHARS));
+        assert_eq!((track.name.len(), track.clips()[0].name.len()), (orion_model::MAX_NAME_CHARS, orion_model::MAX_NAME_CHARS));
     }
 
     #[test]
     fn a_controller_only_midi_track_is_imported_with_its_events() {
         let ctrls = vec![
-            soundcraft_midi::CtrlEvent { tick: 0, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(7), value: 100 },
-            soundcraft_midi::CtrlEvent { tick: 480, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(7), value: 64 },
-            soundcraft_midi::CtrlEvent { tick: 960, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(7), value: 20 },
+            orion_midi::CtrlEvent { tick: 0, channel: 0, kind: orion_midi::CtrlKind::Cc(7), value: 100 },
+            orion_midi::CtrlEvent { tick: 480, channel: 0, kind: orion_midi::CtrlKind::Cc(7), value: 64 },
+            orion_midi::CtrlEvent { tick: 960, channel: 0, kind: orion_midi::CtrlKind::Cc(7), value: 20 },
         ];
-        let sequence = soundcraft_midi::Sequence { ctrls: ctrls.clone(), ..Default::default() };
-        let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: "Vol".into(), sequence }], ..Default::default() };
+        let sequence = orion_midi::Sequence { ctrls: ctrls.clone(), ..Default::default() };
+        let smf = orion_midi::Smf { tracks: vec![orion_midi::SmfTrack { name: "Vol".into(), sequence }], ..Default::default() };
         let mut e = Engine::default();
-        let ids = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, false).unwrap();
+        let ids = import_midi_bytes(&mut e, &orion_midi::write_smf(&smf).unwrap(), 0, false).unwrap();
         assert_eq!(ids.len(), 1);
         let track = e.session().track(ids[0]).unwrap();
         assert_eq!(track.instrument.as_ref().map(|i| i.plugin.as_str()), Some("subtractive_synth"));
@@ -631,10 +630,10 @@ mod name_tests {
     #[test]
     fn a_midi_file_with_stray_bytes_after_its_last_track_is_imported() {
         // #1528: a complete format-0 file followed by two line feeds, too short to be a chunk.
-        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
-        let smf = soundcraft_midi::Smf { format: 0, tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
-        let mut bytes = soundcraft_midi::write_smf(&smf).unwrap();
+        let note = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = orion_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = orion_midi::Smf { format: 0, tracks: vec![orion_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
+        let mut bytes = orion_midi::write_smf(&smf).unwrap();
         bytes.extend_from_slice(b"\n\n");
         let mut e = Engine::default();
         let ids = import_midi_bytes(&mut e, &bytes, 0, true).unwrap();
@@ -653,7 +652,7 @@ mod name_tests {
     fn a_midi_file_past_the_track_limit_is_refused_even_with_stray_bytes() {
         // Read leniently, the tracks past the limit would be left out without a word: the note in
         // the last one would be lost. The file stays refused, and the session as it was.
-        let tracks = soundcraft_midi::MAX_TRACKS + 1;
+        let tracks = orion_midi::MAX_TRACKS + 1;
         let mut bytes = b"MThd\0\0\0\x06\0\x01".to_vec();
         bytes.extend_from_slice(&u16::try_from(tracks).unwrap().to_be_bytes());
         bytes.extend_from_slice(&960u16.to_be_bytes());
@@ -676,7 +675,7 @@ mod name_tests {
         let mut damaged = b"\0\x3C\x40".to_vec(); // a data byte with no status before it
         damaged.extend_from_slice(b"\0\xFF\x2F\0");
         let mut long = b"\0\x90\x3C\x64".to_vec();
-        for _ in 0..soundcraft_midi::MAX_EVENTS {
+        for _ in 0..orion_midi::MAX_EVENTS {
             long.extend_from_slice(b"\0\x3C\0"); // running status: note off
         }
         long.extend_from_slice(b"\0\x90\x48\x64\x87\x40\x80\x48\x40\0\xFF\x2F\0");
@@ -686,7 +685,7 @@ mod name_tests {
             bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
             bytes.extend_from_slice(body);
         }
-        assert!(!matches!(soundcraft_midi::read_smf(&bytes), Err(soundcraft_midi::MidiError::TooManyEvents(_)) | Ok(_)));
+        assert!(!matches!(orion_midi::read_smf(&bytes), Err(orion_midi::MidiError::TooManyEvents(_)) | Ok(_)));
         let mut e = Engine::default();
         let err = import_midi_bytes(&mut e, &bytes, 0, true).unwrap_err();
         assert!(err.to_string().contains("events"), "{err}");
@@ -695,10 +694,10 @@ mod name_tests {
 
     #[test]
     fn midi_longer_than_a_day_is_refused() {
-        let held = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: (1 << 28) - 1 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![held], ..Default::default() };
-        let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
-        let err = import_midi_bytes(&mut Engine::default(), &soundcraft_midi::write_smf(&smf).unwrap(), 0, false).unwrap_err();
+        let held = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: (1 << 28) - 1 };
+        let sequence = orion_midi::Sequence { notes: vec![held], ..Default::default() };
+        let smf = orion_midi::Smf { tracks: vec![orion_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
+        let err = import_midi_bytes(&mut Engine::default(), &orion_midi::write_smf(&smf).unwrap(), 0, false).unwrap_err();
         assert!(err.to_string().contains("longer than 24 hours"), "{err}");
     }
 
@@ -706,13 +705,13 @@ mod name_tests {
     fn a_refused_midi_file_leaves_the_session_untouched() {
         // Track 1 fits; track 2 is longer than a day. Before the import is refused, nothing of
         // track 1, nor the file's tempo and meter changes, may have reached the session.
-        let note = |length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length };
-        let short = soundcraft_midi::Sequence { notes: vec![note(960)], ..Default::default() };
-        let held = soundcraft_midi::Sequence { notes: vec![note((1 << 28) - 1)], ..Default::default() };
-        let smf = soundcraft_midi::Smf {
+        let note = |length| orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length };
+        let short = orion_midi::Sequence { notes: vec![note(960)], ..Default::default() };
+        let held = orion_midi::Sequence { notes: vec![note((1 << 28) - 1)], ..Default::default() };
+        let smf = orion_midi::Smf {
             tracks: vec![
-                soundcraft_midi::SmfTrack { name: "fits".into(), sequence: short },
-                soundcraft_midi::SmfTrack { name: "too long".into(), sequence: held },
+                orion_midi::SmfTrack { name: "fits".into(), sequence: short },
+                orion_midi::SmfTrack { name: "too long".into(), sequence: held },
             ],
             tempos: vec![(0, 91.0)],
             meters: vec![(0, 7, 8)],
@@ -721,7 +720,7 @@ mod name_tests {
         let mut e = Engine::default();
         let before = e.session().clone();
         let (revision, dirty) = (e.revision, e.is_dirty());
-        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
+        let err = import_midi_bytes(&mut e, &orion_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
         assert!(err.to_string().contains("MIDI track 2: longer than 24 hours"), "{err}");
         assert_eq!(e.session().tracks.len(), before.tracks.len());
         assert_eq!(e.session().tempo, before.tempo);
@@ -731,61 +730,61 @@ mod name_tests {
 
     #[test]
     fn midi_with_more_meter_changes_than_scores_have_is_refused() {
-        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let note = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = orion_midi::Sequence { notes: vec![note], ..Default::default() };
         let meters = (0..=MAX_MIDI_METERS as i64).map(|bar| (bar * 3840, 4, 4)).collect();
-        let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], meters, ..Default::default() };
-        let err = import_midi_bytes(&mut Engine::default(), &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
+        let smf = orion_midi::Smf { tracks: vec![orion_midi::SmfTrack { name: String::new(), sequence }], meters, ..Default::default() };
+        let err = import_midi_bytes(&mut Engine::default(), &orion_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
         assert!(err.to_string().contains("meter changes"), "{err}");
     }
 
     /// A MIDI file with more tempo changes than MAX_MIDI_TEMPOS is refused without mutating the session.
     #[test]
     fn midi_with_more_tempo_changes_than_performances_have_is_refused() {
-        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
-        let smf = |n: usize| soundcraft_midi::Smf {
-            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence: sequence.clone() }],
+        let note = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = orion_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = |n: usize| orion_midi::Smf {
+            tracks: vec![orion_midi::SmfTrack { name: String::new(), sequence: sequence.clone() }],
             tempos: (0..n as i64).map(|beat| (beat * 960, 100.0 + (beat % 40) as f64)).collect(),
             ..Default::default()
         };
         let mut e = Engine::default();
-        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TEMPOS + 1)).unwrap(), 0, true).unwrap_err();
+        let err = import_midi_bytes(&mut e, &orion_midi::write_smf(&smf(MAX_MIDI_TEMPOS + 1)).unwrap(), 0, true).unwrap_err();
         assert!(err.to_string().contains("tempo changes"), "{err}");
         assert_eq!((e.session().tempo.tempos().len(), e.session().tracks.len()), (1, 0), "nothing is imported");
-        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TEMPOS)).unwrap(), 0, true).unwrap();
+        import_midi_bytes(&mut e, &orion_midi::write_smf(&smf(MAX_MIDI_TEMPOS)).unwrap(), 0, true).unwrap();
         assert_eq!(e.session().tempo.tempos().len(), MAX_MIDI_TEMPOS);
     }
 
     /// A MIDI file with more tracks than MAX_MIDI_TRACKS is refused without mutating the session.
     #[test]
     fn midi_with_more_tracks_than_supported_is_refused() {
-        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
-        let smf = |n: usize| soundcraft_midi::Smf {
-            tracks: (0..n).map(|i| soundcraft_midi::SmfTrack { name: format!("Tr {i}"), sequence: sequence.clone() }).collect(),
+        let note = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = orion_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = |n: usize| orion_midi::Smf {
+            tracks: (0..n).map(|i| orion_midi::SmfTrack { name: format!("Tr {i}"), sequence: sequence.clone() }).collect(),
             ..Default::default()
         };
         let mut e = Engine::default();
-        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TRACKS + 1)).unwrap(), 0, false).unwrap_err();
+        let err = import_midi_bytes(&mut e, &orion_midi::write_smf(&smf(MAX_MIDI_TRACKS + 1)).unwrap(), 0, false).unwrap_err();
         assert!(err.to_string().contains("tracks"), "{err}");
         assert_eq!(e.session().tracks.len(), 0, "no tracks imported");
-        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TRACKS)).unwrap(), 0, false).unwrap();
+        import_midi_bytes(&mut e, &orion_midi::write_smf(&smf(MAX_MIDI_TRACKS)).unwrap(), 0, false).unwrap();
         assert_eq!(e.session().tracks.len(), MAX_MIDI_TRACKS);
     }
 
     /// Consecutive equal tempo events in a MIDI file are collapsed to actual tempo changes.
     #[test]
     fn midi_collapses_equal_consecutive_tempos() {
-        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
-        let smf = soundcraft_midi::Smf {
-            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }],
+        let note = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = orion_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = orion_midi::Smf {
+            tracks: vec![orion_midi::SmfTrack { name: String::new(), sequence }],
             tempos: vec![(0, 120.0), (960, 120.0), (1920, 140.0), (2880, 140.0), (3840, 100.0)],
             ..Default::default()
         };
         let mut e = Engine::default();
-        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
+        import_midi_bytes(&mut e, &orion_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
         let tempos = e.session().tempo.tempos();
         assert_eq!(tempos.len(), 3);
         assert!((tempos[0].bpm - 120.0).abs() < 1e-3);
@@ -796,17 +795,17 @@ mod name_tests {
     /// A MIDI file replaces an existing session tempo event even if the MIDI file has consecutive equal tempos.
     #[test]
     fn midi_import_replaces_differing_existing_session_tempo() {
-        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
-        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
-        let smf = soundcraft_midi::Smf {
-            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }],
+        let note = orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = orion_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = orion_midi::Smf {
+            tracks: vec![orion_midi::SmfTrack { name: String::new(), sequence }],
             tempos: vec![(0, 120.0), (960, 120.0)],
             ..Default::default()
         };
         let mut e = Engine::default();
         e.session_mut().tempo.set_tempo(960, 80.0).unwrap();
         assert_eq!(e.session().tempo.tempo_at_tick(960), 80.0);
-        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
+        import_midi_bytes(&mut e, &orion_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
         assert_eq!(e.session().tempo.tempo_at_tick(960), 120.0);
     }
 
@@ -829,8 +828,8 @@ mod long_render_tests {
     use super::super::session::StreamThreshold;
     use super::super::{Arc, SourceAudio, open_session, save_session};
     use super::*;
+    use orion_model::{ChannelFormat, SourceId};
     use serde_json::{Value, json};
-    use soundcraft_model::{ChannelFormat, SourceId};
 
     const LEN: i64 = 24_000;
 
@@ -838,7 +837,7 @@ mod long_render_tests {
 
     impl Dir {
         fn new(name: &str) -> Dir {
-            let dir = std::env::temp_dir().join(format!("soundcraft-long-render-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("orion-long-render-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Dir(dir)
@@ -879,11 +878,11 @@ mod long_render_tests {
     }
 
     fn samples(e: &Engine, id: SourceId) -> Vec<Vec<f32>> {
-        soundcraft_mix::whole(&audio(e, id)).unwrap().buffer.channels.clone()
+        orion_mix::whole(&audio(e, id)).unwrap().buffer.channels.clone()
     }
 
     fn mix(e: &Engine) -> Vec<Vec<f32>> {
-        e.session().tracks.iter().flat_map(|t| soundcraft_mix::render_clips(e.session(), t.id, Range::new(0, LEN * 2))).collect()
+        e.session().tracks.iter().flat_map(|t| orion_mix::render_clips(e.session(), t.id, Range::new(0, LEN * 2))).collect()
     }
 
     fn consolidate_all(e: &mut Engine, track: u64) {
@@ -915,7 +914,7 @@ mod long_render_tests {
             let clip = |stretch: f64| {
                 let (mut e, t, c) = session_with_a_clip();
                 let s = e.session_mut();
-                s.find_clip_mut(soundcraft_model::ClipId(c)).unwrap().stretch = stretch;
+                s.find_clip_mut(orion_model::ClipId(c)).unwrap().stretch = stretch;
                 s.track_mut(TrackId(t)).unwrap().elastic = (command == "clip.elastic_properties").then(|| "polyphonic".to_string());
                 (e, t, c)
             };
@@ -933,7 +932,7 @@ mod long_render_tests {
             let new: Vec<SourceId> = e.session().sources[before.0..].iter().map(|s| s.id).collect();
             assert!(!new.is_empty() && new.len() == held.session().sources.len() - before.0, "{what}");
             for (id, in_memory) in new.iter().zip(&held.session().sources[before.0..]) {
-                let st = soundcraft_mix::streamed(&audio(&e, *id)).unwrap_or_else(|| panic!("{what}: held in memory"));
+                let st = orion_mix::streamed(&audio(&e, *id)).unwrap_or_else(|| panic!("{what}: held in memory"));
                 assert!(dir.audio_files(&name).iter().any(|f| f == st.path()), "{what}: {}", st.path().display());
                 assert!(samples(&e, *id) == samples(&held, in_memory.id), "{what}: the audio differs");
             }
@@ -963,7 +962,7 @@ mod long_render_tests {
         let old = dir.audio_files("Old").len();
         let _threshold = StreamThreshold::set(1_000);
         consolidate_all(&mut e, t);
-        let st = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
+        let st = orion_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
         assert!(st.path().starts_with(dir.0.join("New")), "{}", st.path().display());
         assert_eq!(dir.audio_files("Old").len(), old);
     }
@@ -1007,7 +1006,7 @@ mod long_render_tests {
         let _threshold = StreamThreshold::set(1_000);
         consolidate_all(&mut e, t);
         save_session(&mut e, &dir.session("Song")).unwrap();
-        let lost = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap().path().to_path_buf();
+        let lost = orion_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap().path().to_path_buf();
         drop(e);
         std::fs::remove_file(&lost).unwrap();
 
@@ -1018,7 +1017,7 @@ mod long_render_tests {
         let id = s.new_clip_id();
         s.track_mut(TrackId(t)).unwrap().playlist_mut().unwrap().clips = vec![Clip::audio(id, "Vox", other, 0, 0, LEN)];
         consolidate_all(&mut e, t);
-        assert!(soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).is_some());
+        assert!(orion_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).is_some());
         assert!(!lost.exists(), "the render took the missing file's name");
     }
 
@@ -1031,7 +1030,7 @@ mod long_render_tests {
         let _threshold = StreamThreshold::set(1_000);
         consolidate_all(&mut e, t);
         save_session(&mut e, &dir.session("Song")).unwrap();
-        let path = |e: &Engine| soundcraft_mix::streamed(&audio(e, e.session().sources.last().unwrap().id)).unwrap().path().to_path_buf();
+        let path = |e: &Engine| orion_mix::streamed(&audio(e, e.session().sources.last().unwrap().id)).unwrap().path().to_path_buf();
         let saved = path(&e);
         e.undo();
         std::fs::remove_file(&saved).unwrap();
@@ -1048,7 +1047,7 @@ mod long_render_tests {
         let _threshold = StreamThreshold::set(1_000);
         consolidate_all(&mut e, t);
         let render = e.session().sources.last().unwrap().id;
-        let file = soundcraft_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
+        let file = orion_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
         let preset = dir.0.join("preset.json");
         let midi = |e: &mut Engine| {
             e.execute("track.new", &json!({"kind": "midi"})).unwrap();
@@ -1073,7 +1072,7 @@ mod long_render_tests {
         save_session(&mut e, &dir.session("Song")).unwrap();
         let _threshold = StreamThreshold::set(1_000);
         consolidate_all(&mut e, t);
-        let render = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
+        let render = orion_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
         e.execute("track.new", &json!({"kind": "midi"})).unwrap();
         let to = e.session().tracks.last().unwrap().id;
         let channels = render.channels();
@@ -1102,11 +1101,11 @@ mod long_render_tests {
         let _threshold = StreamThreshold::set(1_000);
         consolidate_all(&mut e, t);
         let render = e.session().sources.last().unwrap().id;
-        let file = soundcraft_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
+        let file = orion_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
         let preset = dir.0.join("preset.json");
         let mut other = Engine::default();
         let rate = if e.session().sample_rate.hz() == 44_100 { 48_000 } else { 44_100 };
-        other.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+        other.session_mut().sample_rate = orion_time::SampleRate::new(rate).unwrap();
         for e in [&mut other, &mut e] {
             e.execute("track.new", &json!({"kind": "midi"})).unwrap();
         }
@@ -1125,7 +1124,7 @@ mod long_render_tests {
 
         // Undo brings the render that plays from disk back: the same preset still finds it there.
         e.undo();
-        assert!(soundcraft_mix::streamed(&audio(&e, render)).is_some());
+        assert!(orion_mix::streamed(&audio(&e, render)).is_some());
         let r = e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
         assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render), "{r}");
     }
@@ -1145,7 +1144,7 @@ mod long_render_tests {
             let _threshold = StreamThreshold::set(1_000);
             consolidate_all(&mut e, t);
             let src = e.session().sources.last().unwrap();
-            assert!(src.unsaved && soundcraft_mix::streamed(&audio(&e, src.id)).is_none(), "blocked: {blocked}");
+            assert!(src.unsaved && orion_mix::streamed(&audio(&e, src.id)).is_none(), "blocked: {blocked}");
             let sound = mix(&e);
             let name = format!("Copy{blocked}");
             save_session(&mut e, &dir.session(&name)).unwrap();

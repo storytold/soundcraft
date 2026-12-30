@@ -1,9 +1,9 @@
 //! The toolbar's tempo can be dragged or typed (#189).
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, vec2};
+use orion_time::BarBeat;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_time::BarBeat;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 struct Rig {
     ctx: egui::Context,
@@ -13,10 +13,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({})).unwrap();
         let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine, None, Services::default()), shapes: Vec::new() };
-        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        orion_ui_egui::framework::install_headless(&r.ctx);
         r.frames(4);
         r
     }

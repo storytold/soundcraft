@@ -5,8 +5,8 @@ use crate::plugin::ClapPlugin;
 use crate::scan as paths;
 use crate::{ClapDescriptor, ClapError, parse_id};
 use clap_sys::ext::params::{CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
-use soundcraft_dsp::plugin_activity::{Action, note};
-use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
+use orion_dsp::plugin_activity::{Action, note};
+use orion_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -1219,7 +1219,7 @@ mod tests {
             name: "Fixed".into(),
             vendor: String::new(),
             version: String::new(),
-            category: soundcraft_dsp::Category::Other,
+            category: orion_dsp::Category::Other,
             is_instrument: false,
             path: path.clone(),
         };
@@ -1239,7 +1239,7 @@ mod tests {
             name: id.into(),
             vendor: String::new(),
             version: String::new(),
-            category: soundcraft_dsp::Category::Other,
+            category: orion_dsp::Category::Other,
             is_instrument: false,
             path: path.to_path_buf(),
         }
@@ -1506,7 +1506,7 @@ mod tests {
             id: "clap:p",
             name: "P",
             short_name: "P",
-            category: soundcraft_dsp::Category::Other,
+            category: orion_dsp::Category::Other,
             params: &[],
             is_instrument: false,
             audiosuite: false,

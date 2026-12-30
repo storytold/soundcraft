@@ -4,15 +4,15 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_model::{MarkerKind, MemoryLocation};
+use orion_time::Range;
+use orion_ui_egui::dialogs::memory_location::SWATCHES;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{MarkerKind, MemoryLocation};
-use soundcraft_time::Range;
-use soundcraft_ui_egui::dialogs::memory_location::SWATCHES;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// An engine with one track and one marker, "Verse", at 96,000 samples.
-fn engine() -> soundcraft_engine::Engine {
-    let mut engine = soundcraft_engine::Engine::default();
+fn engine() -> orion_engine::Engine {
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({})).unwrap();
     engine.execute("markers.add", &json!({"name": "Verse", "at": 96_000})).unwrap();
     engine
@@ -29,7 +29,7 @@ struct Rig {
 impl Rig {
     fn new() -> Rig {
         let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine(), None, Services::default()), shapes: Vec::new() };
-        soundcraft_ui_egui::framework::install_headless(&r.ctx);
+        orion_ui_egui::framework::install_headless(&r.ctx);
         r.frames(4);
         r
     }
@@ -111,15 +111,14 @@ fn double_clicking_the_empty_ruler_opens_a_new_location_there() {
 // ---- the dialog's own widgets, driven through the accessibility tree -----------------------------
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
@@ -221,7 +220,7 @@ fn a_text_pasted_into_the_comments_of_a_new_location_ends_where_a_comment_does()
     assert!(h.query_by_role_and_label(Role::Label, full).is_some(), "the dialog says the box is full");
     enter_on(&mut h, Role::Button, "OK");
     assert_eq!(h.state().dialogs.open_name(), None, "{}", h.state().ui.status);
-    assert_eq!(named(&h, "Bridge").comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+    assert_eq!(named(&h, "Bridge").comments.chars().count(), orion_model::MAX_COMMENT_CHARS);
 }
 
 #[test]
@@ -259,7 +258,7 @@ fn enter_on_a_focused_swatch_radio_or_cancel_acts_on_it_and_does_not_add() {
     add_marker_key(&mut h);
     enter_on(&mut h, Role::RadioButton, "Red");
     enter_on(&mut h, Role::RadioButton, "Selection");
-    let Some(soundcraft_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
+    let Some(orion_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
     assert_eq!((d.color, d.kind), (Some(SWATCHES[0].1), MarkerKind::Selection));
     assert_eq!(markers(&h).len(), 1);
     enter_on(&mut h, Role::Button, "Cancel");
@@ -272,7 +271,7 @@ fn switching_to_selection_takes_the_timeline_selection() {
     let mut engine = engine();
     engine.session_mut().edit.selection = Range::new(10_000, 30_000);
     let mut app = SoundApp::new(engine, None, Services::default());
-    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    orion_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let mut h = harness(app);
     click(&mut h, Role::RadioButton, "Selection");
     click(&mut h, Role::Button, "OK");
@@ -285,7 +284,7 @@ fn a_new_location_starts_with_a_free_number_after_the_highest_possible_one() {
     let mut engine = engine();
     engine.execute("markers.add", &json!({"name": "Last", "at": 200_000, "number": u32::MAX})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    orion_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let mut h = harness(app);
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 3, "OK was not held back by a taken number");
@@ -299,7 +298,7 @@ fn a_taken_number_keeps_ok_from_adding() {
     add_marker_key(&mut h);
     let taken = named(&h, "Verse").number;
     type_number(&mut h, taken);
-    let Some(soundcraft_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
+    let Some(orion_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
     assert_eq!(d.number, taken);
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "the duplicate number is not added");
@@ -313,7 +312,7 @@ fn adding_during_playback_keeps_where_the_dialog_opened() {
         h.state_mut().engine.session_mut().edit.selection = Range::new(10_000, 30_000);
         h.state_mut().engine.transport.playing = true;
         h.state_mut().engine.transport.position = 50_000;
-        soundcraft_ui_egui::menus::invoke_shortcut_dialog(h.state_mut(), "markers.add");
+        orion_ui_egui::menus::invoke_shortcut_dialog(h.state_mut(), "markers.add");
         h.run_steps(2);
         h.state_mut().engine.transport.position = 150_000;
         h.run_steps(2);
@@ -347,7 +346,7 @@ fn a_custom_colour_stays_offered_after_picking_another() {
 
 #[test]
 fn an_edited_location_survives_save_and_reopen() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-ui-marker-dialog-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orion-ui-marker-dialog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Song.scraft");
@@ -390,7 +389,7 @@ fn an_edited_location_survives_save_and_reopen() {
 
     let before = markers(&h);
     h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
-    let mut reopened = soundcraft_engine::Engine::default();
+    let mut reopened = orion_engine::Engine::default();
     reopened.execute("session.open", &json!({"path": path})).unwrap();
     assert_eq!(reopened.session().markers, before, "every field comes back as saved");
     let refrao = before.iter().find(|m| m.name == "Refrão").expect("renamed");
@@ -413,7 +412,7 @@ fn a_programmatic_add_opens_no_dialog() {
 fn renaming_a_ranged_marker_keeps_its_range() {
     let mut engine = engine();
     let r = engine.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
-    let id = soundcraft_model::MarkerId(r["id"].as_u64().unwrap());
+    let id = orion_model::MarkerId(r["id"].as_u64().unwrap());
     let mut app = SoundApp::new(engine, None, Services::default());
     assert!(app.dialogs.open_edit_marker(&app.engine, id));
     let mut h = harness(app);
@@ -440,7 +439,7 @@ fn ok_on_an_unchanged_location_leaves_no_undo_step() {
 fn toggling_type_keeps_an_existing_selections_range() {
     let mut engine = engine();
     let r = engine.execute("markers.add", &json!({"name": "Sel", "kind": "selection", "start": 10_000, "end": 30_000})).unwrap();
-    let id = soundcraft_model::MarkerId(r["id"].as_u64().unwrap());
+    let id = orion_model::MarkerId(r["id"].as_u64().unwrap());
     engine.session_mut().edit.selection = Range::new(50_000, 80_000);
     let mut app = SoundApp::new(engine, None, Services::default());
     assert!(app.dialogs.open_edit_marker(&app.engine, id));
@@ -467,7 +466,7 @@ fn typed_start_and_end_are_checked_and_used_exactly() {
     let mut engine = engine();
     engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    orion_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let mut h = harness(app);
     click(&mut h, Role::RadioButton, "Selection");
 
@@ -512,9 +511,9 @@ fn a_start_past_the_latest_position_keeps_ok_from_adding() {
     let mut engine = engine();
     engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    orion_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let mut h = harness(app);
-    retype(&mut h, "Start", &(soundcraft_time::MAX_POSITION + 1).to_string());
+    retype(&mut h, "Start", &(orion_time::MAX_POSITION + 1).to_string());
     assert!(h.query_by_role_and_label(Role::Label, "The start is later than a session can reach.").is_some());
     click(&mut h, Role::Button, "OK");
     assert_eq!(markers(&h).len(), 1, "OK adds nothing the engine would move to another position");
@@ -525,7 +524,7 @@ fn a_range_moved_while_the_dialog_is_open_saves_the_range_it_shows() {
     let mut engine = engine();
     engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
     let r = engine.execute("markers.add", &json!({"name": "Sel", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
-    let id = soundcraft_model::MarkerId(r["id"].as_u64().unwrap());
+    let id = orion_model::MarkerId(r["id"].as_u64().unwrap());
     let mut app = SoundApp::new(engine, None, Services::default());
     assert!(app.dialogs.open_edit_marker(&app.engine, id));
     let mut h = harness(app);
@@ -543,14 +542,14 @@ fn a_selection_ending_past_the_latest_position_can_still_be_renamed() {
     let r = engine.execute("markers.add", &json!({"name": "Far", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
     let id = r["id"].as_u64().unwrap();
     // A move keeps the length, so the end lands past the latest position a start can have.
-    engine.execute("markers.edit", &json!({"id": id, "at": soundcraft_time::MAX_POSITION})).unwrap();
+    engine.execute("markers.edit", &json!({"id": id, "at": orion_time::MAX_POSITION})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    assert!(app.dialogs.open_edit_marker(&app.engine, orion_model::MarkerId(id)));
     let mut h = harness(app);
     retype(&mut h, "Name", "Farther");
     click(&mut h, Role::Button, "OK");
     let m = named(&h, "Farther");
-    let max = soundcraft_time::MAX_POSITION;
+    let max = orion_time::MAX_POSITION;
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, max, max + 4000), "a rename leaves the range alone");
 }
 
@@ -560,7 +559,7 @@ fn a_number_taken_while_the_dialog_is_open_does_not_block_a_rename() {
     let a = engine.execute("markers.add", &json!({"name": "A", "at": 1000, "number": 7})).unwrap()["id"].as_u64().unwrap();
     let b = engine.execute("markers.add", &json!({"name": "B", "at": 2000, "number": 8})).unwrap()["id"].as_u64().unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(a)));
+    assert!(app.dialogs.open_edit_marker(&app.engine, orion_model::MarkerId(a)));
     let mut h = harness(app);
     // Another client gives A a new number and A's old one to B.
     h.state_mut().engine.execute("markers.edit", &json!({"id": a, "renumber": 9})).unwrap();
@@ -576,7 +575,7 @@ fn a_rename_after_another_command_moves_the_range_keeps_the_move() {
     let r = engine.execute("markers.add", &json!({"name": "Sel", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
     let id = r["id"].as_u64().unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    assert!(app.dialogs.open_edit_marker(&app.engine, orion_model::MarkerId(id)));
     let mut h = harness(app);
     h.state_mut().engine.execute("markers.edit", &json!({"id": id, "end": 2000})).unwrap();
     retype(&mut h, "Name", "Sel 2");
@@ -587,14 +586,14 @@ fn a_rename_after_another_command_moves_the_range_keeps_the_move() {
 
 #[test]
 fn a_start_typed_after_another_command_moved_it_keeps_an_end_past_the_latest_position() {
-    let max = soundcraft_time::MAX_POSITION;
+    let max = orion_time::MAX_POSITION;
     let mut engine = engine();
     engine.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
     let r = engine.execute("markers.add", &json!({"name": "Far", "kind": "selection", "start": 1000, "end": 5000})).unwrap();
     let id = r["id"].as_u64().unwrap();
     engine.execute("markers.edit", &json!({"id": id, "at": max})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    assert!(app.dialogs.open_edit_marker(&app.engine, orion_model::MarkerId(id)));
     let mut h = harness(app);
     // Another client moves the start while the dialog is open; the end stays where the dialog shows it.
     h.state_mut().engine.execute("markers.edit", &json!({"id": id, "start": max - 1000})).unwrap();
@@ -611,7 +610,7 @@ fn a_start_another_command_already_set_keeps_a_ranged_markers_end() {
     let r = engine.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
     let id = r["id"].as_u64().unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    assert!(app.dialogs.open_edit_marker(&app.engine, orion_model::MarkerId(id)));
     let mut h = harness(app);
     h.state_mut().engine.execute("markers.edit", &json!({"id": id, "start": 2000})).unwrap();
     retype(&mut h, "Start", "2000");
@@ -627,7 +626,7 @@ fn choosing_marker_after_another_command_undoes_to_a_ranged_marker_makes_it_a_po
     let id = r["id"].as_u64().unwrap();
     engine.execute("markers.edit", &json!({"id": id, "kind": "selection"})).unwrap();
     let mut app = SoundApp::new(engine, None, Services::default());
-    assert!(app.dialogs.open_edit_marker(&app.engine, soundcraft_model::MarkerId(id)));
+    assert!(app.dialogs.open_edit_marker(&app.engine, orion_model::MarkerId(id)));
     let mut h = harness(app);
     // Another client undoes the change to a selection, so it is the ranged marker it was.
     h.state_mut().run("edit.undo", json!({})).unwrap();
@@ -661,7 +660,7 @@ fn an_enter_held_on_the_timeline_opens_the_dialog_and_adds_nothing() {
 #[test]
 fn a_host_clients_ok_with_a_taken_number_keeps_the_dialog_open_with_the_reason() {
     let mut app = SoundApp::new(engine(), None, Services::default());
-    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    orion_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let mut h = harness(app);
     let open = h.state().framework_dialogs.open_dialogs();
     let id = open.iter().find(|d| d.key.as_deref() == Some("markers.add")).expect("the dialog is on the dialog host").id;
@@ -702,7 +701,7 @@ fn an_edit_set_in_the_place_of_another_shows_its_own_location() {
     let app = h.state_mut();
     assert!(app.dialogs.open_edit_marker(&app.engine, chorus));
     h.run_steps(3);
-    let Some(soundcraft_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
+    let Some(orion_ui_egui::dialogs::Dialog::MemoryLocation(d)) = &h.state().dialogs.open else { panic!("the dialog closed") };
     assert_eq!(d.name, "Chorus", "the dialog holds Chorus's values, not the form Verse left");
     click(&mut h, Role::Button, "OK");
     assert_eq!(h.state().dialogs.open_name(), None);
@@ -713,7 +712,7 @@ fn an_edit_set_in_the_place_of_another_shows_its_own_location() {
 /// The new-location dialog opened by its menu, on the dialog host, and its host id.
 fn hosted_new(app: SoundApp) -> (Harness<'static, SoundApp>, craft_ui::dialog::DialogId) {
     let mut app = app;
-    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    orion_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
     let h = harness(app);
     let open = h.state().framework_dialogs.open_dialogs();
     let id = open.iter().find(|d| d.key.as_deref() == Some("markers.add")).expect("the dialog is on the dialog host").id;
@@ -850,15 +849,14 @@ fn enter_on_a_track_markers_edit_button_opens_its_full_editor() {
     app.run("markers.add", json!({"name": "Owner", "at": 48000, "track": track})).unwrap();
     app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
     let marker = app.engine.session().markers.iter().find(|m| m.name == "Owner").map(|m| (m.id, m.number)).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     assert_eq!(h.state().dialogs.open_name(), None, "nothing is open until the row's Edit is used");
     enter_on(&mut h, Role::Button, &format!("Edit #{} Owner", marker.1));
@@ -879,15 +877,14 @@ fn a_name_typed_back_in_memory_locations_does_not_undo_a_later_rename() {
     let mut app = SoundApp::new(engine(), None, Services::default());
     app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
     let number = app.engine.session().markers[0].number;
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     let field = |h: &Harness<'_, SoundApp>, value: &str| {
         h.query_all_by_role_and_label(Role::TextInput, "Name")
@@ -922,7 +919,7 @@ fn a_name_typed_back_in_memory_locations_does_not_undo_a_later_rename() {
 /// Not the position that far from the start of the session, which counts from bar 1 and from its start time.
 #[test]
 fn memory_locations_show_how_long_a_selection_is() {
-    use soundcraft_time::TimeFormat;
+    use orion_time::TimeFormat;
     let mut app = SoundApp::new(engine(), None, Services::default());
     app.run("ui.dock", json!({"operation": "open", "panel": "memory"})).unwrap();
     // Two bars at 120 BPM, in a session that starts at one hour.

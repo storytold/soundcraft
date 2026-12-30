@@ -4,8 +4,8 @@ use egui::accesskit::{Live, Role};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// Kick and Snare in the folder Drums; Bass on the VCA Low; Snare and Keys send to Verb's bus; and a master.
 fn mix() -> Harness<'static, SoundApp> {
@@ -13,7 +13,7 @@ fn mix() -> Harness<'static, SoundApp> {
 }
 
 fn mix_sized(width: f32) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Snare", "Bass", "Keys"] {
         app.run("track.new", json!({"name": name})).unwrap();
     }
@@ -29,7 +29,7 @@ fn mix_sized(width: f32) -> Harness<'static, SoundApp> {
     }
     app.run("window.mix", json!({})).unwrap();
     app.engine.session_mut().edit.selected_tracks.clear();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -396,7 +396,7 @@ fn asked_for_without_words_the_field_takes_the_keyboard() {
 fn find_works_from_a_tracks_column_collapsed_to_icons() {
     use craft_behavior::dock::{Action, Permissions};
     let mut h = mix();
-    let collapse = Action::set_iconic(soundcraft_ui_egui::docking::Panel::Tracks, true);
+    let collapse = Action::set_iconic(orion_ui_egui::docking::Panel::Tracks, true);
     h.state_mut().ui.mix_docking.apply(collapse, false, |_| Permissions::default()).unwrap();
     h.run_steps(4);
     h.get_by_role_and_label(Role::Button, "Tracks and Groups").click();

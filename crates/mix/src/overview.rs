@@ -162,7 +162,7 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            let dir = std::env::temp_dir().join(format!("soundcraft-mix-overview-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("orion-mix-overview-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Scratch(dir)

@@ -1,5 +1,5 @@
 use super::*;
-use soundcraft_dsp::ParamAdmission;
+use orion_dsp::ParamAdmission;
 
 #[path = "../../clap-host/tests/common/mod.rs"]
 mod clap_fixture;
@@ -107,7 +107,7 @@ fn output_config_prefers_format_over_channels_and_needs_stereo_within_the_cap() 
 #[test]
 fn output_config_can_use_the_full_device_width() {
     let configs = [range(2, 48_000, 48_000, cpal::SampleFormat::I32), range(10, 48_000, 48_000, cpal::SampleFormat::I32)];
-    let (config, _, _) = pick_output_config(&configs, &[48_000], soundcraft_mix::MAX_HARDWARE_CHANNELS as u16).unwrap();
+    let (config, _, _) = pick_output_config(&configs, &[48_000], orion_mix::MAX_HARDWARE_CHANNELS as u16).unwrap();
     assert_eq!(config.channels, 10);
 }
 
@@ -268,7 +268,7 @@ fn reusable_meter_snapshot_updates_and_drops_stale_tracks() {
     let keep = TrackId(1);
     let stale = TrackId(2);
     let mut source = MeterSnapshot::default();
-    let late = soundcraft_mix::Late { fader: 480, ..Default::default() };
+    let late = orion_mix::Late { fader: 480, ..Default::default() };
     source.tracks.insert(keep, StripMeter { peak: [0.5, 0.25], peaks: vec![0.5, 0.25], gain_reduction_db: 3.0, late, ..StripMeter::default() });
     source.main.peaks = vec![0.75, 0.5];
     let mut out = MeterSnapshot::default();
@@ -282,8 +282,8 @@ fn reusable_meter_snapshot_updates_and_drops_stale_tracks() {
 /// A mono track playing a quiet signal with one short spike in the block starting at
 /// `spike_at`, and an audio thread ready to play it.
 fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>, TrackId) {
-    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let mut x = vec![0.01f32; 48_000];
     x[spike_at..spike_at + 32].fill(0.9);
@@ -310,7 +310,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
 }
 
 /// Hand `session` over as the app does while it plays.
-fn publish(side: &mut Side, tx: &std::sync::mpsc::Sender<Cmd>, session: soundcraft_model::Session) {
+fn publish(side: &mut Side, tx: &std::sync::mpsc::Sender<Cmd>, session: orion_model::Session) {
     assert!(side.publish_session(tx, Arc::new(session), &StateGenerations::new(), None));
 }
 
@@ -338,7 +338,7 @@ fn main_mix_falls_back_to_first_channels_on_a_narrow_device() {
 
 #[test]
 fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
-    use soundcraft_model::{ChannelFormat, OutputPath, Route};
+    use orion_model::{ChannelFormat, OutputPath, Route};
     let (_, mut audio, tx, track) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
     audio.set_hardware_channels(10);
@@ -364,7 +364,7 @@ fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
 
 #[test]
 fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
-    use soundcraft_model::{ChannelFormat, Clip, OutputPath, Route, SourceAudio, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, Clip, OutputPath, Route, SourceAudio, SourceId, TrackKind};
     let (shared, audio, _, track) = spike_session(0);
     let (tx, rx) = channel();
     let mut side = Side::new(48_000.0, channel().1);
@@ -390,7 +390,7 @@ fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
     audio.fill(&mut frames, 10);
     assert!(spike(&frames, 9).is_some());
     assert_eq!(spike(&frames, 0), spike(&frames, 9), "before the change");
-    session.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    session.sample_rate = orion_time::SampleRate::new(44_100).unwrap();
     publish(&mut side, &tx, session);
     audio.fill(&mut frames, 10);
     assert!(frames.as_chunks::<10>().0.iter().all(|frame| frame[9] > 0.0), "the named output plays from the first frame after the change");
@@ -400,7 +400,7 @@ fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
 
 #[test]
 fn each_of_ten_named_paths_reaches_only_its_assigned_output() {
-    use soundcraft_model::{ChannelFormat, OutputPath, Route};
+    use orion_model::{ChannelFormat, OutputPath, Route};
     let (_, mut audio, tx, track) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
     audio.set_hardware_channels(10);
@@ -426,7 +426,7 @@ fn each_of_ten_named_paths_reaches_only_its_assigned_output() {
 
 #[test]
 fn a_wider_main_mix_leaves_the_named_outputs_playing() {
-    use soundcraft_model::{ChannelFormat, OutputPath, Route};
+    use orion_model::{ChannelFormat, OutputPath, Route};
     let (_, mut audio, tx, track) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
     audio.set_hardware_channels(10);
@@ -486,8 +486,8 @@ fn a_spike_rendered_while_the_ui_holds_the_meters_arrives_later() {
 /// A second of a 1 kHz tone at -20 dBFS on a mono track panned to the centre, and an audio thread
 /// ready to play it.
 fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
-    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let x: Vec<f32> = (0..96_000).map(|i| 0.1 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin()).collect();
     s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] })));
@@ -537,7 +537,7 @@ fn loudness_of_the_main_mix_reaches_the_ui_and_outlives_takes_and_stops() {
     assert_eq!((ui.loudness.integrated_lufs, ui.loudness.true_peak_db), (l.integrated_lufs, l.true_peak_db));
     assert_eq!((ui.loudness.max_momentary_lufs, ui.loudness.measured_secs), (l.max_momentary_lufs, l.measured_secs));
     // Momentary and short-term say how loud it is now: with nothing playing, nothing is measured.
-    assert_eq!((ui.loudness.momentary_lufs, ui.loudness.short_term_lufs), (soundcraft_dsp::MIN_DB, soundcraft_dsp::MIN_DB));
+    assert_eq!((ui.loudness.momentary_lufs, ui.loudness.short_term_lufs), (orion_dsp::MIN_DB, orion_dsp::MIN_DB));
     // 94 blocks of 512 frames at 48 kHz.
     assert!((l.measured_secs - 94.0 * 512.0 / 48_000.0).abs() < 1e-9, "{l:?}");
     // Playing on adds to the same measurement.
@@ -561,7 +561,7 @@ fn a_session_at_another_rate_clears_the_loudness_shown_while_stopped() {
     tx.send(Cmd::Stop).unwrap();
     st.fill(&mut out, 2);
     assert!(shared.meters.lock().unwrap().loudness.integrated_lufs > -40.0);
-    let other = soundcraft_model::Session { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), ..Default::default() };
+    let other = orion_model::Session { sample_rate: orion_time::SampleRate::new(44_100).unwrap(), ..Default::default() };
     tx.send(Cmd::Session(Arc::new(other), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(shared.meters.lock().unwrap().loudness, Loudness::default());
@@ -657,7 +657,7 @@ fn stopping_zeroes_meters_in_place_and_removed_tracks_are_pruned() {
     // The track is deleted: the UI side works out which tracks went and says so.
     let mut side = Side::new(48_000.0, channel().1);
     side.gone_tracks(&st.session);
-    let empty = soundcraft_model::Session::default();
+    let empty = orion_model::Session::default();
     let gone = side.gone_tracks(&empty);
     assert_eq!(gone, vec![t]);
     tx.send(Cmd::Session(Arc::new(empty), Vec::new(), None)).unwrap();
@@ -700,7 +700,7 @@ fn gain_reduction_keeps_its_maximum_until_taken() {
 
 #[test]
 fn a_meter_tells_how_late_the_sound_is_in_the_latest_block() {
-    let block = |fader| StripMeter { late: soundcraft_mix::Late { fader, ..Default::default() }, ..StripMeter::default() };
+    let block = |fader| StripMeter { late: orion_mix::Late { fader, ..Default::default() }, ..StripMeter::default() };
     let mut acc = block(480);
     acc.accumulate(&block(0));
     assert_eq!(acc.late, block(0).late);
@@ -790,7 +790,7 @@ fn a_stalled_output_stays_lost_after_the_stall_was_reported() {
 
 #[test]
 fn a_player_made_lost_or_stalled_for_tests_refuses_play() {
-    let session = Arc::new(soundcraft_model::Session::default());
+    let session = Arc::new(orion_model::Session::default());
     for stalled in [false, true] {
         let p = Player::lost_for_tests(Arc::clone(&session), "UFX", stalled);
         assert!(p.lost());
@@ -833,7 +833,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
 
 #[test]
 fn audio_state_plays_and_stops_at_end() {
-    let s = Arc::new(soundcraft_model::Session::default());
+    let s = Arc::new(orion_model::Session::default());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -858,7 +858,7 @@ fn audio_state_plays_and_stops_at_end() {
 
 #[test]
 fn short_device_callbacks_render_short_mix_blocks() {
-    let s = Arc::new(soundcraft_model::Session::default());
+    let s = Arc::new(orion_model::Session::default());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -880,22 +880,22 @@ fn short_device_callbacks_render_short_mix_blocks() {
     assert_eq!(shared.position.load(Ordering::Relaxed), 64);
 }
 
-fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> AudioState {
+fn audio_output_state(format: orion_model::ChannelFormat, channels: Vec<Vec<f32>>) -> AudioState {
     audio_output_state_and_commands(format, channels).0
 }
 
 /// [`audio_output_state`], with the sender of its commands.
-fn audio_output_state_and_commands(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
+fn audio_output_state_and_commands(format: orion_model::ChannelFormat, channels: Vec<Vec<f32>>) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
     audio_output_state_with(format, channels, |_| {})
 }
 
 /// [`audio_output_state_and_commands`], with the session changed by `setup` first.
 fn audio_output_state_with(
-    format: soundcraft_model::ChannelFormat,
+    format: orion_model::ChannelFormat,
     channels: Vec<Vec<f32>>,
     setup: impl FnOnce(&mut Session),
 ) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
-    use soundcraft_model::{Clip, SourceAudio, SourceId, TrackKind};
+    use orion_model::{Clip, SourceAudio, SourceId, TrackKind};
     let mut s = Session::default();
     s.edit.click = false;
     s.outputs[0].format = format;
@@ -930,7 +930,7 @@ fn audio_output_state_with(
 #[test]
 fn a_callback_after_a_half_speed_stop_publishes_no_full_speed_stamp() {
     use std::time::{Duration, Instant};
-    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     st.shared.speed.store(500, Ordering::Relaxed);
     let t0 = Instant::now();
@@ -954,7 +954,7 @@ fn a_callback_after_a_half_speed_stop_publishes_no_full_speed_stamp() {
 #[test]
 fn a_stream_marked_lost_still_stamps_with_its_last_output_report() {
     use std::time::{Duration, Instant};
-    let (mut st, _tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let (mut st, _tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     st.shared.output_latency.lose();
     assert_eq!(st.shared.output_latency.get(), None, "not shown");
@@ -975,7 +975,7 @@ fn recording_from(
     end: Option<Samples>,
 ) -> (AudioState, std::sync::mpsc::Sender<Cmd>, impl Fn(u32) -> std::time::Instant, std::time::Instant) {
     use std::time::{Duration, Instant};
-    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     // `start_recording` from stop: `Player::set_recording(true)`, then the pass from the record start.
     st.shared.heard.begin_record();
@@ -1030,7 +1030,7 @@ fn a_playfrom_while_recording_does_not_move_when_the_take_start_was_heard() {
 fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_locate() {
     use std::time::{Duration, Instant};
     for (label, jump) in [("PlayFrom", Cmd::Play { from: 240_000, end: None, looped: None }), ("Locate", Cmd::Locate(96_000))] {
-        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
         st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
         let t0 = Instant::now();
         let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
@@ -1067,7 +1067,7 @@ fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_lo
 fn a_punch_and_a_jump_read_by_one_callback_keep_when_the_record_start_was_heard() {
     use std::time::{Duration, Instant};
     for (label, jump) in [("PlayFrom", Cmd::Play { from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate(24_000))] {
-        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
         st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
         let t0 = Instant::now();
         let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
@@ -1099,7 +1099,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
     use std::time::{Duration, Instant};
     let looped = Range::new(0, 4_800);
     // Loop recording: the pass begins at the loop start, three rounds and more go by.
-    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     st.shared.heard.begin_record();
     tx.send(Cmd::Recording(true, 0)).unwrap();
@@ -1115,7 +1115,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
     assert!(near(got.at, want), "{got:?} vs {want:?}");
     assert_eq!(Some(got), st.shared.heard.heard_at(0.0, 48_000.0).map(|(h, _)| h), "as the pass stamp placed it");
     // A punch while the loop plays: as `Player::record_start_heard` placed it.
-    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
     for k in 0..5 {
@@ -1140,7 +1140,7 @@ fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
 #[test]
 fn a_record_stamp_keeps_the_output_latency_it_was_taken_with() {
     use std::time::{Duration, Instant};
-    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.heard.begin_record();
     tx.send(Cmd::Recording(true, 0)).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
@@ -1174,7 +1174,7 @@ fn a_record_stamp_keeps_the_output_latency_it_was_taken_with() {
 #[test]
 fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
     use std::time::{Duration, Instant};
-    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     let looped = Range::new(0, 4_800);
     tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
@@ -1207,7 +1207,7 @@ fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
 #[test]
 fn the_output_callback_notes_when_the_play_start_and_later_samples_are_heard() {
     use std::time::{Duration, Instant};
-    let mut st = audio_output_state(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    let mut st = audio_output_state(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
     st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
     let t0 = Instant::now();
     // The fill that reads the Play starts 256 frames into its device buffer, whose first frame
@@ -1239,9 +1239,9 @@ fn the_output_callback_notes_when_the_play_start_and_later_samples_are_heard() {
 const MAXIMIZER: usize = 71;
 
 /// Put `count` Maximizers on the inserts of `track`.
-fn maximizers(s: &mut Session, track: soundcraft_model::TrackId, count: usize) {
+fn maximizers(s: &mut Session, track: orion_model::TrackId, count: usize) {
     for slot in s.track_mut(track).unwrap().mixer.inserts.iter_mut().take(count) {
-        *slot = Some(soundcraft_model::Insert::new("maximizer"));
+        *slot = Some(orion_model::Insert::new("maximizer"));
     }
 }
 
@@ -1260,7 +1260,7 @@ enum InsertOn {
 /// compensation `pdc`: the first fill reads the Play at `t0`, with a 6.75 ms output latency
 /// and the stream clock at 100 s; the next callbacks go on every 256 frames.
 fn heard_with_inserts(on: InsertOn, count: usize, pdc: bool) -> (std::time::Instant, latency::Moment, latency::Moment) {
-    use soundcraft_model::{ChannelFormat, Route, TrackKind};
+    use orion_model::{ChannelFormat, Route, TrackKind};
     use std::time::{Duration, Instant};
     let (mut st, _tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2], |s| {
         s.edit.delay_compensation = pdc;
@@ -1319,7 +1319,7 @@ fn a_sample_is_heard_later_by_the_delay_compensation() {
 /// sample projected from the latest callback takes the new compensation.
 #[test]
 fn a_record_stamp_keeps_the_delay_compensation_it_was_taken_with() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     use std::time::{Duration, Instant};
     let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
         s.edit.delay_compensation = true;
@@ -1358,7 +1358,7 @@ fn a_record_stamp_keeps_the_delay_compensation_it_was_taken_with() {
 /// none with it off (the inserts then delay what is heard without the mix knowing).
 #[test]
 fn a_record_stamp_without_an_output_latency_keeps_the_delay_compensation() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     use std::time::{Duration, Instant};
     for (pdc, want) in [(true, 2 * MAXIMIZER), (false, 0)] {
         let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
@@ -1386,7 +1386,7 @@ fn a_record_stamp_without_an_output_latency_keeps_the_delay_compensation() {
 /// Frames are left over when the device rate differs from the session's (44.1 kHz here).
 #[test]
 fn a_record_stamp_counts_with_the_compensation_of_the_block_that_rendered_its_frame() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     use std::time::{Duration, Instant};
     let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
         s.edit.delay_compensation = true;
@@ -1426,7 +1426,7 @@ fn a_record_stamp_counts_with_the_compensation_of_the_block_that_rendered_its_fr
 
 #[test]
 fn mono_device_averages_stereo_before_clipping() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     // Right only, left only, identical, opposite polarity, and levels that must be averaged
     // before clipping either side to the device's range.
     let left = [0.0, 0.8, 0.8, 0.8, 2.0, -2.0, 2.0];
@@ -1448,14 +1448,14 @@ fn mono_device_averages_stereo_before_clipping() {
 
 #[test]
 fn resampling_at_a_short_block_edge_does_not_mix_in_stale_frames() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     // DC for the first long block, then silence. The device runs slower than the session, so
     // reads land between frames; a short block leaves the long block's DC past `pending_len`.
     let mut st = audio_output_state(ChannelFormat::Stereo, vec![vec![0.8; BLOCK]; 2]);
     st.device_rate = 44_100.0;
     // What is to be heard: the clip and the silence after it, converted as a whole.
     let clip = [0.8; BLOCK].into_iter().chain([0.0; BLOCK]).collect();
-    let converted = soundcraft_dsp::offline::resample(&[clip], 48_000, 44_100).remove(0);
+    let converted = orion_dsp::offline::resample(&[clip], 48_000, 44_100).remove(0);
     // With the frames the filter reads ahead, one whole block.
     let mut long = vec![0.0; 2 * 436];
     st.fill(&mut long, 2);
@@ -1493,7 +1493,7 @@ fn off_a_pure_tone(out: &[f32], hz: f64, rate: f64) -> (f64, f64) {
 /// A session at one rate on a device at another, with `audio` at its start and a track that
 /// monitors an input nothing comes in on.
 fn clip_on_a_device(session_rate: u32, device_rate: u32, audio: Vec<f32>) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
-    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
     let (st, tx, _ring, mut s, monitored) = monitor_session(session_rate, device_rate);
     s.edit.click = false;
     s.track_mut(monitored).unwrap().mixer.input_monitor = true;
@@ -1526,7 +1526,7 @@ fn a_tone_stays_pure_on_a_device_at_another_rate() {
             let (off, amplitude) = off_a_pure_tone(&out[1024..], hz, f64::from(device_rate));
             assert!(off < 1e-4, "{hz} Hz from {session_rate} to {device_rate} Hz: {:.1} dB off", 20.0 * off.log10());
             // The level is that of the clip (0.5, centred under the -3 dB pan law), not what the output has.
-            let expected = 0.5 * f64::from(soundcraft_dsp::db_to_gain(-3.0));
+            let expected = 0.5 * f64::from(orion_dsp::db_to_gain(-3.0));
             assert!(
                 (amplitude - expected).abs() < 1e-3 * expected,
                 "{hz} Hz from {session_rate} to {device_rate} Hz: amplitude {amplitude}, not {expected}"
@@ -1561,9 +1561,9 @@ fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
     // 4800 frames of the session last 4410 of the device. What comes after them is the end of the
     // filter, as when a whole file that ends there is converted, and then silence.
     // The clip of 0.5, centred under the -3 dB pan law.
-    let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
+    let level = 0.5 * orion_dsp::db_to_gain(-3.0);
     let played = [level; 4800].into_iter().chain([0.0; BLOCK]).collect();
-    let converted = soundcraft_dsp::offline::resample(&[played], 48_000, 44_100).remove(0);
+    let converted = orion_dsp::offline::resample(&[played], 48_000, 44_100).remove(0);
     for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
         assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
     }
@@ -1586,8 +1586,8 @@ fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
         st.fill(callback, 1);
     }
     // The clip of 0.5, centred under the -3 dB pan law.
-    let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
-    let converted = soundcraft_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
+    let level = 0.5 * orion_dsp::db_to_gain(-3.0);
+    let converted = orion_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
     for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
         assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
     }
@@ -1608,12 +1608,12 @@ fn what_was_rendered_ahead_of_the_playhead_is_not_heard_after_a_stop() {
 
 #[test]
 fn mono_device_preserves_centered_mono_level_and_includes_surround_right_channels() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     let h = std::f32::consts::FRAC_1_SQRT_2;
     let mut mono = audio_output_state(ChannelFormat::Mono, vec![vec![0.8; 512]]);
     let mut out = [0.0; 128];
     mono.fill(&mut out, 1);
-    let centered = 0.8 * soundcraft_dsp::db_to_gain(-3.0);
+    let centered = 0.8 * orion_dsp::db_to_gain(-3.0);
     assert!(out.iter().all(|x| (*x - centered).abs() < 1e-6), "a centered mono track keeps its rendered level under the -3 dB pan law");
 
     // Independently exercise each SMPTE 5.1 channel: L, R, C, LFE, Ls, Rs.
@@ -1628,7 +1628,7 @@ fn mono_device_preserves_centered_mono_level_and_includes_surround_right_channel
 
 #[test]
 fn mono_device_contains_overflow_from_opposite_surround_sides() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     let channels = [f32::MAX, -f32::MAX, 0.0, 0.0, f32::MAX, -f32::MAX].map(|v| vec![v; 128]);
     let mut st = audio_output_state(ChannelFormat::Surround51, channels.into());
     let mut out = [0.5; 128];
@@ -1638,7 +1638,7 @@ fn mono_device_contains_overflow_from_opposite_surround_sides() {
 
 #[test]
 fn interpolation_overflow_between_huge_samples_never_reaches_the_device() {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     let alternating: Vec<f32> = (0..512).map(|i| if i % 2 == 0 { -3.4e38 } else { 3.4e38 }).collect();
     for (format, nch, device) in [(ChannelFormat::Stereo, 2, 2), (ChannelFormat::Stereo, 2, 8), (ChannelFormat::Mono, 1, 1)] {
         let mut st = audio_output_state(format, vec![alternating.clone(); nch]);
@@ -1650,8 +1650,8 @@ fn interpolation_overflow_between_huge_samples_never_reaches_the_device() {
 
 #[test]
 fn surround_main_maps_to_device_channels_or_folds_down() {
-    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let mut s = orion_model::Session::default();
     s.outputs[0].format = ChannelFormat::Surround51;
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Surround51, None);
     let chans: Vec<Vec<f32>> = (0..6).map(|c| vec![0.1 * (c + 1) as f32; 48_000]).collect();
@@ -1694,8 +1694,8 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
 
 #[test]
 fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
     s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("clap:test.fake"));
     let s = Arc::new(s);
@@ -1714,26 +1714,26 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
-    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(soundcraft_model::Session::default()), 48_000.0, gtx);
-    let plugin = soundcraft_dsp::create("gain").unwrap();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(orion_model::Session::default()), 48_000.0, gtx);
+    let plugin = orion_dsp::create("gain").unwrap();
     tx.send(Cmd::Session(Arc::clone(&s), vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }], None)).unwrap();
     let mut out = vec![0.0f32; 256];
     st.fill(&mut out, 2);
     assert!(grx.try_recv().is_err(), "nothing retired yet");
     // A session without the insert retires the instance to the return channel.
-    tx.send(Cmd::Session(Arc::new(soundcraft_model::Session::default()), Vec::new(), None)).unwrap();
+    tx.send(Cmd::Session(Arc::new(orion_model::Session::default()), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(grx.try_recv().unwrap().len(), 1);
     // A sample-rate change rebuilds the engine without dropping plugins on this thread.
     tx.send(Cmd::Session(
         Arc::clone(&s),
-        vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() }],
+        vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin: orion_dsp::create("gain").unwrap() }],
         None,
     ))
     .unwrap();
     st.fill(&mut out, 2);
     let mut s44 = (*s).clone();
-    s44.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    s44.sample_rate = orion_time::SampleRate::new(44_100).unwrap();
     tx.send(Cmd::Session(Arc::new(s44), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(grx.try_recv().unwrap().len(), 1);
@@ -1744,10 +1744,10 @@ fn plugin_states_are_read_without_the_audio_thread() {
     let mut side = Side::new(48_000.0, channel().1);
     let (a, b) = (TrackId(1), TrackId(2));
     side.states.insert((b, 0), Box::new(|| Some(b"b0".to_vec())));
-    side.states.insert((a, soundcraft_mix::INSTRUMENT_SLOT), Box::new(|| Some(b"synth".to_vec())));
+    side.states.insert((a, orion_mix::INSTRUMENT_SLOT), Box::new(|| Some(b"synth".to_vec())));
     side.states.insert((a, 3), Box::new(|| Some(b"a3".to_vec())));
     side.states.insert((a, 4), Box::new(|| None));
-    let want = vec![(a, 3, b"a3".to_vec()), (a, soundcraft_mix::INSTRUMENT_SLOT, b"synth".to_vec()), (b, 0, b"b0".to_vec())];
+    let want = vec![(a, 3, b"a3".to_vec()), (a, orion_mix::INSTRUMENT_SLOT, b"synth".to_vec()), (b, 0, b"b0".to_vec())];
     assert_eq!(side.capture_states(), want);
     side.forget((a, 3));
     assert_eq!(side.capture_states(), want[1..]);
@@ -1880,7 +1880,7 @@ impl PluginEditor for SlowWindow {
     }
 }
 
-/// One UI frame can't wait for every window of slow plugins, or nothing in SoundCraft answers.
+/// One UI frame can't wait for every window of slow plugins, or nothing in Orion-Studio answers.
 #[test]
 fn slow_plugin_windows_take_turns() {
     let mut side = Side::new(48_000.0, channel().1);
@@ -2028,7 +2028,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         gaps: Default::default(),
         preview: Default::default(),
     });
-    let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    let session = Arc::new(Session::new("t", orion_time::SampleRate::new(48_000).unwrap()));
     let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
     let (back, returned) = channel();
     let callback = ReturnedOnDrop::new(st, back);
@@ -2063,7 +2063,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut p = Player::silent_clock(shared(), tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
-    let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    let session = Arc::new(Session::new("t", orion_time::SampleRate::new(48_000).unwrap()));
     let (sent, out) = channel();
     p.tx = sent;
     let (back, returned) = channel();
@@ -2532,7 +2532,7 @@ impl PluginEditor for Dirty {
 fn changed_states_are_reported_once_and_read_for_the_session() {
     let mut side = Side::new(48_000.0, channel().1);
     let (a, b) = (TrackId(1), TrackId(2));
-    let synth = (a, soundcraft_mix::INSTRUMENT_SLOT);
+    let synth = (a, orion_mix::INSTRUMENT_SLOT);
     side.states.insert((a, 0), Box::new(|| Some(b"a0".to_vec())));
     side.states.insert((a, 1), Box::new(|| Some(b"a1".to_vec())));
     side.states.insert(synth, Box::new(|| Some(b"synth".to_vec())));
@@ -2545,7 +2545,7 @@ fn changed_states_are_reported_once_and_read_for_the_session() {
     changed.sort();
     assert_eq!(changed, vec![(a, 0), (b, 0)]);
     assert!(side.changed_states().is_empty(), "each change is reported once");
-    let want = vec![(a, 0, b"a0".to_vec()), (a, soundcraft_mix::INSTRUMENT_SLOT, b"synth".to_vec())];
+    let want = vec![(a, 0, b"a0".to_vec()), (a, orion_mix::INSTRUMENT_SLOT, b"synth".to_vec())];
     assert_eq!(side.capture_states_of(&[(a, 0), synth, (b, 0)]), want);
 }
 
@@ -2560,9 +2560,9 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
 
 #[test]
 fn with_the_output_gone_only_removed_or_replaced_plugins_are_forgotten() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     let mut side = Side::new(48_000.0, channel().1);
-    let mut s = soundcraft_model::Session::default();
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:kept"));
     s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("clap:new"));
@@ -2605,11 +2605,11 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
 
 #[test]
 fn side_creates_each_missing_instance_once() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     // Looking up the unknown `clap:` id scans for it: never in the machine's installed plugins.
-    soundcraft_clap_host::set_system_folders(false);
+    orion_clap_host::set_system_folders(false);
     let mut side = Side::new(48_000.0, channel().1);
-    let mut s = soundcraft_model::Session::default();
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
     s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
@@ -2628,7 +2628,7 @@ fn gain_state(gain: f64) -> Vec<u8> {
 }
 
 /// What a live instance does to a steady 1.0 on both channels.
-fn gain_of(plugin: &mut dyn soundcraft_dsp::Plugin) -> f32 {
+fn gain_of(plugin: &mut dyn orion_dsp::Plugin) -> f32 {
     let mut io = vec![vec![1.0_f32; 64]; 2];
     plugin.process(&mut io, 64);
     io[0][32]
@@ -2637,12 +2637,12 @@ fn gain_of(plugin: &mut dyn soundcraft_dsp::Plugin) -> f32 {
 /// A CLAP or VST3 plugin gets the parameters stored beside its state with a block. That is no change by the user either.
 #[test]
 fn a_refused_state_is_kept_when_playing_gives_the_plugin_its_stored_parameters() {
-    use soundcraft_model::Insert;
+    use orion_model::Insert;
     clap_fixture::fixture_dir();
     let (_, mut audio, tx) = tone_session();
     let mut s = (*audio.session).clone();
     let t = s.tracks[0].id;
-    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    let mut ins = Insert::new("clap:org.orion-studio.test.gain");
     ins.set_state_bytes(&[0xff; 16]);
     ins.params.insert("7".into(), 0.5);
     s.tracks[0].mixer.inserts[0] = Some(ins);
@@ -2667,7 +2667,7 @@ struct FewAtOnce {
 }
 
 impl Plugin for FewAtOnce {
-    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+    fn info(&self) -> &'static orion_dsp::PluginInfo {
         self.plugin.info()
     }
     fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
@@ -2705,7 +2705,7 @@ impl Plugin for FewAtOnce {
 /// reports hundreds of parameters when a preset is picked in its window.
 #[test]
 fn a_plugin_that_refused_its_state_gets_all_stored_parameters_when_one_block_takes_only_some() {
-    use soundcraft_model::Insert;
+    use orion_model::Insert;
     // With no room at all it gets none, and is not asked for ever.
     for room in [0, 1, 2] {
         let (_, audio, _tx) = tone_session();
@@ -2716,8 +2716,8 @@ fn a_plugin_that_refused_its_state_gets_all_stored_parameters_when_one_block_tak
         ins.params.insert("of an older version".into(), 1.0);
         s.tracks[0].mixer.inserts[0] = Some(ins);
         let spec =
-            soundcraft_mix::InstanceSpec { track: s.tracks[0].id, slot: 0, id: "compressor".into(), ch: 2, state: None, keyed: false, impulse: None };
-        let mut plugin = FewAtOnce { plugin: soundcraft_dsp::create("compressor").unwrap(), room, queue: Vec::new(), blocks: 0 };
+            orion_mix::InstanceSpec { track: s.tracks[0].id, slot: 0, id: "compressor".into(), ch: 2, state: None, keyed: false, impulse: None };
+        let mut plugin = FewAtOnce { plugin: orion_dsp::create("compressor").unwrap(), room, queue: Vec::new(), blocks: 0 };
         callback::play_stored_params(&mut plugin, &s, &spec);
         let has = stored.iter().filter(|(id, value)| plugin.param(id) == Some(*value)).count();
         assert_eq!(has, if room == 0 { 0 } else { stored.len() }, "{room} at once");
@@ -2729,14 +2729,14 @@ fn a_plugin_that_refused_its_state_gets_all_stored_parameters_when_one_block_tak
 /// instance playing A, and the next read stores A, not B, though A is a state it held before.
 #[test]
 fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_bytes_before() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     clap_fixture::fixture_dir();
     let (a, b) = (gain_state(0.5), gain_state(1.5));
     let mut side = Side::new(48_000.0, channel().1);
-    let mut s = soundcraft_model::Session::default();
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    let store = |s: &mut soundcraft_model::Session, state: &[u8]| {
-        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    let store = |s: &mut orion_model::Session, state: &[u8]| {
+        let mut ins = Insert::new("clap:org.orion-studio.test.gain");
         ins.set_state_bytes(state);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     };
@@ -2765,12 +2765,12 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
 /// an instance of the same plugin there, is told to stop playing it.
 #[test]
 fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     // Looking up the unknown `clap:` id scans for it: never in the machine's installed plugins.
-    soundcraft_clap_host::set_system_folders(false);
-    let id = "clap:org.soundcraft.test.not-installed";
+    orion_clap_host::set_system_folders(false);
+    let id = "clap:org.orion-studio.test.not-installed";
     let mut side = Side::new(48_000.0, channel().1);
-    let mut s = soundcraft_model::Session::default();
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new(id));
     // An instance of this plugin is live there (as one would be before it went missing).
@@ -2787,14 +2787,14 @@ fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
 /// purpose still wins.
 #[test]
 fn a_plugin_made_again_at_another_width_keeps_the_settings_it_plays_with() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     clap_fixture::fixture_dir();
     let (stored, live_state) = (gain_state(0.5), gain_state(1.5));
     for (generation, want) in [(1, &live_state), (2, &stored)] {
         let mut side = Side::new(48_000.0, channel().1);
-        let mut s = soundcraft_model::Session::default();
+        let mut s = orion_model::Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        let mut ins = Insert::new("clap:org.orion-studio.test.gain");
         ins.set_state_bytes(&stored);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         let mut live = side.prepare(&s, &StateGenerations::from([((t, 0), 1)])).pop().expect("the test plugin loads").plugin;
@@ -2811,13 +2811,13 @@ fn a_plugin_made_again_at_another_width_keeps_the_settings_it_plays_with() {
 /// save has read it yet. A plugin nobody changed gets the stored state again.
 #[test]
 fn a_width_change_keeps_what_was_changed_in_a_plugin_that_refused_its_state() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     clap_fixture::fixture_dir();
     for edited in [false, true] {
         let mut side = Side::new(48_000.0, channel().1);
-        let mut s = soundcraft_model::Session::default();
+        let mut s = orion_model::Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        let mut ins = Insert::new("clap:org.orion-studio.test.gain");
         ins.set_state_bytes(&[0xff; 16]);
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         let gens = StateGenerations::new();
@@ -2840,13 +2840,13 @@ fn a_width_change_keeps_what_was_changed_in_a_plugin_that_refused_its_state() {
 /// starts from what the session holds, as it would have without them: that state, or its defaults.
 #[test]
 fn a_plugin_that_refuses_its_settings_of_now_at_another_width_starts_from_the_stored_state() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     clap_fixture::fixture_dir();
     for stored in [Some(gain_state(0.5)), None] {
         let mut side = Side::new(48_000.0, channel().1);
-        let mut s = soundcraft_model::Session::default();
+        let mut s = orion_model::Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        let mut ins = Insert::new("clap:org.orion-studio.test.gain");
         ins.set_state_bytes(stored.as_deref().unwrap_or_default());
         s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
         let gens = StateGenerations::from([((t, 0), 1)]);
@@ -2864,9 +2864,9 @@ fn a_plugin_that_refuses_its_settings_of_now_at_another_width_starts_from_the_st
 
 #[test]
 fn side_makes_a_reverb_again_for_each_response_it_is_given() {
-    use soundcraft_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};
     let mut side = Side::new(48_000.0, channel().1);
-    let mut s = soundcraft_model::Session::default();
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let audio = || std::sync::Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; 8]] }));
     s.pool.insert(SourceId(1), audio());
@@ -2879,7 +2879,7 @@ fn side_makes_a_reverb_again_for_each_response_it_is_given() {
         "made here even without a response"
     );
     assert!(side.prepare(&s, &Default::default()).is_empty());
-    let respond = |s: &mut soundcraft_model::Session, id| s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = id;
+    let respond = |s: &mut orion_model::Session, id| s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = id;
     respond(&mut s, Some(SourceId(1)));
     assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
     assert!(side.prepare(&s, &Default::default()).is_empty(), "the same response is not worked out twice");
@@ -2921,13 +2921,13 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
-    let mut st = AudioState::new(rx, shared, Arc::new(soundcraft_model::Session::default()), 48_000.0, gtx);
+    let mut st = AudioState::new(rx, shared, Arc::new(orion_model::Session::default()), 48_000.0, gtx);
     let mut side = Side::new(48_000.0, grx);
     side.return_old_sessions(&tx);
     let mut out = vec![0.0f32; 256];
     let mut watched = Vec::new();
     for _ in 0..3 * OLD_SESSIONS {
-        let s = Arc::new(soundcraft_model::Session::default());
+        let s = Arc::new(orion_model::Session::default());
         watched.push(Arc::downgrade(&s));
         side.collect_garbage();
         tx.send(Cmd::Session(s, Vec::new(), None)).unwrap();
@@ -2941,7 +2941,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
 
 #[test]
 fn looping_wraps() {
-    let s = Arc::new(soundcraft_model::Session::default());
+    let s = Arc::new(orion_model::Session::default());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -2969,7 +2969,7 @@ fn looping_wraps() {
 /// the loop alone: it never comes back to where it started.
 #[test]
 fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
-    let s = Arc::new(soundcraft_model::Session::default());
+    let s = Arc::new(orion_model::Session::default());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -3003,9 +3003,9 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
 
 #[test]
 fn locate_while_playing_drops_the_old_position_audio() {
-    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
     for (plugin, params) in [("compressor", &[("lookahead", 5.0), ("ratio", 1.0)][..]), ("room_reverb", &[][..])] {
-        let mut s = soundcraft_model::Session::default();
+        let mut s = orion_model::Session::default();
         s.edit.click = false;
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4800]] })));
@@ -3053,12 +3053,12 @@ fn locate_while_playing_drops_the_old_position_audio() {
 /// at the start is left over.
 #[test]
 fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
-    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
     let tone: Vec<f32> = (0..9600).map(|i| 0.5 * (i as f32 * 0.07).sin()).collect();
-    let effects = soundcraft_dsp::plugins().iter().filter(|i| !i.is_instrument && !soundcraft_dsp::is_generator(i.id));
+    let effects = orion_dsp::plugins().iter().filter(|i| !i.is_instrument && !orion_dsp::is_generator(i.id));
     let mut compared = 0;
     for info in effects {
-        let mut s = soundcraft_model::Session::default();
+        let mut s = orion_model::Session::default();
         s.edit.click = false;
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone()] })));
@@ -3117,11 +3117,11 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
 
 #[test]
 fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.record_arm = true;
-    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.input = orion_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -3161,12 +3161,12 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
 /// an armed track alone, so its input is heard and metered without the input-monitor switch.
 #[test]
 fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.record_arm = true;
-    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
-    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    s.track_mut(t).unwrap().mixer.input = orion_model::Route::Hardware("In 1".into());
+    s.edit.set_flag(orion_mix::MONITOR_ARMED_INPUT, true);
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -3196,10 +3196,10 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
 /// record button (#1960).
 #[test]
 fn a_stopped_aux_on_a_hardware_input_is_heard() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
     let (mut st, tx, ring, mut s, _) = monitor_session(48_000, 48_000);
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
-    s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    s.track_mut(aux).unwrap().mixer.input = orion_model::Route::Hardware("In 1".into());
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     ring.push(&[0.5; 4096]);
     let mut out = vec![0.0f32; 1024];
@@ -3212,11 +3212,11 @@ fn a_stopped_aux_on_a_hardware_input_is_heard() {
 /// than one render block leaves some pending, and monitoring that starts again must not replay them.
 #[test]
 fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.input = orion_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -3256,10 +3256,10 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
 /// newest callback's worth is heard, not the older input in front of it.
 #[test]
 fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.input = orion_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -3296,11 +3296,11 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
 fn monitor_session(
     session_rate: u32,
     device_rate: u32,
-) -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<record::InputRing>, soundcraft_model::Session, TrackId) {
-    use soundcraft_model::{ChannelFormat, TrackKind};
-    let mut s = soundcraft_model::Session::new("t", soundcraft_time::SampleRate::new(session_rate).unwrap());
+) -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<record::InputRing>, orion_model::Session, TrackId) {
+    use orion_model::{ChannelFormat, TrackKind};
+    let mut s = orion_model::Session::new("t", orion_time::SampleRate::new(session_rate).unwrap());
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.input = orion_model::Route::Hardware("In 1".into());
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -3383,14 +3383,14 @@ fn monitor_input_is_silent_until_stale_input_is_trimmed() {
 /// replay the input it heard before: the delay lines are dropped when rendering pauses.
 #[test]
 fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
     s.track_mut(t).unwrap().mixer.record_arm = true;
     let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let mut comp = Insert::new("compressor");
     comp.params.insert("lookahead".into(), 10.0);
     s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
-    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    s.edit.set_flag(orion_mix::MONITOR_ARMED_INPUT, true);
     tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
     let mut out = vec![0.0f32; 512 * 2];
     for _ in 0..4 {
@@ -3398,14 +3398,14 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
         st.fill(&mut out, 2);
     }
     assert!(out.iter().any(|x| x.abs() > 0.3), "on: the input is heard");
-    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, false);
+    s.edit.set_flag(orion_mix::MONITOR_ARMED_INPUT, false);
     tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
     for _ in 0..4 {
         ring.push(&[0.0; 512]);
         st.fill(&mut out, 2);
         assert!(out.iter().all(|x| x.abs() < 1e-6), "off: silence");
     }
-    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    s.edit.set_flag(orion_mix::MONITOR_ARMED_INPUT, true);
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     for _ in 0..3 {
         ring.push(&[0.0; 512]);
@@ -3415,9 +3415,9 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
 }
 
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
-fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, orion_model::Session, TrackId) {
+    use orion_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
     let tr = s.track_mut(t).unwrap();
     tr.instrument = Some(Insert::new("subtractive_synth"));
@@ -3448,8 +3448,8 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
 /// throughout.
 #[test]
 fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
-    use soundcraft_model::{ChannelFormat, Clip, Route, SourceAudio, SourceId, TrackKind};
-    let mut s = soundcraft_model::Session::default();
+    use orion_model::{ChannelFormat, Clip, Route, SourceAudio, SourceId, TrackKind};
+    let mut s = orion_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 48_000]] })));
     let id = s.new_clip_id();
@@ -3458,7 +3458,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     track.mixer.record_arm = true;
     track.mixer.input = Route::Hardware("In 1".into());
     // Armed tracks hear their input while recording only with the option on (#42).
-    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    s.edit.set_flag(orion_mix::MONITOR_ARMED_INPUT, true);
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
@@ -3592,7 +3592,7 @@ fn a_dense_midi_burst_is_played_whole_without_cutting_the_held_note() {
 
 #[test]
 fn an_audition_plays_on_a_stopped_track_that_is_not_armed_and_its_release_lets_the_engine_rest() {
-    use soundcraft_mix::{Audition, AuditionEvent};
+    use orion_mix::{Audition, AuditionEvent};
     let (mut st, tx, _feed, mut s, t) = keyboard_session();
     s.track_mut(t).unwrap().mixer.record_arm = false;
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
@@ -3603,7 +3603,7 @@ fn an_audition_plays_on_a_stopped_track_that_is_not_armed_and_its_release_lets_t
     assert!(st.shared.audition.push(Audition { track: t, event: AuditionEvent::Off { note: 60 } }));
     // Past the tail and the quiet run after it (a callback is 1024 frames at 48 kHz) the engine
     // goes idle again.
-    let tail = ((soundcraft_mix::AUDITION_TAIL_SECS + soundcraft_mix::AUDITION_QUIET_SECS) * 48_000.0 / 1024.0) as usize + 2;
+    let tail = ((orion_mix::AUDITION_TAIL_SECS + orion_mix::AUDITION_QUIET_SECS) * 48_000.0 / 1024.0) as usize + 2;
     assert!(!heard(&mut st, tail), "the release ended the note");
     assert!(!st.mix.auditioning());
     // A dropped audition (here: a full queue) releases what is held.
@@ -3617,7 +3617,7 @@ fn an_audition_plays_on_a_stopped_track_that_is_not_armed_and_its_release_lets_t
 /// in the same callback (the auditions are taken before the commands), and keeps those sent after.
 #[test]
 fn a_stop_or_locate_cancels_the_auditions_sent_before_it_only() {
-    use soundcraft_mix::{Audition, AuditionEvent};
+    use orion_mix::{Audition, AuditionEvent};
     for locate in [false, true] {
         let (mut st, tx, _feed, mut s, t) = keyboard_session();
         s.track_mut(t).unwrap().mixer.record_arm = false;
@@ -4491,7 +4491,7 @@ fn a_session_at_another_sample_rate_is_rendered_at_that_rate_from_the_callback_t
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
     // The device runs at 48 kHz. A 96 kHz session takes two session frames to a device frame.
-    let s = soundcraft_model::Session::new("t", soundcraft_time::SampleRate::new(96_000).unwrap());
+    let s = orion_model::Session::new("t", orion_time::SampleRate::new(96_000).unwrap());
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
@@ -4603,7 +4603,7 @@ fn a_close_met_through_the_mark_of_an_earlier_overflow_is_not_a_second_loss_when
     heard(&mut st, 1);
     // The flag of the close reaches the audio thread a callback late (it was raised while the
     // queue was being read). By then a new connection of the port plays a key.
-    feed.put_back_lost(soundcraft_mix::midi_port_bit(0));
+    feed.put_back_lost(orion_mix::midi_port_bit(0));
     feed.set_clock(4_000);
     feed.receive(0, &[0x90, 67, 100]);
     assert!(heard(&mut st, 60), "the key of the new connection is not ended by the old close");
@@ -4836,7 +4836,7 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
 /// several sizes. Once each has happened, the callback's buffers stay where they are.
 #[test]
 fn the_callback_keeps_its_buffers_where_they_are() {
-    use soundcraft_model::{ChannelFormat, Route, TrackKind};
+    use orion_model::{ChannelFormat, Route, TrackKind};
     let (mut st, tx, feed, mut s, _) = keyboard_session();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let mixer = &mut s.track_mut(t).unwrap().mixer;
@@ -5376,8 +5376,8 @@ fn a_new_sample_rate_read_with_the_end_of_a_pass_does_not_change_how_far_back_it
     // The pass was rendered at 48 kHz: the key, 3 ms (144 frames) before the commands, was heard
     // at 1024 - 144 - 480. A session at 96 kHz read with the end of the pass does not count its
     // age and the latency in frames of the new rate.
-    let mut s = soundcraft_model::Session::clone(&st.session);
-    s.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+    let mut s = orion_model::Session::clone(&st.session);
+    s.sample_rate = orion_time::SampleRate::new(96_000).unwrap();
     let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Session(Arc::new(s), Vec::new(), None));
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144 - 480)]);
 }
@@ -5592,7 +5592,7 @@ fn a_record_stamp_one_asio_buffer_from_the_first_capture_places_the_take_as_one_
         ArmedLate,
     }
     let place = |armed: u32, order: Order| {
-        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2]);
+        let (mut st, tx) = audio_output_state_and_commands(orion_model::ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2]);
         st.shared.output_latency.observe(Some(output_latency), 480, 48_000);
         let fill = |st: &mut AudioState, k: u32| {
             st.callback_at = Some(exact(k) + Duration::from_micros(20));
@@ -5841,7 +5841,7 @@ fn a_value_put_back_in_the_window_counts_once_blocks_run_playing_or_not() {
         side.open_editor(k).unwrap();
         opened_a_while_ago(&mut side, k);
         side.editor_edits();
-        // SoundCraft's own slider moves 8 away from what the plugin loaded with.
+        // Orion-Studio's own slider moves 8 away from what the plugin loaded with.
         side.value_set(k);
         side.playing = playing;
         ran.store(true, Ordering::Relaxed);
@@ -6281,7 +6281,7 @@ fn ordered_publications_retain_all_displaced_sessions_until_control_collects() {
     let mut weak = vec![Arc::downgrade(&initial)];
     let mut st = AudioState::new(rx, test_shared(), initial, 48_000.0, gtx);
     for i in 0..20 {
-        let session = Arc::new(Session::new(format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
+        let session = Arc::new(Session::new(format!("edit {i}"), orion_time::SampleRate::new(48_000).unwrap()));
         weak.push(Arc::downgrade(&session));
         assert!(side.publish_session(&tx, session, &StateGenerations::new(), None));
         side.seal_publication();
@@ -6304,7 +6304,7 @@ fn adjacent_plain_publications_release_superseded_snapshots_on_control() {
     let mut st = AudioState::new(rx, test_shared(), initial, 48_000.0, gtx);
     let mut previous = None::<std::sync::Weak<Session>>;
     for i in 0..20 {
-        let session = Arc::new(Session::new(format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
+        let session = Arc::new(Session::new(format!("edit {i}"), orion_time::SampleRate::new(48_000).unwrap()));
         let weak = Arc::downgrade(&session);
         assert!(side.publish_session(&tx, session, &StateGenerations::new(), None));
         if let Some(old) = previous.replace(weak) {
@@ -6351,7 +6351,7 @@ fn test_shared() -> Arc<Shared> {
 
 #[test]
 fn rate_replacement_and_plugin_removal_return_resources_in_publication() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     clap_fixture::fixture_dir();
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -6359,11 +6359,11 @@ fn rate_replacement_and_plugin_removal_return_resources_in_publication() {
     let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
     let mut s = Session::default();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.orion-studio.test.gain"));
     assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 256], 2);
     assert!(side.shadow.get(&(track, 0)).unwrap().2);
-    s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    s.sample_rate = orion_time::SampleRate::new(44_100).unwrap();
     assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(side.retained_resources(), (1, 0), "whole old mix remains control-owned");
@@ -6382,7 +6382,7 @@ fn silent_clock_applies_publication_before_following_transport() {
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut p = Player::silent_clock(test_shared(), tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
-    let s = Arc::new(Session::new("Published without device", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    let s = Arc::new(Session::new("Published without device", orion_time::SampleRate::new(48_000).unwrap()));
     p.update_session(Arc::clone(&s), &StateGenerations::new());
     p.play(1000, None, None);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -6403,7 +6403,7 @@ fn transport_does_not_overtake_a_contended_publication() {
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
     let initial = Arc::new(Session::default());
-    let latest = Arc::new(Session::new("next", soundcraft_time::SampleRate::new(48_000).unwrap()));
+    let latest = Arc::new(Session::new("next", orion_time::SampleRate::new(48_000).unwrap()));
     let shared = test_shared();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&initial), 48_000.0, gtx);
     assert!(side.publish_session(&tx, Arc::clone(&latest), &StateGenerations::new(), None));
@@ -6423,8 +6423,8 @@ fn transport_does_not_overtake_a_contended_publication() {
 
 #[test]
 fn a_new_instrument_keeps_its_audition_during_publication_contention_and_honors_cuts() {
-    use soundcraft_mix::{Audition, AuditionEvent};
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_mix::{Audition, AuditionEvent};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     for cut in [false, true] {
         let (tx, rx) = channel();
         let (gtx, grx) = channel();
@@ -6451,7 +6451,7 @@ fn a_new_instrument_keeps_its_audition_during_publication_contention_and_honors_
 
 #[test]
 fn a_same_width_layout_replacement_does_not_play_pcm_rendered_for_the_previous_layout() {
-    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
@@ -6487,7 +6487,7 @@ fn a_same_width_layout_replacement_does_not_play_pcm_rendered_for_the_previous_l
 
 #[test]
 fn multiple_ordered_publications_confirm_the_midi_pass_before_one_final_sync() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
     let (mut st, tx, feed, mut s, _) = keyboard_session();
     let mut side = Side::new(48_000.0, channel().1);
     feed.set_clock(1_000);
@@ -6522,27 +6522,27 @@ fn multiple_ordered_publications_confirm_the_midi_pass_before_one_final_sync() {
 
 #[test]
 fn publication_keeps_band_auditions_with_their_session_and_through_a_rate_change() {
-    use soundcraft_mix::BandAudition;
+    use orion_mix::BandAudition;
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
     let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
     let mut s = Session::default();
-    let mut a = [None; soundcraft_mix::MAX_AUDITIONS];
+    let mut a = [None; orion_mix::MAX_AUDITIONS];
     a[0] = Some(BandAudition { track: TrackId(1), slot: 2, band: 3.0 });
     assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), Some(a)));
     s.name = "plain following edit".into();
     assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(st.mix.auditions(), a);
-    s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    s.sample_rate = orion_time::SampleRate::new(44_100).unwrap();
     assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(st.mix.auditions(), a);
     side.seal_publication();
-    tx.send(Cmd::Auditions([None; soundcraft_mix::MAX_AUDITIONS])).unwrap();
+    tx.send(Cmd::Auditions([None; orion_mix::MAX_AUDITIONS])).unwrap();
     st.fill(&mut [0.0; 256], 2);
-    assert_eq!(st.mix.auditions(), [None; soundcraft_mix::MAX_AUDITIONS]);
+    assert_eq!(st.mix.auditions(), [None; orion_mix::MAX_AUDITIONS]);
 }
 
 #[test]
@@ -6571,7 +6571,7 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
 /// it makes no strip, plugin, bus or processing order itself, and what it no longer needs goes back.
 #[test]
 fn structural_edits_during_playback_use_parts_made_ahead() {
-    use soundcraft_model::{ChannelFormat, Clip, Insert, OutputPath, Route, SendSlot, SourceAudio, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, Clip, Insert, OutputPath, Route, SendSlot, SourceAudio, SourceId, TrackKind};
     type Edit = (&'static str, fn(&mut Session));
     clap_fixture::fixture_dir();
     let (tx, rx) = channel();
@@ -6599,7 +6599,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
         ("a narrower one", |s| s.tracks[0].format = ChannelFormat::Mono),
         ("no EQ on the clip", |s| s.edit.values.retain(|k, _| !k.contains(".eq."))),
         ("no clip effects", |s| s.edit.values.clear()),
-        ("a hosted plugin", |s| s.tracks[1].mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"))),
+        ("a hosted plugin", |s| s.tracks[1].mixer.inserts[0] = Some(Insert::new("clap:org.orion-studio.test.gain"))),
         ("no plugins", |s| s.tracks.iter_mut().for_each(|t| t.mixer.inserts.iter_mut().for_each(|i| *i = None))),
         ("a bus, a send and an aux", |s| {
             let bus = s.add_bus("fx", ChannelFormat::Stereo);
@@ -6653,7 +6653,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 2048], 2);
     let wide = st.mix.main_meter.peaks.len();
-    s.sample_rate = soundcraft_time::SampleRate::HZ_44100;
+    s.sample_rate = orion_time::SampleRate::HZ_44100;
     assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 2048], 2);
     assert_eq!((st.mix.parts_made_here(), st.engines_made_here), (0, 0), "another sample rate");
@@ -6665,7 +6665,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
 /// later, not a copy made on the audio thread.
 #[test]
 fn meters_the_ui_holds_get_the_entries_made_ahead_later() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
@@ -6690,7 +6690,7 @@ fn meters_the_ui_holds_get_the_entries_made_ahead_later() {
 /// Two edits in one callback: the last one's slot has room for every plugin that goes, also those the first took out.
 #[test]
 fn the_last_of_two_edits_has_room_for_the_plugins_of_both() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
@@ -6719,7 +6719,7 @@ fn the_last_of_two_edits_has_room_for_the_plugins_of_both() {
 /// The meters of the opening session's tracks are made ahead too, not at the first block that plays.
 #[test]
 fn a_new_player_has_meters_for_the_opening_session() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
     let mut s = Session::default();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
     let p = Player::new(Arc::new(s));
@@ -6734,7 +6734,7 @@ fn a_new_player_has_meters_for_the_opening_session() {
 /// Two edits and a Stop while the UI reads the meters: none of them waits, and the tracks get the entries made for them.
 #[test]
 fn meters_of_two_edits_all_arrive_once_the_ui_lets_go() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
@@ -6774,7 +6774,7 @@ fn meters_of_two_edits_all_arrive_once_the_ui_lets_go() {
 /// what the engine has.
 #[test]
 fn edits_that_wait_take_each_others_place() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
@@ -6818,7 +6818,7 @@ fn a_meter_entry_there_already_is_handed_back() {
 /// The engine refuses offers beyond those it keeps, with their larger tables: the next edit brings them again.
 #[test]
 fn larger_tables_of_a_refused_offer_come_again() {
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
@@ -6832,7 +6832,7 @@ fn larger_tables_of_a_refused_offer_come_again() {
         assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
         s.tracks.len()
     };
-    for _ in 0..soundcraft_mix::MAX_OFFERS {
+    for _ in 0..orion_mix::MAX_OFFERS {
         add(1);
     }
     add(100);
@@ -6845,7 +6845,7 @@ fn larger_tables_of_a_refused_offer_come_again() {
 /// The slot is in use just when the retired plugins should go back in it: the next edit takes them, and its own too.
 #[test]
 fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    use orion_model::{ChannelFormat, Insert, TrackKind};
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
     let mut side = Side::new(48_000.0, grx);
@@ -6884,8 +6884,8 @@ struct Patched {
 impl Patched {
     /// The same sound on a track to the left and, through RELAY, on one to the right.
     fn new(rate: u32, block: usize, unit: usize, in_step: bool) -> (Patched, TrackId) {
-        use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
-        let mut s = soundcraft_model::Session::default();
+        use orion_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+        let mut s = orion_model::Session::default();
         s.edit.delay_compensation = true;
         let mut x = 1u32;
         let sound: Vec<f32> = (0..480_000)
@@ -6958,7 +6958,7 @@ fn a_track_through_outboard_hardware_lines_up_with_the_others() {
         let what = format!("{rate} Hz, blocks of {block}");
         let (mut hw, relay) = Patched::new(rate, block, unit, in_step);
         hw.run(20_000);
-        let ping = soundcraft_dsp::plugins::relay::Ping::new(48_000.0);
+        let ping = orion_dsp::plugins::relay::Ping::new(48_000.0);
         hw.tx.send(Cmd::Ping(relay, 2, Arc::clone(&ping))).unwrap();
         hw.run(150_000);
         assert!(ping.finished(), "{what}");
@@ -7011,7 +7011,7 @@ fn a_mix_is_captured_as_it_plays() {
     assert_eq!(got.len(), hw.heard[0].len() * 2);
     assert!(got.chunks(2).zip(hw.heard[0].iter().zip(&hw.heard[1])).all(|(g, (l, r))| (g[0], g[1]) == (*l, *r)), "as it was heard");
     assert!(!capture.lost());
-    let dry = soundcraft_mix::render_range(&hw.st.session, Range::new(1_000, 9_000), 512);
+    let dry = orion_mix::render_range(&hw.st.session, Range::new(1_000, 9_000), 512);
     let late = capture.latency();
     assert!(got.chunks(2).skip(late).zip(&dry[0]).all(|(g, d)| (g[0] - d).abs() < 1e-5), "no metronome, and on time");
     hw.tx.send(Cmd::Capture(None)).unwrap();

@@ -7,9 +7,9 @@ use super::{
 use super::more_util::{clip_db, env_db, new_playlist_name, render_stretched, replace_clip, set_clip_env, target_playlist};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
+use orion_model::{AutoParam, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
+use orion_time::{Range, Samples};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
-use soundcraft_time::{Range, Samples};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Lanes {
@@ -489,7 +489,7 @@ fn paste_clip_effects(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": ids.len()}))
 }
 
-fn retain_midi_window(sequence: &mut soundcraft_midi::Sequence, window: std::ops::Range<i64>) {
+fn retain_midi_window(sequence: &mut orion_midi::Sequence, window: std::ops::Range<i64>) {
     sequence.notes.retain_mut(|note| {
         if !window.contains(&note.start) {
             return false;
@@ -505,7 +505,7 @@ fn retain_midi_window(sequence: &mut soundcraft_midi::Sequence, window: std::ops
 /// start. When the pasted notes last until `end`, past the samples they were copied from, a clip that
 /// begins before `end` counts too once there is another to merge into. An edit-locked clip never counts, and
 /// a time-locked one only when it is the first at the paste point: a paste overlaps any other.
-fn merge_hosts(s: &Session, track: soundcraft_model::TrackId, pasted: Range, end: Samples) -> Vec<(ClipId, Samples)> {
+fn merge_hosts(s: &Session, track: orion_model::TrackId, pasted: Range, end: Samples) -> Vec<(ClipId, Samples)> {
     let Some(tr) = s.track(track) else { return Vec::new() };
     let midi = || tr.clips().iter().filter(|c| matches!(c.content, ClipContent::Midi { .. }) && !c.edit_locked);
     let first = midi().filter(|c| c.range().contains(pasted.start)).min_by_key(|c| c.start).map(|c| c.id);
@@ -554,9 +554,9 @@ fn held_past_parts(
     s: &Session,
     parts: &[(Option<(ClipId, bool)>, Range)],
     starts: &[i64],
-    pasted: &mut soundcraft_midi::Sequence,
+    pasted: &mut orion_midi::Sequence,
     paste_tick: i64,
-) -> Vec<(usize, soundcraft_midi::Note)> {
+) -> Vec<(usize, orion_midi::Note)> {
     let clips: Vec<_> = parts
         .iter()
         .map(|(owner, _)| {
@@ -590,7 +590,7 @@ fn held_past_parts(
 /// Add to `host`, which starts at `host_tick`, the events of `pasted` that fall in `window` once
 /// `pasted` starts at `paste_tick`. A note that lasts past the end of `window` is cut there, also when
 /// `host` goes on past it.
-fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick: i64, host_tick: i64, window: std::ops::Range<i64>) {
+fn merge_events(host: &mut Clip, pasted: &orion_midi::Sequence, paste_tick: i64, host_tick: i64, window: std::ops::Range<i64>) {
     let ClipContent::Midi { sequence } = &mut host.content else { return };
     let here = |tick: i64| {
         let at = paste_tick.saturating_add(tick);
@@ -599,15 +599,15 @@ fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick:
     sequence.notes.extend(pasted.notes.iter().filter_map(|n| {
         let start = here(n.start)?;
         let room = window.end.saturating_sub(paste_tick.saturating_add(n.start));
-        Some(soundcraft_midi::Note { start, length: n.length.min(room), ..*n })
+        Some(orion_midi::Note { start, length: n.length.min(room), ..*n })
     }));
-    sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(soundcraft_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
-    sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(soundcraft_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
+    sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(orion_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
+    sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(orion_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
     super::midi::sort_tracked(sequence);
 }
 
 /// The first tick that plays at or after `at`. The nearest tick can play just before it.
-fn first_tick_from(tempo: &soundcraft_time::TempoMap, sr: soundcraft_time::SampleRate, at: Samples) -> i64 {
+fn first_tick_from(tempo: &orion_time::TempoMap, sr: orion_time::SampleRate, at: Samples) -> i64 {
     let near = tempo.samples_to_ticks(at, sr);
     near.saturating_add(i64::from(tempo.tick_to_samples(near, sr) < at))
 }
@@ -694,7 +694,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             sequence.notes.extend(held.iter().filter(|(to, _)| *to == i).map(|(_, note)| {
                                 let start = paste_tick.saturating_add(note.start);
                                 let length = note.length.min(window.end.saturating_sub(start));
-                                soundcraft_midi::Note { start: start.saturating_sub(host_tick), length, ..*note }
+                                orion_midi::Note { start: start.saturating_sub(host_tick), length, ..*note }
                             }));
                         }
                         merge_events(h, &pasted, paste_tick, host_tick, window);
@@ -768,7 +768,7 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let forced = match str_param(p, "param") {
-        Some(x) => Some(soundcraft_model::parse_auto_param(x).ok_or_else(|| bad(id, format!("unknown automation param `{x}`")))?),
+        Some(x) => Some(orion_model::parse_auto_param(x).ok_or_else(|| bad(id, format!("unknown automation param `{x}`")))?),
         None => None,
     };
     let mut destinations = Vec::with_capacity(tracks.len());
@@ -776,7 +776,7 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         let tr = e.session().track(*t).ok_or_else(|| bad(id, "no track"))?;
         let parsed = match &forced {
             Some(param) => param.clone(),
-            None => soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume),
+            None => orion_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume),
         };
         destinations.push(super::mix::resolve_automation_lane(tr, &parsed, id)?);
     }
@@ -802,7 +802,7 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         let src =
             cb.automation_curves.get(i % cb.automation_curves.len().max(1)).and_then(|c| c.iter().find(|l| l.param == src.param)).unwrap_or(src);
         let points: Vec<_> =
-            src.points.iter().map(|pt| soundcraft_model::AutomationPoint { at: pt.at, value: map_value(pt.value, &src.param, &dst) }).collect();
+            src.points.iter().map(|pt| orion_model::AutomationPoint { at: pt.at, value: map_value(pt.value, &src.param, &dst) }).collect();
         ops::write_curve(tr, &dst, at, cb.length, &points);
         written += points.len();
     }
@@ -1010,7 +1010,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let Some(src) = render_stretched(s, folder.as_ref(), id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
     let ratio = target.len() as f64 / c.length.max(1) as f64;
-    let scale = |x: Samples| soundcraft_time::to_samples(x as f64 * ratio);
+    let scale = |x: Samples| orion_time::to_samples(x as f64 * ratio);
     let mut nc = c.clone();
     nc.content = ClipContent::Audio { source: src, offset: 0 };
     nc.start = target.start;
@@ -1135,7 +1135,7 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The automation parameters a trim/glide over a range touches on `tr`.
-fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
+fn trim_params(tr: &orion_model::Track, pan_only: bool) -> Vec<AutoParam> {
     let mut params: Vec<AutoParam> = tr
         .automation
         .iter()
@@ -1155,7 +1155,7 @@ fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
 }
 
 /// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
-fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) {
+fn trim_lane(tr: &mut orion_model::Track, param: &AutoParam, r: Range, glide: bool) {
     let cur = super::mix::current_value(tr, param);
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
@@ -1251,7 +1251,7 @@ fn paste_merge_markers(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, SourceId, TrackKind};
 
     #[test]
     fn merge_markers_pastes_copied_markers_once() {
@@ -1270,7 +1270,7 @@ mod tests {
         assert_eq!(e.execute("edit.paste_merge_markers", &json!({"at": at})).unwrap()["added"], 0);
     }
 
-    fn session_with_clips(starts: &[(Samples, Samples)]) -> (Engine, soundcraft_model::TrackId, Vec<ClipId>) {
+    fn session_with_clips(starts: &[(Samples, Samples)]) -> (Engine, orion_model::TrackId, Vec<ClipId>) {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let mut ids = Vec::new();
@@ -1283,7 +1283,7 @@ mod tests {
         (Engine::new(s), t, ids)
     }
 
-    fn starts(e: &Engine, t: soundcraft_model::TrackId) -> Vec<Samples> {
+    fn starts(e: &Engine, t: orion_model::TrackId) -> Vec<Samples> {
         e.session().track(t).map(|tr| tr.clips().iter().map(|c| c.start).collect()).unwrap_or_default()
     }
 
@@ -1622,7 +1622,7 @@ mod tests {
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let tone: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
         let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-        let src = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_model::FileFormat::Wav);
+        let src = crate::io::add_source(&mut s, "tone", buf, None, orion_model::FileFormat::Wav);
         let id = s.new_clip_id();
         ops::place_clip(&mut s, t, Clip::audio(id, "tone", src, 0, 0, 24_000));
         s.edit.selected_tracks = vec![t];

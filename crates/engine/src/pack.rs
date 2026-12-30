@@ -6,7 +6,7 @@
 //! The built-in effects they replace are still there for the sessions that use them, and for what uses them inside the
 //! app (clip effects, the fader's console color): they are only no longer offered ([`built_ins`]).
 
-use soundcraft_dsp::PluginInfo;
+use orion_dsp::PluginInfo;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -104,16 +104,16 @@ pub const MENUS: &[(&str, &[PackPlugin])] = &[
         &[PackPlugin {
             name: "Daft Mug",
             kind: Kind::Instrument,
-            found: Found::BuiltIn(soundcraft_dsp::plugins::daft_mug::INFO.id),
+            found: Found::BuiltIn(orion_dsp::plugins::daft_mug::INFO.id),
             home: "https://github.com/Tigroufou29/daft_mug",
         }],
     ),
     (
         "Guitar",
         &[PackPlugin {
-            name: soundcraft_dsp::plugins::guitar::INFO.name,
+            name: orion_dsp::plugins::guitar::INFO.name,
             kind: Kind::Effect,
-            found: Found::BuiltIn(soundcraft_dsp::plugins::guitar::ID),
+            found: Found::BuiltIn(orion_dsp::plugins::guitar::ID),
             home: "https://github.com/webprofusion/soundshed-guitar",
         }],
     ),
@@ -183,7 +183,7 @@ pub fn folders_beside(exe: &Path) -> Vec<PathBuf> {
 /// The built-in plug-ins to offer: all of them, or with the pack in use those it doesn't replace.
 pub fn built_ins() -> impl Iterator<Item = &'static PluginInfo> {
     let all = !in_use();
-    soundcraft_dsp::plugins().iter().copied().filter(move |p| all || !REPLACED.contains(&p.id))
+    orion_dsp::plugins().iter().copied().filter(move |p| all || !REPLACED.contains(&p.id))
 }
 
 /// Whether a scan has read what is there to find `p` in, and its id if it was.
@@ -198,7 +198,7 @@ pub enum Installed {
 impl PackPlugin {
     /// Looks it up in the hosts' last scans. Nothing is scanned or loaded.
     pub fn installed(&self) -> Installed {
-        let clap = |id: &str| soundcraft_clap_host::cached().map(|l| l.iter().any(|d| d.id == id).then(|| id.to_owned()));
+        let clap = |id: &str| orion_clap_host::cached().map(|l| l.iter().any(|d| d.id == id).then(|| id.to_owned()));
         let id = match self.found {
             Found::Clap(id) => clap(id),
             Found::BuiltIn(id) => Some(Some(id.to_owned())),
@@ -219,13 +219,13 @@ mod tests {
     #[test]
     fn what_is_replaced_is_built_in_and_the_menus_hold_each_plug_in_once() {
         for id in REPLACED {
-            assert!(soundcraft_dsp::plugin_info(id).is_some_and(|p| !p.is_instrument), "{id}");
+            assert!(orion_dsp::plugin_info(id).is_some_and(|p| !p.is_instrument), "{id}");
         }
         let all: Vec<&PackPlugin> = MENUS.iter().flat_map(|(_, l)| *l).collect();
         assert_eq!(all.len(), 19);
         let sampler = all.iter().find(|p| p.kind == Kind::Instrument).unwrap();
         assert_eq!(sampler.installed(), Installed::Yes("daft_mug".into()));
-        assert!(soundcraft_dsp::plugin_info("daft_mug").is_some_and(|p| p.is_instrument));
+        assert!(orion_dsp::plugin_info("daft_mug").is_some_and(|p| p.is_instrument));
         assert!(in_menus("clap:com.hamelatoire.delay") && !in_menus("clap:com.other.delay"));
         for (i, p) in all.iter().enumerate() {
             assert!(all[..i].iter().all(|o| o.found != p.found && o.name != p.name), "{}", p.name);
@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn the_folder_is_found_beside_the_app_or_above_a_build() {
         let root = std::env::temp_dir().join(format!("orion-pack-{}", std::process::id()));
-        let exe = root.join("target/release/soundcraft");
+        let exe = root.join("target/release/orion-studio");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         assert!(folders_beside(&exe).is_empty());
         std::fs::create_dir_all(root.join(FOLDER)).unwrap();

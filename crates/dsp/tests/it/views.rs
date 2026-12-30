@@ -1,12 +1,12 @@
 //! The window descriptions agree with the plugins: each band's node moves the part of the curve the
 //! band's own parameters shape.
 
-use soundcraft_dsp::{EqView, PluginInfo, PluginView, Unit};
+use orion_dsp::{EqView, PluginInfo, PluginView, Unit};
 
 const SR: f32 = 48_000.0;
 
 fn eq_views() -> Vec<(&'static PluginInfo, &'static EqView)> {
-    soundcraft_dsp::plugins()
+    orion_dsp::plugins()
         .iter()
         .filter_map(|info| match info.view() {
             Some(PluginView::Eq(view)) => Some((*info, view)),

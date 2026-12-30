@@ -2,9 +2,9 @@
 
 use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
+use orion_midi::{Note, Sequence};
+use orion_model::{ClipContent, ClipId};
 use serde_json::{Value, json};
-use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{ClipContent, ClipId};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -112,7 +112,7 @@ fn fix_overlaps(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_model::{ChannelFormat, TrackKind};
+    use orion_model::{ChannelFormat, TrackKind};
 
     /// A clip holding one note per `(start, length, pitch)`.
     fn clip_with(notes: &[(i64, i64, u8)]) -> (Engine, u64) {

@@ -6,10 +6,10 @@ use super::{
 
 use crate::io::ImportTo;
 use crate::{Engine, EngineError, Result, cmd};
+use orion_ltc::Decoder;
+use orion_model::{Session, TrackId, TrackKind};
+use orion_time::{FrameRate, SampleRate};
 use serde_json::{Value, json};
-use soundcraft_ltc::Decoder;
-use soundcraft_model::{Session, TrackId, TrackKind};
-use soundcraft_time::{FrameRate, SampleRate};
 use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter_map(|id| e.session().track(*id))
                     .flat_map(|t| t.clips())
                     .map(|c| match &c.content {
-                        soundcraft_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
+                        orion_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
                         _ => 0,
                     })
                     .sum();
@@ -229,7 +229,7 @@ pub fn specs() -> Vec<CommandSpec> {
             refuse_replacing(e, "file.export_selected_tracks_as_session", &crate::io::session_file(&path), p)?;
             let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
             let mut s = e.session().clone();
-            s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundcraft_model::TrackKind::Master);
+            s.tracks.retain(|t| keep.contains(&t.id) || t.kind == orion_model::TrackKind::Master);
             s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             keep_used_media(&mut s);
             let mut tmp = crate::Engine::new(s);
@@ -358,7 +358,7 @@ fn ltc_rate(e: &Engine, p: &Value, id: &str) -> Result<FrameRate> {
                 .ok_or_else(|| bad(id, format!("unknown frame rate `{label}`")))?
         }
     };
-    if !soundcraft_ltc::is_supported(rate) {
+    if !orion_ltc::is_supported(rate) {
         return Err(bad(id, format!("LTC does not support {}", rate.label())));
     }
     Ok(rate)
@@ -370,7 +370,7 @@ fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallbac
     let mut best_count = 0usize;
     let mut best_matches = false;
     let mut rates = vec![fallback];
-    rates.extend(soundcraft_ltc::SUPPORTED_RATES.into_iter().filter(|rate| *rate != fallback));
+    rates.extend(orion_ltc::SUPPORTED_RATES.into_iter().filter(|rate| *rate != fallback));
     for rate in rates {
         let mut decoder = Decoder::new(sample_rate, rate);
         decoder.set_speed(speed);
@@ -437,7 +437,7 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let rate = match explicit_rate {
         Some(rate) => rate,
         None => {
-            let fallback = if soundcraft_ltc::is_supported(e.session().frame_rate) { e.session().frame_rate } else { FrameRate::Fps30 };
+            let fallback = if orion_ltc::is_supported(e.session().frame_rate) { e.session().frame_rate } else { FrameRate::Fps30 };
             detect_ltc_rate(channel, sample_rate, speed, fallback)
         }
     };
@@ -499,9 +499,9 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
         SampleRate::new(i64_or(p, "sample_rate", 48_000).clamp(0, i64::from(u32::MAX)) as u32).map_err(|err| bad("session.new", err.to_string()))?;
     let bit_depth = match p.get("bit_depth").map(Value::to_string).as_deref().map(|depth| depth.trim_matches('"')) {
         None => None,
-        Some("16") => Some(soundcraft_model::BitDepthSetting::Int16),
-        Some("24") => Some(soundcraft_model::BitDepthSetting::Int24),
-        Some("32" | "32f") => Some(soundcraft_model::BitDepthSetting::Float32),
+        Some("16") => Some(orion_model::BitDepthSetting::Int16),
+        Some("24") => Some(orion_model::BitDepthSetting::Int24),
+        Some("32" | "32f") => Some(orion_model::BitDepthSetting::Float32),
         Some(_) => return Err(bad("session.new", "bit_depth must be 16, 24, 32, or \"32f\"")),
     };
     let mut s = match str_param(p, "template").map(str::trim) {
@@ -586,7 +586,7 @@ fn keep_used_media(s: &mut Session) {
     }
     s.sources.retain(|src| audio.contains(&src.id));
     s.videos.retain(|v| movies.contains(&v.id));
-    s.midi_originals.retain(|clip, _| clips.contains(&soundcraft_model::ClipId(*clip)));
+    s.midi_originals.retain(|clip, _| clips.contains(&orion_model::ClipId(*clip)));
     s.auto_names.retain(|id, _| schemes.contains(id));
     // As when a file is cleared from the Clip List: nothing is left for the room tone to play.
     if s.room_tone.is_some_and(|t| !audio.contains(&t.source)) {
@@ -644,7 +644,7 @@ fn configure_media(e: &mut Engine, params: &Value) -> Result<Value> {
 #[cfg(any(unix, windows))]
 fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session();
-    let row = |src: &soundcraft_model::Source| {
+    let row = |src: &orion_model::Source| {
         let location = src.reference.location.as_ref();
         json!({
             "source": src.id,
@@ -806,7 +806,7 @@ fn import_audio_target(e: &Engine, p: &Value) -> Result<Option<TrackId>> {
 }
 
 /// `source` omitted or `main` is the main mix. Any other name is a bus, and an unknown bus is an error.
-fn bounce_bus(e: &Engine, p: &Value) -> Result<Option<soundcraft_model::BusId>> {
+fn bounce_bus(e: &Engine, p: &Value) -> Result<Option<orion_model::BusId>> {
     let Some(name) = str_param(p, "source").map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -817,17 +817,17 @@ fn bounce_bus(e: &Engine, p: &Value) -> Result<Option<soundcraft_model::BusId>> 
 }
 
 /// `fold_down` bounces a surround mix on fewer channels, with the trims of Window › Trim and Downmix.
-fn fold_down_param(p: &Value, id: &str) -> Result<Option<soundcraft_mix::downmix::Downmix>> {
+fn fold_down_param(p: &Value, id: &str) -> Result<Option<orion_mix::downmix::Downmix>> {
     match str_param(p, "fold_down").map(str::trim) {
         None | Some("") | Some("none") => Ok(None),
-        Some(f) => soundcraft_mix::downmix::Downmix::from_label(f)
+        Some(f) => orion_mix::downmix::Downmix::from_label(f)
             .map(Some)
             .ok_or_else(|| bad(id, format!("unknown fold_down `{f}` (use \"stereo\", \"5.1\" or \"7.1\")"))),
     }
 }
 
 /// The range to bounce. A `start` alone goes on to the end of the session; an empty range means the whole session.
-fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Range> {
+fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<orion_time::Range> {
     let r = range_param(e, id, p)?;
     if !r.is_empty() {
         return Ok(r);
@@ -835,12 +835,12 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
     let end = e.session().content_end().max(1);
     if !given("start") || given("end") || given("length") {
-        return Ok(soundcraft_time::Range::new(0, end));
+        return Ok(orion_time::Range::new(0, end));
     }
     if r.start >= end {
         return Err(bad(id, "`start` is at or after the end of the session: give an `end` too"));
     }
-    Ok(soundcraft_time::Range::new(r.start, end))
+    Ok(orion_time::Range::new(r.start, end))
 }
 
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -864,7 +864,7 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
         o.insert("gain_db".into(), json!(done.gain_db));
         let warning = match outcome {
             crate::io::LoudnessOutcome::Reached => None,
-            crate::io::LoudnessOutcome::CeilingHeld if done.lufs <= soundcraft_dsp::MIN_DB => Some(format!(
+            crate::io::LoudnessOutcome::CeilingHeld if done.lufs <= orion_dsp::MIN_DB => Some(format!(
                 "the {} dBTP true-peak ceiling lowered the gain until every 400 ms block fell under the -70 LUFS gate, so the file's loudness cannot be measured (target {} LUFS)",
                 t.true_peak_ceiling_db, t.lufs
             )),
@@ -876,7 +876,7 @@ fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::io::LoudnessOutcome::TooQuiet => {
                 Some(unmeasured("too quiet to measure loudness (every 400 ms block is under the -70 LUFS gate)", done.gain_db, t))
             }
-            crate::io::LoudnessOutcome::Missed if done.lufs <= soundcraft_dsp::MIN_DB => Some(format!(
+            crate::io::LoudnessOutcome::Missed if done.lufs <= orion_dsp::MIN_DB => Some(format!(
                 "the gain took every 400 ms block under the -70 LUFS gate, so the file's loudness cannot be measured (target {} LUFS)",
                 t.lufs
             )),

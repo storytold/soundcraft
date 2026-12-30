@@ -1,12 +1,12 @@
 //! Track presets, copies, Undo and a new audio device take the hosted plugin's current state, not
 //! the one the session last stored.
 
+use orion_dsp::PluginEditor;
+use orion_engine::Engine;
+use orion_model::{ChannelFormat, Insert, TrackId, TrackKind, b64};
+use orion_playback::Player;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_dsp::PluginEditor;
-use soundcraft_engine::Engine;
-use soundcraft_model::{ChannelFormat, Insert, TrackId, TrackKind, b64};
-use soundcraft_playback::Player;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 pub(crate) fn install_clap_fixture() {
     let _hosts = crate::plugin_manager::scanning_hosts();
@@ -18,7 +18,7 @@ fn track_preset_captures_live_plugin_state_before_serializing() {
     install_clap_fixture();
     let mut engine = Engine::default();
     let track = engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
-    engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.orion-studio.test.gain"));
     let player = Player::new(engine.session_arc());
     let states = player.capture_states();
     assert_eq!(states.len(), 1, "the synthetic CLAP plugin must load even without an audio device");
@@ -45,7 +45,7 @@ fn app_with_a_plugin_ahead_of_the_session() -> (SoundApp, TrackId, Vec<u8>) {
     install_clap_fixture();
     let mut engine = Engine::default();
     let track = engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Vox"));
-    engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.orion-studio.test.gain"));
     let player = Player::new(engine.session_arc());
     let live = player.capture_states().remove(0).2;
     let stale: Vec<u8> = [0.25_f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
@@ -80,7 +80,7 @@ fn undo_brings_a_removed_plugin_back_with_the_settings_it_had() {
         let (mut app, track, live) = app_with_a_plugin_ahead_of_the_session();
         app.run(id, params).unwrap();
         let held = app.engine.session().track(track).and_then(|t| t.mixer.inserts[0].as_ref()).map(|i| i.plugin.clone());
-        assert_ne!(held.as_deref(), Some("clap:org.soundcraft.test.gain"), "{id} takes the plugin away");
+        assert_ne!(held.as_deref(), Some("clap:org.orion-studio.test.gain"), "{id} takes the plugin away");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(stored(&app, track), Some(live), "{id}");
     }

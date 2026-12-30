@@ -5,9 +5,9 @@ use crate::SoundApp;
 use crate::theme::{mono, regular};
 use crate::video_track::{MovieKey, movie_secs, online, picture_at};
 use egui::{Align2, Color32, Rect, Sense, pos2, vec2};
+use orion_model::{ClipContent, TrackKind};
+use orion_time::TimeFormat;
 use serde_json::json;
-use soundcraft_model::{ClipContent, TrackKind};
-use soundcraft_time::TimeFormat;
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // A backend that draws every window inside the main one (the web build) has no window to give the picture and
@@ -108,7 +108,7 @@ pub fn separate_unsupported(app: &SoundApp) -> Option<&'static str> {
 
 /// The picture at the playhead, with what drawing it needs.
 struct Picture {
-    session: std::sync::Arc<soundcraft_model::Session>,
+    session: std::sync::Arc<orion_model::Session>,
     pos: i64,
     pic: Option<(MovieKey, Result<String, String>, f64, f64)>,
     online: bool,
@@ -260,7 +260,7 @@ pub fn separate_closed(app: &mut SoundApp) {
     set_shown(app, false);
 }
 
-const VIDEO_VIEWPORT: &str = "soundcraft.video";
+const VIDEO_VIEWPORT: &str = "orion-studio.video";
 /// The separate window's size the first time, before it has been placed anywhere.
 const SEPARATE_WIDTH: f32 = 960.0;
 
@@ -445,7 +445,7 @@ fn strip_position(x: f32, left: f32, width: f32, end: i64, clip_start: i64) -> i
     (((x - left) / width * end as f32) as i64).max(clip_start)
 }
 
-fn first_movie_aspect(s: &soundcraft_model::Session) -> Option<f32> {
+fn first_movie_aspect(s: &orion_model::Session) -> Option<f32> {
     s.videos.first().map(|v| v.aspect() as f32)
 }
 
@@ -596,7 +596,7 @@ mod tests {
         // A clip at 48_000 has its left edge at x = 148.
         assert_eq!(strip_position(148.0, LEFT, WIDTH, END, 48_000), 48_000);
         assert_eq!(strip_position(248.0, LEFT, WIDTH, END, 48_000), 148_000);
-        let s = soundcraft_model::Session::default();
+        let s = orion_model::Session::default();
         let at = strip_position(148.0, LEFT, WIDTH, END, 48_000);
         assert_eq!(crate::video_track::movie_secs(&s, 48_000, 0, at), 0.0, "the clip's left edge shows the movie's first picture");
     }

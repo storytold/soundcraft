@@ -7,10 +7,10 @@ mod clap;
 mod vst3;
 
 use egui_kittest::Harness;
+use orion_engine::Engine;
+use orion_model::Insert;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_engine::Engine;
-use soundcraft_model::Insert;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn main() {
     // nextest lists custom-harness tests with `--list`; each binary here is one test.
@@ -20,17 +20,19 @@ fn main() {
     }
     clap::fixture_dir();
     vst3::fixture_dir();
-    let gain = soundcraft_vst3_host::cached().unwrap().into_iter().find(|d| d.name == "Fixture Gain").unwrap().id;
+    let gain = orion_vst3_host::cached().unwrap().into_iter().find(|d| d.name == "Fixture Gain").unwrap().id;
     for (id, kind, param) in [
         (gain.as_str(), "audio", "7"),
-        ("clap:org.soundcraft.test.reporter", "audio", "7"),
-        ("clap:org.soundcraft.test.reporter-synth", "instrument", "12"),
+        ("clap:org.orion-studio.test.reporter", "audio", "7"),
+        ("clap:org.orion-studio.test.reporter-synth", "instrument", "12"),
     ] {
         for slider_first in [false, true] {
             reports_while_loading_leave_the_stored_value(id, kind, param, slider_first);
         }
     }
-    for (id, kind, param) in [("clap:org.soundcraft.test.reporter", "audio", "7"), ("clap:org.soundcraft.test.reporter-synth", "instrument", "12")] {
+    for (id, kind, param) in
+        [("clap:org.orion-studio.test.reporter", "audio", "7"), ("clap:org.orion-studio.test.reporter-synth", "instrument", "12")]
+    {
         for closed_again in [false, true] {
             a_window_opened_before_the_first_play_leaves_the_stored_value(id, kind, param, closed_again);
         }
@@ -44,7 +46,7 @@ fn a_window_opened_before_the_first_play_leaves_the_stored_value(id: &str, kind:
     let (mut h, _dir) = saved_and_opened(id, kind, param);
     settle(&mut h);
     let track = h.state().engine.session().tracks[0].id;
-    let slot = if kind == "instrument" { soundcraft_mix::INSTRUMENT_SLOT } else { 0 };
+    let slot = if kind == "instrument" { orion_mix::INSTRUMENT_SLOT } else { 0 };
     h.state().player().unwrap().open_editor(track, slot).unwrap();
     for _ in 0..3 {
         settle(&mut h);
@@ -60,9 +62,9 @@ fn a_window_opened_before_the_first_play_leaves_the_stored_value(id: &str, kind:
     assert!(!h.state().engine.is_dirty(), "{id}: playing a song is not a change");
 }
 
-/// "Mode" is set in SoundCraft's own panel right after opening, and moves the gain once a block runs.
+/// "Mode" is set in Orion-Studio's own panel right after opening, and moves the gain once a block runs.
 fn a_value_that_moves_with_one_set_before_the_first_play_is_stored() {
-    let (mut h, _dir) = saved_and_opened("clap:org.soundcraft.test.reporter", "audio", "7");
+    let (mut h, _dir) = saved_and_opened("clap:org.orion-studio.test.reporter", "audio", "7");
     settle(&mut h);
     let track = h.state().engine.session().tracks[0].id;
     h.state_mut().run("mix.insert_param", json!({"track": "A", "slot": "a", "param": "3", "value": 1.0})).unwrap();
@@ -94,8 +96,8 @@ fn saved_and_opened(id: &str, kind: &str, param: &str) -> (Harness<'static, Soun
 
     let mut e = Engine::default();
     e.execute("session.open", &path).unwrap();
-    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
-    let h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
+    let player = orion_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.raw_input_hook(&ui.ctx().clone(), &mut egui::RawInput::default());
             app.logic(&ui.ctx().clone());
@@ -111,7 +113,7 @@ fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &st
         // Another of its values set while stopped, a while before the first block.
         settle(&mut h);
         let track = h.state().engine.session().tracks[0].id;
-        let slot = if kind == "instrument" { soundcraft_mix::INSTRUMENT_SLOT } else { 0 };
+        let slot = if kind == "instrument" { orion_mix::INSTRUMENT_SLOT } else { 0 };
         h.state().player().unwrap().value_set(track, slot);
         settle(&mut h);
         settle(&mut h);
@@ -143,7 +145,7 @@ fn settle(h: &mut Harness<'_, SoundApp>) {
 fn running(h: &Harness<'_, SoundApp>) -> usize {
     let player = h.state().player().unwrap();
     let tracks = &h.state().engine.session().tracks;
-    tracks.iter().filter(|t| player.has_editor(t.id, 0) || player.has_editor(t.id, soundcraft_mix::INSTRUMENT_SLOT)).count()
+    tracks.iter().filter(|t| player.has_editor(t.id, 0) || player.has_editor(t.id, orion_mix::INSTRUMENT_SLOT)).count()
 }
 
 /// What the session stores for `param` on each track.

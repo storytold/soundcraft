@@ -6,10 +6,10 @@ use crate::theme::{Tokens, bold, clip_colors, regular, rgb};
 use crate::widgets::{groove, level_pos, meter_pos, raised_key, shade};
 use crate::{Gesture, SoundApp, toolbar};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_engine::edit as ops;
+use orion_model::{AutoParam, Clip, ClipContent, ClipId, EditMode, Session, Tool, Track, TrackHeight, TrackId, TrackKind};
+use orion_time::{GridValue, NoteValue, Range, Samples, TimeFormat, format_position};
 use serde_json::json;
-use soundcraft_engine::edit as ops;
-use soundcraft_model::{AutoParam, Clip, ClipContent, ClipId, EditMode, Session, Tool, Track, TrackHeight, TrackId, TrackKind};
-use soundcraft_time::{GridValue, NoteValue, Range, Samples, TimeFormat, format_position};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -135,16 +135,16 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let s = app.engine.session();
     let depth = match s.bit_depth {
-        soundcraft_model::BitDepthSetting::Int16 => crate::localization::text("16-bit"),
-        soundcraft_model::BitDepthSetting::Int24 => crate::localization::text("24-bit"),
-        soundcraft_model::BitDepthSetting::Float32 => crate::localization::text("32-bit float"),
+        orion_model::BitDepthSetting::Int16 => crate::localization::text("16-bit"),
+        orion_model::BitDepthSetting::Int24 => crate::localization::text("24-bit"),
+        orion_model::BitDepthSetting::Float32 => crate::localization::text("32-bit float"),
     };
     let tracks = if s.tracks.len() == 1 { crate::localized_format!("1 track") } else { crate::localized_format!("{n} tracks", n = s.tracks.len()) };
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
     let status = capped_status(&app.ui.status);
-    soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
+    orion_model::truncate_chars(&mut name, orion_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     let right = status_right(undo, app.ui.show_frame_time, app.frame_ms);
@@ -190,7 +190,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
 /// many skipped tracks) isn't copied and laid out whole every frame.
 pub(crate) fn capped_status(status: &str) -> String {
     let mut status = status.to_owned();
-    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
+    orion_model::truncate_chars(&mut status, 4 * orion_model::MAX_NAME_CHARS);
     status
 }
 
@@ -235,7 +235,7 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
 }
 
 /// The rulers shown, in order, with the tempo editor under the tempo ruler when it is open, and the staff under the key ruler.
-fn edit_rulers(s: &soundcraft_model::Session) -> Vec<String> {
+fn edit_rulers(s: &orion_model::Session) -> Vec<String> {
     let mut rulers = s.edit.rulers.clone();
     if s.edit.flag("view.ruler.tempo_editor")
         && let Some(i) = rulers.iter().position(|r| r == "tempo")
@@ -253,7 +253,7 @@ fn edit_rulers(s: &soundcraft_model::Session) -> Vec<String> {
 /// The track area inside the Edit window's body `full`: below the rulers and column titles, right of the track
 /// headers and columns, above the horizontal scrollbar. Read from the session, so it follows rulers and columns a
 /// command has just changed.
-pub(crate) fn track_area(s: &soundcraft_model::Session, full: Rect) -> Rect {
+pub(crate) fn track_area(s: &orion_model::Session, full: Rect) -> Rect {
     let cols = edit_columns(s);
     let titles_h = if cols.is_empty() { 0.0 } else { COLUMN_TITLES_H };
     let rulers_h = edit_rulers(s).iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + titles_h;

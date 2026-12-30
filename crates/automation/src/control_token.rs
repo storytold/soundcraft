@@ -1,18 +1,18 @@
-//! The token of a `soundcraft --control` channel (#877).
+//! The token of a `orion-studio --control` channel (#877).
 //!
 //! Each run of the desktop app with `--control <port>` makes a fresh token and keeps it in a file
 //! only the user can read ([`issue`]): `control-<port>.token` in the settings folder, or
-//! `soundcraft-control-<port>.token` in the temp folder for a run without one. A client signs in
-//! with it before its first request; [`candidates`] is how `soundcraft-cli app` and `mcp --connect`
+//! `orion-control-<port>.token` in the temp folder for a run without one. A client signs in
+//! with it before its first request; [`candidates`] is how `orion-cli app` and `mcp --connect`
 //! read it. A program that can't read the user's files (a web page, another user) can't sign in.
 
 use std::path::{Path, PathBuf};
 
 use craft_automation::security;
-use soundcraft_engine::file_access;
+use orion_engine::file_access;
 
 /// Names a token file other than the default ones ([`candidates`]).
-pub const TOKEN_FILE_VAR: &str = "SOUNDCRAFT_CONTROL_TOKEN_FILE";
+pub const TOKEN_FILE_VAR: &str = "ORION_CONTROL_TOKEN_FILE";
 
 /// How long the app lets a signed-in `--control` connection sit idle before it closes it, without a
 /// reply. Clients that keep a connection between calls don't use it for more than part of this.
@@ -23,7 +23,7 @@ pub const IDLE_CLOSE: std::time::Duration = std::time::Duration::from_secs(10 * 
 pub fn token_file(settings: Option<&Path>, port: u16) -> PathBuf {
     match settings {
         Some(dir) => dir.join(format!("control-{port}.token")),
-        None => std::env::temp_dir().join(format!("soundcraft-control-{port}.token")),
+        None => std::env::temp_dir().join(format!("orion-control-{port}.token")),
     }
 }
 
@@ -50,9 +50,9 @@ pub fn issue(settings: Option<&Path>, port: u16) -> Result<(PathBuf, String), St
 /// Where the app keeps its token, and how to name it to a client: the end of every message about
 /// a missing or refused control token. The CLI doesn't guess the app's folder (a portable app
 /// keeps it beside itself), so the person points at the file.
-pub const WHERE_THE_TOKEN_IS: &str = "Orion-Studio prints the file it keeps its token in as SOUNDCRAFT_CONTROL_TOKEN_FILE=<path> when it starts \
+pub const WHERE_THE_TOKEN_IS: &str = "Orion-Studio prints the file it keeps its token in as ORION_CONTROL_TOKEN_FILE=<path> when it starts \
 (in its settings folder, in OrionStudioData beside a portable app, or in the temp folder); \
-set SOUNDCRAFT_CONTROL_TOKEN_FILE to that file (soundcraft-cli app also takes it as --token-file)";
+set ORION_CONTROL_TOKEN_FILE to that file (orion-cli app also takes it as --token-file)";
 
 /// What [`candidates`] found: the tokens to try, best first, and the errors of the token files
 /// that were there but couldn't be read, which a failed sign-in reports.
@@ -63,7 +63,7 @@ pub struct Candidates {
 }
 
 /// The tokens a client tries on the channel on `port`, best first. A file named by `named`
-/// (`--token-file`), else by `$SOUNDCRAFT_CONTROL_TOKEN_FILE`, is the only one. Otherwise the
+/// (`--token-file`), else by `$ORION_CONTROL_TOKEN_FILE`, is the only one. Otherwise the
 /// settings folder's and the temp folder's files that exist, newest first, so a file an earlier
 /// run left behind doesn't hide the current run's, and the other is tried if the newest is
 /// refused (its time may be off after a clock change). Each file must be the user's own (the same

@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
+use orion_model::{ChannelFormat, Route, Session, TrackKind};
 
 /// Set in `edit.flags` of every session the engine holds: its `Route::None` audio inputs mean
 /// "no input". A session without it was saved before that, when they meant hardware input 1.
@@ -130,7 +130,7 @@ impl InputPaths {
 
 /// Give the new track `id`, if it is an audio track, its first input path (Pro Tools assigns
 /// new tracks an input path), and return `id`.
-pub(crate) fn assign_first_input(s: &mut Session, id: soundcraft_model::TrackId) -> soundcraft_model::TrackId {
+pub(crate) fn assign_first_input(s: &mut Session, id: orion_model::TrackId) -> orion_model::TrackId {
     if let Some(t) = s.track_mut(id)
         && t.kind == TrackKind::Audio
         && t.mixer.input == Route::None
@@ -159,8 +159,8 @@ pub fn upgrade_legacy_inputs(s: &mut Session) {
 mod tests {
     use super::*;
     use crate::Engine;
+    use orion_model::TrackId;
     use serde_json::json;
-    use soundcraft_model::TrackId;
 
     fn new_track(e: &mut Engine, format: &str) -> TrackId {
         TrackId(e.execute("track.new", &json!({"format": format})).unwrap()["tracks"][0].as_u64().unwrap())
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn a_track_with_no_input_records_no_device_channel() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-no-input-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-no-input-{}", std::process::id()));
         let mut e = Engine::default();
         let vox = new_track(&mut e, "mono");
         let gtr = new_track(&mut e, "stereo");

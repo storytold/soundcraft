@@ -10,9 +10,9 @@ use crate::SoundApp;
 use crate::edit_window::{sample_at, x_of};
 use crate::theme::regular;
 use egui::{Color32, Painter, Rect, pos2};
-use soundcraft_model::{Clip, ClipContent, Session, SourceId};
-use soundcraft_time::Samples;
-use soundcraft_video::{Frame, Movie, MovieInfo};
+use orion_model::{Clip, ClipContent, Session, SourceId};
+use orion_time::Samples;
+use orion_video::{Frame, Movie, MovieInfo};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -46,7 +46,7 @@ impl MovieKey {
 type ThumbKey = (MovieKey, i64, u32);
 
 #[derive(Clone, Debug)]
-struct ReadScope(Option<Arc<soundcraft_engine::file_access::AutomationRoots>>);
+struct ReadScope(Option<Arc<orion_engine::file_access::AutomationRoots>>);
 
 impl PartialEq for ReadScope {
     fn eq(&self, other: &Self) -> bool {
@@ -72,7 +72,7 @@ impl Hash for ReadScope {
     }
 }
 
-fn read_scope(roots: Option<&Arc<soundcraft_engine::file_access::AutomationRoots>>) -> ReadScope {
+fn read_scope(roots: Option<&Arc<orion_engine::file_access::AutomationRoots>>) -> ReadScope {
     ReadScope(roots.cloned())
 }
 
@@ -83,7 +83,7 @@ enum Job {
         secs: f64,
         /// Read the file again when this scope's last open of it failed.
         reopen: bool,
-        roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>,
+        roots: Option<Arc<orion_engine::file_access::AutomationRoots>>,
     },
     Thumb {
         key: MovieKey,
@@ -94,12 +94,12 @@ enum Job {
         request_id: u64,
         /// As for `Frame`.
         reopen: bool,
-        roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>,
+        roots: Option<Arc<orion_engine::file_access::AutomationRoots>>,
     },
 }
 
 impl Job {
-    fn roots(&self) -> Option<&Arc<soundcraft_engine::file_access::AutomationRoots>> {
+    fn roots(&self) -> Option<&Arc<orion_engine::file_access::AutomationRoots>> {
         match self {
             Job::Frame { roots, .. } | Job::Thumb { roots, .. } => roots.as_ref(),
         }
@@ -230,8 +230,8 @@ impl Worker {
     fn run(&mut self, job: Job) -> Vec<Done> {
         let roots = job.roots().cloned();
         let scope = read_scope(roots.as_ref());
-        soundcraft_engine::file_access::confine(roots.as_ref(), || {
-            if let Err(error) = soundcraft_engine::file_access::check_read(job.path()) {
+        orion_engine::file_access::confine(roots.as_ref(), || {
+            if let Err(error) = orion_engine::file_access::check_read(job.path()) {
                 return vec![Done::AccessDenied(job.access_denial(scope, error))];
             }
             // A failed open is kept, so that the jobs already waiting don't each read the file again.
@@ -269,7 +269,7 @@ fn open_movie(path: &str) -> Result<Movie, String> {
     // The last check before the file system: the path came from a session file, so the read
     // roots apply, and only a regular file is opened (a pipe would hold the video worker
     // forever).
-    soundcraft_engine::file_access::check_read(path)?;
+    orion_engine::file_access::check_read(path)?;
     if !std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.is_file() {
         return Err(format!("{path}: not a regular file"));
     }
@@ -737,7 +737,7 @@ impl VideoPool {
 
     /// The movie as the current read scope opened it.
     pub fn info(&self, key: MovieKey) -> Option<&Result<MovieInfo, String>> {
-        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        let scope = read_scope(orion_engine::file_access::current().as_ref());
         self.info_for(key, &scope)
     }
 
@@ -753,7 +753,7 @@ impl VideoPool {
     /// Ask for the picture at `secs` of the movie (the Video window).
     pub fn request_frame(&mut self, ctx: &egui::Context, key: MovieKey, path: &str, secs: f64, fps: f64) {
         let bucket = (secs * fps.max(1.0) * 4.0).floor() as i64;
-        let roots = soundcraft_engine::file_access::current();
+        let roots = orion_engine::file_access::current();
         let scope = read_scope(roots.as_ref());
         let in_leading_gap = self.leading_gap(key, &scope, secs);
         let request = FrameRequest { movie: key, bucket, secs, in_leading_gap, outdated: false };
@@ -770,23 +770,23 @@ impl VideoPool {
 
     /// The current playhead picture for `key`, if one has been decoded.
     pub fn current(&self, key: MovieKey) -> Option<&egui::TextureHandle> {
-        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        let scope = read_scope(orion_engine::file_access::current().as_ref());
         self.current.get(&scope).filter(|c| c.movie == key).map(|c| &c.texture)
     }
 
     /// Tells the picture [`Self::current`] gives from the ones before it.
     pub(crate) fn shown(&self, key: MovieKey) -> Option<usize> {
-        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        let scope = read_scope(orion_engine::file_access::current().as_ref());
         self.current.get(&scope).filter(|c| c.movie == key).map(|c| c.frame.as_ptr() as usize)
     }
 
     pub fn current_error(&self, key: MovieKey) -> Option<&str> {
-        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        let scope = read_scope(orion_engine::file_access::current().as_ref());
         self.access_denial_error_for(key, &scope).or_else(|| self.frame_errors.get(&scope).filter(|c| c.0 == key).map(|c| c.1.as_str()))
     }
 
     fn access_denial_error(&self, key: MovieKey) -> Option<&str> {
-        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        let scope = read_scope(orion_engine::file_access::current().as_ref());
         self.access_denial_error_for(key, &scope)
     }
 
@@ -896,7 +896,7 @@ impl VideoPool {
 
     /// Try again, now and then, to open a movie that couldn't be opened for the current read scope.
     pub fn retry_open(&mut self, ctx: &egui::Context, key: MovieKey, path: &str) {
-        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        let scope = read_scope(orion_engine::file_access::current().as_ref());
         if self.reopen_due(key, &scope, ctx.input(|i| i.time)) {
             // Any picture opens the movie. A thumbnail doesn't displace the playhead's request.
             let (secs, h) = (0.0, 16);
@@ -917,7 +917,7 @@ impl VideoPool {
 
     fn request_thumb(&mut self, ctx: &egui::Context, key: MovieKey, path: &str, secs: f64, h: u32, reopen: bool) -> Option<egui::TextureHandle> {
         let tk = (key, (secs * 1000.0).round() as i64, h);
-        let roots = soundcraft_engine::file_access::current();
+        let roots = orion_engine::file_access::current();
         let scope = read_scope(roots.as_ref());
         let request_id = match self.admit_thumb(tk, &scope, ctx.input(|i| i.time)) {
             ThumbAdmission::Ready(texture) => return Some(texture),
@@ -969,7 +969,7 @@ pub fn movie_secs(s: &Session, clip_start: Samples, offset: Samples, at: Samples
 /// The picture at `at`: the topmost active Video track with an unmuted clip there. The path is
 /// the movie's, or why it is offline.
 pub fn picture_at(s: &Session, at: Samples) -> Option<(MovieKey, Result<String, String>, f64, f64)> {
-    for t in s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video && !t.inactive) {
+    for t in s.tracks.iter().filter(|t| t.kind == orion_model::TrackKind::Video && !t.inactive) {
         for c in t.clips() {
             if c.muted || !c.range().contains(at) {
                 continue;
@@ -1118,7 +1118,7 @@ mod tests {
         result: Result<Arc<Frame>, String>,
     ) -> Result<(egui::TextureId, Vec<egui::epaint::ImageDelta>), &'static str> {
         let mut result = Some(result);
-        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
+        let scope = read_scope(orion_engine::file_access::current().as_ref());
         let mut delta = ctx
             .run_ui(egui::RawInput::default(), |ui| {
                 if let Some(result) = result.take() {
@@ -1189,7 +1189,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut video = VideoPool { backend_failed: true, ..VideoPool::default() };
         let key = MovieKey::new(SourceId(1), "gap.mkv");
-        let mut movie = soundcraft_video::Movie::open(soundcraft_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
+        let mut movie = orion_video::Movie::open(orion_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
         let earlier_gap_time = 0.004;
         let before = 0.024;
         let after = 0.026;
@@ -1244,7 +1244,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut video = VideoPool { backend_failed: true, ..VideoPool::default() };
         let key = MovieKey::new(SourceId(1), "opening.mkv");
-        let mut movie = soundcraft_video::Movie::open(soundcraft_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
+        let mut movie = orion_video::Movie::open(orion_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
         let (before, after, fps) = (0.024, 0.026, 25.0);
         assert!(movie.info().in_leading_gap(before));
         assert!(!movie.info().in_leading_gap(after));
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn only_a_regular_movie_file_is_opened() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-open-movie-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-open-movie-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (folder, missing, junk, movie) = (dir.to_string_lossy().to_string(), dir.join("none.mp4"), dir.join("junk.mp4"), dir.join("a.mp4"));
@@ -1293,28 +1293,28 @@ mod tests {
         std::fs::write(&junk, b"not a movie").unwrap();
         let err = open_movie(&junk.to_string_lossy()).err().unwrap_or_default();
         assert!(!err.is_empty() && !err.contains("not a regular file"), "{err}");
-        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        std::fs::write(&movie, orion_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
         assert!(open_movie(&movie.to_string_lossy()).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn video_worker_reapplies_captured_roots_on_each_request() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-video-roots-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-video-roots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("movie.mp4");
-        std::fs::write(&path, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
-        let roots = soundcraft_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap().unwrap();
-        let denied = soundcraft_engine::file_access::AutomationRoots::none();
+        std::fs::write(&path, orion_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        let roots = orion_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap().unwrap();
+        let denied = orion_engine::file_access::AutomationRoots::none();
         let key = MovieKey::new(SourceId(1), &path.to_string_lossy());
-        let make_job = |roots: &std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>| {
-            soundcraft_engine::file_access::confine(Some(roots), || Job::Frame {
+        let make_job = |roots: &std::sync::Arc<orion_engine::file_access::AutomationRoots>| {
+            orion_engine::file_access::confine(Some(roots), || Job::Frame {
                 key,
                 path: path.to_string_lossy().into_owned(),
                 secs: 0.0,
                 reopen: false,
-                roots: soundcraft_engine::file_access::current(),
+                roots: orion_engine::file_access::current(),
             })
         };
         let allowed_job = make_job(&roots);
@@ -1342,7 +1342,7 @@ mod tests {
     fn video_denials_remain_per_movie_and_scope() {
         let key = MovieKey::new(SourceId(2), "movie-a.mp4");
         let other_key = MovieKey::new(SourceId(3), "movie-b.mp4");
-        let denied_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let denied_scope = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let allowed_scope = ReadScope(None);
         let mut video = VideoPool::default();
 
@@ -1359,7 +1359,7 @@ mod tests {
         assert!(!video.frame_request_is_cached(&allowed_scope, &frame_request(key, 0)), "a later local request may retry the same frame");
         assert_eq!(video.access_denial_error_for(key, &denied_scope), Some("read authority is absent"));
         assert_eq!(video.access_denial_error_for(other_key, &denied_scope), Some("other movie read authority is absent"));
-        soundcraft_engine::file_access::confine(denied_scope.0.as_ref(), || {
+        orion_engine::file_access::confine(denied_scope.0.as_ref(), || {
             assert_eq!(video.current_error(key), Some("read authority is absent"));
             assert_eq!(video.status_error(other_key), Some("other movie read authority is absent"));
         });
@@ -1380,7 +1380,7 @@ mod tests {
     fn denied_thumbnail_requests_retry_when_read_scope_changes() -> Result<(), &'static str> {
         let key = MovieKey::new(SourceId(2), "movie.mp4");
         let thumb = (key, 0, 128);
-        let denied_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let denied_scope = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let allowed_scope = ReadScope(None);
         let mut video = VideoPool::default();
 
@@ -1395,7 +1395,7 @@ mod tests {
         assert!(video.thumb_denials.contains(&(thumb, denied_scope.clone())));
         assert!(matches!(video.admit_thumb(thumb, &denied_scope, 1.0), ThumbAdmission::Denied));
         assert!(matches!(video.admit_thumb(thumb, &allowed_scope, 1.0), ThumbAdmission::Submit(_)));
-        soundcraft_engine::file_access::confine(denied_scope.0.as_ref(), || {
+        orion_engine::file_access::confine(denied_scope.0.as_ref(), || {
             assert_eq!(video.status_error(key), Some("read authority is absent"));
         });
         assert!(video.infos.is_empty(), "thumbnail access denial must not populate movie info");
@@ -1406,7 +1406,7 @@ mod tests {
     fn another_scope_denial_preserves_a_ready_thumbnail_without_exposing_it() -> Result<(), &'static str> {
         let key = MovieKey::new(SourceId(2), "movie.mp4");
         let ready_thumb = (key, 1000, 128);
-        let denied_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let denied_scope = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let allowed_scope = ReadScope(None);
         let mut video = VideoPool::default();
         let ctx = egui::Context::default();
@@ -1481,7 +1481,7 @@ mod tests {
     fn each_read_scope_keeps_its_own_thumbnail_and_request() -> Result<(), &'static str> {
         let thumb = (MovieKey::new(SourceId(2), "movie.mp4"), 0, 128);
         let person = ReadScope(None);
-        let agent = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let agent = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let ctx = egui::Context::default();
         let mut video = VideoPool::default();
 
@@ -1506,7 +1506,7 @@ mod tests {
     #[test]
     fn the_thumbnails_of_all_read_scopes_share_one_budget() -> Result<(), &'static str> {
         let movie = MovieKey::new(SourceId(2), "movie.mp4");
-        let scopes = [ReadScope(None), ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()))];
+        let scopes = [ReadScope(None), ReadScope(Some(orion_engine::file_access::AutomationRoots::none()))];
         let ctx = egui::Context::default();
         let mut video = VideoPool::default();
         for ms in 0..MAX_THUMBS as i64 {
@@ -1523,44 +1523,44 @@ mod tests {
     fn playhead_texture_is_visible_only_in_its_decoding_scope() {
         let key = MovieKey::new(SourceId(2), "synthetic-movie.mp4");
         let person_scope = ReadScope(None);
-        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let agent_scope = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let frame = picture(0, Color32::WHITE);
         let ctx = egui::Context::default();
         let mut video = VideoPool::default();
 
         video.complete_frame(&ctx, key, &person_scope, Ok(frame.clone()));
-        soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_some()));
-        soundcraft_engine::file_access::confine(agent_scope.0.as_ref(), || assert!(video.current(key).is_none()));
+        orion_engine::file_access::unconfined(|| assert!(video.current(key).is_some()));
+        orion_engine::file_access::confine(agent_scope.0.as_ref(), || assert!(video.current(key).is_none()));
 
         video.record_access_denial(AccessDenial::Frame { key, scope: agent_scope.clone(), error: "read authority is absent".into() });
         video.complete_frame(&ctx, key, &person_scope, Ok(frame.clone()));
-        soundcraft_engine::file_access::confine(agent_scope.0.as_ref(), || {
+        orion_engine::file_access::confine(agent_scope.0.as_ref(), || {
             assert!(video.current(key).is_none(), "an out-of-order person-scope completion stays hidden");
             assert_eq!(video.current_error(key), Some("read authority is absent"));
         });
 
         video.complete_frame(&ctx, key, &agent_scope, Ok(frame));
-        soundcraft_engine::file_access::confine(agent_scope.0.as_ref(), || {
+        orion_engine::file_access::confine(agent_scope.0.as_ref(), || {
             assert!(video.current(key).is_some(), "a successful request in the active scope may present the frame");
             assert!(video.current_error(key).is_none());
         });
-        soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_some(), "another scope's decode keeps this scope's picture"));
+        orion_engine::file_access::unconfined(|| assert!(video.current(key).is_some(), "another scope's decode keeps this scope's picture"));
     }
 
     #[test]
     fn a_refusal_in_the_presenting_scope_withdraws_its_playhead_texture() {
         let key = MovieKey::new(SourceId(2), "synthetic-movie.mp4");
         let person_scope = ReadScope(None);
-        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let agent_scope = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let ctx = egui::Context::default();
         let mut video = VideoPool::default();
 
         video.complete_frame(&ctx, key, &person_scope, Ok(picture(0, Color32::WHITE)));
         video.record_access_denial(AccessDenial::Frame { key, scope: agent_scope, error: "read authority is absent".into() });
-        soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_some(), "another scope's refusal keeps the picture"));
+        orion_engine::file_access::unconfined(|| assert!(video.current(key).is_some(), "another scope's refusal keeps the picture"));
 
         video.record_access_denial(AccessDenial::Frame { key, scope: person_scope, error: "read authority is absent".into() });
-        soundcraft_engine::file_access::unconfined(|| {
+        orion_engine::file_access::unconfined(|| {
             assert!(video.current(key).is_none(), "the refusal replaces the older picture");
             assert_eq!(video.current_error(key), Some("read authority is absent"));
         });
@@ -1570,7 +1570,7 @@ mod tests {
     fn playhead_texture_id_changes_only_when_read_scope_changes() {
         let key = MovieKey::new(SourceId(2), "synthetic-movie.mp4");
         let person_scope = ReadScope(None);
-        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let agent_scope = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let frame = picture(0, Color32::WHITE);
         let ctx = egui::Context::default();
         let mut video = VideoPool::default();
@@ -1596,9 +1596,9 @@ mod tests {
     fn queued_frames_are_replaced_only_within_their_read_scope() {
         let key = MovieKey::new(SourceId(2), "movie.mp4");
         let person_scope = ReadScope(None);
-        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
+        let agent_roots = orion_engine::file_access::AutomationRoots::none();
         let agent_scope = ReadScope(Some(agent_roots.clone()));
-        let job = |roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>, secs: f64| Job::Frame {
+        let job = |roots: Option<Arc<orion_engine::file_access::AutomationRoots>>, secs: f64| Job::Frame {
             key,
             path: "movie.mp4".into(),
             secs,
@@ -1622,7 +1622,7 @@ mod tests {
     fn frame_request_memo_is_kept_per_read_scope() {
         let key = MovieKey::new(SourceId(2), "movie.mp4");
         let person_scope = ReadScope(None);
-        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let agent_scope = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
 
         // The other scope's request does not forget this one.
         let mut video = VideoPool::default();
@@ -1637,17 +1637,17 @@ mod tests {
 
     #[test]
     fn a_failed_open_in_one_read_scope_leaves_the_status_of_another_scope() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-video-status-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-video-status-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("movie.mp4");
-        std::fs::write(&path, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        std::fs::write(&path, orion_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
         let path_str = path.to_string_lossy().into_owned();
         let key = MovieKey::new(SourceId(1), &path_str);
-        let agent_roots = soundcraft_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+        let agent_roots = orion_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
         let mut worker = Worker::default();
         let mut video = VideoPool::default();
-        let mut run = |video: &mut VideoPool, roots: &Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| {
+        let mut run = |video: &mut VideoPool, roots: &Option<Arc<orion_engine::file_access::AutomationRoots>>| {
             for done in worker.run(Job::Frame { key, path: path_str.clone(), secs: 0.0, reopen: false, roots: roots.clone() }) {
                 if let Done::Info(k, scope, info) = done {
                     video.infos.insert((k, scope), info);
@@ -1660,8 +1660,8 @@ mod tests {
         run(&mut video, &agent_roots);
         // The person's jobs use the open movie and send no new result.
         run(&mut video, &None);
-        let status = |video: &VideoPool, roots: Option<&Arc<soundcraft_engine::file_access::AutomationRoots>>| {
-            soundcraft_engine::file_access::confine(roots, || video.status_error(key).map(str::to_owned))
+        let status = |video: &VideoPool, roots: Option<&Arc<orion_engine::file_access::AutomationRoots>>| {
+            orion_engine::file_access::confine(roots, || video.status_error(key).map(str::to_owned))
         };
         assert_eq!(status(&video, None), None, "the person's open movie is not offline");
         assert!(video.info_for(key, &ReadScope(None)).is_some_and(|info| info.is_ok()));
@@ -1674,9 +1674,9 @@ mod tests {
         let ctx = egui::Context::default();
         let key = MovieKey::new(SourceId(1), "movie.mp4");
         let person = ReadScope(None);
-        let agent = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let agent = ReadScope(Some(orion_engine::file_access::AutomationRoots::none()));
         let error = |video: &VideoPool, scope: &ReadScope| {
-            soundcraft_engine::file_access::confine(scope.0.as_ref(), || video.current_error(key).map(str::to_owned))
+            orion_engine::file_access::confine(scope.0.as_ref(), || video.current_error(key).map(str::to_owned))
         };
         let mut video = VideoPool::default();
         video.complete_frame(&ctx, key, &agent, Err("movie offline".into()));
@@ -1690,7 +1690,7 @@ mod tests {
     /// A drive that wasn't connected when the movie was first asked for comes back.
     #[test]
     fn a_movie_that_could_not_be_opened_is_tried_again() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-video-reopen-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-video-reopen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("movie.mp4");
@@ -1730,7 +1730,7 @@ mod tests {
             }
             assert!(video.status_error(key).is_some(), "{name}");
 
-            std::fs::write(&file, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+            std::fs::write(&file, orion_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
             let started = std::time::Instant::now();
             while video.status_error(key).is_some() {
                 assert!(started.elapsed().as_secs() < 30, "{name}: the movie is not tried again");
@@ -1753,8 +1753,8 @@ mod tests {
     #[test]
     fn a_queued_retry_of_an_open_is_not_lost_when_its_job_is_replaced() {
         let (movie, other) = (MovieKey::new(SourceId(2), "movie.mp4"), MovieKey::new(SourceId(3), "other.mp4"));
-        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
-        let job = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>, secs: f64, reopen: bool| Job::Frame {
+        let agent_roots = orion_engine::file_access::AutomationRoots::none();
+        let job = |key: MovieKey, roots: Option<Arc<orion_engine::file_access::AutomationRoots>>, secs: f64, reopen: bool| Job::Frame {
             key,
             path: "movie.mp4".into(),
             secs,
@@ -1779,8 +1779,8 @@ mod tests {
     #[test]
     fn only_the_newest_queued_retry_of_an_open_stays() {
         let (movie, other) = (MovieKey::new(SourceId(2), "movie.mp4"), MovieKey::new(SourceId(3), "other.mp4"));
-        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
-        let job = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>, request_id: u64, reopen: bool| Job::Thumb {
+        let agent_roots = orion_engine::file_access::AutomationRoots::none();
+        let job = |key: MovieKey, roots: Option<Arc<orion_engine::file_access::AutomationRoots>>, request_id: u64, reopen: bool| Job::Thumb {
             key,
             path: "movie.mp4".into(),
             secs: 0.0,
@@ -1840,15 +1840,15 @@ mod tests {
     #[test]
     fn a_retry_of_an_open_waits_in_one_queue_only() {
         let (movie, other) = (MovieKey::new(SourceId(2), "movie.mp4"), MovieKey::new(SourceId(3), "other.mp4"));
-        let agent_roots = soundcraft_engine::file_access::AutomationRoots::none();
-        let frame = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| Job::Frame {
+        let agent_roots = orion_engine::file_access::AutomationRoots::none();
+        let frame = |key: MovieKey, roots: Option<Arc<orion_engine::file_access::AutomationRoots>>| Job::Frame {
             key,
             path: "movie.mp4".into(),
             secs: 0.0,
             reopen: true,
             roots,
         };
-        let thumb = |key: MovieKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| Job::Thumb {
+        let thumb = |key: MovieKey, roots: Option<Arc<orion_engine::file_access::AutomationRoots>>| Job::Thumb {
             key,
             path: "movie.mp4".into(),
             secs: 0.0,
@@ -1884,7 +1884,7 @@ mod tests {
         let mut video = VideoPool { backend_failed: true, ..VideoPool::default() };
         let key = MovieKey::new(SourceId(1), "gap.mkv");
         let scope = ReadScope(None);
-        let mut movie = soundcraft_video::Movie::open(soundcraft_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
+        let mut movie = orion_video::Movie::open(orion_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
         let (gap, after, fps) = (0.004, 0.026, 25.0);
         // A picture is presented; the movie was closed, and its next open failed.
         complete_in_ui_frame(&ctx, &mut video, key, Ok(movie.frame_at(after).unwrap()))?;
@@ -1906,15 +1906,15 @@ mod tests {
 
     #[test]
     fn the_worker_opens_a_movie_once_for_each_read_scope() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-video-scopes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-video-scopes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("movie.mp4");
-        std::fs::write(&path, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        std::fs::write(&path, orion_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
         let key = MovieKey::new(SourceId(1), &path.to_string_lossy());
-        let agent = soundcraft_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+        let agent = orion_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
         let mut worker = Worker::default();
-        let mut opened = |roots: &Option<Arc<soundcraft_engine::file_access::AutomationRoots>>| {
+        let mut opened = |roots: &Option<Arc<orion_engine::file_access::AutomationRoots>>| {
             let done = worker.run(Job::Frame { key, path: path.to_string_lossy().into_owned(), secs: 0.0, reopen: false, roots: roots.clone() });
             done.iter().filter(|done| matches!(done, Done::Info(_, _, Ok(_)))).count()
         };

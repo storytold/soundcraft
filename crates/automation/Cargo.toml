@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-automation"
-description = "SoundCraft control-channel client, for tests and scripts"
+name = "orion-automation"
+description = "Orion-Studio control-channel client, for tests and scripts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,9 +8,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-soundcraft-engine.workspace = true
+orion-engine.workspace = true
 craft-audio.workspace = true
-soundcraft-time.workspace = true
+orion-time.workspace = true
 serde_json.workspace = true
 log.workspace = true
 thiserror.workspace = true

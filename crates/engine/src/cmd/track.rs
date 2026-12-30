@@ -7,10 +7,10 @@ use super::{
 
 use crate::no_input::NewTrackInputs;
 use crate::{Engine, Result, cmd};
-use serde_json::{Value, json};
-use soundcraft_model::{
+use orion_model::{
     AutoParam, AutomationLane, ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
 };
+use serde_json::{Value, json};
 
 /// Returns the track command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
@@ -491,7 +491,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
                 t.ticks_timebase = tb;
             }
             if kind == TrackKind::Instrument {
-                t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
+                t.instrument = Some(orion_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
             }
             // A new Aux is usually an effect return or a submix: a solo elsewhere keeps it audible.
             t.mixer.solo_safe = kind == TrackKind::Aux;
@@ -501,7 +501,7 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             }
             for (slot, id) in &first_inserts {
                 if let Some(at @ None) = t.mixer.inserts.get_mut(*slot) {
-                    *at = Some(soundcraft_model::Insert::new((*id).to_string()));
+                    *at = Some(orion_model::Insert::new((*id).to_string()));
                 }
             }
         }
@@ -594,7 +594,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
 
 /// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
-pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+pub(super) fn suspended_flag(group: orion_model::GroupId) -> String {
     format!("{GROUPS_SUSPENDED}.{}", group.0)
 }
 
@@ -666,7 +666,7 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(CMD, format!("a group named `{n}` already exists")));
             }
             let mut n = n.to_string();
-            soundcraft_model::truncate_chars(&mut n, soundcraft_model::MAX_NAME_CHARS);
+            orion_model::truncate_chars(&mut n, orion_model::MAX_NAME_CHARS);
             Some(n)
         }
     };
@@ -713,7 +713,7 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The `format` of a group attribute preset file.
-const ATTRIBUTE_PRESET_FORMAT: &str = "soundcraft-group-attributes";
+const ATTRIBUTE_PRESET_FORMAT: &str = "orion-group-attributes";
 /// The preset file version this build writes and reads.
 const ATTRIBUTE_PRESET_VERSION: u64 = 1;
 
@@ -747,7 +747,7 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         let held = crate::io::read_text(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .filter(|v| v.get("format").and_then(Value::as_str) == Some(ATTRIBUTE_PRESET_FORMAT));
+            .filter(|v| crate::cmd::is_format(v, ATTRIBUTE_PRESET_FORMAT));
         let held_name = held.as_ref().and_then(|v| v.get("name").and_then(Value::as_str));
         let held_version = held.as_ref().and_then(|v| v.get("version").and_then(Value::as_u64));
         if held_name != Some(name.as_str()) || held_version != Some(ATTRIBUTE_PRESET_VERSION) {
@@ -775,7 +775,7 @@ fn load_attribute_preset(_: &mut Engine, p: &Value) -> Result<Value> {
     crate::io::recover_interrupted_save(&path)?;
     let text = crate::io::read_text(&path)?;
     let v: Value = serde_json::from_str(&text).map_err(|err| crate::EngineError::Io(format!("{path}: {err}")))?;
-    if v.get("format").and_then(Value::as_str) != Some(ATTRIBUTE_PRESET_FORMAT) {
+    if !crate::cmd::is_format(&v, ATTRIBUTE_PRESET_FORMAT) {
         return Err(crate::EngineError::Io(format!("{path}: not a group attribute preset")));
     }
     match v.get("version").and_then(Value::as_u64) {
@@ -809,7 +809,7 @@ pub(super) fn free_group_letter(s: &Session) -> Option<char> {
 /// so on, the first no group has. The source part is shortened so the suffix always fits within
 /// `MAX_NAME_CHARS`, so the name is never cut back into one that is taken.
 pub fn duplicate_group_name(s: &Session, source: &str) -> String {
-    let max = soundcraft_model::MAX_NAME_CHARS;
+    let max = orion_model::MAX_NAME_CHARS;
     // The command trims a name it is given, so the suggestion is trimmed too, and checked as it will be stored.
     let source = match source.trim() {
         "" => "Group",
@@ -820,7 +820,7 @@ pub fn duplicate_group_name(s: &Session, source: &str) -> String {
     for i in 1..=s.groups.len() + 1 {
         let suffix = if i == 1 { " copy".to_string() } else { format!(" copy {i}") };
         let mut base = source.to_string();
-        soundcraft_model::truncate_chars(&mut base, max.saturating_sub(suffix.chars().count()));
+        orion_model::truncate_chars(&mut base, max.saturating_sub(suffix.chars().count()));
         base.truncate(base.trim_end().len());
         let name = format!("{base}{suffix}");
         if !taken(&name) {
@@ -845,7 +845,7 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = match str_param(p, "name") {
         Some(n) => {
             let mut n = n.trim().to_string();
-            soundcraft_model::truncate_chars(&mut n, soundcraft_model::MAX_NAME_CHARS);
+            orion_model::truncate_chars(&mut n, orion_model::MAX_NAME_CHARS);
             if n.is_empty() {
                 return Err(bad(CMD, "`name` must not be empty"));
             }
@@ -959,7 +959,7 @@ fn remember_shown(s: &mut Session) {
     if let Some(known) = known {
         s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{known}"), false);
     }
-    let new = |t: &soundcraft_model::Track| known.is_none_or(|known| t.id.0 > known);
+    let new = |t: &orion_model::Track| known.is_none_or(|known| t.id.0 > known);
     let last = s.tracks.iter().map(|t| t.id.0).chain(known).max().unwrap_or(0);
     s.edit.set_flag(&format!("{SHOWN_BEFORE}.last.{last}"), true);
     for t in s.tracks.iter().filter(|t| new(t) && t.hidden) {
@@ -1129,7 +1129,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
-        nt.id = soundcraft_model::TrackId(s.alloc());
+        nt.id = orion_model::TrackId(s.alloc());
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
             for p in &mut nt.playlists {
@@ -1221,8 +1221,8 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
                 if channels < 2 || !seen.insert((*source, ch % channels)) {
                     continue;
                 }
-                let frames = soundcraft_mix::source_frames(audio);
-                let decode = if soundcraft_mix::streamed(audio).is_some() { frames.saturating_mul(channels) } else { 0 };
+                let frames = orion_mix::source_frames(audio);
+                let decode = if orion_mix::streamed(audio).is_some() { frames.saturating_mul(channels) } else { 0 };
                 let peak = total.saturating_add(decode).saturating_add(frames);
                 total = total.saturating_add(frames);
                 if peak > budget {
@@ -1303,12 +1303,8 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
     let pan = if stereo { src.mixer.pan.get(ch).copied().unwrap_or(side) } else { side };
     // The mixer puts the two sides of a stereo track one step left and right of its surround position and gives each half
     // of the LFE send, so a mono track for each side can stand in the same place.
-    let place = |position: Option<soundcraft_model::SurroundPan>| {
-        position.filter(|_| stereo).map(|p| soundcraft_model::SurroundPan {
-            x: (p.x + side).clamp(-1.0, 1.0),
-            lfe_db: p.lfe_db.min(12.0) - 6.0206,
-            ..p
-        })
+    let place = |position: Option<orion_model::SurroundPan>| {
+        position.filter(|_| stereo).map(|p| orion_model::SurroundPan { x: (p.x + side).clamp(-1.0, 1.0), lfe_db: p.lfe_db.min(12.0) - 6.0206, ..p })
     };
     let own = std::mem::replace(&mut new.mixer, src.mixer.clone());
     new.mixer.input = own.input;
@@ -1388,7 +1384,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mono = if let Some(&id) = mono_sources.get(&key) {
                             id
                         } else {
-                            let full = soundcraft_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
+                            let full = orion_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
                             let samples =
                                 full.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
                             copied_samples = copied_samples
@@ -1425,13 +1421,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out, "plugins_left_out": plugins}))
 }
 
-fn flag(
-    e: &mut Engine,
-    p: &Value,
-    cmd: &str,
-    set: fn(&mut soundcraft_model::Track, bool),
-    get: fn(&soundcraft_model::Track) -> bool,
-) -> Result<Value> {
+fn flag(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut orion_model::Track, bool), get: fn(&orion_model::Track) -> bool) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
     let explicit = p.get("inactive").or_else(|| p.get("hidden")).or_else(|| p.get("value")).or_else(|| p.get("ticks")).and_then(Value::as_bool);
     let s = e.session_mut();
@@ -1445,7 +1435,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<orion_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {
@@ -1571,7 +1561,7 @@ fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
 }
 
 /// The summing bus owned by a routing folder.
-fn owned_folder_bus(s: &Session, folder: TrackId) -> Option<soundcraft_model::BusId> {
+fn owned_folder_bus(s: &Session, folder: TrackId) -> Option<orion_model::BusId> {
     let folder = s.track(folder).filter(|track| track.kind == TrackKind::Folder)?;
     match folder.mixer.input {
         Route::Bus(id) => Some(id),
@@ -1584,7 +1574,7 @@ fn owned_folder_bus(s: &Session, folder: TrackId) -> Option<soundcraft_model::Bu
 /// delete reroutes to the parent folder's bus. A folder owns its input bus
 /// only when this is false: `track.input` or a session file can point a
 /// folder at a bus that other tracks already use (#914).
-fn bus_used_beyond_folder(s: &Session, bus: soundcraft_model::BusId, deleted: &[TrackId], folder: TrackId) -> bool {
+fn bus_used_beyond_folder(s: &Session, bus: orion_model::BusId, deleted: &[TrackId], folder: TrackId) -> bool {
     let route = Route::Bus(bus);
     s.tracks.iter().filter(|track| !deleted.contains(&track.id)).any(|track| {
         track.mixer.input == route
@@ -1681,14 +1671,14 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Gives the track width `f`. Between mono and stereo the pan and its automation keep their place; the other widths take
 /// their default pan.
-pub(super) fn set_width(tr: &mut soundcraft_model::Track, f: ChannelFormat) {
+pub(super) fn set_width(tr: &mut orion_model::Track, f: ChannelFormat) {
     if tr.format == f {
         return;
     }
     let pan = match (tr.format, f) {
         (ChannelFormat::Mono, ChannelFormat::Stereo) => super::width_pan::to_stereo(tr),
         (ChannelFormat::Stereo, ChannelFormat::Mono) => super::width_pan::to_mono(tr),
-        _ => soundcraft_model::Mixer::new(f).pan,
+        _ => orion_model::Mixer::new(f).pan,
     };
     tr.format = f;
     tr.mixer.pan = pan;
@@ -1707,7 +1697,7 @@ fn surviving_parent(s: &Session, deleted: &[TrackId], folder: TrackId) -> Option
 }
 
 /// Clear inputs and sends that used the removed bus; outputs that used it move to `replacement`.
-fn reroute_deleted_bus(s: &mut Session, bus: soundcraft_model::BusId, replacement: &Route) {
+fn reroute_deleted_bus(s: &mut Session, bus: orion_model::BusId, replacement: &Route) {
     for track in &mut s.tracks {
         if track.mixer.input == Route::Bus(bus) {
             track.mixer.input = Route::None;
@@ -1825,7 +1815,7 @@ fn color(e: &mut Engine, p: &Value) -> Result<Value> {
         (None, Some(v)) => v
             .as_u64()
             .and_then(|i| usize::try_from(i).ok())
-            .and_then(soundcraft_model::palette_index_color)
+            .and_then(orion_model::palette_index_color)
             .ok_or_else(|| bad("track.color", "`swatch` must be a Color Palette index 0..68"))?,
         (Some(Value::Array(a)), None) if a.len() == 3 => {
             let v: Vec<u8> = a.iter().map(|x| x.as_u64().unwrap_or(0).min(255) as u8).collect();
@@ -1845,9 +1835,7 @@ fn color(e: &mut Engine, p: &Value) -> Result<Value> {
             return Ok(json!({"colors": colors}));
         }
         // A number keeps its meaning from before the Color Palette: one of the 16 automatic track colours.
-        (Some(v), None) if v.is_u64() => {
-            soundcraft_model::TRACK_COLORS.get(v.as_u64().unwrap_or(0) as usize % 16).copied().unwrap_or([128, 128, 128])
-        }
+        (Some(v), None) if v.is_u64() => orion_model::TRACK_COLORS.get(v.as_u64().unwrap_or(0) as usize % 16).copied().unwrap_or([128, 128, 128]),
         _ => return Err(bad("track.color", "`color` must be [r,g,b], a track colour index or \"default\", or give `swatch`")),
     };
     let s = e.session_mut();
@@ -1862,7 +1850,7 @@ fn color(e: &mut Engine, p: &Value) -> Result<Value> {
 /// The colour a new track of `kind` gets by Preferences › Default Track Color Coding: `None` where it goes by the track's
 /// number.
 fn coded_color(coding: usize, kind: TrackKind) -> Option<[u8; 3]> {
-    let nth = |n: usize| soundcraft_model::TRACK_COLORS.get(n % soundcraft_model::TRACK_COLORS.len()).copied();
+    let nth = |n: usize| orion_model::TRACK_COLORS.get(n % orion_model::TRACK_COLORS.len()).copied();
     match (coding, kind) {
         (0, _) | (_, TrackKind::Master) => None,
         (1, TrackKind::Audio) => nth(0),
@@ -1882,7 +1870,7 @@ fn default_track_color(s: &Session, track: TrackId) -> [u8; 3] {
         return [140, 140, 140];
     }
     let before = s.tracks.iter().take_while(|t| t.id != track).filter(|t| t.kind != TrackKind::Master).count();
-    soundcraft_model::TRACK_COLORS.get(before % soundcraft_model::TRACK_COLORS.len()).copied().unwrap_or([128, 128, 128])
+    orion_model::TRACK_COLORS.get(before % orion_model::TRACK_COLORS.len()).copied().unwrap_or([128, 128, 128])
 }
 
 fn height(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1937,8 +1925,8 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
-    let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
-        || soundcraft_model::parse_auto_param(&v).is_some();
+    let ok =
+        matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists") || orion_model::parse_auto_param(&v).is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
     }
@@ -1947,7 +1935,7 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
         .map(|t| {
             let tr = e.session().track(*t).ok_or_else(|| bad("track.view", "no track"))?;
             let stored = super::mix::stored_view(tr, &v, "track.view")?;
-            if let Some(param) = soundcraft_model::parse_auto_param(&stored) {
+            if let Some(param) = orion_model::parse_auto_param(&stored) {
                 validate_automation_target(e, "track.view", &[*t], &param)?;
             }
             Ok((*t, stored))
@@ -2220,7 +2208,7 @@ pub(crate) fn built_in_route(v: &str) -> Option<Route> {
 
 /// The route to the output path `name`: the main path (by its name, `main` or `Out 1-2`) or an
 /// output path in I/O Setup; `None` otherwise. Only the paths I/O Setup holds can be chosen.
-pub(crate) fn output_path_route(s: &soundcraft_model::Session, name: &str) -> Option<Route> {
+pub(crate) fn output_path_route(s: &orion_model::Session, name: &str) -> Option<Route> {
     let name = name.trim();
     if parse_route(s, name) == Route::Main {
         return Some(Route::Main);
@@ -2242,7 +2230,7 @@ pub(crate) fn built_in_route_name_error(cmd: &str, name: &str) -> crate::EngineE
     bad(cmd, format!("`{name}` is reserved for a built-in route; choose another name"))
 }
 
-pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
+pub(crate) fn parse_route(s: &orion_model::Session, v: &str) -> Route {
     if v.is_empty() {
         return Route::None;
     }
@@ -2251,9 +2239,9 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
 
 /// Refuses the input `r` when it is an audio input or a bus and one of `tracks` is a MIDI or
 /// instrument track. The input route of such a track is its choice of MIDI device and channel
-/// ([`soundcraft_model::MidiInput`]) and any other route there means every device and channel, so
+/// ([`orion_model::MidiInput`]) and any other route there means every device and channel, so
 /// the choice would be lost and no audio would come in.
-fn midi_tracks_take_midi_inputs(s: &soundcraft_model::Session, tracks: &[TrackId], r: &Route) -> Result<()> {
+fn midi_tracks_take_midi_inputs(s: &orion_model::Session, tracks: &[TrackId], r: &Route) -> Result<()> {
     if *r == Route::None || matches!(r, Route::Hardware(name) if name.starts_with("MIDI:")) {
         return Ok(());
     }
@@ -2358,13 +2346,13 @@ mod tests {
 
     #[test]
     fn a_midi_input_is_kept_as_typed_and_never_becomes_a_bus() {
-        use soundcraft_model::MidiInput;
+        use orion_model::MidiInput;
         let mut e = Engine::default();
         let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         let mut set = |input: &str| {
             e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
             assert_eq!(e.session().busses.len(), 0, "{input}: no bus is made for a MIDI input");
-            e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input.clone()
+            e.session().track(orion_model::TrackId(id)).unwrap().mixer.input.clone()
         };
         // (what is typed, the device and channel the track listens to)
         let cases: [(&str, Option<&str>, Option<u8>); 12] = [
@@ -2521,7 +2509,7 @@ mod tests {
         e.execute("track.playlist_duplicate", &json!({"track": kick})).unwrap();
         e.execute("edit.clear", &json!({"tracks": [kick], "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
         let gap = |e: &Engine| {
-            e.session().track(soundcraft_model::TrackId(kick)).unwrap().playlist().unwrap().clip_at(e.session().sample_rate.samples(11.0)).is_none()
+            e.session().track(orion_model::TrackId(kick)).unwrap().playlist().unwrap().clip_at(e.session().sample_rate.samples(11.0)).is_none()
         };
         assert!(gap(&e));
         e.execute("track.playlist_promote", &json!({"track": kick, "playlist": 0, "start": {"seconds": 10.0}, "end": {"seconds": 12.0}})).unwrap();
@@ -2535,7 +2523,7 @@ mod tests {
     /// as it was. A range with no clip changes nothing and makes no undo step.
     #[test]
     fn promote_clears_the_gaps_between_copied_clips_but_not_the_empty_edges() {
-        use soundcraft_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
+        use orion_model::{ChannelFormat, Clip, Session, SourceId, TrackKind};
         let at = |secs: f64| (secs * 48_000.0) as i64;
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A1"));
@@ -2560,7 +2548,7 @@ mod tests {
                         c.start,
                         c.end(),
                         match c.content {
-                            soundcraft_model::ClipContent::Audio { source, .. } => Some(source.0),
+                            orion_model::ClipContent::Audio { source, .. } => Some(source.0),
                             _ => None,
                         },
                     )
@@ -2640,7 +2628,7 @@ mod tests {
 
     #[test]
     fn duplicated_group_names_stay_unique_after_cutting_to_length() {
-        let max = soundcraft_model::MAX_NAME_CHARS;
+        let max = orion_model::MAX_NAME_CHARS;
         for ch in ['A', 'é', '鼓'] {
             let mut e = crate::demo::demo_engine();
             let long: String = std::iter::repeat_n(ch, max).collect();
@@ -3253,7 +3241,7 @@ mod route_tests {
     }
 
     fn input(e: &Engine, id: u64) -> Route {
-        e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input.clone()
+        e.session().track(orion_model::TrackId(id)).unwrap().mixer.input.clone()
     }
 
     #[test]

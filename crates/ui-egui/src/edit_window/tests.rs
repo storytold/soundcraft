@@ -10,13 +10,13 @@ use egui_kittest::{
 #[test]
 fn clips_markers_trim_ignores_the_trimmed_clip() {
     let mut s = Session::default();
-    let track = s.add_track(TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, None);
-    let clip = Clip::midi(s.new_clip_id(), "Notes", 1_000, 1_000, soundcraft_midi::Sequence::default());
+    let track = s.add_track(TrackKind::Midi, orion_model::ChannelFormat::Mono, None);
+    let clip = Clip::midi(s.new_clip_id(), "Notes", 1_000, 1_000, orion_midi::Sequence::default());
     let clip_id = clip.id;
     s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips.push(clip);
-    s.add_marker("Inside", soundcraft_model::MarkerKind::Marker, 1_500, 1_500);
-    s.add_marker("Target", soundcraft_model::MarkerKind::Marker, 2_500, 2_500);
-    s.edit.edit_mode = soundcraft_model::EditMode::Grid;
+    s.add_marker("Inside", orion_model::MarkerKind::Marker, 1_500, 1_500);
+    s.add_marker("Target", orion_model::MarkerKind::Marker, 2_500, 2_500);
+    s.edit.edit_mode = orion_model::EditMode::Grid;
     s.edit.grid_clips_markers = true;
 
     assert_eq!(super::drag::drag_snap(&s, 2_100, false), 2_000);
@@ -26,7 +26,7 @@ fn clips_markers_trim_ignores_the_trimmed_clip() {
 }
 
 /// The height at which the line of a lane whose value never changes is drawn.
-fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -> f32 {
+fn lane_line(s: &Session, track: orion_model::TrackId, param: &AutoParam) -> f32 {
     let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
     let h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
@@ -40,17 +40,17 @@ fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -
 #[test]
 fn a_lane_without_automation_runs_at_the_value_of_its_control() {
     let mut s = Session::default();
-    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
-    let id = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let bus = s.add_bus("Verb", orion_model::ChannelFormat::Stereo);
+    let id = s.add_track(TrackKind::Audio, orion_model::ChannelFormat::Mono, None);
     let mixer = &mut s.track_mut(id).unwrap().mixer;
     (mixer.volume_db, mixer.pan[0], mixer.mute) = (-6.0, 0.5, true);
-    let send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus));
-    mixer.sends[1] = Some(soundcraft_model::SendSlot { level_db: -24.0, pan: -0.5, mute: true, ..send });
-    let mut insert = soundcraft_model::Insert::new("compressor");
+    let send = orion_model::SendSlot::new(orion_model::Route::Bus(bus));
+    mixer.sends[1] = Some(orion_model::SendSlot { level_db: -24.0, pan: -0.5, mute: true, ..send });
+    let mut insert = orion_model::Insert::new("compressor");
     insert.params.insert("threshold".into(), -30.0);
     mixer.inserts[2] = Some(insert);
     let plugin = |param: &str| AutoParam::Plugin { slot: 2, param: param.into() };
-    let release = soundcraft_dsp::plugin_info("compressor").unwrap().param("release").unwrap().default;
+    let release = orion_dsp::plugin_info("compressor").unwrap().param("release").unwrap().default;
     for (param, value) in [
         (AutoParam::Volume, -6.0),
         (AutoParam::Pan(0), 0.5),
@@ -86,7 +86,7 @@ fn track_header_selectors_have_accessible_names() {
 /// The last Edit status message can be read again without becoming a second live announcement or Tab stop.
 #[test]
 fn edit_status_message_is_a_stable_non_live_label() {
-    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let mut h = harness_with(orion_engine::demo::demo_engine());
     let first = "Cannot record: no MIDI input device is connected";
     h.state_mut().ui.status = first.into();
     h.state_mut().ui.announcement = first.into();
@@ -142,7 +142,7 @@ fn edit_status_message_is_a_stable_non_live_label() {
 /// value; a screen reader otherwise sees several identical "Solo" or "Track view" controls.
 #[test]
 fn repeated_track_controls_are_named_and_valued_per_track() {
-    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let mut h = harness_with(orion_engine::demo::demo_engine());
     for name in ["Kick", "Snare"] {
         let view_label = format!("Track view for {name}");
         let view = h.query_by_role_and_label(Role::ComboBox, &view_label).unwrap_or_else(|| panic!("missing track view for {name}"));
@@ -179,7 +179,7 @@ fn repeated_track_controls_are_named_and_valued_per_track() {
 /// tell two tracks apart instead of seeing several identical "Comments" fields.
 #[test]
 fn every_track_comments_field_is_named_for_its_track() {
-    let engine = soundcraft_engine::demo::demo_engine();
+    let engine = orion_engine::demo::demo_engine();
     let tracks: Vec<Track> = engine.session().tracks.iter().take(2).cloned().collect();
     assert_eq!(tracks.len(), 2);
     let names: Vec<String> = tracks.iter().map(|t| format!("Comments for {}", t.name)).collect();
@@ -201,7 +201,7 @@ fn every_track_comments_field_is_named_for_its_track() {
 
 #[test]
 fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
     let name = format!("Comments for {}", app.engine.session().tracks[0].name);
     let mut h = Harness::new_ui_state(
         |ui, app: &mut SoundApp| {
@@ -215,14 +215,14 @@ fn a_text_pasted_into_the_comments_column_ends_where_a_comment_does() {
     h.run();
     h.event(egui::Event::Paste("é\n".repeat(3_000)));
     h.run();
-    assert_eq!(h.state().engine.session().tracks[0].comments.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+    assert_eq!(h.state().engine.session().tracks[0].comments.chars().count(), orion_model::MAX_COMMENT_CHARS);
 }
 
 #[test]
 fn automation_id_round_trips_for_high_slots() {
     for slot in [0u8, 25, 26, 155, 156, 255] {
         for p in [AutoParam::SendLevel(slot), AutoParam::SendPan(slot), AutoParam::SendMute(slot), AutoParam::Plugin { slot, param: "trim".into() }] {
-            assert_eq!(soundcraft_model::parse_auto_param(&automation_id(&p)), Some(p));
+            assert_eq!(orion_model::parse_auto_param(&automation_id(&p)), Some(p));
         }
     }
 }
@@ -389,7 +389,7 @@ fn hold_clears_when_playhead_returns_or_transport_stops() {
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.
 #[test]
 fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
     app.edit_layout.zoom_back = Some(120.0);
     let v = app.run("view.zoom_toggle_cancel", json!({})).unwrap();
     assert_eq!(v["canceled"], json!(false));
@@ -397,15 +397,15 @@ fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
 }
 
 fn harness(n: usize) -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"count": n})).unwrap();
     harness_with(engine)
 }
 
-fn harness_with(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
+fn harness_with(engine: orion_engine::Engine) -> Harness<'static, SoundApp> {
     let app = SoundApp::new(engine, None, crate::Services::default());
     let builder = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).with_context_setup(crate::framework::install_headless);
-    let builder = if std::env::var_os("SOUNDCRAFT_FADE_SHOTS").is_some() { builder.wgpu() } else { builder };
+    let builder = if std::env::var_os("ORION_FADE_SHOTS").is_some() { builder.wgpu() } else { builder };
     let mut h = builder.build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
@@ -421,7 +421,7 @@ fn harness_with(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp>
 
 #[test]
 fn a_file_time_stamp_at_the_end_of_the_range_draws() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     let s = engine.session_mut();
     s.edit.flags.insert("view.clip.time.original".into());
     s.sources.iter_mut().for_each(|src| src.time_reference = i64::MAX as u64);
@@ -431,7 +431,7 @@ fn a_file_time_stamp_at_the_end_of_the_range_draws() {
 /// The time stamp on a clip is the timecode in its file, wherever the session starts.
 #[test]
 fn a_clips_time_stamp_reads_the_timecode_in_its_file() {
-    use soundcraft_time::{FrameRate, Timecode};
+    use orion_time::{FrameRate, Timecode};
     let (mut h, ..) = trim_harness("slip", 48_000);
     // Clip B plays its file from the start, clip A from one second in.
     for (rate, start, b, a) in [
@@ -458,7 +458,7 @@ fn a_clips_time_stamp_reads_the_timecode_in_its_file() {
 }
 
 fn smart_demo() -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
     engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
     harness_with(engine)
@@ -1016,7 +1016,7 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
 /// The Edit window, and from where to where to drag in it for `what`.
 fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
     let with = |tool: &str, kind: &str| {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 3, "kind": kind})).unwrap();
         engine.execute("edit.tool", &json!({"tool": tool})).unwrap();
         harness_with(engine)
@@ -1062,7 +1062,7 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             (h, from, from + vec2(120.0, 0.0))
         }
         "a folder's block" | "a selection over a folder's block" => {
-            let mut engine = soundcraft_engine::demo::demo_engine();
+            let mut engine = orion_engine::demo::demo_engine();
             let folder = engine.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare", "Hats"]})).unwrap()["folder"].clone();
             engine.execute("track.folder_toggle", &json!({"track": folder, "open": false})).unwrap();
             engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
@@ -1339,7 +1339,7 @@ fn two_fingers_on_the_timeline_zoom_it_and_edit_nothing() {
     use egui::TouchPhase::{End, Move, Start};
     let made = |h: &Harness<SoundApp>| {
         let (s, transport) = (h.state().engine.session(), &h.state().engine.transport);
-        let edit = soundcraft_model::EditState { zoom: Default::default(), ..s.edit.clone() };
+        let edit = orion_model::EditState { zoom: Default::default(), ..s.edit.clone() };
         (s.tracks.clone(), edit, transport.position)
     };
     let thumbs: [fn(&Harness<SoundApp>) -> Pos2; 2] = [status_bar, track_list];
@@ -1791,7 +1791,7 @@ fn gesture_edge(h: &Harness<SoundApp>, clip: &Clip) -> (Samples, bool) {
 /// The magnet: near a grid line a clip or its edge goes to it, further away it moves freely, and Command lets it go.
 #[test]
 fn the_magnet_draws_clips_and_edges_near_a_grid_line() {
-    use soundcraft_engine::Engine;
+    use orion_engine::Engine;
     let mut e = Engine::default();
     let track = e.execute("track.new", &json!({"kind": "midi", "name": "Notes"})).unwrap()["tracks"][0].as_u64().map(TrackId).unwrap();
     let made = e.execute("midi.new_clip", &json!({"track": track.0, "start": 50_000, "end": 150_000})).unwrap();
@@ -1873,7 +1873,7 @@ fn holding_command_mid_drag_swaps_grid_and_slip_until_released() {
 }
 
 fn grouped_grabber() -> (Harness<'static, SoundApp>, [ClipId; 6], u64) {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     let mut session = Session::default();
     let target = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Target"));
     let member = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Member"));
@@ -1882,7 +1882,7 @@ fn grouped_grabber() -> (Harness<'static, SoundApp>, [ClipId; 6], u64) {
     let hidden = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Hidden"));
     let mut add_clip = |track, at, len| {
         let id = session.new_clip_id();
-        let clip = Clip::midi(id, "Notes", at, len, soundcraft_midi::Sequence::default());
+        let clip = Clip::midi(id, "Notes", at, len, orion_midi::Sequence::default());
         session.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
         id
     };
@@ -1894,7 +1894,7 @@ fn grouped_grabber() -> (Harness<'static, SoundApp>, [ClipId; 6], u64) {
     let e = add_clip(hidden, 40_000, 32_000);
     session.find_clip_mut(d).unwrap().edit_locked = true;
     session.track_mut(hidden).unwrap().hidden = true;
-    let mut engine = soundcraft_engine::Engine::new(session);
+    let mut engine = orion_engine::Engine::new(session);
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
     engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
     engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
@@ -2036,7 +2036,7 @@ fn grouped_grabber_cross_track_move_still_leaves_the_companion() {
 
 #[test]
 fn fade_drag_ranges_handle_empty_short_and_saturated_clips() {
-    let mut c = Clip::audio(ClipId(1), "test", soundcraft_model::SourceId(1), 0, 100, 1);
+    let mut c = Clip::audio(ClipId(1), "test", orion_model::SourceId(1), 0, 100, 1);
     for side in [true, false] {
         for to in [i64::MIN, 100, 101, i64::MAX] {
             assert_eq!(fade_drag_range(&c, side, to), Some(Range::new(100, 101)));
@@ -2058,7 +2058,7 @@ fn fade_drag_ranges_handle_empty_short_and_saturated_clips() {
 }
 
 fn fade_shot(h: &mut Harness<SoundApp>, name: &str) {
-    if let Some(dir) = std::env::var_os("SOUNDCRAFT_FADE_SHOTS") {
+    if let Some(dir) = std::env::var_os("ORION_FADE_SHOTS") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
         h.render().unwrap().save(dir.join(format!("{name}.png"))).unwrap();
@@ -2096,25 +2096,18 @@ fn waveform_geometry(h: &Harness<SoundApp>, clip_rect: Rect) -> Vec<Vec<Pos2>> {
 }
 
 /// Replace the clip's mono source with a stereo one whose right channel is half the left, and make the track stereo.
-fn make_stereo(h: &mut Harness<'static, SoundApp>, tid: soundcraft_model::TrackId, source: soundcraft_model::SourceId) {
+fn make_stereo(h: &mut Harness<'static, SoundApp>, tid: orion_model::TrackId, source: orion_model::SourceId) {
     let audio = h.state().engine.session().pool.get(source).unwrap().clone();
     let left = audio.buffer.channels[0].clone();
     let right = left.iter().map(|sample| sample * 0.5).collect();
-    let audio = soundcraft_model::SourceAudio::new(craft_audio::AudioBuffer { sample_rate: audio.buffer.sample_rate, channels: vec![left, right] });
+    let audio = orion_model::SourceAudio::new(craft_audio::AudioBuffer { sample_rate: audio.buffer.sample_rate, channels: vec![left, right] });
     let s = h.state_mut().engine.session_mut();
     s.pool.insert(source, std::sync::Arc::new(audio));
-    s.track_mut(tid).unwrap().format = soundcraft_model::ChannelFormat::Stereo;
+    s.track_mut(tid).unwrap().format = orion_model::ChannelFormat::Stereo;
 }
 
 /// Where a fade drag presses and where it releases: the curve midpoint (bend) or the fade's end (length).
-fn fade_drag_points(
-    session: &soundcraft_model::Session,
-    tl: Rect,
-    lane: Rect,
-    clip: soundcraft_model::ClipId,
-    fade_in: bool,
-    bend: bool,
-) -> (Pos2, Pos2) {
+fn fade_drag_points(session: &orion_model::Session, tl: Rect, lane: Rect, clip: orion_model::ClipId, fade_in: bool, bend: bool) -> (Pos2, Pos2) {
     let c = session.find_clip(clip).unwrap().1;
     let (xs, xe) = (x_of(session, tl, c.start), x_of(session, tl, c.end()));
     if bend {
@@ -2144,12 +2137,8 @@ fn fade_waveform_case(channels: usize, fade_in: bool, bend: bool, mode: &str) {
     let c = h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap();
     c.gain_db = -3.0;
     c.gain_env = vec![(0, -3.0), (c.length, 3.0)];
-    let target = soundcraft_model::Fade {
-        len: if bend { c.length * 2 / 3 } else { c.length / 4 },
-        shape: soundcraft_model::FadeShape::SCurve,
-        curvature: 0.0,
-    };
-    let other = soundcraft_model::Fade { len: c.length / 8, shape: soundcraft_model::FadeShape::Linear, curvature: 0.2 };
+    let target = orion_model::Fade { len: if bend { c.length * 2 / 3 } else { c.length / 4 }, shape: orion_model::FadeShape::SCurve, curvature: 0.0 };
+    let other = orion_model::Fade { len: c.length / 8, shape: orion_model::FadeShape::Linear, curvature: 0.2 };
     (c.fade_in, c.fade_out) = if fade_in { (target, other) } else { (other, target) };
     h.step();
     let before = h.state().engine.session().clone();
@@ -2264,7 +2253,7 @@ fn fade_drag_previews_and_commits_stay_inside_the_clip() {
             let range = fade_drag_range(&clip, fade_in, sample_at(&before, tl, release.x)).unwrap();
             let mut expected = before.clone();
             let c = expected.find_clip_mut(clip.id).unwrap();
-            let fade = soundcraft_model::Fade { len: range.end - range.start, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.0 };
+            let fade = orion_model::Fade { len: range.end - range.start, shape: orion_model::FadeShape::SCurve, curvature: 0.0 };
             if fade_in {
                 c.fade_in = fade;
             } else {
@@ -2294,8 +2283,8 @@ fn a_fade_drag_replaces_the_old_curve_and_matches_the_released_curve() {
             let tl = timeline(&h);
             let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 100.0);
             let c = h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap();
-            c.fade_in = soundcraft_model::Fade { len: c.length / 8, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
-            c.fade_out = soundcraft_model::Fade { len: c.length / 8, shape: soundcraft_model::FadeShape::EqualPower, curvature: 0.0 };
+            c.fade_in = orion_model::Fade { len: c.length / 8, shape: orion_model::FadeShape::Linear, curvature: 0.0 };
+            c.fade_out = orion_model::Fade { len: c.length / 8, shape: orion_model::FadeShape::EqualPower, curvature: 0.0 };
             h.step();
             let s = h.state().engine.session();
             let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
@@ -2336,10 +2325,10 @@ fn fade_curve_sampling_keeps_steep_bends_below_a_quarter_pixel_error() {
     for (width, height) in [(420.0, 180.0), (75.0, 320.0), (10_000.0, 80.0)] {
         let body = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
         for scale in [1.0, 2.0, 4.0] {
-            for shape in soundcraft_model::FadeShape::ALL {
+            for shape in orion_model::FadeShape::ALL {
                 for curvature in [-1.0, 1.0] {
                     for fade_in in [true, false] {
-                        let fade = soundcraft_model::Fade { len: 1000, shape, curvature };
+                        let fade = orion_model::Fade { len: 1000, shape, curvature };
                         let points = fade_curve_points(fade, fade_in, 0.0, width, body, scale);
                         assert!(points.len() > 17 && points.len() <= 4097);
                         assert_eq!((points.len() - 1) % 2, 0);
@@ -2364,7 +2353,7 @@ fn fade_curve_sampling_keeps_steep_bends_below_a_quarter_pixel_error() {
     }
     let body = Rect::from_min_size(Pos2::ZERO, vec2(1e20, 1e20));
     for scale in [f32::NAN, f32::INFINITY, 1.0] {
-        let points = fade_curve_points(soundcraft_model::Fade::default(), true, 0.0, 1e20, body, scale);
+        let points = fade_curve_points(orion_model::Fade::default(), true, 0.0, 1e20, body, scale);
         assert!(points.len() <= 4097);
     }
 }
@@ -2375,9 +2364,9 @@ fn narrow_fades_take_few_points_and_stay_within_a_quarter_pixel() {
         for height in [40.0f32, 320.0] {
             let body = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
             for scale in [1.0, 2.0] {
-                for shape in soundcraft_model::FadeShape::ALL {
+                for shape in orion_model::FadeShape::ALL {
                     for curvature in [-1.0, 0.0, 1.0] {
-                        let fade = soundcraft_model::Fade { len: 1000, shape, curvature };
+                        let fade = orion_model::Fade { len: 1000, shape, curvature };
                         let points = fade_curve_points(fade, true, 0.0, width, body, scale);
                         assert!(points.len() <= ((width * scale * 4.0).ceil() as usize + 4), "{width} wide: {} points", points.len());
                         assert_eq!((points.len() - 1) % 2, 0, "an exact midpoint");
@@ -2424,7 +2413,7 @@ fn painted_fade_control(h: &Harness<SoundApp>, clip_rect: Rect) -> Pos2 {
 fn fade_midpoint_handles_remain_visible_and_can_be_grabbed_again() {
     for fade_in in [true, false] {
         for show_name in [true, false] {
-            for shape in [soundcraft_model::FadeShape::SCurve, soundcraft_model::FadeShape::Exponential] {
+            for shape in [orion_model::FadeShape::SCurve, orion_model::FadeShape::Exponential] {
                 for height in ["micro", "jumbo"] {
                     let mut h = smart_demo();
                     let tl = timeline(&h);
@@ -2436,7 +2425,7 @@ fn fade_midpoint_handles_remain_visible_and_can_be_grabbed_again() {
                     h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": spp})).unwrap();
                     h.state_mut().engine.execute("view.scroll", &json!({"to": clip.start - clip.length / 5})).unwrap();
                     let c = h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap();
-                    let fade = soundcraft_model::Fade { len: c.length * 2 / 3, shape, curvature: 0.0 };
+                    let fade = orion_model::Fade { len: c.length * 2 / 3, shape, curvature: 0.0 };
                     if fade_in {
                         c.fade_in = fade;
                     } else {
@@ -2460,7 +2449,7 @@ fn fade_midpoint_handles_remain_visible_and_can_be_grabbed_again() {
                     assert!(h.state().gesture.is_none());
                     painted_fade_control(&h, clip_rect);
                     let side = if fade_in { "in" } else { "out" };
-                    let screenshot = show_name && height == "jumbo" && shape == soundcraft_model::FadeShape::SCurve;
+                    let screenshot = show_name && height == "jumbo" && shape == orion_model::FadeShape::SCurve;
                     if screenshot {
                         fade_shot(&mut h, &format!("fade-{side}-smooth-released"));
                     }
@@ -2503,7 +2492,7 @@ fn fade_midpoint_handles_remain_visible_and_can_be_grabbed_again() {
 }
 
 /// `session` with the clip's fade-in (or fade-out) curvature set.
-fn with_curvature(session: &soundcraft_model::Session, clip: soundcraft_model::ClipId, fade_in: bool, curvature: f32) -> soundcraft_model::Session {
+fn with_curvature(session: &orion_model::Session, clip: orion_model::ClipId, fade_in: bool, curvature: f32) -> orion_model::Session {
     let mut expected = session.clone();
     let c = expected.find_clip_mut(clip).unwrap();
     if fade_in {
@@ -2528,8 +2517,8 @@ fn fade_midpoint_bend_case(fade_in: bool, show_name: bool, dy: f32) {
     let tl = timeline(&h);
     let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 100.0);
     let c = h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap();
-    let target = soundcraft_model::Fade { len: c.length * 2 / 3, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.0 };
-    let other = soundcraft_model::Fade { len: c.length / 8, shape: soundcraft_model::FadeShape::Linear, curvature: -0.2 };
+    let target = orion_model::Fade { len: c.length * 2 / 3, shape: orion_model::FadeShape::SCurve, curvature: 0.0 };
+    let other = orion_model::Fade { len: c.length / 8, shape: orion_model::FadeShape::Linear, curvature: -0.2 };
     (c.fade_in, c.fade_out) = if fade_in { (target, other) } else { (other, target) };
     h.step();
     let before = h.state().engine.session().clone();
@@ -2608,7 +2597,7 @@ fn fade_curve_drags_cancel_safely_or_return_to_the_original_curve() {
         let tl = timeline(&h);
         let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 100.0);
         let c = h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap();
-        c.fade_out = soundcraft_model::Fade { len: c.length * 2 / 3, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.0 };
+        c.fade_out = orion_model::Fade { len: c.length * 2 / 3, shape: orion_model::FadeShape::SCurve, curvature: 0.0 };
         h.step();
         let midpoint = fade_midpoint(h.state().engine.session(), tl, lane, h.state().engine.session().find_clip(clip.id).unwrap().1, false).unwrap();
         let before = h.state().engine.session().clone();
@@ -2647,7 +2636,7 @@ fn existing_fades_drag_from_their_upper_curve_endpoints() {
                 let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 100.0);
                 let len = if full_length { clip.length } else { clip.length * 2 / 3 };
                 let c = h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap();
-                let fade = soundcraft_model::Fade { len, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.35 };
+                let fade = orion_model::Fade { len, shape: orion_model::FadeShape::SCurve, curvature: 0.35 };
                 if fade_in {
                     c.fade_in = fade;
                 } else {
@@ -2694,7 +2683,7 @@ fn existing_fades_drag_from_their_upper_curve_endpoints() {
                 let range = fade_drag_range(&clip, fade_in, sample_at(&before, tl, to.x)).unwrap();
                 let mut expected = before.clone();
                 let c = expected.find_clip_mut(clip.id).unwrap();
-                let fade = soundcraft_model::Fade { len: range.end - range.start, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.35 };
+                let fade = orion_model::Fade { len: range.end - range.start, shape: orion_model::FadeShape::SCurve, curvature: 0.35 };
                 assert!(fade.len < len);
                 if fade_in {
                     c.fade_in = fade;
@@ -2716,7 +2705,7 @@ fn existing_fade_handles_preserve_selector_and_other_smart_tool_zones() {
     let tl = timeline(&h);
     let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 100.0);
     let c = h.state_mut().engine.session_mut().find_clip_mut(clip.id).unwrap();
-    c.fade_out = soundcraft_model::Fade { len: c.length / 2, shape: soundcraft_model::FadeShape::SCurve, curvature: 0.0 };
+    c.fade_out = orion_model::Fade { len: c.length / 2, shape: orion_model::FadeShape::SCurve, curvature: 0.0 };
     h.step();
     let s = h.state().engine.session();
     let rect = Rect::from_min_max(pos2(x_of(s, tl, clip.start), lane.min.y), pos2(x_of(s, tl, clip.end()), lane.max.y));
@@ -2952,7 +2941,7 @@ fn dragging_a_selected_name_plate_with_ctrl_brings_the_selection_in_order() {
 
 #[test]
 fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.execute("track.view", &json!({"track": "Kick", "view": "plugin:a:input_gain"})).unwrap();
     engine.execute("edit.tool", &json!({"tool": "pencil"})).unwrap();
     let mut h = harness_with(engine);
@@ -2973,7 +2962,7 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
 /// The Pencil over the volume lane of a track with a breakpoint at -40 dB every ten points, and the height of the lane's
 /// centre.
 fn pencil_over_breakpoints() -> (Harness<'static, SoundApp>, TrackId, f32) {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     let kick = engine.session().track_by_name("Kick").unwrap().id;
     engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
     engine.execute("edit.tool", &json!({"tool": "pencil"})).unwrap();
@@ -3053,7 +3042,7 @@ fn a_pencil_stroke_that_goes_back_is_written_over_its_earlier_part_in_one_undo_s
 /// refuses must not delete the point it started from.
 #[test]
 fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     let kick = engine.session().track_by_name("Kick").unwrap().id;
     let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
@@ -3084,8 +3073,8 @@ fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
 /// would be empty, which clears the whole lane), so dragging it must not wipe the lane.
 #[test]
 fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
-    use soundcraft_time::MAX_POSITION;
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    use orion_time::MAX_POSITION;
+    let mut engine = orion_engine::demo::demo_engine();
     let kick = engine.session().track_by_name("Kick").unwrap().id;
     engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
@@ -3128,8 +3117,8 @@ fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
 /// the drag still moves it: up and down, and back to the left.
 #[test]
 fn a_breakpoint_dragged_past_the_end_keeps_following_the_drag() {
-    use soundcraft_time::MAX_POSITION;
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    use orion_time::MAX_POSITION;
+    let mut engine = orion_engine::demo::demo_engine();
     let kick = engine.session().track_by_name("Kick").unwrap().id;
     engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
@@ -3175,7 +3164,7 @@ fn a_breakpoint_dragged_past_the_end_keeps_following_the_drag() {
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
 /// the clip there: the screen position of each, and the clips as they were.
 fn breakpoints_over_a_clip(tool: &str) -> (Harness<'static, SoundApp>, TrackId, [Pos2; 2], Vec<Clip>) {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.execute("edit.tool", &json!({"tool": tool})).unwrap();
     engine.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
     let mut h = harness_with(engine);
@@ -3299,7 +3288,7 @@ fn alt_click_on_a_breakpoint_deletes_it() {
 
 #[test]
 fn alt_click_removes_a_negative_breakpoint_at_its_stored_position() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     let track = engine.session().track_by_name("Kick").unwrap().id;
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
     engine.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
@@ -3333,13 +3322,13 @@ fn alt_click_removes_a_negative_breakpoint_at_its_stored_position() {
 
 #[test]
 fn alt_click_removes_a_recovery_anchor_beyond_max_position() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     let track = engine.session().track_by_name("Kick").unwrap().id;
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
     engine.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
     engine.execute("track.view", &json!({"track": track.0, "view": "volume"})).unwrap();
     engine.session_mut().edit.zoom.samples_per_px = 100.0;
-    let max = soundcraft_time::MAX_POSITION;
+    let max = orion_time::MAX_POSITION;
     engine
         .execute(
             concat!("automation.", "write_range"),
@@ -3383,20 +3372,20 @@ fn alt_click_on_the_last_possible_breakpoint_keeps_the_rest_of_the_lane() {
     let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
     h.state_mut()
         .engine
-        .execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": soundcraft_time::MAX_POSITION, "value": -40.0}))
+        .execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": orion_time::MAX_POSITION, "value": -40.0}))
         .unwrap();
     let before = volume_points(&h, track);
     let tl = timeline(&h);
     let samples_per_px = h.state().engine.session().edit.zoom.samples_per_px;
-    let scroll = soundcraft_time::MAX_POSITION - ((tl.width() - 80.0) as f64 * samples_per_px) as i64;
+    let scroll = orion_time::MAX_POSITION - ((tl.width() - 80.0) as f64 * samples_per_px) as i64;
     h.state_mut().engine.execute("view.scroll", &json!({"to": scroll})).unwrap();
     h.run_steps(2);
     let session = h.state().engine.session_arc();
-    let at = pos2(x_of(&session, timeline(&h), soundcraft_time::MAX_POSITION), b.y);
+    let at = pos2(x_of(&session, timeline(&h), orion_time::MAX_POSITION), b.y);
 
     click_with(&mut h, at, egui::Modifiers::ALT);
 
-    let remaining = before.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
+    let remaining = before.iter().copied().filter(|(at, _)| *at != orion_time::MAX_POSITION).collect::<Vec<_>>();
     assert_eq!(volume_points(&h, track), remaining);
 }
 
@@ -3476,8 +3465,8 @@ fn command_click_preserves_an_existing_edit_selection() {
 #[test]
 fn command_click_adds_to_fallback_volume_views() {
     for kind in [TrackKind::Master, TrackKind::Aux, TrackKind::Vca] {
-        let mut engine = soundcraft_engine::Engine::default();
-        let track = engine.session_mut().add_track(kind, soundcraft_model::ChannelFormat::Stereo, None);
+        let mut engine = orion_engine::Engine::default();
+        let track = engine.session_mut().add_track(kind, orion_model::ChannelFormat::Stereo, None);
         engine.execute("track.view", &json!({"track": track.0, "view": "waveform"})).unwrap();
         engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
         let mut h = harness_with(engine);
@@ -3766,7 +3755,7 @@ fn the_rating_stars_follow_the_rating_switch_whatever_the_name_switch_says() {
 fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     use egui::accesskit::Action;
     use egui_kittest::kittest::NodeT;
-    use soundcraft_model::{ChannelFormat, Playlist};
+    use orion_model::{ChannelFormat, Playlist};
 
     let mut session = Session::default();
     let channel = ChannelFormat::Mono;
@@ -3794,7 +3783,7 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     session.edit.main_counter = TimeFormat::Samples;
     session.edit.zoom.scroll = 10_000;
     session.edit.zoom.samples_per_px = 100.0;
-    let mut h = harness_with(soundcraft_engine::Engine::new(session));
+    let mut h = harness_with(orion_engine::Engine::new(session));
     let tl = timeline(&h);
     let right = sample_at(h.state().engine.session(), tl, tl.max.x);
     assert!(right > 85_000);
@@ -4033,7 +4022,7 @@ fn alternate_playlist_lanes_draw_only_the_clips_on_screen() {
     // One clip well inside the view, one running past its right edge, two far beyond it.
     let starts = [view.start + 4 * len, view.end - len / 2, view.end + 20 * len, view.end + 2_000 * len];
     let s = h.state_mut().engine.session_mut();
-    let mut alt = soundcraft_model::Playlist::new("alt");
+    let mut alt = orion_model::Playlist::new("alt");
     alt.clips = starts.iter().map(|&at| test_clip(s.new_clip_id().0, at, len)).collect();
     let track = s.tracks.first_mut().unwrap();
     (track.view, track.active_playlist) = ("playlists".into(), 0);
@@ -4054,7 +4043,7 @@ fn alternate_playlist_lanes_draw_only_the_clips_on_screen() {
 }
 
 fn test_clip(id: u64, start: Samples, len: Samples) -> Clip {
-    Clip::audio(ClipId(id), "c", soundcraft_model::SourceId(0), 0, start, len)
+    Clip::audio(ClipId(id), "c", orion_model::SourceId(0), 0, start, len)
 }
 
 #[test]
@@ -4216,7 +4205,7 @@ fn an_empty_selection_joins_the_halves_into_the_whole_arrow() {
 /// over Min:Secs (row y 20..37); `main` picks which carries the markers.
 fn ruler_shapes(selection: Range, scroll: Samples, armed: bool, main: TimeFormat) -> Vec<egui::epaint::ClippedShape> {
     let _palette = crate::theme::lock_test_palette();
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"count": 1})).unwrap();
     let session = engine.session_mut();
     session.edit.selection = selection;
@@ -4403,9 +4392,9 @@ fn playhead_is_red_only_while_recording() {
 #[test]
 fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
     for pass in [None, Some(1_000)] {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
         app.record_start = 2_000;
-        app.take_plan = Some(soundcraft_engine::io::Recording {
+        app.take_plan = Some(orion_engine::io::Recording {
             punches: None,
             start: 2_000,
             pass,
@@ -4442,7 +4431,7 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 #[test]
 fn a_selected_clips_waveform_reads_on_its_body_for_every_colour() {
     let dark = [[0, 0, 0], [20, 20, 60], [60, 10, 10], [40, 40, 44]];
-    for c in soundcraft_model::TRACK_COLORS.iter().chain(&dark) {
+    for c in orion_model::TRACK_COLORS.iter().chain(&dark) {
         let (body, _, wave) = clip_colors(*c, true);
         let ratio = contrast(body, wave);
         assert!(ratio >= 4.5, "{c:?}: selected waveform {wave:?} on {body:?} is only {ratio:.2}:1");
@@ -4458,7 +4447,7 @@ fn the_selection_edge_reads_on_the_lane_and_on_every_clip_colour() {
             let ratio = contrast(t.selection_edge, lane);
             assert!(ratio >= 3.0, "{name}: edge on lane {lane:?} is only {ratio:.2}:1");
         }
-        for c in soundcraft_model::TRACK_COLORS {
+        for c in orion_model::TRACK_COLORS {
             let (body, _, _) = clip_colors(c, true);
             let best = contrast(t.selection_edge, body).max(contrast(t.selection_edge_inner, body));
             assert!(best >= 3.0, "{name}: neither edge line reads on {body:?} ({best:.2}:1)");
@@ -4471,7 +4460,7 @@ fn the_selection_edge_reads_on_the_lane_and_on_every_clip_colour() {
 /// the edge marks the range. With transparency on, a translucent fill painted twice would read
 /// differently from a clip the selection covers whole.
 fn partly_selected_clip_case(transparent: bool) {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     if transparent {
         engine.session_mut().edit.flags.insert("view.clip.transparency".into());
     }
@@ -4636,7 +4625,7 @@ fn a_selection_scrolled_almost_out_keeps_its_edge_at_its_end() {
 /// the waveform keeps 4.5:1 on that, even for a black clip on the dark theme's dark lane.
 #[test]
 fn with_transparency_a_selected_clips_waveform_reads_on_what_shows() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.flags.insert("view.clip.transparency".into());
     let mut h = harness_with(engine);
     let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 50.0);
@@ -4680,8 +4669,8 @@ fn a_short_note_reaching_into_the_selection_is_drawn_there() {
     let note_x = x_of(s, tl, s.tempo.tick_to_samples(base + tick, s.sample_rate));
     let sel_start = sample_at(s, tl, note_x + 1.0);
     let s = h.state_mut().engine.session_mut();
-    let mut seq = soundcraft_midi::Sequence::default();
-    seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: tick, length: 1 });
+    let mut seq = orion_midi::Sequence::default();
+    seq.notes.push(orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: tick, length: 1 });
     let clip = Clip::midi(s.new_clip_id(), "Notes", clip_start, 480_000, seq);
     let track = s.tracks[0].id;
     s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips.push(clip);
@@ -4802,8 +4791,8 @@ fn a_note_starting_just_inside_the_views_right_edge_is_drawn() {
     let mut h = harness(1);
     {
         let s = h.state_mut().engine.session_mut();
-        s.sample_rate = soundcraft_time::SampleRate::new(8_000).unwrap();
-        s.tempo = soundcraft_time::TempoMap::new(900.0, 4, 4).unwrap();
+        s.sample_rate = orion_time::SampleRate::new(8_000).unwrap();
+        s.tempo = orion_time::TempoMap::new(900.0, 4, 4).unwrap();
     }
     let track = h.state().engine.session().tracks[0].id;
     let mut missing = Vec::new();
@@ -4822,9 +4811,9 @@ fn a_note_starting_just_inside_the_views_right_edge_is_drawn() {
         let ticks: Vec<_> = (first..first + 60).filter(|&t| at(t) < tl.max.x - 0.05).collect();
         let xs: Vec<f32> = ticks.iter().map(|&t| at(t)).collect();
         let s = h.state_mut().engine.session_mut();
-        let mut seq = soundcraft_midi::Sequence::default();
+        let mut seq = orion_midi::Sequence::default();
         for &start in &ticks {
-            seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 1 });
+            seq.notes.push(orion_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 1 });
         }
         let clip = Clip::midi(s.new_clip_id(), "Notes", clip_start, 4_000, seq);
         s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips = vec![clip];
@@ -4848,7 +4837,7 @@ fn the_selection_edge_shows_on_alternate_playlist_lanes() {
     let (s, tl) = (h.state().engine.session(), timeline(&h));
     let (a, b) = (sample_at(s, tl, tl.min.x + 100.0), sample_at(s, tl, tl.min.x + 300.0));
     let s = h.state_mut().engine.session_mut();
-    let mut alt = soundcraft_model::Playlist::new("alt");
+    let mut alt = orion_model::Playlist::new("alt");
     alt.clips = vec![test_clip(s.new_clip_id().0, a + (b - a) / 2, b - a)];
     let track = s.tracks.first_mut().unwrap();
     (track.view, track.active_playlist) = ("playlists".into(), 0);
@@ -4873,7 +4862,7 @@ fn a_take(mode: &str, tool: &str) -> (Harness<'static, SoundApp>, Rect) {
     let track = s.tracks.first_mut().unwrap();
     (track.view, track.active_playlist, track.name) = ("playlists".into(), 0, "Vocal".into());
     track.playlists[0].clips.push(main);
-    track.playlists.push(soundcraft_model::Playlist { name: "Take 2".into(), clips: vec![take] });
+    track.playlists.push(orion_model::Playlist { name: "Take 2".into(), clips: vec![take] });
     h.state_mut().run("edit.mode", json!({"mode": mode})).unwrap();
     h.state_mut().run("edit.tool", json!({"tool": tool})).unwrap();
     h.run_steps(3);
@@ -5014,7 +5003,7 @@ fn a_drag_on_a_take_ends_when_the_take_or_the_main_playlist_is_replaced() {
         let s = h.state_mut().engine.session_mut();
         let mut next = Clip { id: s.new_clip_id(), ..s.tracks[0].playlists[1].clips[0].clone() };
         next.name = "next".into();
-        s.tracks[0].playlists.push(soundcraft_model::Playlist { name: "Take 2".into(), clips: vec![next] });
+        s.tracks[0].playlists.push(orion_model::Playlist { name: "Take 2".into(), clips: vec![next] });
         h.run_steps(2);
         let to = lane.center() + vec2(200.0, 0.0);
         start_drag(&mut h, lane.center());
@@ -5080,7 +5069,7 @@ fn the_playback_line_is_set_apart_from_the_insertion_point_in_both_themes() {
 fn playback_line_colour(recording: bool) -> Option<Color32> {
     use egui::{Rect, pos2};
     let _palette = crate::theme::lock_test_palette();
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, crate::Services::default());
     app.engine.session_mut().edit.zoom.samples_per_px = 1_000.0;
     app.engine.transport.playing = true;
     app.engine.transport.recording = recording;
@@ -5106,7 +5095,7 @@ fn overlay_draws_the_playback_line_neutral_and_the_record_line_red() {
 
 /// The demo session with `ruler` as its only ruler.
 fn harness_with_ruler(ruler: &str, commands: &[(&str, serde_json::Value)]) -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec![ruler.into()];
     for (id, params) in commands {
         engine.execute(id, params).unwrap();
@@ -5185,7 +5174,7 @@ fn escape_during_a_drag_along_a_timebase_ruler_keeps_the_range_last_shown() {
 /// still selects it: the clips selected before it are let go.
 #[test]
 fn a_drag_along_a_timebase_ruler_ends_where_the_button_came_up() {
-    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let clip = orion_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
     let mut h = harness_with_ruler("min_secs", &[]);
     let [from, to, beyond] = [110.0, 430.0, 520.0].map(|dx| ruler_point(&h, dx));
     let s = h.state().engine.session_arc();
@@ -5242,7 +5231,7 @@ fn a_session_replaced_during_a_drag_along_a_timebase_ruler_ends_the_drag() {
 #[test]
 fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {
     let _palette = crate::theme::lock_test_palette();
-    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let clip = orion_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
     let commands = [("edit.select", json!({"clips": [clip.0]})), ("options.link_timeline_edit", json!({"value": false}))];
     let mut h = harness_with_ruler("min_secs", &commands);
     let before = h.state().engine.session().edit.clone();
@@ -5266,7 +5255,7 @@ fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {
 
 #[test]
 fn alt_click_on_a_marker_deletes_it() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["markers".into()];
     engine.execute("markers.add", &json!({"at": 48_000, "name": "Alt-delete me"})).unwrap();
     let mut h = harness_with(engine);
@@ -5284,7 +5273,7 @@ fn alt_click_on_a_marker_deletes_it() {
 /// #1685: dragging a marker on its ruler moves it, as one undo step; a drag from empty ruler moves none.
 #[test]
 fn dragging_a_marker_on_its_ruler_moves_it() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["markers".into()];
     engine.execute("markers.add", &json!({"at": 48_000, "name": "Drag me"})).unwrap();
     let mut h = harness_with(engine);
@@ -5344,7 +5333,7 @@ fn dragging_a_marker_on_its_ruler_moves_it() {
 fn dragging_a_held_name_moves_its_marker_only_with_the_flag_in_view() {
     let at = 480_000;
     for flag_in_view in [false, true] {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.session_mut().edit.rulers = vec!["markers".into()];
         let spp = 400.0;
         engine.session_mut().edit.zoom.samples_per_px = spp;
@@ -5372,7 +5361,7 @@ fn dragging_a_held_name_moves_its_marker_only_with_the_flag_in_view() {
 /// the first tempo stays put, and Alt-click removes a change.
 #[test]
 fn dragging_a_tempo_change_on_its_ruler_moves_it() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["tempo".into()];
     engine.execute("event.tempo", &json!({"at": 96_000, "bpm": 90.0})).unwrap();
     let mut h = harness_with(engine);
@@ -5424,7 +5413,7 @@ fn dragging_a_tempo_change_on_its_ruler_moves_it() {
 /// A press between two close markers drags the one nearest the pointer, not the first one in reach.
 #[test]
 fn dragging_between_close_markers_moves_the_nearest() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["markers".into()];
     let spp = engine.session().edit.zoom.samples_per_px;
     let near_at = 48_000 + (4.0 * spp) as i64;
@@ -5445,9 +5434,9 @@ fn dragging_between_close_markers_moves_the_nearest() {
 /// In Grid mode a drag that slides only a pixel or two sideways leaves an off-grid marker where it was.
 #[test]
 fn a_nearly_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["markers".into()];
-    engine.session_mut().edit.edit_mode = soundcraft_model::EditMode::Grid;
+    engine.session_mut().edit.edit_mode = orion_model::EditMode::Grid;
     let at = 48_123;
     assert_ne!(engine.session().snap_to_grid(at), at, "the marker starts off the grid");
     engine.execute("markers.add", &json!({"at": at, "name": "Off grid"})).unwrap();
@@ -5465,7 +5454,7 @@ fn a_nearly_straight_down_marker_drag_keeps_an_off_grid_marker_in_place() {
 /// A plain click, which recalls the marker, does pick it.
 #[test]
 fn alt_click_delete_leaves_the_palette_pick_alone() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["markers".into()];
     engine.execute("markers.add", &json!({"at": 1_200_000, "name": "Alt-delete me"})).unwrap();
     engine.execute("markers.add", &json!({"at": 1_300_000, "name": "Pick me"})).unwrap();
@@ -5531,10 +5520,10 @@ fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
 
-/// The clip menu offers split and join only where they would act on the edit selection (storytold/soundcraft#1678).
+/// The clip menu offers split and join only where they would act on the edit selection (declic29/ORION-STUDIO#1678).
 #[test]
 fn clip_menu_offers_split_and_join_by_selection() {
-    use soundcraft_model::{ChannelFormat, SourceId, TrackKind};
+    use orion_model::{ChannelFormat, SourceId, TrackKind};
     // One track: two clips from different files side by side, then two split pieces of one file.
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
@@ -5611,17 +5600,17 @@ fn clip_menu_offers_split_and_join_by_selection() {
 /// One audio track with clips A (from 48_000, `a_len` long) and B (144_000..240_000), both from a
 /// 10 s file, in view at 400 samples a pixel, with the Trim tool in `mode`. A 96_000 long butts B.
 fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, ClipId, ClipId) {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"count": 1})).unwrap();
     let s = engine.session_mut();
-    s.sources.push(soundcraft_model::Source {
-        id: soundcraft_model::SourceId(900),
+    s.sources.push(orion_model::Source {
+        id: orion_model::SourceId(900),
         name: "src".into(),
         path: "src.wav".into(),
         channels: 1,
         frames: 480_000,
         sample_rate: 48_000,
-        format: soundcraft_model::FileFormat::Wav,
+        format: orion_model::FileFormat::Wav,
         media_identity: None,
         original_media_identity: None,
         reference: Default::default(),
@@ -5629,7 +5618,7 @@ fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, Clip
         unsaved: false,
     });
     let (a, b) = (s.new_clip_id(), s.new_clip_id());
-    let src = soundcraft_model::SourceId(900);
+    let src = orion_model::SourceId(900);
     let pl = s.tracks[0].playlist_mut().unwrap();
     pl.clips.push(Clip::audio(a, "A", src, 48_000, 48_000, a_len));
     pl.clips.push(Clip::audio(b, "B", src, 0, 144_000, 96_000));
@@ -5883,7 +5872,7 @@ fn a_status_said_away_from_focus_is_announced() {
 #[test]
 fn the_same_status_again_is_announced_again() {
     for window in ["window.edit", "window.mix"] {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 1})).unwrap();
         let mut app = SoundApp::new(engine, None, crate::Services::default());
         app.run(window, json!({})).unwrap();
@@ -5918,7 +5907,7 @@ fn the_same_status_again_is_announced_again() {
 /// bar, instead of running into it.
 #[test]
 fn a_long_status_stops_before_the_undo_text_in_a_narrow_edit_window() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"count": 1})).unwrap();
     let mut app = SoundApp::new(engine, None, crate::Services::default());
     let names = (1..=6).map(|i| format!("a long sample file name {i}.wav")).collect::<Vec<_>>().join(", ");
@@ -6189,7 +6178,7 @@ fn zoom_toggle_from_the_menu_fits_folders_inside_the_track_area() {
 fn zoom_toggle_from_the_menu_before_the_edit_window_is_laid_out_uses_the_engines_default_size() {
     // Starting on another window, the Edit window has no track area yet: the menu item must not fit to a zero size.
     let selected = || {
-        let mut engine = soundcraft_engine::Engine::default();
+        let mut engine = orion_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 3})).unwrap();
         let s = engine.session_mut();
         s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
@@ -6198,7 +6187,7 @@ fn zoom_toggle_from_the_menu_before_the_edit_window_is_laid_out_uses_the_engines
         engine
     };
     // The fitted heights and the zoom the fit set.
-    let fit = |e: &soundcraft_engine::Engine| {
+    let fit = |e: &orion_engine::Engine| {
         let s = e.session();
         (s.tracks.iter().map(|t| e.shown_height(t).points()).collect::<Vec<_>>(), s.edit.zoom.samples_per_px)
     };
@@ -6240,7 +6229,7 @@ fn zoom_toggle_leaves_room_for_the_alternate_lanes_of_a_selected_track() {
     let s = h.state_mut().engine.session_mut();
     let track = s.tracks.first_mut().unwrap();
     (track.view, track.active_playlist) = ("playlists".into(), 0);
-    track.playlists.push(soundcraft_model::Playlist::new("alt"));
+    track.playlists.push(orion_model::Playlist::new("alt"));
     s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
     h.run_steps(2);
     let tl = timeline(&h);
@@ -6303,7 +6292,7 @@ fn only_ruler_markers_draw_full_height_marker_lines() {
     let s = e.session_mut();
     s.edit.set_flag("view.marker.ruler_lines", true);
     point_marker(s, "On the ruler", ruler_at, 1, ruler_colour);
-    let id = s.add_marker("On a track", soundcraft_model::MarkerKind::Marker, track_at, track_at);
+    let id = s.add_marker("On a track", orion_model::MarkerKind::Marker, track_at, track_at);
     let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
     m.track = Some(track);
     m.color = Some(track_colour);
@@ -6338,7 +6327,7 @@ fn marker_lines_show_over_folder_lanes_and_gutters_but_go_under_clips() {
     let s = e.session_mut();
     s.edit.set_flag("view.marker.ruler_lines", true);
     // Inside clip A, which runs from 48 000 to 144 000.
-    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
+    s.add_marker("Mid", orion_model::MarkerKind::Marker, 96_000, 96_000);
     h.run_steps(3);
     assert_eq!(row_ids(&h)[1], folder, "the folder sits below the clip's track");
     let x = clip_x(&h, 96_000);
@@ -6392,8 +6381,8 @@ fn marker_lines_show_through_empty_alternate_playlist_lanes() {
     let (mut h, _, _) = trim_harness("slip", 96_000);
     let s = h.state_mut().engine.session_mut();
     s.edit.set_flag("view.marker.ruler_lines", true);
-    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
-    s.tracks[0].playlists.push(soundcraft_model::Playlist::new("Alt"));
+    s.add_marker("Mid", orion_model::MarkerKind::Marker, 96_000, 96_000);
+    s.tracks[0].playlists.push(orion_model::Playlist::new("Alt"));
     s.tracks[0].view = "playlists".into();
     h.run_steps(3);
     let x = clip_x(&h, 96_000);
@@ -6458,7 +6447,7 @@ fn marker_lines_cross_track_marker_lanes() {
 /// lines are a foot, a second or a bar apart, they fall on whole feet, timecode seconds or bars.
 #[test]
 fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
-    use soundcraft_time::{FeetFramesValue, FrameRate, TimecodeValue};
+    use orion_time::{FeetFramesValue, FrameRate, TimecodeValue};
     let width = 1600.0;
     let note = |value, dotted, triplet| GridValue::Note { value, dotted, triplet };
     // Plain values of each kind, finest first; the lines of the coarsest one no longer than the widest
@@ -6486,8 +6475,8 @@ fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
             let mut s = Session::default();
             (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px, s.frame_rate) = (grid, true, spp, rate);
             s.timecode_start = 12_345;
-            s.edit.values.insert(soundcraft_model::FEET_FRAMES_START.into(), 7.0);
-            let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+            s.edit.values.insert(orion_model::FEET_FRAMES_START.into(), 7.0);
+            let view = Range::new(0, orion_time::to_samples(width * spp));
             let lines = super::clips::visible_grid(&s, view, width as usize);
             let step = |g: GridValue| g.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate);
             if step(grid) as f64 / spp > super::clips::GRID_MIN_PX {
@@ -6539,7 +6528,7 @@ fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_them
 /// dividing a late position by a rounded second, which drifts by whole seconds at fractional rates.
 #[test]
 fn coarse_timecode_grid_keeps_the_line_at_a_late_left_edge() {
-    use soundcraft_time::{FrameRate, SampleRate, TimecodeValue};
+    use orion_time::{FrameRate, SampleRate, TimecodeValue};
     let second = GridValue::Timecode(TimecodeValue::Second);
     let width = 1600.0;
     for rate in [FrameRate::Fps23_976, FrameRate::Fps29_97Drop, FrameRate::Fps59_94Drop] {
@@ -6554,7 +6543,7 @@ fn coarse_timecode_grid_keeps_the_line_at_a_late_left_edge() {
                 // Start the view on several consecutive one-second lines, so some fall on a drawn line.
                 for _ in 0..8 {
                     let start = line - origin;
-                    let view = Range::new(start, start + soundcraft_time::to_samples(width * 10_000.0));
+                    let view = Range::new(start, start + orion_time::to_samples(width * 10_000.0));
                     let lines = super::clips::visible_grid(&s, view, width as usize);
                     assert!(lines.len() >= 2, "{rate:?} from {start}: {} lines", lines.len());
                     let gap = lines[1] - lines[0];
@@ -6591,7 +6580,7 @@ fn coarse_bar_grid_measures_real_gaps_across_a_tempo_change() {
     (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) =
         (GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }, true, spp);
     let width = 1600.0;
-    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    let view = Range::new(0, orion_time::to_samples(width * spp));
     let lines = super::clips::visible_grid(&s, view, width as usize);
     let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
     assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
@@ -6614,12 +6603,12 @@ fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
     let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
     let width = 1600.0;
     let start = bar(1) / 2;
-    let view = Range::new(start, start + soundcraft_time::to_samples(width * spp));
+    let view = Range::new(start, start + orion_time::to_samples(width * spp));
     let lines = super::clips::visible_grid(&s, view, width as usize);
     assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
     assert_eq!(&lines[..2], [bar(1), bar(2)], "each visible bar is wide enough apart, so none is skipped");
     // Starting at zero still rejects the short first bar.
-    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    let view = Range::new(0, orion_time::to_samples(width * spp));
     assert_eq!(&super::clips::visible_grid(&s, view, width as usize)[..2], [bar(0), bar(2)]);
 }
 
@@ -6627,7 +6616,7 @@ fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
 #[test]
 fn first_bar_numbers_at_the_ends_of_the_range_draw() {
     for first_bar in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
-        let mut engine = soundcraft_engine::demo::demo_engine();
+        let mut engine = orion_engine::demo::demo_engine();
         let mut v = serde_json::to_value(engine.session()).unwrap();
         *v.pointer_mut("/tempo/first_bar").unwrap() = json!(first_bar);
         let mut s = Session::from_json(&v.to_string()).unwrap();
@@ -6635,7 +6624,7 @@ fn first_bar_numbers_at_the_ends_of_the_range_draw() {
         // Zoomed out, so the ruler labels every nth bar.
         s.edit.zoom.samples_per_px = 20_000.0;
         assert_eq!(s.tempo.first_bar(), first_bar);
-        engine = soundcraft_engine::Engine::new(s);
+        engine = orion_engine::Engine::new(s);
         let mut h = harness_with(engine);
         h.run();
     }
@@ -6654,7 +6643,7 @@ fn ruler_bars_stay_on_the_grid_at_the_lowest_bar_number() {
 }
 
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {
-    let id = s.add_marker(name, soundcraft_model::MarkerKind::Marker, at, at);
+    let id = s.add_marker(name, orion_model::MarkerKind::Marker, at, at);
     let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
     m.ruler = ruler;
     m.color = Some(color);
@@ -6669,9 +6658,9 @@ fn lane_one_session() -> Session {
     let mut s = Session::default();
     point_marker(&mut s, "Verse", 1_000, 1, [200, 40, 40]);
     point_marker(&mut s, "Other lane", 3_000, 2, [40, 200, 40]);
-    s.add_marker("Stored", soundcraft_model::MarkerKind::Selection, 2_000, 2_500);
+    s.add_marker("Stored", orion_model::MarkerKind::Selection, 2_000, 2_500);
     point_marker(&mut s, "On a track", 3_500, 1, [40, 200, 200]);
-    s.markers.last_mut().unwrap().track = Some(soundcraft_model::TrackId(7));
+    s.markers.last_mut().unwrap().track = Some(orion_model::TrackId(7));
     point_marker(&mut s, "Chorus", 5_000, 1, [40, 40, 200]);
     point_marker(&mut s, "Coda", 12_000, 1, [90, 90, 90]);
     s
@@ -6719,7 +6708,7 @@ fn the_last_band_ends_at_the_session_end() {
 fn markers_at_one_sample_share_a_stop_in_number_order() {
     let mut s = Session::default();
     point_marker(&mut s, "Intro", 2_000, 1, [220, 120, 20]);
-    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, 2_000, 2_400);
+    s.add_marker("Take", orion_model::MarkerKind::Selection, 2_000, 2_400);
     point_marker(&mut s, "Hook", 2_000, 1, [120, 20, 220]);
     point_marker(&mut s, "Verse", 6_000, 1, [200, 40, 40]);
     let stops = rulers::marker_stops(&s.markers, 1, 9_000);
@@ -6852,7 +6841,7 @@ fn texts(h: &Harness<SoundApp>, text: &str) -> Vec<(Pos2, Color32, Rect, usize)>
         .collect()
 }
 
-fn renaming(h: &Harness<SoundApp>) -> Option<soundcraft_model::MarkerId> {
+fn renaming(h: &Harness<SoundApp>) -> Option<orion_model::MarkerId> {
     match &h.state().dialogs.open {
         Some(crate::dialogs::Dialog::MemoryLocation(d)) => d.id,
         _ => None,
@@ -6905,7 +6894,7 @@ fn a_stored_selection_shows_over_a_band_in_either_order() {
         let (band_at, from, to) = (at(100.0), at(200.0), at(300.0));
         let s = h.state_mut().engine.session_mut();
         let add_selection = |s: &mut Session| {
-            let id = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+            let id = s.add_marker("Take", orion_model::MarkerKind::Selection, from, to);
             s.markers.iter_mut().find(|m| m.id == id).unwrap().color = Some([20, 180, 180]);
         };
         if selection_first {
@@ -6973,7 +6962,7 @@ fn a_marker_is_one_shape_with_its_name_whether_or_not_a_band_follows() {
 #[test]
 fn a_last_marker_at_or_near_the_session_end_holds_its_whole_name_at_any_zoom() {
     let name = "A long last marker name";
-    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let mut h = harness_with(orion_engine::demo::demo_engine());
     h.state_mut().engine.session_mut().markers.clear();
     let end = h.state().engine.session().content_end();
     for before in [0, 4_000] {
@@ -7033,7 +7022,7 @@ fn a_marker_name_reads_in_the_contrast_ink_and_an_uncoloured_band_in_the_default
     let (mut h, [verse, chorus, _]) = marker_harness();
     let plain = (verse + chorus) / 2;
     let s = h.state_mut().engine.session_mut();
-    s.add_marker("Plain", soundcraft_model::MarkerKind::Marker, plain, plain);
+    s.add_marker("Plain", orion_model::MarkerKind::Marker, plain, plain);
     h.run_steps(2);
     let verse_ink = texts(&h, "Verse");
     assert!(!verse_ink.is_empty() && verse_ink.iter().all(|(_, ink, _, _)| *ink == rulers::ink_on(rgb([200, 40, 40]))), "{verse_ink:?}");
@@ -7051,7 +7040,7 @@ fn opaque_under(h: &Harness<SoundApp>, p: Pos2, before: usize) -> Option<(usize,
 
 #[test]
 fn every_location_at_one_sample_is_reached_by_the_colour_under_the_press() {
-    for (kind, colour) in [(soundcraft_model::MarkerKind::Selection, [20, 180, 180]), (soundcraft_model::MarkerKind::None, [180, 180, 20])] {
+    for (kind, colour) in [(orion_model::MarkerKind::Selection, [20, 180, 180]), (orion_model::MarkerKind::None, [180, 180, 20])] {
         let mut h = harness(3);
         let tl = timeline(&h);
         let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
@@ -7081,7 +7070,7 @@ fn every_location_at_one_sample_is_reached_by_the_colour_under_the_press() {
 
 #[test]
 fn a_press_on_the_band_beside_a_shared_pin_reaches_the_colour_painted_there() {
-    for (kind, colour) in [(soundcraft_model::MarkerKind::Selection, [20, 180, 180]), (soundcraft_model::MarkerKind::None, [180, 180, 20])] {
+    for (kind, colour) in [(orion_model::MarkerKind::Selection, [20, 180, 180]), (orion_model::MarkerKind::None, [180, 180, 20])] {
         let mut h = harness(3);
         let tl = timeline(&h);
         let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
@@ -7118,7 +7107,7 @@ fn a_name_under_a_stored_selection_keeps_its_contrast() {
     let (verse, from, to, chorus) = (at(100.0), at(90.0), at(400.0), at(500.0));
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Verse", verse, 1, [60, 60, 60]);
-    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    let take = s.add_marker("Take", orion_model::MarkerKind::Selection, from, to);
     s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([255, 255, 255]);
     point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
     h.run_steps(2);
@@ -7356,8 +7345,8 @@ fn going_to_a_marker_by_keyboard_says_where_it_was_recalled_to_not_where_it_was_
 fn a_name_shared_with_view_only_locations_reaches_each_by_its_stripe() {
     let (mut h, [verse, ..]) = marker_harness();
     let s = h.state_mut().engine.session_mut();
-    s.add_marker("Look", soundcraft_model::MarkerKind::None, verse, verse);
-    s.add_marker("Glance", soundcraft_model::MarkerKind::None, verse, verse);
+    s.add_marker("Look", orion_model::MarkerKind::None, verse, verse);
+    s.add_marker("Glance", orion_model::MarkerKind::None, verse, verse);
     h.run_steps(2);
     let row = marker_ruler(&h);
     let (top, bottom) = (row.min.y + rulers::BAND_INSET, row.max.y - rulers::BAND_INSET);
@@ -7408,7 +7397,7 @@ fn right_clicking_the_empty_marker_ruler_opens_no_menu() {
 fn a_right_click_on_the_band_above_a_stored_selection_reaches_the_band() {
     let (mut h, [verse, chorus, _]) = marker_harness();
     let (from, to) = (verse + (chorus - verse) / 2, verse + (chorus - verse) * 3 / 4);
-    h.state_mut().engine.session_mut().add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    h.state_mut().engine.session_mut().add_marker("Take", orion_model::MarkerKind::Selection, from, to);
     h.run_steps(2);
     let row = marker_ruler(&h);
     // Near the selection's end, clear of its name, which covers the band's full height.
@@ -7431,8 +7420,8 @@ fn view_only_markers_at_one_sample_each_stay_reachable_while_only_their_name_sho
     let tl = timeline(&h);
     let at = sample_at(h.state().engine.session(), tl, tl.min.x - 12.0);
     let s = h.state_mut().engine.session_mut();
-    s.add_marker("First look", soundcraft_model::MarkerKind::None, at, at);
-    s.add_marker("Second look", soundcraft_model::MarkerKind::None, at, at);
+    s.add_marker("First look", orion_model::MarkerKind::None, at, at);
+    s.add_marker("Second look", orion_model::MarkerKind::None, at, at);
     h.run_steps(2);
     for name in ["First look", "Second look"] {
         assert!(description(&h).contains(name));
@@ -7718,7 +7707,7 @@ fn a_band_keeps_its_name_after_a_selection_inside_it_scrolls_away() {
     let (verse, from, to, chorus) = (at(50.0), at(100.0), at(160.0), at(600.0));
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Verse", verse, 1, [200, 40, 40]);
-    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    let take = s.add_marker("Take", orion_model::MarkerKind::Selection, from, to);
     s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
     point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
     scroll_by(&mut h, 130.0);
@@ -7735,7 +7724,7 @@ fn a_band_name_held_at_the_edge_moves_past_a_selection_pin_just_inside_it() {
     let (verse, from, to, chorus) = (at(50.0), at(100.0), at(160.0), at(600.0));
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Verse", verse, 1, [200, 40, 40]);
-    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    let take = s.add_marker("Take", orion_model::MarkerKind::Selection, from, to);
     s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
     point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
     // Verse's start is off to the left; Take's pin sits just inside the view's left edge, where
@@ -7815,9 +7804,9 @@ fn a_selection_on_a_band_of_its_own_colour_shows_both_ends() {
     let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
     let (verse, from, to, chorus) = (at(50.0), at(100.0), at(200.0), at(400.0));
     let s = h.state_mut().engine.session_mut();
-    s.add_marker("Verse", soundcraft_model::MarkerKind::Marker, verse, verse);
-    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
-    s.add_marker("Chorus", soundcraft_model::MarkerKind::Marker, chorus, chorus);
+    s.add_marker("Verse", orion_model::MarkerKind::Marker, verse, verse);
+    s.add_marker("Take", orion_model::MarkerKind::Selection, from, to);
+    s.add_marker("Chorus", orion_model::MarkerKind::Marker, chorus, chorus);
     h.run_steps(2);
     let (row, s) = (marker_ruler(&h), h.state().engine.session());
     for end in [from, to] {
@@ -7834,7 +7823,7 @@ fn overlapping_selections_each_show_both_ends() {
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Verse", verse, 1, [200, 40, 40]);
     for (name, colour, range) in [("S1", [20, 180, 180], &ends[..2]), ("S2", [180, 20, 180], &ends[2..])] {
-        let id = s.add_marker(name, soundcraft_model::MarkerKind::Selection, range[0], range[1]);
+        let id = s.add_marker(name, orion_model::MarkerKind::Selection, range[0], range[1]);
         s.markers.iter_mut().find(|m| m.id == id).unwrap().color = Some(colour);
     }
     point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
@@ -7854,7 +7843,7 @@ fn a_selection_end_shows_on_every_stripe_of_coincident_markers() {
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Light", stop, 1, [255, 255, 255]);
     point_marker(s, "Dark", stop, 1, [0, 0, 0]);
-    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    let take = s.add_marker("Take", orion_model::MarkerKind::Selection, from, to);
     s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([128, 128, 128]);
     point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
     h.run_steps(2);
@@ -7871,7 +7860,7 @@ fn a_selection_end_shows_over_a_name_that_runs_across_it() {
     let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
     let (from, verse, to, chorus) = (at(200.0), at(300.0), at(380.0), at(700.0));
     let s = h.state_mut().engine.session_mut();
-    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    let take = s.add_marker("Take", orion_model::MarkerKind::Selection, from, to);
     s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
     point_marker(s, "Verse, with a name long enough to run past the take's end", verse, 1, [200, 40, 40]);
     point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
@@ -7894,7 +7883,7 @@ fn the_name_of_the_band_at_the_view_edge_wins_over_an_earlier_long_name() {
         let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
         let (a_at, verse_at, c) = (at(a), at(verse), at(200.0));
         let s = h.state_mut().engine.session_mut();
-        let view = s.add_marker("A view-only location with a long name that runs on", soundcraft_model::MarkerKind::None, a_at, a_at);
+        let view = s.add_marker("A view-only location with a long name that runs on", orion_model::MarkerKind::None, a_at, a_at);
         s.markers.iter_mut().find(|m| m.id == view).unwrap().color = Some([20, 180, 180]);
         point_marker(s, "Verse", verse_at, 1, [200, 40, 40]);
         point_marker(s, "C", c, 1, [40, 40, 200]);
@@ -7915,7 +7904,7 @@ fn a_pin_clipped_away_by_a_close_neighbour_is_not_described() {
     let at = |x: f32| sample_at(h.state().engine.session(), tl, x);
     let (a, b) = (at(tl.min.x - 4.0), at(tl.min.x + 2.0));
     let s = h.state_mut().engine.session_mut();
-    let hidden = s.add_marker("Hidden", soundcraft_model::MarkerKind::None, a, a);
+    let hidden = s.add_marker("Hidden", orion_model::MarkerKind::None, a, a);
     s.markers.iter_mut().find(|m| m.id == hidden).unwrap().color = Some([20, 180, 180]);
     point_marker(s, "B", b, 1, [40, 40, 200]);
     h.run_steps(2);
@@ -7932,8 +7921,8 @@ fn only_the_part_of_a_stop_in_view_is_described() {
     let (stop, next, end) = (at(50.0), at(90.0), at(600.0));
     let s = h.state_mut().engine.session_mut();
     point_marker(s, "Point", stop, 1, [200, 40, 40]);
-    s.add_marker("Look", soundcraft_model::MarkerKind::None, stop, stop);
-    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, stop, end);
+    s.add_marker("Look", orion_model::MarkerKind::None, stop, stop);
+    s.add_marker("Take", orion_model::MarkerKind::Selection, stop, end);
     point_marker(s, "Next", next, 1, [40, 40, 200]);
     scroll_by(&mut h, 200.0);
     let description = description(&h);
@@ -7982,9 +7971,9 @@ fn only_point_markers_on_shown_rulers_leave_notches() {
     let (a, b, c) = (at(320.0), at(340.0), at(360.0));
     let s = h.state_mut().engine.session_mut();
     let coloured = |s: &mut Session, id, colour| s.markers.iter_mut().find(|m| m.id == id).unwrap().color = Some(colour);
-    let view = s.add_marker("View", soundcraft_model::MarkerKind::None, a, a);
+    let view = s.add_marker("View", orion_model::MarkerKind::None, a, a);
     coloured(s, view, [10, 200, 90]);
-    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, b, b + 100);
+    let take = s.add_marker("Take", orion_model::MarkerKind::Selection, b, b + 100);
     coloured(s, take, [200, 10, 90]);
     point_marker(s, "Hidden ruler", c, 5, [90, 10, 200]);
     h.run_steps(2);
@@ -8048,7 +8037,7 @@ fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
 #[test]
 fn a_midi_clip_dragged_with_another_one_lands_on_the_bar_it_was_dropped_on() {
     // Two bars at 120 bpm on a track that counts in bars and beats. From 8 s on the tempo is 60.
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
     e.execute("event.tempo", &json!({"bpm": 60, "at": 384_000})).unwrap();
@@ -8220,7 +8209,7 @@ fn a_shuffle_drag_that_has_not_moved_is_painted_where_the_clip_is() {
             k.start = start;
             k.length = len;
         }
-        pl.clips.push(Clip::audio(c, "C", soundcraft_model::SourceId(900), 0, 384_000, 96_000));
+        pl.clips.push(Clip::audio(c, "C", orion_model::SourceId(900), 0, 384_000, 96_000));
         pl.sort();
     }
     h.step();
@@ -8243,7 +8232,7 @@ fn a_moving_video_clips_preview_is_painted_over_its_original_thumbnails() {
     {
         let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
         // A movie the session does not hold: the lane writes a notice where the thumbnails go.
-        pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: soundcraft_model::SourceId(777), offset: 0 };
+        pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: orion_model::SourceId(777), offset: 0 };
     }
     h.step();
     let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
@@ -8318,7 +8307,7 @@ fn folder_headers_take_the_tab_shape_and_say_they_are_folders() {
 /// Delete Track dialog for that track and deletes nothing until the answer.
 #[test]
 fn context_menu_delete_opens_the_delete_track_dialog() {
-    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let app = SoundApp::new(orion_engine::demo::demo_engine(), None, crate::Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
@@ -8595,15 +8584,15 @@ fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
 
 /// A stereo track with a clip of a stereo file, above an empty mono track.
 fn width_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId) {
-    use soundcraft_model::ChannelFormat;
+    use orion_model::ChannelFormat;
     let mut s = Session::default();
     let wide = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Wide"));
     s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Narrow"));
     let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 480_000]; 2] };
-    let src = soundcraft_engine::io::add_source(&mut s, "Door", buf, None, soundcraft_model::FileFormat::Wav);
+    let src = orion_engine::io::add_source(&mut s, "Door", buf, None, orion_model::FileFormat::Wav);
     let clip = s.new_clip_id();
     ops::place_clip(&mut s, wide, Clip::audio(clip, "Door", src, 0, 0, 480_000));
-    let mut e = soundcraft_engine::Engine::new(s);
+    let mut e = orion_engine::Engine::new(s);
     e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
     e.execute("edit.mode", &json!({"mode": mode})).unwrap();
     (harness_with(e), clip)
@@ -8691,11 +8680,11 @@ fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
 #[test]
 fn a_typed_spot_end_is_where_a_midi_clip_ends_at_a_slower_tempo() {
     let slow = 8 * 48_000;
-    let mut e = soundcraft_engine::Engine::default();
+    let mut e = orion_engine::Engine::default();
     e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
     let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 96_000})).unwrap()["clip"].as_u64().unwrap();
-    let clip = soundcraft_model::ClipId(clip);
+    let clip = orion_model::ClipId(clip);
     for end in [slow + 4 * 48_000, slow + 5 * 48_000 + 3] {
         let mut spot = crate::spot::Spot::clips(e.session(), vec![clip], None, 0).unwrap();
         spot.set(e.session(), 2, end);
@@ -8712,12 +8701,12 @@ fn a_typed_spot_end_is_where_a_midi_clip_ends_at_a_slower_tempo() {
 fn a_typed_spot_end_is_where_a_folder_block_ends_at_another_tempo() {
     let sec = 48_000;
     let (there, slow) = (8 * sec, 60);
-    let take = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].clone();
+    let take = orion_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].clone();
     for (bpm, ticks) in [(slow, [true, true]), (slow, [true, false]), (slow, [false, false]), (240, [true, false])] {
         for audio in [None, Some(3 * sec)] {
             for end in [there + 6 * sec, there + 7 * sec + 3] {
                 for copy in [false, true] {
-                    let mut e = soundcraft_engine::Engine::default();
+                    let mut e = orion_engine::Engine::default();
                     let folder = e.execute("track.new", &json!({"kind": "folder", "name": "Band"})).unwrap()["tracks"][0].clone();
                     for (name, ticks, start, length) in [("Keys", ticks[0], 0, 2 * sec), ("Bass", ticks[1], sec, 3 * sec / 2)] {
                         e.execute("track.new", &json!({"kind": "instrument", "name": name})).unwrap();
@@ -8729,14 +8718,14 @@ fn a_typed_spot_end_is_where_a_folder_block_ends_at_another_tempo() {
                     if let Some(length) = audio {
                         let mut c = take.clone();
                         (c.id, c.start, c.length) = (s.new_clip_id(), 0, length);
-                        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Take"));
+                        let t = s.add_track(orion_model::TrackKind::Audio, orion_model::ChannelFormat::Mono, Some("Take"));
                         s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c);
                     }
                     let folder = serde_json::from_value::<TrackId>(folder).unwrap();
                     for t in s.tracks.iter_mut().filter(|t| t.id != folder) {
                         t.folder = Some(folder);
                     }
-                    let blocks = soundcraft_engine::cmd::folder_block::blocks;
+                    let blocks = orion_engine::cmd::folder_block::blocks;
                     let block = blocks(s, folder).remove(0);
                     let mut spot = crate::spot::Spot::move_block(folder, block, 0, copy, s);
                     spot.set(s, 2, end);
@@ -8797,8 +8786,8 @@ fn a_same_track_shuffle_alt_drag_lands_the_copy_on_a_boundary_of_the_track_as_it
 }
 
 /// A harness with two new tracks, a marker ruler, Track Lane on and sample counters.
-fn track_lane_harness(setup: impl FnOnce(&mut soundcraft_engine::Engine, &[TrackId])) -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+fn track_lane_harness(setup: impl FnOnce(&mut orion_engine::Engine, &[TrackId])) -> Harness<'static, SoundApp> {
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"count": 2})).unwrap();
     engine.session_mut().edit.rulers = vec!["markers".into()];
     engine.session_mut().edit.main_counter = TimeFormat::Samples;
@@ -8829,7 +8818,7 @@ fn drawn_text(h: &Harness<SoundApp>, name: &str) -> Vec<(Pos2, f32)> {
         .collect()
 }
 
-fn marker_named(h: &Harness<SoundApp>, name: &str) -> Option<soundcraft_model::MemoryLocation> {
+fn marker_named(h: &Harness<SoundApp>, name: &str) -> Option<orion_model::MemoryLocation> {
     h.state().engine.session().markers.iter().find(|m| m.name == name).cloned()
 }
 
@@ -8852,7 +8841,7 @@ fn the_main_lane_ends_above_the_marker_lane() {
 #[test]
 fn track_lane_adds_and_shows_track_markers() {
     use egui_kittest::kittest::NodeT;
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"count": 2})).unwrap();
     engine.session_mut().edit.rulers = vec!["markers".into()];
     engine.session_mut().edit.main_counter = TimeFormat::Samples;
@@ -9275,7 +9264,7 @@ fn the_frame_time_readout_shows_slow_frames_when_asked() {
 /// Middle dragging over a clip pans both axes without taking its edit gesture.
 #[test]
 fn middle_drag_pans_both_axes_without_editing_the_clip_or_selection() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.execute("track.new", &json!({"count": 20})).unwrap();
     let mut h = harness_with(engine);
     let tl = timeline(&h);
@@ -9430,7 +9419,7 @@ fn middle_pan_keeps_instrument_lane_and_shell_drop_routing() {
         h.step();
     }
 
-    let engine = soundcraft_engine::demo::demo_engine();
+    let engine = orion_engine::demo::demo_engine();
     let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
     let mut h = harness_with(engine);
     let tl = timeline(&h);
@@ -9563,7 +9552,7 @@ fn middle_pan_stops_at_release_before_later_motion() {
     h.step();
     // Craft UI admits the press first and defers subsequent pointer events to the next frame.
     h.step();
-    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll + soundcraft_time::to_samples(10.0 * spp));
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll + orion_time::to_samples(10.0 * spp));
     assert!(h.state().edit_layout.middle_pan.is_none());
 }
 
@@ -9591,12 +9580,12 @@ fn middle_pan_focus_round_trip_cancels_before_later_motion() {
 /// Undo while a tempo change is held ends the drag: letting go moves neither it nor one Undo brought back to its place.
 #[test]
 fn undo_while_a_tempo_change_is_held_ends_the_drag() {
-    let mut engine = soundcraft_engine::demo::demo_engine();
+    let mut engine = orion_engine::demo::demo_engine();
     engine.session_mut().edit.rulers = vec!["tempo".into()];
     engine.execute("event.tempo", &json!({"at": 96_000, "bpm": 150.0})).unwrap();
     engine.execute("event.tempo", &json!({"at": 288_000, "bpm": 90.0})).unwrap();
-    let tempos = |e: &soundcraft_engine::Engine| e.session().tempo.tempos().to_vec();
-    let at = |e: &soundcraft_engine::Engine, i: usize| e.session().tempo.tick_to_samples(tempos(e)[i].tick, e.session().sample_rate);
+    let tempos = |e: &orion_engine::Engine| e.session().tempo.tempos().to_vec();
+    let at = |e: &orion_engine::Engine, i: usize| e.session().tempo.tick_to_samples(tempos(e)[i].tick, e.session().sample_rate);
     let near = at(&engine, 1);
     let before = tempos(&engine);
     engine.execute("event.tempo_remove", &json!({"at": near})).unwrap();

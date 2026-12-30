@@ -3,14 +3,14 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.window = MainWindow::Mix;
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -243,7 +243,7 @@ fn a_chord_right_after_a_key_that_opens_the_controls_menu_stays_off_the_session(
 #[test]
 fn a_control_in_a_dock_columns_flyout_passes_the_chords() {
     use craft_behavior::dock::{Action, Permissions};
-    use soundcraft_ui_egui::docking::Panel;
+    use orion_ui_egui::docking::Panel;
     let mut h = harness();
     h.state_mut().run("window.edit", json!({})).unwrap();
     h.run_steps(4);

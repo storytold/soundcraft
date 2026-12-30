@@ -3,8 +3,8 @@
 use crate::SoundApp;
 use crate::localization::text;
 use egui::{Button, RichText, Slider, vec2};
+use orion_mix::downmix::{Downmix, OFF_DB};
 use serde_json::{Value, json};
-use soundcraft_mix::downmix::{Downmix, OFF_DB};
 
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_downmix;

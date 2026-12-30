@@ -1,7 +1,7 @@
 //! The scene and take of a field recording (View › Clip › Scene And Take), as recorders write them in a Wave file: the iXML
 //! chunk, or `sSCENE=` and `sTAKE=` lines in the description of the Broadcast chunk.
 
-use soundcraft_model::{Session, SourceId};
+use orion_model::{Session, SourceId};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 

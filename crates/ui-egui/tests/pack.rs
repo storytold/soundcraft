@@ -4,8 +4,8 @@
 use egui::{Event, PointerButton, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
     let pos = h.get_by_label(label).rect().center();
@@ -19,12 +19,12 @@ fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
 
 #[test]
 fn the_pack_is_offered_and_the_effects_it_replaces_are_not() {
-    soundcraft_engine::pack::use_pack(Vec::new());
-    soundcraft_clap_host::set_system_folders(false);
-    soundcraft_vst3_host::set_system_folders(false);
-    soundcraft_clap_host::scan();
-    soundcraft_vst3_host::scan();
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    orion_engine::pack::use_pack(Vec::new());
+    orion_clap_host::set_system_folders(false);
+    orion_vst3_host::set_system_folders(false);
+    orion_clap_host::scan();
+    orion_vst3_host::scan();
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name": "Voice"})).unwrap();
     app.run("edit.select", json!({"tracks": ["Voice"]})).unwrap();
     let listed = app.run("plugins.list", json!({})).unwrap().to_string();
@@ -32,14 +32,13 @@ fn the_pack_is_offered_and_the_effects_it_replaces_are_not() {
     assert!(listed.contains("\"relay\"") && listed.contains("\"dither\"") && listed.contains("\"sampler\""));
     // A session that has one still plays it.
     app.run("mix.insert", json!({"track": "Voice", "slot": 0, "plugin": "compressor"})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     click(&mut h, "AudioSuite");
     click(&mut h, "Built-in Plugins");

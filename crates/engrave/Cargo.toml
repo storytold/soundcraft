@@ -1,5 +1,5 @@
 [package]
-name = "soundcraft-engrave"
+name = "orion-engrave"
 description = "Engraves scores"
 version.workspace = true
 edition.workspace = true

@@ -235,12 +235,12 @@ pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samp
 mod tests {
     use super::{GainHit, GainLane, drawn_y, gain_y, hit, line_points};
     use egui::{Rect, pos2};
-    use soundcraft_model::{Clip, ClipId, Session, TrackId};
+    use orion_model::{Clip, ClipId, Session, TrackId};
 
     /// The demo's Kick track in the Clip Gain view, its clips replaced by `clips` (built from its first clip),
     /// at 10 samples per point from the session start.
     fn lane(clips: impl FnOnce(&Clip) -> Vec<Clip>) -> (Session, TrackId) {
-        let mut s = soundcraft_engine::demo::demo_engine().session().clone();
+        let mut s = orion_engine::demo::demo_engine().session().clone();
         let id = s.track_by_name("Kick").unwrap().id;
         let base = s.track(id).unwrap().clips()[0].clone();
         let t = s.track_mut(id).unwrap();

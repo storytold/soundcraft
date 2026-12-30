@@ -5,13 +5,13 @@ use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
@@ -27,7 +27,7 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
 
 /// A session of `n` tracks named T01, T02…, with T02 and T04 in the group "Pair".
 fn session(n: usize) -> SoundApp {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for i in 1..=n {
         app.run("track.new", json!({"name": format!("T{i:02}")})).unwrap();
     }

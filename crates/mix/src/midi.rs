@@ -154,7 +154,7 @@ pub(crate) fn schedule_notes(
             }
             for n0 in &sequence.notes {
                 // Only the note-on is left out: a drum muted while it sounds still ends.
-                if pass == 2 && (silent >> n0.pitch.min(127) & 1 == 1 || soundcraft_midi::is_muted(n0)) {
+                if pass == 2 && (silent >> n0.pitch.min(127) & 1 == 1 || orion_midi::is_muted(n0)) {
                     continue;
                 }
                 let mut n = *n0;
@@ -306,7 +306,7 @@ impl SampleSource for PoolSample {
 /// insert's source when it changed: a new response, a cleared one, or a new instance. The plugin
 /// works the response out here, so this belongs to [`MixEngine::sync`](crate::MixEngine::sync),
 /// which may allocate, and never to a render. Missing media plays no reverb.
-pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &soundcraft_model::Insert, s: &Session, external: bool) {
+pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &orion_model::Insert, s: &Session, external: bool) {
     let audio = want.sample.and_then(|id| s.pool.get(id));
     let same = match (slot.impulse.as_ref(), audio) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -331,7 +331,7 @@ pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &soundcraft_model::Inser
 
 /// Hands a strip's instrument the audio of its insert's sample source when it changed (a new
 /// sample, a cleared one, or a new instance). Missing media plays nothing.
-pub(crate) fn sync_sample(strip: &mut Strip, want: Option<&soundcraft_model::Insert>, s: &Session) {
+pub(crate) fn sync_sample(strip: &mut Strip, want: Option<&orion_model::Insert>, s: &Session) {
     let audio = want.and_then(|i| i.sample).and_then(|id| s.pool.get(id));
     let same = match (strip.sample.as_ref(), audio) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),

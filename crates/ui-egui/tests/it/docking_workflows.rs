@@ -1,11 +1,11 @@
 //! Real Edit/Mix panel workflows, persistence, and command ownership without OS windows.
 use egui::{Rect, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use orion_ui_egui::{MainWindow, Services, SoundApp, UiState, docking::Panel};
 use serde_json::json;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp, UiState, docking::Panel};
 
 pub(crate) fn harness(state: Option<UiState>, width: f32, scale: f32) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"name":"Voice"})).unwrap();
     if let Some(state) = state {
         app.ui = state;
@@ -13,7 +13,7 @@ pub(crate) fn harness(state: Option<UiState>, width: f32, scale: f32) -> Harness
     let mut h = Harness::builder()
         .with_size(vec2(width, 900.0))
         .with_pixels_per_point(scale)
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(&ui.ctx().clone());
@@ -54,7 +54,7 @@ fn move_float_close_reopen_reload_retains_transport_and_mixer_commands() {
     assert_eq!(reloaded.state().ui.docking.layout().panel_state(&Panel::Tracks), craft_behavior::dock::PanelState::Front);
     reloaded.get_by_label("Trim (F6)").click();
     reloaded.run_steps(3);
-    assert_eq!(reloaded.state().engine.session().edit.tool, soundcraft_model::Tool::Trim);
+    assert_eq!(reloaded.state().engine.session().edit.tool, orion_model::Tool::Trim);
     assert!(!reloaded.state().engine.transport.playing);
     let edit = serde_json::to_value(&reloaded.state().ui.docking).unwrap();
     reloaded.state_mut().ui.window = MainWindow::Mix;
@@ -163,7 +163,7 @@ fn docking_renders_edit_and_mix_default_floating_and_redocked() {
         for scale in [1.0, 2.0] {
             for window in [MainWindow::Edit, MainWindow::Mix] {
                 let mut h = harness(Some(UiState { window, ..Default::default() }), width, scale);
-                h.state_mut().engine = soundcraft_engine::demo::demo_engine();
+                h.state_mut().engine = orion_engine::demo::demo_engine();
                 for state in ["default", "floating", "redocked"] {
                     if state == "floating" {
                         h.state_mut().run("ui.dock", json!({"operation":"float","panel":"tracks","rect":[100,80,260,500]})).unwrap();
@@ -171,8 +171,8 @@ fn docking_renders_edit_and_mix_default_floating_and_redocked() {
                         h.state_mut().run("ui.dock", json!({"operation":"move","panel":"tracks","target":"canvas","zone":"left"})).unwrap();
                     }
                     h.run_steps(5);
-                    soundcraft_ui_egui::docking::validate(&h.state().ui.docking).unwrap();
-                    soundcraft_ui_egui::docking::validate(&h.state().ui.mix_docking).unwrap();
+                    orion_ui_egui::docking::validate(&h.state().ui.docking).unwrap();
+                    orion_ui_egui::docking::validate(&h.state().ui.mix_docking).unwrap();
                     if let Ok(directory) = std::env::var("CRAFT_UI_DOCKING_DIR") {
                         std::fs::create_dir_all(&directory).unwrap();
                         h.render().unwrap().save(format!("{directory}/sound-{window:?}-{width}-{scale}-{state}.png")).unwrap();
@@ -185,8 +185,8 @@ fn docking_renders_edit_and_mix_default_floating_and_redocked() {
 
 #[test]
 fn reset_is_enabled_and_resolves_in_native_and_in_window_menu_trees() {
-    use soundcraft_ui_egui::menus;
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    use orion_ui_egui::menus;
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     let path = "Window > Reset Panel Layout";
     let extra: Vec<_> = menus::UI_COMMANDS.iter().map(|(id, _, path, _)| (*path, *id)).collect();
     assert_eq!(menus::command_for_path(path, &extra).as_deref(), Some("ui.dock.reset"));
@@ -201,14 +201,14 @@ fn reset_is_enabled_and_resolves_in_native_and_in_window_menu_trees() {
 
 #[test]
 fn legacy_preferences_restore_the_theme_and_validate_default_docking() {
-    let mut value = serde_json::to_value(UiState { theme: soundcraft_ui_egui::theme::ThemeMode::Light, ..Default::default() }).unwrap();
+    let mut value = serde_json::to_value(UiState { theme: orion_ui_egui::theme::ThemeMode::Light, ..Default::default() }).unwrap();
     let object = value.as_object_mut().unwrap();
     object.remove("docking");
     object.remove("mix_docking");
     let restored: UiState = serde_json::from_value(value).unwrap();
-    assert_eq!(restored.theme, soundcraft_ui_egui::theme::ThemeMode::Light);
-    soundcraft_ui_egui::docking::validate(&restored.docking).unwrap();
-    soundcraft_ui_egui::docking::validate_mix(&restored.mix_docking).unwrap();
+    assert_eq!(restored.theme, orion_ui_egui::theme::ThemeMode::Light);
+    orion_ui_egui::docking::validate(&restored.docking).unwrap();
+    orion_ui_egui::docking::validate_mix(&restored.mix_docking).unwrap();
 }
 
 /// A floating window saved as one `{panels, active, rect}` group, as releases before the shared docking model wrote
@@ -218,7 +218,7 @@ fn a_floating_window_saved_in_the_one_group_shape_round_trips() {
     let mut settings = serde_json::to_value(UiState { show_midi_editor: true, ..Default::default() }).unwrap();
     settings["docking"]["layout"]["floating"] = json!([{"panels": ["memory", "history"], "active": 1, "rect": [300.0, 120.0, 420.0, 360.0]}]);
     let state: UiState = serde_json::from_value(settings).unwrap();
-    soundcraft_ui_egui::docking::validate(&state.docking).unwrap();
+    orion_ui_egui::docking::validate(&state.docking).unwrap();
     let floating = &state.docking.layout().floating;
     assert_eq!(floating.len(), 1);
     let groups = floating[0].groups();
@@ -265,7 +265,7 @@ fn panels_hidden_one_by_one_reopen_into_their_recorded_window() {
     let window = layout.floating.iter_mut().find(|window| window.contains(&Panel::Memory)).unwrap();
     let rect = window.rect;
     *window = Floating::single(window.id, vec![Panel::Memory, Panel::History], 0, rect);
-    state.docking = soundcraft_ui_egui::docking::Workspace::new(layout);
+    state.docking = orion_ui_egui::docking::Workspace::new(layout);
     state.docking.apply(Action::close(Panel::Memory), false, allow).unwrap();
     state.docking.apply(Action::close(Panel::History), false, allow).unwrap();
     let mut hidden = state.docking.hidden().to_vec();
@@ -274,7 +274,7 @@ fn panels_hidden_one_by_one_reopen_into_their_recorded_window() {
     // Only the outer hidden anchor retains a floating fallback, so the chain walk is required.
     own.floating = None;
     let own = own.clone();
-    state.docking = soundcraft_ui_egui::docking::Workspace::from_parts(state.docking.layout().clone(), hidden, state.docking.floated().to_vec());
+    state.docking = orion_ui_egui::docking::Workspace::from_parts(state.docking.layout().clone(), hidden, state.docking.floated().to_vec());
     assert_eq!(state.docking.layout().clone().restore(Panel::Memory, &own), Err(craft_behavior::dock::DockError::MissingTarget));
     state.show_memory_locations = false;
     state.show_undo_history = false;
@@ -290,5 +290,5 @@ fn panels_hidden_one_by_one_reopen_into_their_recorded_window() {
     assert!(window.contains(&Panel::History), "the hidden chain reopens History in Memory's window: {window:?}");
     assert_eq!(window.rect, rect);
     assert!(h.state().ui.show_memory_locations && h.state().ui.show_undo_history);
-    soundcraft_ui_egui::docking::validate(&h.state().ui.docking).unwrap();
+    orion_ui_egui::docking::validate(&h.state().ui.docking).unwrap();
 }

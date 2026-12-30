@@ -7,11 +7,11 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::{Value, json};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness(window: &str) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::Engine::default(), None, Services::default());
     for name in ["Kick", "Bass", "Voice"] {
         app.run("track.new", json!({"name": name})).unwrap();
         app.run("track.color", json!({"tracks": [name], "color": [40, 90, 200]})).unwrap();
@@ -19,7 +19,7 @@ fn harness(window: &str) -> Harness<'static, SoundApp> {
     app.run(window, json!({})).unwrap();
     app.engine.session_mut().edit.selected_tracks.clear();
     let mut h = Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(

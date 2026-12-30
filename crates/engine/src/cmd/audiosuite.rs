@@ -1,14 +1,14 @@
 //! AudioSuite-style offline processing of selected clips.
 use super::{CommandSpec, bad, clip_ids_param, has_selection, range_param, str_param, tracks_param};
-use soundcraft_time::Range;
+use orion_time::Range;
 
 use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
-use serde_json::{Value, json};
-use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampSelection};
+use orion_dsp::offline::{SpeedRampChange, SpeedRampSelection};
 #[cfg(test)]
-use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, ClipId, TrackId, TrackKind};
+use orion_model::FileFormat;
+use orion_model::{Clip, ClipContent, ClipId, TrackId, TrackKind};
+use serde_json::{Value, json};
 
 mod insert;
 
@@ -42,7 +42,7 @@ fn growth(name: &str, ratio: f64, semitones: f32, sr: f64, to: u32, selection: S
 fn frame_limit(name: &str, ratio: f64, semitones: f32, sr: f64, to: u32, selection: SpeedRampSelection) -> usize {
     match name {
         "time_stretch" | "pitch_shift" | "varispeed" | "speed_ramp" => {
-            (soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES as f64 / growth(name, ratio, semitones, sr, to, selection)) as usize
+            (orion_dsp::offline::MAX_OFFLINE_SAMPLES as f64 / growth(name, ratio, semitones, sr, to, selection)) as usize
         }
         _ => usize::MAX,
     }
@@ -57,7 +57,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         .map(|o| o.iter().filter_map(|(k, v)| v.as_f64().filter(|x| x.is_finite()).map(|x| (k.clone(), x as f32))).collect())
         .unwrap_or_default();
     let get = |k: &str, d: f32| params.iter().find(|(n, _)| n == k).map_or(d, |(_, v)| *v);
-    let known = soundcraft_dsp::plugin_info(&name).is_some()
+    let known = orion_dsp::plugin_info(&name).is_some()
         || matches!(
             name.as_str(),
             "normalize"
@@ -71,13 +71,13 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
                 | "speed_ramp"
                 | "dc_offset_removal"
         );
-    if !known && soundcraft_mix::is_third_party(&name) {
+    if !known && orion_mix::is_third_party(&name) {
         return Err(bad("audiosuite.process", format!("`{name}` is a hosted plugin: put it on an insert and run audiosuite.insert")));
     }
     if !known {
         return Err(bad("audiosuite.process", format!("unknown process `{name}`")));
     }
-    if soundcraft_dsp::is_generator(&name) && p.get("clips").is_none() && p.get("clip").is_none() {
+    if orion_dsp::is_generator(&name) && p.get("clips").is_none() && p.get("clip").is_none() {
         let r = range_param(e, "audiosuite.process", p)?;
         if !r.is_empty() {
             return generate(e, p, &name, &params, r);
@@ -103,14 +103,14 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     // the command (and undo holds it), so cap the total output across clips, not just each one.
     // (pitch_shift resamples its stretched result back to the input length)
     let grows = if name == "pitch_shift" { 1.0 } else { growth(&name, ratio, semitones, sr.as_f64(), to, selection).max(1.0) };
-    let mut budget = soundcraft_mix::MAX_RENDER_SAMPLES;
+    let mut budget = orion_mix::MAX_RENDER_SAMPLES;
     for id in &ids {
         let Some((track, clip)) = e.session().find_clip(*id) else { continue };
         if !clip.is_audio() {
             continue;
         }
         // A generator doesn't use the clip's audio.
-        if !soundcraft_dsp::is_generator(&name) {
+        if !orion_dsp::is_generator(&name) {
             crate::io::refuse_missing_clip(e.session(), "audiosuite.process", clip)?;
         }
         let channels = e.session().track(track).map_or(1, |t| t.channels()).max(1);
@@ -154,7 +154,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             e.session()
         };
-        let mut audio = crate::io::render_track_checked(render_session, track, rendered, &clip.name, soundcraft_mix::render_clips)?;
+        let mut audio = crate::io::render_track_checked(render_session, track, rendered, &clip.name, orion_mix::render_clips)?;
         let srf = sr.as_f64() as f32;
         let out: Vec<Vec<f32>> = match name.as_str() {
             "normalize" => {
@@ -162,22 +162,22 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
                 audio
             }
             "reverse" => {
-                soundcraft_dsp::offline::reverse(&mut audio);
+                orion_dsp::offline::reverse(&mut audio);
                 audio
             }
             "invert" => {
-                soundcraft_dsp::offline::invert(&mut audio);
+                orion_dsp::offline::invert(&mut audio);
                 audio
             }
-            "gain" if soundcraft_dsp::plugin_info("gain").is_none() || params.iter().any(|(k, _)| k == "db") => {
-                soundcraft_dsp::offline::gain(&mut audio, get("db", 0.0));
+            "gain" if orion_dsp::plugin_info("gain").is_none() || params.iter().any(|(k, _)| k == "db") => {
+                orion_dsp::offline::gain(&mut audio, get("db", 0.0));
                 audio
             }
             "duplicate" => audio,
-            "time_stretch" => soundcraft_dsp::offline::time_stretch(&audio, ratio, srf),
-            "pitch_shift" => soundcraft_dsp::offline::pitch_shift(&audio, semitones, srf),
-            "varispeed" => soundcraft_dsp::offline::resample(&audio, sr.hz(), to),
-            "speed_ramp" => soundcraft_dsp::offline::speed_ramp(&audio, change, selection, fades),
+            "time_stretch" => orion_dsp::offline::time_stretch(&audio, ratio, srf),
+            "pitch_shift" => orion_dsp::offline::pitch_shift(&audio, semitones, srf),
+            "varispeed" => orion_dsp::offline::resample(&audio, sr.hz(), to),
+            "speed_ramp" => orion_dsp::offline::speed_ramp(&audio, change, selection, fades),
             plugin => {
                 apply(plugin, &params, &mut audio, srf)?;
                 audio
@@ -197,7 +197,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
 /// Default Handle Length): not where the process moves the sound in time, nor for a clip that is stretched.
 fn handles(e: &Engine, clip: &Clip, process: &str) -> [i64; 2] {
     let ClipContent::Audio { source, offset } = clip.content else { return [0; 2] };
-    let moves = matches!(process, "reverse" | "time_stretch" | "varispeed" | "speed_ramp") || soundcraft_dsp::is_generator(process);
+    let moves = matches!(process, "reverse" | "time_stretch" | "varispeed" | "speed_ramp") || orion_dsp::is_generator(process);
     if moves || clip.stretch != 1.0 {
         return [0; 2];
     }
@@ -207,7 +207,7 @@ fn handles(e: &Engine, clip: &Clip, process: &str) -> [i64; 2] {
         _ => return [0; 2],
     };
     let Some(audio) = e.session().pool.get(source) else { return [0; 2] };
-    let after = i64::try_from(soundcraft_mix::source_frames(audio)).unwrap_or(i64::MAX).saturating_sub(offset.saturating_add(clip.length));
+    let after = i64::try_from(orion_mix::source_frames(audio)).unwrap_or(i64::MAX).saturating_sub(offset.saturating_add(clip.length));
     // The clip can't start before the session does while it is rendered.
     [most.min(offset).min(clip.start).max(0), most.min(after).max(0)]
 }
@@ -215,14 +215,14 @@ fn handles(e: &Engine, clip: &Clip, process: &str) -> [i64; 2] {
 /// Brings the clip's own peak to `target_db`; the handles at the ends of `audio` follow, whatever their peaks are.
 fn normalize_clip(audio: &mut [Vec<f32>], target_db: f32, [before, after]: [i64; 2]) {
     if [before, after] == [0; 2] {
-        soundcraft_dsp::offline::normalize(audio, target_db, false);
+        orion_dsp::offline::normalize(audio, target_db, false);
         return;
     }
     let [before, after] = [before, after].map(|n| usize::try_from(n).unwrap_or(0));
     let own = audio.iter().flat_map(|c| c.get(before..c.len().saturating_sub(after)).unwrap_or_default());
     let peak = own.fold(0.0f32, |p, v| p.max(v.abs()));
     if peak > 0.0 {
-        soundcraft_dsp::offline::gain(audio, target_db - 20.0 * peak.log10());
+        orion_dsp::offline::gain(audio, target_db - 20.0 * peak.log10());
     }
 }
 
@@ -279,7 +279,7 @@ fn replace_with_handles(
 fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: Range) -> Result<Value> {
     let sr = e.session().sample_rate;
     let tracks = tracks_param(e, "audiosuite.process", p)?;
-    let mut budget = soundcraft_mix::MAX_RENDER_SAMPLES;
+    let mut budget = orion_mix::MAX_RENDER_SAMPLES;
     // Refuse before generating anything, rather than cut the clip short.
     for t in tracks.iter().filter_map(|t| e.session().track(*t)).filter(|t| t.kind == TrackKind::Audio) {
         let channels = t.channels().max(1);
@@ -314,12 +314,12 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
 
 /// Run plugin `id` with `params` over `audio`, in place.
 fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32) -> Result<()> {
-    let Some(mut pl) = soundcraft_dsp::create(id) else { return Err(bad("audiosuite.process", format!("cannot create `{id}`"))) };
+    let Some(mut pl) = orion_dsp::create(id) else { return Err(bad("audiosuite.process", format!("cannot create `{id}`"))) };
     pl.prepare(srf, 1024, audio.len().max(1));
     for (k, v) in params {
         pl.set_param(k, *v);
     }
-    soundcraft_dsp::offline::apply_plugin(audio, pl.as_mut(), srf);
+    orion_dsp::offline::apply_plugin(audio, pl.as_mut(), srf);
     Ok(())
 }
 
@@ -332,9 +332,9 @@ fn short(n: &str) -> String {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{ChannelFormat, Session, TrackKind};
+    use orion_model::{ChannelFormat, Session, TrackKind};
 
-    fn gained_clip() -> (crate::Engine, soundcraft_model::ClipId) {
+    fn gained_clip() -> (crate::Engine, orion_model::ClipId) {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 64]] };
@@ -386,7 +386,7 @@ mod tests {
             [("gain", json!({"db": 0.0})), ("time_stretch", json!({"ratio": 1.0})), ("varispeed", json!({"speed": 1.0})), ("eq_7band", json!({}))]
         {
             let (mut e, id) = gained_clip();
-            let heard = |e: &crate::Engine| soundcraft_mix::render_clips(e.session(), e.session().tracks[0].id, Range::new(0, 64)).remove(0);
+            let heard = |e: &crate::Engine| orion_mix::render_clips(e.session(), e.session().tracks[0].id, Range::new(0, 64)).remove(0);
             let before = heard(&e);
             assert!(before[0] < 0.3 && before[40] < 0.1, "the gain and its envelope are heard: {} {}", before[0], before[40]);
             e.execute("audiosuite.process", &json!({"process": process, "params": params, "clips": [id.0]})).unwrap();
@@ -518,7 +518,7 @@ mod tests {
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 64]] };
         let src = crate::io::add_source(&mut s, "tone", buf, None, FileFormat::Wav);
         // Three clips each within the per-clip limit whose results together exceed the budget.
-        let len = (soundcraft_mix::MAX_RENDER_SAMPLES / 3 + 1) as i64;
+        let len = (orion_mix::MAX_RENDER_SAMPLES / 3 + 1) as i64;
         let ids: Vec<u64> = (0..3)
             .map(|k| {
                 let id = s.new_clip_id();
@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(e.session().tracks[0].clips().len(), 1, "one track generates one clip");
         // Two distinct tracks over the total budget are refused (MAX_RENDER_SAMPLES is f32 samples
         // across all channels; a single track over the limit is already refused per-track).
-        let len = (soundcraft_mix::MAX_RENDER_SAMPLES as i64) / 3 * 2;
+        let len = (orion_mix::MAX_RENDER_SAMPLES as i64) / 3 * 2;
         let out = e.execute(
             "audiosuite.process",
             &serde_json::json!({"process": "signal_generator", "tracks": [t[0], t[1]], "params": {"freq": 440.0}, "start": 0, "end": len}),

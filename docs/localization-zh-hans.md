@@ -1,6 +1,6 @@
 # Simplified Chinese UI
 
-SoundCraft's interface can be shown in **简体中文**. The catalog is compiled into the binary
+Orion-Studio's interface can be shown in **简体中文**. The catalog is compiled into the binary
 (`crates/ui-egui/locales/zh-Hans/mod.rs`), so there is nothing to install and no locale files to
 find at run time. It covers the strings the UI looks up literally — menu items
 and path segments, command labels, dialogs, window titles, tooltips, status-bar and accessibility
@@ -20,7 +20,7 @@ immediately — menus, panels, dialogs and window titles switch on the next fram
 Without the window, use the command:
 
 ```sh
-soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'
+orion-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'
 ```
 
 `ui.language` with no parameter reports the current language (`{"language":"en"}`), and an unknown
@@ -45,7 +45,7 @@ Engine error messages stay English: a half-translated diagnostic is worse than a
 | `crates/ui-egui/src/i18n/zh-hans.tsv` | the translator-facing catalog: `context<TAB>English<TAB>translation`, escapes `\n`, `\t`, `\\` |
 | `crates/ui-egui/locales/zh-Hans/mod.rs` | generated from the TSV; the UI reads this |
 | `docs/i18n/tools/gen_zh_hans_locale.py` | regenerates the module (`--check` fails when stale) |
-| `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | web-only Han font subset, OFL-1.1 |
+| `assets/fonts/NotoSansSC-OrionSubset.ttf` | web-only Han font subset, OFL-1.1 |
 | `docs/i18n/tools/subset_web_font.py` | regenerates the subset from the catalog's glyphs |
 
 ## Editing translations
@@ -53,14 +53,14 @@ Engine error messages stay English: a half-translated diagnostic is worse than a
 ```sh
 # 1. edit crates/ui-egui/src/i18n/zh-hans.tsv (one row per string)
 python3 docs/i18n/tools/gen_zh_hans_locale.py   # 2. regenerate the module
-cargo test -p soundcraft-ui-egui --lib          # 3. catalog and font tests
+cargo test -p orion-ui-egui --lib          # 3. catalog and font tests
 ```
 
 Keep the English placeholders (`{name}`, `{}`, `{ms:.1}`) exactly as they are: a test compares them.
 Rows are keyed by the English source, so rewording English text requires updating the row with it.
 `@plural` rows pair `singular|plural` on one row because Chinese has no plural inflection.
 
-Look the result up, don't guess: `cargo run -p soundcraft-ui-egui --example ui_shot -- out.png` with a
+Look the result up, don't guess: `cargo run -p orion-ui-egui --example ui_shot -- out.png` with a
 script that sets the language, then read the PNG (and the accessibility tree) before claiming a
 screen is right.
 

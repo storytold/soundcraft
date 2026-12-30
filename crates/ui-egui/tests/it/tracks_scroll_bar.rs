@@ -1,7 +1,7 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, pos2, vec2};
 use egui_kittest::Harness;
+use orion_ui_egui::{Services, SoundApp, theme::Tokens};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, theme::Tokens};
 
 /// Feed one harness frame through the raw-input hook before stepping, so scripted input reaches the app.
 fn step(h: &mut Harness<'_, SoundApp>) {
@@ -38,16 +38,15 @@ fn first_row(h: &Harness<'_, SoundApp>) -> Rect {
 
 #[test]
 fn the_tracks_gutter_pages_a_long_list() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.run("track.new", json!({"count": 60})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
     for _ in 0..6 {
         step(&mut h);
     }

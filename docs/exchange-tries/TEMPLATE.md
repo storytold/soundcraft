@@ -1,9 +1,9 @@
-# <Program and version> to SoundCraft (or SoundCraft to <program and version>)
+# <Program and version> to Orion-Studio (or Orion-Studio to <program and version>)
 
 | | |
 |---|---|
 | Date | |
-| SoundCraft | version or commit |
+| Orion-Studio | version or commit |
 | System | Windows, macOS or Linux, and its version |
 | File | AAF or OMF, audio inside or separate, sample rate, bit depth |
 | Export settings | what was picked in the export window |

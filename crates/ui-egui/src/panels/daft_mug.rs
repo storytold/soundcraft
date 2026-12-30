@@ -20,9 +20,9 @@ mod wave;
 
 use super::{SoundApp, Ui, json};
 use egui::{Align2, Color32, Rect, Vec2, pos2, vec2};
-use soundcraft_dsp::plugins::daft_mug::{INFO, Live, PADS, live, pad_param};
-use soundcraft_mix::pads::Pads;
-use soundcraft_model::{Insert, SourceAudio, TrackId};
+use orion_dsp::plugins::daft_mug::{INFO, Live, PADS, live, pad_param};
+use orion_mix::pads::Pads;
+use orion_model::{Insert, SourceAudio, TrackId};
 use std::collections::HashMap;
 use std::sync::Arc;
 use style::{DIM, INK, Look, tinted};
@@ -272,7 +272,7 @@ fn learn(app: &mut SoundApp, cx: &Cx<'_>) {
     let Some((pad, note)) = cx.live.as_ref().and_then(|l| l.take_learned()) else { return };
     if let Some(p) = pad_param(pad, "note") {
         let _ = app.run("mix.instrument_param", json!({"track": cx.tid.0, "param": p.id, "value": note}));
-        app.ui.say(crate::localized_format!("Pad {pad} plays on {note}", pad = pad + 1, note = soundcraft_midi::note_name(note)));
+        app.ui.say(crate::localized_format!("Pad {pad} plays on {note}", pad = pad + 1, note = orion_midi::note_name(note)));
     }
 }
 
@@ -319,14 +319,14 @@ fn status(app: &SoundApp, ui: &Ui, cx: &Cx<'_>, view: &mut View, r: Rect) {
         view.use_ = Use {
             at: Some(now),
             samples: ids.into_iter().filter_map(|s| session.pool.get(s)).map(|a| bytes(a)).sum(),
-            process: soundcraft_mix::process_memory().unwrap_or(0),
+            process: orion_mix::process_memory().unwrap_or(0),
         };
     }
     let p = ui.painter();
     p.rect_filled(r, 0.0, style::black(0.45));
     let voices: u32 = cx.live.as_ref().map_or(0, |l| (0..PADS).map(|i| l.pad(i).0).sum());
     let most = cx.shared("global_maxvoices").round();
-    let (first, last) = (soundcraft_midi::note_name(36), soundcraft_midi::note_name(51));
+    let (first, last) = (orion_midi::note_name(36), orion_midi::note_name(51));
     let left = [
         crate::localized_format!("Voices: {n} / {most}", n = voices, most = most),
         crate::localized_format!("Pad chosen: {n}", n = cx.pad + 1),
@@ -417,7 +417,7 @@ impl SoundApp {
 
     /// The first pad with nothing in it, when the track's instrument is a Daft Mug.
     pub(crate) fn free_pad(&self, track: TrackId) -> Option<usize> {
-        let ins = self.engine.session().track(track)?.instrument.as_ref().filter(|i| soundcraft_mix::pads::has_pads(i))?;
+        let ins = self.engine.session().track(track)?.instrument.as_ref().filter(|i| orion_mix::pads::has_pads(i))?;
         Some(Pads::read(ins).0.iter().position(|p| p.source.is_none()).unwrap_or(0))
     }
 
@@ -425,7 +425,7 @@ impl SoundApp {
     pub(crate) fn load_pads(&mut self, track: TrackId, pad: usize, paths: &[String]) {
         match self.run("mix.pad_load", json!({"track": track.0, "pad": pad + 1, "paths": paths})) {
             Ok(_) => {
-                self.show_plugin_window((track, soundcraft_mix::INSTRUMENT_SLOT), false);
+                self.show_plugin_window((track, orion_mix::INSTRUMENT_SLOT), false);
                 if let Some(v) = self.daft_mug.views.get_mut(&track) {
                     v.pad = pad;
                 }

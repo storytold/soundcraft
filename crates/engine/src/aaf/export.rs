@@ -9,9 +9,9 @@ use crate::{Engine, EngineError, Result};
 use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, Source};
 use craft_aaf::{Identity, Report};
 use craft_time::{FrameRate, Tick};
-use soundcraft_mix::source_span;
-use soundcraft_model::{Clip, ClipContent, FadeShape, Session, SourceId, Track, TrackId, TrackKind};
-use soundcraft_time::{Range, Samples};
+use orion_mix::source_span;
+use orion_model::{Clip, ClipContent, FadeShape, Session, SourceId, Track, TrackId, TrackKind};
+use orion_time::{Range, Samples};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -168,7 +168,7 @@ fn pcm(audio: &[f32]) -> Vec<u8> {
 
 /// Whether `clip` can be written as a part of its recording.
 fn as_recorded(s: &Session, clip: &Clip) -> bool {
-    clip.source().is_some_and(|c| s.pool.get(c).is_some()) && soundcraft_mix::plays_as_recorded(s, clip)
+    clip.source().is_some_and(|c| s.pool.get(c).is_some()) && orion_mix::plays_as_recorded(s, clip)
 }
 
 fn heard(t: &Track) -> impl Iterator<Item = &Clip> {
@@ -187,7 +187,7 @@ impl Export<'_> {
         let mut ranges: HashMap<SourceId, Vec<Range>> = HashMap::new();
         for c in tracks.iter().flat_map(|t| heard(t)).filter(|c| as_recorded(s, c)) {
             if let ClipContent::Audio { source, offset } = c.content {
-                let end = s.pool.get(source).map_or(0, |a| i64::try_from(soundcraft_mix::source_frames(a)).unwrap_or(0));
+                let end = s.pool.get(source).map_or(0, |a| i64::try_from(orion_mix::source_frames(a)).unwrap_or(0));
                 let range = Range::new((offset - around).max(0), (offset + c.length + around).min(end).max(offset + c.length));
                 ranges.entry(source).or_default().push(range);
             }
@@ -220,7 +220,7 @@ impl Export<'_> {
                     clips.for_each(|c| (c.fade_in.len, c.fade_out.len) = (0, 0));
                     plain
                 });
-                let audio = soundcraft_mix::render_one_clip(plain, t.id, c.id, c.range());
+                let audio = orion_mix::render_one_clip(plain, t.id, c.id, c.range());
                 let channels = audio.len();
                 let first = self.add(&c.name, audio);
                 self.rendered.insert(c.id.0, (first, channels));
@@ -410,8 +410,8 @@ impl Export<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orion_model::Fade;
     use serde_json::json;
-    use soundcraft_model::Fade;
 
     const RATE: usize = 48_000;
 
@@ -430,8 +430,8 @@ mod tests {
         s.timecode_start = 3600 * RATE as i64;
         let ramp = |n: usize, k: f32| (0..n).map(|i| (i as f32 / RATE as f32 * 0.05 + k).fract() * 0.5).collect::<Vec<f32>>();
         let audio = |channels: Vec<Vec<f32>>| craft_audio::AudioBuffer { sample_rate: RATE as u32, channels };
-        let two = crate::io::add_source(s, "Take", audio(vec![ramp(10 * RATE, 0.0), ramp(10 * RATE, 0.3)]), None, soundcraft_model::FileFormat::Wav);
-        let one = crate::io::add_source(s, "Voice", audio(vec![ramp(4 * RATE, 0.1)]), None, soundcraft_model::FileFormat::Wav);
+        let two = crate::io::add_source(s, "Take", audio(vec![ramp(10 * RATE, 0.0), ramp(10 * RATE, 0.3)]), None, orion_model::FileFormat::Wav);
+        let one = crate::io::add_source(s, "Voice", audio(vec![ramp(4 * RATE, 0.1)]), None, orion_model::FileFormat::Wav);
         let clip = |s: &mut Session, name: &str, source, offset, start, length| {
             let id = s.new_clip_id();
             Clip::audio(id, name, source, offset, start, length)

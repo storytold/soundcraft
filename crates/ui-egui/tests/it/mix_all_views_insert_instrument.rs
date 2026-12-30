@@ -4,13 +4,13 @@
 
 use egui::vec2;
 use egui_kittest::kittest::Queryable;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// An instrument in an insert, as a session loaded from a file can hold one (`mix.insert` refuses to put one there).
-fn instrument_in_insert(engine: &mut soundcraft_engine::Engine, track: soundcraft_model::TrackId, slot: usize) {
-    let mut insert = soundcraft_model::Insert::new("sampler");
-    for p in soundcraft_dsp::plugin_info("sampler").map_or(&[][..], |i| i.params) {
+fn instrument_in_insert(engine: &mut orion_engine::Engine, track: orion_model::TrackId, slot: usize) {
+    let mut insert = orion_model::Insert::new("sampler");
+    for p in orion_dsp::plugin_info("sampler").map_or(&[][..], |i| i.params) {
         insert.params.insert(p.id.to_string(), p.default);
     }
     engine.session_mut().track_mut(track).unwrap().mixer.inserts[slot] = Some(insert);
@@ -18,7 +18,7 @@ fn instrument_in_insert(engine: &mut soundcraft_engine::Engine, track: soundcraf
 
 #[test]
 fn an_insert_instrument_shown_twice_is_two_controls() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let vox = engine.session().tracks[0].id;
     instrument_in_insert(&mut engine, vox, 0);
@@ -26,7 +26,7 @@ fn an_insert_instrument_shown_twice_is_two_controls() {
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "all"})).unwrap();
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -48,7 +48,7 @@ fn an_insert_instrument_shown_twice_is_two_controls() {
 /// Instruments again later doesn't pull the focus over to that copy.
 #[test]
 fn closing_a_window_opened_from_a_hidden_copy_focuses_the_copy_shown() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let vox = engine.session().tracks[0].id;
     instrument_in_insert(&mut engine, vox, 0);
@@ -56,7 +56,7 @@ fn closing_a_window_opened_from_a_hidden_copy_focuses_the_copy_shown() {
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "all"})).unwrap();
     let mut h = egui_kittest::Harness::builder()
-        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_context_setup(orion_ui_egui::framework::install_headless)
         .with_size(vec2(1600.0, 1000.0))
         .build_ui_state(
             |ui, app: &mut SoundApp| {

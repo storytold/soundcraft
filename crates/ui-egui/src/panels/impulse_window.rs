@@ -7,8 +7,8 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use orion_model::{Insert, TrackId};
 use serde_json::json;
-use soundcraft_model::{Insert, TrackId};
 use std::path::Path;
 
 /// The built-in IR Reverb's plugin id.
@@ -126,7 +126,7 @@ fn step(app: &mut SoundApp, tid: TrackId, slot: usize, by: i64) {
 
 /// The share of the response that the Length parameter of `ins` lets through, 0 to 1.
 pub fn heard_share(ins: &Insert) -> f32 {
-    let default = soundcraft_dsp::plugin_info(REVERB).and_then(|i| i.param("length")).map_or(100.0, |p| p.default);
+    let default = orion_dsp::plugin_info(REVERB).and_then(|i| i.param("length")).map_or(100.0, |p| p.default);
     (ins.params.get("length").copied().unwrap_or(default) / 100.0).clamp(0.0, 1.0)
 }
 
@@ -142,7 +142,7 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
         p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an impulse response here"), regular(12.0), t.text_dim);
         return;
     };
-    let played = (f64::from(audio.buffer.sample_rate) * f64::from(soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS)) as usize;
+    let played = (f64::from(audio.buffer.sample_rate) * f64::from(orion_dsp::plugins::convolution::MAX_IMPULSE_SECONDS)) as usize;
     let frames = audio.frames().clamp(1, played.max(1));
     crate::sampler_window::waveform(&p, r, audio, frames, t.text.gamma_multiply(0.8));
     let cut = r.min.x + r.width() * heard_share(ins);

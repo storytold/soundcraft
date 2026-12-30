@@ -2,11 +2,11 @@
 
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
+use orion_mix::downmix::{Downmix, Fold};
+use orion_model::FileFormat;
+use orion_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
+use orion_time::{Range, SampleRate, Samples};
 use serde_json::{Value, json};
-use soundcraft_mix::downmix::{Downmix, Fold};
-use soundcraft_model::FileFormat;
-use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
-use soundcraft_time::{Range, SampleRate, Samples};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,7 +77,7 @@ pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_strippe
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
 //
 // Every file a command names by path is read and written through the helpers below, so the
-// automation roots (`crate::file_access`, `soundcraft-cli mcp --automation-read-root` and
+// automation roots (`crate::file_access`, `orion-cli mcp --automation-read-root` and
 // `--automation-write-root`) are checked in one place. A test in `file_access` keeps the rest of
 // the engine from calling `std::fs` itself. Audio is decoded into the session's pool the moment it
 // enters it (import, open, sampler load), so playback and bounce read nothing from disk and
@@ -220,7 +220,7 @@ fn utf8(path: &Path, bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
-/// The largest session (`.scraft`) SoundCraft opens or saves. A session is read whole and parsed
+/// The largest session (`.scraft`) Orion-Studio opens or saves. A session is read whole and parsed
 /// in one go, so a larger one is refused by its size before it is read, and never written (it
 /// could not be opened again); real sessions are far smaller.
 pub const MAX_SESSION_BYTES: u64 = 256 << 20;
@@ -615,7 +615,7 @@ impl PreviewSource {
     pub fn decoder(
         self,
         wanted: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> std::result::Result<(craft_audio::Decoder<'static>, soundcraft_model::ChannelFormat), String> {
+    ) -> std::result::Result<(craft_audio::Decoder<'static>, orion_model::ChannelFormat), String> {
         let ext = self.path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
         let left_online = || format!("{}: {LEFT_ONLINE}", self.path.display());
         let file = match self.file {
@@ -889,7 +889,7 @@ pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: 
     let len = (info.duration * sr).round();
     let len = if len.is_finite() { (len as Samples).clamp(1, sr as Samples * 3600 * 48) } else { 1 };
     let vid = SourceId(s.alloc());
-    s.videos.push(soundcraft_model::VideoSource {
+    s.videos.push(orion_model::VideoSource {
         id: vid,
         name: Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("movie").to_string(),
         path: abs,
@@ -941,7 +941,7 @@ pub struct Bounce {
     destination: PathBuf,
     requested_path: PathBuf,
     replace: bool,
-    /// See [`soundcraft_mix::RangeRender::set_stem`].
+    /// See [`orion_mix::RangeRender::set_stem`].
     stem: bool,
     write_roots: Option<Arc<crate::file_access::AutomationRoots>>,
     range: Range,
@@ -949,7 +949,7 @@ pub struct Bounce {
     frames: usize,
     source_frames: usize,
     /// Converts one folded render block at a time; reset between normalization passes.
-    conversion: Option<soundcraft_dsp::offline::StreamResampler>,
+    conversion: Option<orion_dsp::offline::StreamResampler>,
     delivered_at: usize,
     bus: Option<BusId>,
     fold: Option<Fold>,
@@ -961,16 +961,16 @@ pub struct Bounce {
     /// The normalization gain applied (dB) and what a loudness target came to.
     gain_db: f32,
     outcome: Option<LoudnessOutcome>,
-    render: soundcraft_mix::RangeRender,
+    render: orion_mix::RangeRender,
     block: Vec<Vec<f32>>,
     done: usize,
     gain: f32,
     peak: f32,
-    meter: soundcraft_dsp::meter::LoudnessMeter,
+    meter: orion_dsp::meter::LoudnessMeter,
     /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
-    reads: Vec<(soundcraft_model::SourceId, u64)>,
+    reads: Vec<(orion_model::SourceId, u64)>,
     /// The plugins that dropped out in a pass already done.
     failed_plugins: Vec<FailedPlugin>,
     /// The audio that is missing from the passes already done.
@@ -1100,10 +1100,10 @@ impl Bounce {
         let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
         // Literal ranges can bypass the command parser. Do not allow an invalid window to
         // become a zero-length render or leave no headroom for the render's latency tail.
-        if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
+        if r.start < -orion_time::MAX_POSITION || r.end > orion_time::MAX_POSITION || r.end < r.start {
             return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
         }
-        if soundcraft_mix::uses_hardware(&s) {
+        if orion_mix::uses_hardware(&s) {
             return Err(bad("RELAY plays through outboard hardware: bounce the mix in real time in the app, or bypass RELAY"));
         }
         let (source_frames, frames, channels) = bounce_plan(&s, r, to, bus, sample_rate)?;
@@ -1121,7 +1121,7 @@ impl Bounce {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
         }
         let converting = sample_rate != s.sample_rate;
-        let conversion = converting.then(|| soundcraft_dsp::offline::StreamResampler::new(channels, s.sample_rate.hz(), sample_rate.hz()));
+        let conversion = converting.then(|| orion_dsp::offline::StreamResampler::new(channels, s.sample_rate.hz(), sample_rate.hz()));
         // Broadcast Wave stores the timeline stamp in samples at the file's delivery rate.
         let mut opts = opts.clone();
         opts.bwf.get_or_insert_with(|| time_stamp(&s, r.start, sample_rate));
@@ -1133,13 +1133,13 @@ impl Bounce {
             Ok(enc)
         })()
         .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
-        let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
-        let reads = soundcraft_mix::read_failures_by_source(&s);
-        let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
+        let render = orion_mix::RangeRender::new(&s, bus, r, 1024);
+        let reads = orion_mix::read_failures_by_source(&s);
+        let mut meter = orion_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
         // The BS.1770 weights of the bounced format's speakers, the same rule the live meter uses. The
         // meter's own guess goes by channel count alone. Ambisonics has no speakers: all count 1.
         for (c, sp) in fmt.speakers().iter().enumerate().take(channels) {
-            meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
+            meter.set_channel_weight(c, orion_mix::loudness_weight(*sp));
         }
         Ok(Bounce {
             session: s,
@@ -1258,7 +1258,7 @@ impl Bounce {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold.as_ref(), if self.conversion.is_some() { 1.0 } else { self.gain });
-                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+                    if orion_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
                         return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.destination.display())));
                     }
                     self.done += n;
@@ -1289,27 +1289,24 @@ impl Bounce {
                     }
                     self.gain = match self.loudness {
                         Some(t) => self.loudness_gain(t),
-                        None if self.peak > 0.0 => soundcraft_dsp::db_to_gain(-0.1) / self.peak,
+                        None if self.peak > 0.0 => orion_dsp::db_to_gain(-0.1) / self.peak,
                         None => 1.0,
                     };
                     if self.normalize {
-                        self.gain_db = soundcraft_dsp::gain_to_db(self.gain);
+                        self.gain_db = orion_dsp::gain_to_db(self.gain);
                     }
                     self.meter.reset();
                     self.peak = 0.0;
                     self.done = 0;
                     self.delivered_at = 0;
                     self.measuring = false;
-                    self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    self.render = orion_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
                     if self.stem {
                         self.render.set_stem();
                     }
                     if self.conversion.is_some() {
-                        self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
-                            self.block.len(),
-                            self.session.sample_rate.hz(),
-                            self.sample_rate.hz(),
-                        ));
+                        self.conversion =
+                            Some(orion_dsp::offline::StreamResampler::new(self.block.len(), self.session.sample_rate.hz(), self.sample_rate.hz()));
                     }
                 }
             }
@@ -1322,7 +1319,7 @@ impl Bounce {
     /// What the first pass sees of one delivered block: its peak and, for a loudness target, the
     /// meter's input.
     fn measure_block(&mut self, n: usize) {
-        self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+        self.peak = self.peak.max(orion_dsp::offline::peak(&self.block));
         if self.loudness.is_some() && n != 0 {
             self.meter.process(&self.block, n);
         }
@@ -1335,14 +1332,14 @@ impl Bounce {
         // clears what the flush fed).
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
-        if lufs <= soundcraft_dsp::MIN_DB {
+        if lufs <= orion_dsp::MIN_DB {
             // Gating blocks are 400 ms long: a longer range with any sound had blocks to measure,
             // and all of them were under the absolute gate.
             let quiet = self.peak > 0.0 && i64::try_from(self.frames).unwrap_or(i64::MAX) >= self.sample_rate.samples(0.4);
             self.outcome = Some(if quiet { LoudnessOutcome::TooQuiet } else { LoudnessOutcome::Unmeasured });
             // Nothing to normalize, but the ceiling still holds: lower to it, never raise.
             self.gain_db = (t.true_peak_ceiling_db - true_peak).min(0.0);
-            return soundcraft_dsp::db_to_gain(self.gain_db);
+            return orion_dsp::db_to_gain(self.gain_db);
         }
         let mut gain_db = t.lufs - lufs;
         self.outcome = Some(LoudnessOutcome::Reached);
@@ -1351,7 +1348,7 @@ impl Bounce {
             self.outcome = Some(LoudnessOutcome::CeilingHeld);
         }
         self.gain_db = gain_db;
-        soundcraft_dsp::db_to_gain(gain_db)
+        orion_dsp::db_to_gain(gain_db)
     }
 
     fn consume_delivery(&mut self) -> Result<()> {
@@ -1405,7 +1402,7 @@ impl Bounce {
                 *v
             };
         }
-        self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
+        self.peak = self.peak.max(orion_dsp::offline::peak(&self.block));
         self.meter.process(&self.block, n);
         if let Some(enc) = &mut self.enc {
             enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?;
@@ -1464,7 +1461,7 @@ impl Bounce {
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
         if let (Some(t), Some(LoudnessOutcome::Reached)) = (self.loudness, self.outcome)
-            && (lufs <= soundcraft_dsp::MIN_DB || (lufs - t.lufs).abs() > LOUDNESS_TOLERANCE_LU)
+            && (lufs <= orion_dsp::MIN_DB || (lufs - t.lufs).abs() > LOUDNESS_TOLERANCE_LU)
         {
             self.outcome = Some(LoudnessOutcome::Missed);
         }
@@ -1477,7 +1474,7 @@ impl Bounce {
         }
         let mut done = Bounced {
             bytes: 0,
-            peak_db: soundcraft_dsp::gain_to_db(self.peak),
+            peak_db: orion_dsp::gain_to_db(self.peak),
             lufs,
             true_peak_db: true_peak,
             gain_db: self.gain_db,
@@ -1555,7 +1552,7 @@ fn bounce_targets_media(session: &Session, destination: &Path, original_document
     session.sources.iter().any(|source| {
         saved_matches(&source.path)
             || source.reference.location.as_ref().is_some_and(|location| location.as_ref().is_ok_and(|path| matches(path)))
-            || session.pool.get(source.id).and_then(|audio| soundcraft_mix::streamed(audio)).is_some_and(|stream| matches(stream.path()))
+            || session.pool.get(source.id).and_then(|audio| orion_mix::streamed(audio)).is_some_and(|stream| matches(stream.path()))
     }) || session.videos.iter().any(|video| saved_matches(&video.path))
 }
 
@@ -1620,7 +1617,7 @@ impl Out {
         {
             let parent = path.parent().unwrap_or(Path::new("."));
             let mut builder = tempfile::Builder::new();
-            builder.prefix(".soundcraft-bounce-");
+            builder.prefix(".orion-bounce-");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2041,19 +2038,19 @@ fn bounce_plan(s: &Session, r: Range, fold: Option<Downmix>, bus: Option<BusId>,
     let render_channels = match bus {
         Some(id) => s.bus(id).ok_or_else(|| bounce_error("unknown bounce bus"))?.format.channels(),
         None => {
-            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_CHANNELS) {
+            if s.outputs.first().is_some_and(|output| output.format.channels() > orion_mix::MAX_CHANNELS) {
                 return Err(bounce_error("bounce rendering supports at most 16 channels"));
             }
-            soundcraft_mix::main_channels(s)
+            orion_mix::main_channels(s)
         }
     };
-    if !(1..=soundcraft_mix::MAX_CHANNELS).contains(&render_channels) {
+    if !(1..=orion_mix::MAX_CHANNELS).contains(&render_channels) {
         return Err(bounce_error("bounce rendering supports at most 16 channels"));
     }
     let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
     let channels = fold.map(Downmix::channels).filter(|n| *n < render_channels).unwrap_or(render_channels);
     // The resampler's own length, so the planned count is the one it delivers.
-    let frames = soundcraft_dsp::offline::converted_len(source_frames as u64, s.sample_rate.hz(), rate.hz());
+    let frames = orion_dsp::offline::converted_len(source_frames as u64, s.sample_rate.hz(), rate.hz());
     let frames = usize::try_from(frames).map_err(|_| bounce_error("bounce output length exceeds platform limits"))?;
     if frames == 0 {
         return Err(bounce_error("bounce converts to zero output frames; select a longer range"));
@@ -2065,7 +2062,7 @@ fn bounce_plan(s: &Session, r: Range, fold: Option<Downmix>, bus: Option<BusId>,
 /// channel (a mono or stereo main mix as stereo), or a surround source folded down
 /// to `fold`.
 fn bounce_layout(s: &Session, bus: Option<BusId>, fold: Option<Downmix>) -> (ChannelFormat, usize, Option<Fold>) {
-    let nch = soundcraft_mix::source_channels(s, bus);
+    let nch = orion_mix::source_channels(s, bus);
     let fmt = match bus {
         Some(id) => s.bus(id).map_or(ChannelFormat::Stereo, |b| b.format),
         None if nch <= 2 => ChannelFormat::Stereo,
@@ -2093,8 +2090,8 @@ pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
 /// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
 /// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
 /// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
-fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
-    use soundcraft_model::{AutoParam, Route};
+fn may_send_while_muted(s: &Session, t: &orion_model::Track, start: Samples) -> bool {
+    use orion_model::{AutoParam, Route};
     let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
     t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
         let Some(send) = send.as_ref().filter(|send| send.pre_fader) else { return false };
@@ -2105,11 +2102,11 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
         let level = lane(AutoParam::SendLevel(slot));
         // Between two points a mute stays as it is and a level only rises or falls: the start and the points after it
         // show all there is.
-        let ever = |l: &soundcraft_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
+        let ever = |l: &orion_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
             is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
         };
-        let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
-        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        let up: fn(f32) -> bool = |db| orion_dsp::db_to_gain(db) > 0.0;
+        let heard = |o: &orion_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
         mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
             && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
             && s.tracks.iter().any(heard)
@@ -2120,15 +2117,15 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 /// read plays as silence, so silence with a failed read is an error, which names `stem`. Silence for want of a missing
 /// file or of a plugin that dropped out is noted in `out`, as there is no stem to name them with.
 fn plays_sound(s: &Session, r: Range, stem: &str, out: &mut Stems) -> Result<bool> {
-    let before = soundcraft_mix::read_failures_by_source(s);
-    let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+    let before = orion_mix::read_failures_by_source(s);
+    let mut render = orion_mix::RangeRender::new(s, None, r, 1024);
     render.set_stem();
     while let Some((block, n)) = render.next_block(s) {
         if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
             return Ok(true);
         }
     }
-    if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
+    if orion_mix::read_failures_since(s, render.rendered(), &before) > 0 {
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
@@ -2188,7 +2185,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         let mut solo = s.clone();
         // (a solo is what makes the stem)
         solo.edit.solo_mode = "sip".into();
-        let behind = soundcraft_mix::returns_behind(s, id, r);
+        let behind = orion_mix::returns_behind(s, id, r);
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
@@ -2197,7 +2194,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
             // track's own clips through.
             if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
-                t.mixer.input = soundcraft_model::Route::None;
+                t.mixer.input = orion_model::Route::None;
             }
         }
         if muted && !plays_sound(&solo, r, &name, &mut out)? {
@@ -2251,7 +2248,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     Ok(out)
 }
 
-impl From<StripNames> for soundcraft_model::AutoName {
+impl From<StripNames> for orion_model::AutoName {
     fn from(n: StripNames) -> Self {
         Self { name: n.name, number: n.number, zeros: n.zeros, suffix: n.suffix, id: 0 }
     }
@@ -2259,7 +2256,7 @@ impl From<StripNames> for soundcraft_model::AutoName {
 
 /// Write each clip as a file named after it into `dir` (in the browser, delivered by name
 /// through [`write_file`]). Returns how many were written, and how many an integer depth cut off at full scale.
-pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
+pub fn export_clips(e: &Engine, ids: &[orion_model::ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {
     let s = e.session();
     // Before anything is written.
     ids.iter().filter_map(|id| s.find_clip(*id)).try_for_each(|(_, c)| refuse_missing_clip(s, "file.export_clips", c))?;
@@ -2283,7 +2280,7 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opt
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
         // Only this clip is rendered, so a clip overlapping it on the track is not mixed in.
-        let audio = render_track_checked(&heard, t, c.range(), &c.name, |s, t, r| soundcraft_mix::render_one_clip(s, t, *id, r))?;
+        let audio = render_track_checked(&heard, t, c.range(), &c.name, |s, t, r| orion_mix::render_one_clip(s, t, *id, r))?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, opts).map_err(|err| EngineError::Io(err.to_string()))?;
         if opts.bit_depth != BitDepth::Float32 && buf.channels.iter().flatten().any(|x| x.abs() > 1.0) {
@@ -2353,7 +2350,7 @@ struct NewFile {
     /// False when the file couldn't be written whole, whether or not a part of it is still there.
     whole: bool,
     audio: Arc<SourceAudio>,
-    sources: Vec<soundcraft_model::SourceId>,
+    sources: Vec<orion_model::SourceId>,
 }
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
@@ -2500,14 +2497,14 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
         };
         let mut store = || {
             make_dir(&audio_dir)?;
-            match soundcraft_mix::streamed(audio) {
+            match orion_mix::streamed(audio) {
                 // A take played from disk (a long import, a long recording) can be larger than memory:
                 // it is copied a block at a time instead of decoded whole.
                 #[cfg(not(target_arch = "wasm32"))]
                 Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named, &mut made),
                 _ => {
                     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-                    let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+                    let audio = orion_mix::whole(audio).map_err(EngineError::Io)?;
                     let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                     store_wav(&audio_dir, stem, &bytes, &named, &mut made)
                 }
@@ -2801,7 +2798,7 @@ pub fn session_file(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     // Only a path the write root allows is probed, so a refused one can't be used to test for files.
     let is_file = crate::file_access::check_write(&p).is_ok() && p.is_file();
-    if p.extension().is_none() && !is_file { p.with_extension(soundcraft_model::SESSION_EXTENSION) } else { p }
+    if p.extension().is_none() && !is_file { p.with_extension(orion_model::SESSION_EXTENSION) } else { p }
 }
 
 /// `path` with an ending when it has another or none. The dots of a name are part of it.
@@ -2942,7 +2939,7 @@ pub(crate) fn store_wav(
 fn store_streamed(
     dir: &Path,
     stem: &str,
-    st: &soundcraft_mix::StreamedAudio,
+    st: &orion_mix::StreamedAudio,
     rate: u32,
     named: &dyn Fn(&str) -> bool,
     made: &mut dyn FnMut(&str, bool),
@@ -3190,7 +3187,7 @@ pub(crate) fn streamed_outputs() -> usize {
 /// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly
 /// the bytes [`write_streamed`] would write for `st`. The comparison stops at the first difference.
 #[cfg(not(target_arch = "wasm32"))]
-fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) -> bool {
+fn holds_streamed(path: &Path, st: &orion_mix::StreamedAudio, rate: u32) -> bool {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
@@ -3309,14 +3306,14 @@ impl std::io::Seek for SameBytes {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
+fn write_streamed(f: OpenFile, st: &orion_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
     let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
     w.get_ref().sync_all().map_err(|e| e.to_string())
 }
 
 /// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
 #[cfg(not(target_arch = "wasm32"))]
-fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
+fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &orion_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
     let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
     let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
@@ -4115,7 +4112,7 @@ fn followed_link(path: &Path) -> Result<PathBuf> {
 /// What starts every copy [`write_in_place`] keeps, so a file of another kind under its name is
 /// never written over a preset.
 #[cfg(unix)]
-const SAVING_COPY_MAGIC: &[u8] = b"soundcraft copy while saving 1\n";
+const SAVING_COPY_MAGIC: &[u8] = b"orion-studio copy while saving 1\n";
 
 /// A copy [`write_in_place`] keeps: which file it is for (device and inode, as a save in place keeps
 /// them), then the file's old contents and the new ones being written.
@@ -4212,7 +4209,7 @@ const NOT_A_SAVING_COPY: &str = "not a copy this Orion-Studio kept while saving;
 
 /// What is in the file `backup`, the name of the copy kept for the file `target`: `None` when nothing
 /// is there. Refused, as a save is, when it is not a single regular file that this user may read, of
-/// the account SoundCraft runs as or of `target`'s owner, that no group or others may write unless
+/// the account Orion-Studio runs as or of `target`'s owner, that no group or others may write unless
 /// they may write `target` too. Changes nothing.
 #[cfg(unix)]
 fn saving_copy_record(backup: &Path, target: &std::fs::Metadata) -> Result<Option<Vec<u8>>> {
@@ -4227,7 +4224,7 @@ fn saving_copy_record(backup: &Path, target: &std::fs::Metadata) -> Result<Optio
     if !held.is_file() || held.nlink() > 1 {
         return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
     }
-    // A save makes its copy private, as the account SoundCraft runs as, so that nobody else chooses what is
+    // A save makes its copy private, as the account Orion-Studio runs as, so that nobody else chooses what is
     // written back. The file's owner can write the file anyway, and some volumes report one owner and mode
     // for every file, whoever made it.
     if held.uid() != rustix::process::geteuid().as_raw() && held.uid() != target.uid() {
@@ -4396,9 +4393,9 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 }
 
 /// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
-fn input_start(t: &soundcraft_model::Track) -> usize {
+fn input_start(t: &orion_model::Track) -> usize {
     match &t.mixer.input {
-        soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
+        orion_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
         _ => 0,
     }
 }
@@ -4411,19 +4408,19 @@ pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, 
     e.session()
         .tracks
         .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive && t.mixer.input != soundcraft_model::Route::None)
+        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive && t.mixer.input != orion_model::Route::None)
         .map(|t| (t.name.clone(), input_start(t).saturating_add(t.channels())))
         .find(|(_, needed)| *needed > input_channels)
 }
 
 /// Whether Options › TrackPunch records `t` all along a pass, to be punched in at any time: an audio track with an input.
 /// Loop Record has no punches.
-pub fn track_punch_ready(s: &soundcraft_model::Session, t: &soundcraft_model::Track) -> bool {
+pub fn track_punch_ready(s: &orion_model::Session, t: &orion_model::Track) -> bool {
     s.edit.record_mode == "trackpunch"
         && !s.edit.loop_record
         && t.kind == TrackKind::Audio
         && !t.inactive
-        && t.mixer.input != soundcraft_model::Route::None
+        && t.mixer.input != orion_model::Route::None
         && !crate::record_safe::is_on(s, t.id)
 }
 
@@ -4446,11 +4443,11 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
-    let fits = |t: &soundcraft_model::Track| input_start(t).saturating_add(t.channels()) <= input_channels;
-    let takes_part = |t: &&soundcraft_model::Track| t.mixer.record_arm || track_punch_ready(s, t) && fits(t);
+    let fits = |t: &orion_model::Track| input_start(t).saturating_add(t.channels()) <= input_channels;
+    let takes_part = |t: &&orion_model::Track| t.mixer.record_arm || track_punch_ready(s, t) && fits(t);
     for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Audio && !t.inactive).filter(takes_part) {
         let first = input_start(t);
-        let inputs = if t.mixer.input == soundcraft_model::Route::None {
+        let inputs = if t.mixer.input == orion_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
         } else {
             (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
@@ -4486,14 +4483,14 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 }
 
 /// The folder Setup › Disk Allocation gives the takes of `track`: its own, else the one for all; none for the session's.
-fn record_base(s: &soundcraft_model::Session, track: TrackId) -> Option<PathBuf> {
+fn record_base(s: &orion_model::Session, track: TrackId) -> Option<PathBuf> {
     let of = |key: &str| crate::cmd::more_util::text(&s.edit, key);
     of(&format!("disk.track.{}", track.0)).or_else(|| of("disk.root")).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
 /// Where in it they go: `Audio Files` in a folder for each session, so that two with a track of the same name stay
 /// apart, and recovery after a crash knows the place.
-pub(crate) fn record_dir(s: &soundcraft_model::Session, track: TrackId) -> Option<PathBuf> {
+pub(crate) fn record_dir(s: &orion_model::Session, track: TrackId) -> Option<PathBuf> {
     record_base(s, track).map(|base| base.join(sanitize_name(&s.name)).join("Audio Files"))
 }
 
@@ -4805,7 +4802,7 @@ impl AafStamp {
 /// named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
-    use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
+    use orion_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
     use std::io::Seek;
     let (mut file, aaf) = open_aaf(path, media_dir)?;
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
@@ -4851,9 +4848,9 @@ impl BesideAaf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
-    fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
-        use soundcraft_interchange::aaf::MediaError;
+impl orion_interchange::aaf::MediaResolver for BesideAaf {
+    fn resolve(&mut self, locator: &Path) -> std::result::Result<orion_interchange::aaf::MediaInfo, orion_interchange::aaf::MediaError> {
+        use orion_interchange::aaf::MediaError;
         let mut chosen = LocalMedia { media_dir: Some(self.media_dir.clone()) };
         let Some(after_aaf) = &self.audio_folder else { return chosen.resolve(locator) };
         // The folder the locator names comes first: a file of the same name beside the AAF is another one.
@@ -4883,9 +4880,9 @@ pub struct LocalMedia {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
-    fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
-        use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
+impl orion_interchange::aaf::MediaResolver for LocalMedia {
+    fn resolve(&mut self, locator: &Path) -> std::result::Result<orion_interchange::aaf::MediaInfo, orion_interchange::aaf::MediaError> {
+        use orion_interchange::aaf::{MediaError, MediaInfo, wav_info};
         let (path, relinked_from) = match &self.media_dir {
             // The locator itself is read: one naming another computer or a device (text from the
             // AAF file) is refused from its text alone, before anything looks it up. One that only
@@ -5084,7 +5081,7 @@ mod locator_tests {
     #[cfg(windows)]
     #[test]
     fn a_locator_with_a_drive_inside_it_is_not_rebuilt_onto_that_drive() {
-        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        use orion_interchange::aaf::{MediaError, MediaResolver};
         let inner = Path::new(r"C:\sc-missing-folder\D:remote\take.wav");
         assert!(has_inner_prefix(inner) && !has_inner_prefix(Path::new(r"C:\sc-missing-folder\remote\take.wav")));
         assert_eq!(lenient_canonical(inner), inner);
@@ -5099,7 +5096,7 @@ mod locator_tests {
     #[cfg(windows)]
     #[test]
     fn a_file_url_locator_with_a_drive_reads_its_local_file() {
-        use soundcraft_interchange::aaf::MediaResolver;
+        use orion_interchange::aaf::MediaResolver;
         let dir = std::env::temp_dir().join(format!("sc-locator-drive-url-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav = std::fs::canonicalize(&dir).unwrap().join("take.wav");
@@ -5116,7 +5113,7 @@ mod locator_tests {
     #[cfg(windows)]
     #[test]
     fn a_locator_through_a_link_to_a_share_is_not_read() {
-        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        use orion_interchange::aaf::{MediaError, MediaResolver};
         let dir = std::env::temp_dir().join(format!("sc-locator-share-read-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let link = dir.join("remote");
@@ -5140,7 +5137,7 @@ mod locator_tests {
     #[cfg(windows)]
     #[test]
     fn a_locator_linking_to_a_trimmed_name_on_a_share_is_not_looked_up() {
-        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        use orion_interchange::aaf::{MediaError, MediaResolver};
         let base = std::env::temp_dir().join(format!("sc-locator-share-trimmed-{}", std::process::id()));
         let media = base.join("media");
         std::fs::create_dir_all(&media).unwrap();
@@ -5164,7 +5161,7 @@ mod locator_tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn a_locator_that_links_to_a_recording_relinks_by_its_name() {
-        use soundcraft_interchange::aaf::MediaResolver;
+        use orion_interchange::aaf::MediaResolver;
         let base = std::env::temp_dir().join(format!("sc-locator-alias-{}", std::process::id()));
         let media = base.join("media");
         std::fs::create_dir_all(&media).unwrap();
@@ -5201,7 +5198,7 @@ mod locator_tests {
     #[cfg(windows)]
     #[test]
     fn a_media_folder_file_linking_to_a_share_is_missing() {
-        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        use orion_interchange::aaf::{MediaError, MediaResolver};
         let dir = std::env::temp_dir().join(format!("sc-media-file-share-link-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         if let Err(e) = std::os::windows::fs::symlink_file(r"\\203.0.113.5\s\take.wav", dir.join("take.wav")) {
@@ -5224,7 +5221,7 @@ mod locator_tests {
     #[cfg(windows)]
     #[test]
     fn a_locator_name_with_a_colon_is_missing_on_windows() {
-        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        use orion_interchange::aaf::{MediaError, MediaResolver};
         let dir = std::env::temp_dir().join(format!("sc-locator-colon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("take.wav"), b"").unwrap();
@@ -5308,7 +5305,7 @@ mod exclusive_tests {
     /// A fresh empty folder for one test; only the Unix link tests below use it.
     #[cfg_attr(not(unix), allow(dead_code))]
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("soundcraft-io-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-io-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -5441,7 +5438,7 @@ mod stem_tests {
     /// Stems have the session's name in front, so tracks AUX and _AUX keep names that differ.
     #[test]
     fn stems_of_tracks_aux_and_underscore_aux_are_two_files() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-aux-stems-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-aux-stems-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut e = crate::Engine::default();
         for name in ["AUX", "_AUX"] {
@@ -5456,7 +5453,7 @@ mod stem_tests {
     #[test]
     fn stems_one_file_per_track() {
         let mut e = crate::demo::demo_engine();
-        let dir = std::env::temp_dir().join(format!("soundcraft-stems-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-stems-{}", std::process::id()));
         let r = e
             .execute("file.bounce_stems", &serde_json::json!({"dir": dir.to_string_lossy(), "start": {"seconds": 10.0}, "end": {"seconds": 11.0}}))
             .unwrap();
@@ -5486,7 +5483,7 @@ mod stem_tests {
     #[test]
     fn stems_dither_only_when_asked() {
         let mut e = crate::demo::demo_engine();
-        let root = std::env::temp_dir().join(format!("soundcraft-stems-dither-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("orion-stems-dither-{}", std::process::id()));
         let mut bounce = |name: &str, extra: serde_json::Value| {
             let dir = root.join(name);
             let mut p = serde_json::json!({"dir": dir.to_string_lossy(), "start": {"seconds": 10.0}, "end": {"seconds": 10.5}});
@@ -5514,7 +5511,7 @@ mod export_replacement_tests {
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("soundcraft-export-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-export-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -5565,7 +5562,7 @@ mod export_replacement_tests {
         std::fs::create_dir(&folder).unwrap();
         assert!(write_file(folder.to_str().unwrap(), b"new").is_err());
         assert!(folder.is_dir());
-        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".soundcraft-")));
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".orion-studio-")));
         let _ = std::fs::remove_dir_all(dir);
     }
     #[cfg(windows)]
@@ -6117,7 +6114,7 @@ mod export_replacement_tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn export_replacement_keeps_extended_attributes() {
-        const NAME: &str = "user.soundcraft.test";
+        const NAME: &str = "user.orion-studio.test";
         #[cfg(target_os = "linux")]
         let (set, get) = (
             |p: &Path| rustix::fs::setxattr(p, NAME, b"kept", rustix::fs::XattrFlags::empty()).is_ok(),
@@ -6231,7 +6228,7 @@ mod export_replacement_tests {
         assert!(write_file(dangling.to_str().unwrap(), b"new").is_err());
         assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
         assert!(!missing.exists());
-        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".soundcraft-")));
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".orion-studio-")));
         let _ = std::fs::remove_dir_all(dir);
     }
     /// A preset saved again at a path longer than `MAX_PATH` is replaced, not refused: std writes
@@ -6618,7 +6615,7 @@ mod loudness_tests {
     /// written true peak goes over the ceiling, and the outcome must say so instead of `Reached`.
     #[test]
     fn a_second_pass_over_the_ceiling_is_reported() {
-        let dir = std::env::temp_dir().join(format!("soundcraft-io-ceiling-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orion-io-ceiling-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
@@ -6636,7 +6633,7 @@ mod loudness_tests {
             }
             if let Some(amp) = louder {
                 b.session = Arc::new(tone_session(amp));
-                b.render = soundcraft_mix::RangeRender::new(&b.session, None, b.range, 1024);
+                b.render = orion_mix::RangeRender::new(&b.session, None, b.range, 1024);
             }
             b.run().unwrap()
         };

@@ -6,7 +6,7 @@ use crate::widgets::{focus_ring_colors, rounded_vgradient, shade};
 use egui::accesskit::{Action, ActionData};
 use egui::epaint::Vertex;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
-use soundcraft_dsp::ParamInfo;
+use orion_dsp::ParamInfo;
 
 /// Where the travel starts and how far it goes, in radians clockwise from the right: from lower left over the top to
 /// lower right.

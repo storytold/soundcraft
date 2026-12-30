@@ -1,6 +1,6 @@
 [package]
-name = "soundcraft-time"
-description = "Compatibility facade for SoundCraft's shared sample-index time API"
+name = "orion-time"
+description = "Compatibility facade for Orion-Studio's shared sample-index time API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

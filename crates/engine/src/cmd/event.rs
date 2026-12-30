@@ -5,10 +5,10 @@ use super::{
 };
 
 use crate::{Engine, Result, cmd};
+use orion_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
+use orion_model::{ClipContent, ClipId, MarkerKind, Session, TrackId};
+use orion_time::{MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
 use serde_json::{Value, json};
-use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
-use soundcraft_model::{ClipContent, ClipId, MarkerKind, Session, TrackId};
-use soundcraft_time::{MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
 use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -465,7 +465,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"removed": r.len()}))
 }
 
-fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
+fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [orion_midi::Note])) -> Result<Value> {
     midi_op_in_clip(e, p, false, |seq, _| f(&mut seq.notes))
 }
 
@@ -478,14 +478,14 @@ struct ClipPlace {
 
 impl ClipPlace {
     fn of(s: &Session, id: ClipId) -> Option<Self> {
-        s.find_clip(id).map(|(track, clip)| Self { range: clip.range(), delay: soundcraft_mix::rtp_delay(s, track) })
+        s.find_clip(id).map(|(track, clip)| Self { range: clip.range(), delay: orion_mix::rtp_delay(s, track) })
     }
 }
 
 /// [`midi_op`] for an operation that also needs to know where the clip plays. With `louder_last` (Quantize), notes that
 /// only come together through the operation go in the order of the velocity heard at their old places, the louder
 /// last; without it every note keeps its place in the clip's list, as after any other edit.
-fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut soundcraft_midi::Sequence, ClipPlace)) -> Result<Value> {
+fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut orion_midi::Sequence, ClipPlace)) -> Result<Value> {
     let mut ids = clip_ids_param(e, p);
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
@@ -519,12 +519,12 @@ fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => None,
         })
         .collect();
-    let reply = midi_op(e, p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
+    let reply = midi_op(e, p, |notes| orion_midi::ops::transpose(notes, st as i32))?;
     // Polyphonic aftertouch goes with the key it belongs to.
     for (id, before) in before {
         let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
         let mut after = before.clone();
-        soundcraft_midi::ops::transpose(&mut after, st as i32);
+        orion_midi::ops::transpose(&mut after, st as i32);
         super::midi::pressure_transposes(&mut sequence.ctrls, &before, &after, st);
     }
     Ok(reply)
@@ -585,21 +585,19 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
 /// a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a grid step
 /// ahead of a bar counts from that bar. A note the grid would take out of the clip, before its start or where it does not
 /// play, stays where it is, and so do the notes the clip hides past its end. Returns how many notes that play stayed.
-fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
+fn quantize_in_clip(notes: &mut [orion_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
     let start = tempo.samples_to_ticks(clip.range.start, sr);
     let bar = tempo.bar_beat_at_tick(start).bar;
     let next = tempo.bar_start_tick(bar.saturating_add(1));
     let (into_bar, to_next) = (start.saturating_sub(tempo.bar_start_tick(bar)), next.saturating_sub(start));
     // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
     let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
-    let plays = |n: &soundcraft_midi::Note| {
-        tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end
-    };
+    let plays = |n: &orion_midi::Note| tempo.tick_to_samples(start.saturating_add(orion_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end;
     let before = notes.to_vec();
     for n in notes.iter_mut() {
         n.start = n.start.saturating_add(into_bar);
     }
-    soundcraft_midi::ops::quantize(notes, opts);
+    orion_midi::ops::quantize(notes, opts);
     let mut stayed = 0;
     for (n, old) in notes.iter_mut().zip(&before) {
         n.start = n.start.saturating_sub(into_bar);
@@ -623,7 +621,7 @@ fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         VelocityOp::Limit { min: i64_or(p, "min", 1).clamp(1, 127) as u8, max: i64_or(p, "max", 127).clamp(1, 127) as u8 }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_velocity(n, op))
+    midi_op(e, p, move |n| orion_midi::ops::change_velocity(n, op))
 }
 
 fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -636,13 +634,13 @@ fn duration(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         DurationOp::Legato { gap: i64_or(p, "legato", 0).max(0) }
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::change_duration(n, op))
+    midi_op(e, p, move |n| orion_midi::ops::change_duration(n, op))
 }
 
 fn add_note(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let id = *ids.first().ok_or_else(|| bad("event.midi_note", "`clip` required"))?;
-    let note = soundcraft_midi::Note {
+    let note = orion_midi::Note {
         pitch: i64_or(p, "pitch", 60).clamp(0, 127) as u8,
         velocity: i64_or(p, "velocity", 100).clamp(1, 127) as u8,
         release_velocity: 64,
@@ -673,7 +671,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if color.is_none() && e.prefs.on("marker_random_colors") {
         // Any of the palette's, by what changes from one marker to the next.
         let n = e.revision.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
-        color = Some(soundcraft_model::palette_index_color(n as usize % 69));
+        color = Some(orion_model::palette_index_color(n as usize % 69));
     }
     let comments = comments_param("markers.add", p)?;
     let (a, b) = match (at, st, en) {
@@ -718,14 +716,14 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
 /// a track id or name → `Some(Some(id))`. An unknown track is refused.
 /// The track a new marker goes on when none, nor a ruler, was asked for: the first selected one, with Marker Target Follows First
 /// Selected Track on.
-pub fn marker_target(s: &Session) -> Option<soundcraft_model::TrackId> {
+pub fn marker_target(s: &Session) -> Option<orion_model::TrackId> {
     if !s.edit.flag("options.marker_target_follows_first_selected_track") {
         return None;
     }
     s.tracks.iter().map(|t| t.id).find(|t| s.edit.selected_tracks.contains(t))
 }
 
-fn marker_track(e: &Engine, cmd: &str, p: &Value) -> Result<Option<Option<soundcraft_model::TrackId>>> {
+fn marker_track(e: &Engine, cmd: &str, p: &Value) -> Result<Option<Option<orion_model::TrackId>>> {
     match p.get("track") {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
@@ -849,7 +847,7 @@ fn color_param(p: &Value, cmd: &str) -> Result<Option<Option<[u8; 3]>>> {
 
 /// The optional memory-location number in `key`: a whole number from 1 that no other location
 /// (other than `own`, the one being edited) already has.
-fn number_param(e: &Engine, p: &Value, key: &str, cmd: &str, own: Option<soundcraft_model::MarkerId>) -> Result<Option<u32>> {
+fn number_param(e: &Engine, p: &Value, key: &str, cmd: &str, own: Option<orion_model::MarkerId>) -> Result<Option<u32>> {
     let Some(v) = p.get(key) else { return Ok(None) };
     let n = v
         .as_u64()
@@ -869,8 +867,8 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let recording = e.transport.recording;
     let s = e.session_mut();
     match m.kind {
-        MarkerKind::Marker => s.edit.selection = soundcraft_time::Range::point(m.start),
-        MarkerKind::Selection => s.edit.selection = soundcraft_time::Range::new(m.start, m.end),
+        MarkerKind::Marker => s.edit.selection = orion_time::Range::point(m.start),
+        MarkerKind::Selection => s.edit.selection = orion_time::Range::new(m.start, m.end),
         // During a record pass a location without a place leaves the selection and the transport
         // alone: a cue would mark the selection as moved, and Stop would not follow playback.
         MarkerKind::None if recording => return Ok(json!({"at": m.start})),
@@ -891,7 +889,7 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     };
     let Some(t) = target else { return Ok(json!({"moved": false})) };
     let s = e.session_mut();
-    s.edit.selection = soundcraft_time::Range::point(t);
+    s.edit.selection = orion_time::Range::point(t);
     s.edit.playhead = t;
     e.transport_requests.push(crate::TransportRequest::Cue(t));
     Ok(json!({"at": t}))
@@ -933,7 +931,7 @@ mod tests {
 
     #[test]
     fn tempo_constant_with_an_empty_range_sets_the_tempo_at_its_start() {
-        use soundcraft_time::Range;
+        use orion_time::Range;
         let mut e = demo_engine();
         e.session_mut().edit.selection = Range::point(96_000);
         let r = e.execute("event.tempo_constant", &json!({"bpm": 90.0, "end": 96_000})).unwrap();
@@ -946,7 +944,7 @@ mod tests {
     /// `start` is optional for insert/cut time: it defaults to the selection start, then `end`/`length` apply.
     #[test]
     fn insert_and_cut_time_without_start_use_selection_start() {
-        use soundcraft_time::Range;
+        use orion_time::Range;
         let mut e = demo_engine();
         let a = e.session().edit.selection.start;
         let run = |e: &mut crate::Engine, sel: Range, id: &str, params: serde_json::Value| {
@@ -999,7 +997,7 @@ mod tests {
     /// Whether every change of the tempo and of the meter is one: none repeats what is there already.
     fn each_change_is_one(e: &crate::Engine) -> bool {
         let map = &e.session().tempo;
-        let meter = |m: &soundcraft_time::MeterEvent| (m.numerator, m.denominator);
+        let meter = |m: &orion_time::MeterEvent| (m.numerator, m.denominator);
         map.tempos().windows(2).all(|w| w[0].bpm != w[1].bpm) && map.meters().windows(2).all(|w| meter(&w[0]) != meter(&w[1]))
     }
 
@@ -1084,7 +1082,7 @@ mod tests {
     #[test]
     fn song_start_goes_along_with_time_before_it() {
         let mut e = crate::Engine::default();
-        let track = e.session_mut().add_track(soundcraft_model::TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, None);
+        let track = e.session_mut().add_track(orion_model::TrackKind::Midi, orion_model::ChannelFormat::Mono, None);
         e.session_mut().track_mut(track).unwrap().ticks_timebase = true;
         e.execute("midi.new_clip", &json!({"track": track.0, "start": 0, "length": 48_000})).unwrap();
         // The song starts with the clip.
@@ -1230,7 +1228,7 @@ mod tests {
     /// Changing the initial meter keeps a later meter change at its bar (issue #250).
     #[test]
     fn earlier_meter_change_keeps_later_meter_on_its_bar() {
-        use soundcraft_time::BarBeat;
+        use orion_time::BarBeat;
         let mut e = crate::Engine::default();
         assert_eq!(e.session().sample_rate.hz(), 48_000);
         e.execute("event.meter", &json!({"numerator": 3, "denominator": 4, "at": 192_000})).unwrap();
@@ -1337,9 +1335,9 @@ mod tests {
         let pre = e.execute("markers.add", &json!({"name": "Pre", "kind": "none", "at": 2000})).unwrap();
         let kind_of =
             |e: &crate::Engine, r: &serde_json::Value| e.session().markers.iter().find(|m| Some(m.id.0) == r["id"].as_u64()).map(|m| m.kind);
-        assert_eq!(kind_of(&e, &plain), Some(soundcraft_model::MarkerKind::Marker));
-        assert_eq!(kind_of(&e, &verse), Some(soundcraft_model::MarkerKind::Marker));
-        assert_eq!(kind_of(&e, &pre), Some(soundcraft_model::MarkerKind::None));
+        assert_eq!(kind_of(&e, &plain), Some(orion_model::MarkerKind::Marker));
+        assert_eq!(kind_of(&e, &verse), Some(orion_model::MarkerKind::Marker));
+        assert_eq!(kind_of(&e, &pre), Some(orion_model::MarkerKind::None));
     }
 
     /// Constant replaces the tempo over [start, end) only; the tempo at the old end tick carries on after it.
@@ -1377,7 +1375,7 @@ mod tests {
                 range["start"] = json!(24_000);
                 range["end"] = json!(96_000);
             } else {
-                e.session_mut().edit.selection = soundcraft_time::Range::new(24_000, 96_000);
+                e.session_mut().edit.selection = orion_time::Range::new(24_000, 96_000);
             }
             e.execute("event.tempo_scale", &range).unwrap();
             let at = |tick: i64| e.session().tempo.tempo_at_tick(tick);
@@ -1392,7 +1390,7 @@ mod tests {
         let mut e = crate::Engine::default();
         e.execute("event.tempo", &json!({"bpm": 100.0, "at": 0})).unwrap();
         e.execute("event.tempo", &json!({"bpm": 140.0, "at": 48_000})).unwrap();
-        e.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+        e.session_mut().edit.selection = orion_time::Range::point(96_000);
         e.execute("event.tempo_scale", &json!({"factor": 0.5})).unwrap();
         assert_eq!(e.session().tempo.tempos().iter().map(|t| t.bpm).collect::<Vec<_>>(), [50.0, 70.0]);
     }
@@ -1467,14 +1465,14 @@ mod tests {
         assert_eq!(track_of(&e), Some(a), "moving the track keeps its marker on it");
 
         let dup = e.execute("track.duplicate", &json!({"tracks": [a.0]})).unwrap();
-        let dup = soundcraft_model::TrackId(dup["tracks"][0].as_u64().unwrap());
+        let dup = orion_model::TrackId(dup["tracks"][0].as_u64().unwrap());
         assert_eq!(track_of(&e), Some(a), "the original keeps its markers after a duplicate");
         assert!(e.session().markers.iter().all(|m| m.track != Some(dup)), "a duplicate starts without markers");
 
         // Next and Previous Marker stop at track markers too: they are memory locations like the rest.
-        e.session_mut().edit.selection = soundcraft_time::Range::point(4799);
+        e.session_mut().edit.selection = orion_time::Range::point(4799);
         assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(4800));
-        e.session_mut().edit.selection = soundcraft_time::Range::point(4801);
+        e.session_mut().edit.selection = orion_time::Range::point(4801);
         assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(4800));
 
         let dir = std::env::temp_dir().join(format!("sc-track-markers-{}", std::process::id()));
@@ -1488,7 +1486,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn marker(e: &crate::Engine, r: &serde_json::Value) -> soundcraft_model::MemoryLocation {
+    fn marker(e: &crate::Engine, r: &serde_json::Value) -> orion_model::MemoryLocation {
         e.session().markers.iter().find(|m| Some(m.id.0) == r["id"].as_u64()).cloned().expect("marker")
     }
 
@@ -1518,12 +1516,12 @@ mod tests {
         let id = r["id"].clone();
         e.execute("markers.edit", &json!({"id": id, "kind": "selection", "start": 2000, "end": 5000})).unwrap();
         let m = marker(&e, &r);
-        assert_eq!((m.kind, m.start, m.end), (soundcraft_model::MarkerKind::Selection, 2000, 5000));
+        assert_eq!((m.kind, m.start, m.end), (orion_model::MarkerKind::Selection, 2000, 5000));
         assert!(e.execute("markers.edit", &json!({"id": id, "end": 1000})).is_err());
         assert_eq!(marker(&e, &r), m, "a refused edit changes nothing");
         e.execute("markers.edit", &json!({"id": id, "kind": "marker"})).unwrap();
         let m = marker(&e, &r);
-        assert_eq!(m.kind, soundcraft_model::MarkerKind::Marker);
+        assert_eq!(m.kind, orion_model::MarkerKind::Marker);
         assert_eq!(m.end, m.start, "a marker is a point");
     }
 
@@ -1596,7 +1594,7 @@ mod tests {
     fn markers_edit_keeps_a_ranged_markers_range_until_its_kind_is_named() {
         let mut e = crate::Engine::default();
         let r = e.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
-        assert_eq!(marker(&e, &r).kind, soundcraft_model::MarkerKind::Marker);
+        assert_eq!(marker(&e, &r).kind, orion_model::MarkerKind::Marker);
         e.execute("markers.edit", &json!({"id": r["id"], "rename": "Longer", "comments": "x", "renumber": 3, "ruler": 2})).unwrap();
         let m = marker(&e, &r);
         assert_eq!((m.start, m.end), (1000, 5000), "a rename keeps the range");

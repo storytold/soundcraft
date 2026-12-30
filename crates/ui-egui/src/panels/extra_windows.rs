@@ -5,9 +5,9 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, Sense, Stroke, pos2, vec2};
+use orion_mix::Loudness;
+use orion_model::{Speaker, TrackKind};
 use serde_json::{Value, json};
-use soundcraft_mix::Loudness;
-use soundcraft_model::{Speaker, TrackKind};
 
 /// How often an auto-updating configuration is refreshed (seconds).
 const AUTO_UPDATE_SECS: f64 = 2.0;
@@ -59,7 +59,7 @@ pub fn run(app: &mut SoundApp, id: &str, p: &Value) -> Option<Value> {
     Some(match id {
         "window.renderer" => flag(&mut app.extra.show_renderer),
         "window.loudness" => flag(&mut app.extra.show_loudness),
-        "meters.loudness" => loudness_json(app.player.as_ref().map(soundcraft_playback::Player::loudness)),
+        "meters.loudness" => loudness_json(app.player.as_ref().map(orion_playback::Player::loudness)),
         "meters.loudness_reset" => {
             reset_loudness(app);
             loudness_json(app.player.is_some().then(Loudness::default))
@@ -184,7 +184,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
 /// A measured level, or `None` while there is nothing to report: the meter reads its floor
 /// (`MIN_DB`) until it has measured something.
 fn measured(db: f32) -> Option<f32> {
-    (db.is_finite() && db > soundcraft_dsp::MIN_DB).then_some(db)
+    (db.is_finite() && db > orion_dsp::MIN_DB).then_some(db)
 }
 
 /// What `meters.loudness` answers: each value in LUFS (the true peak in dBTP), `null` until it
@@ -253,7 +253,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
                     ("Momentary", l.momentary_lufs, "LUFS"),
                     ("Short-term", l.short_term_lufs, "LUFS"),
                     ("Integrated", l.integrated_lufs, "LUFS"),
-                    ("Loudness range", if measured(l.max_short_term_lufs).is_some() { l.range_lu } else { soundcraft_dsp::MIN_DB }, "LU"),
+                    ("Loudness range", if measured(l.max_short_term_lufs).is_some() { l.range_lu } else { orion_dsp::MIN_DB }, "LU"),
                     ("Max momentary", l.max_momentary_lufs, "LUFS"),
                     ("Max short-term", l.max_short_term_lufs, "LUFS"),
                     ("True peak", l.true_peak_db, "dBTP"),
@@ -311,13 +311,13 @@ mod tests {
     #[test]
     fn a_reading_is_named_by_its_label_and_value() {
         assert_eq!(reading_name("Integrated", -22.25, "LUFS"), "Integrated: -22.2 LUFS");
-        assert_eq!(reading_name("True peak", soundcraft_dsp::MIN_DB, "dBTP"), "True peak: not measured");
+        assert_eq!(reading_name("True peak", orion_dsp::MIN_DB, "dBTP"), "True peak: not measured");
     }
 
     #[test]
     fn a_very_quiet_peak_above_the_meter_floor_is_still_a_reading() {
         assert_eq!(measured(-126.0), Some(-126.0));
-        assert_eq!(measured(soundcraft_dsp::MIN_DB), None);
+        assert_eq!(measured(orion_dsp::MIN_DB), None);
         assert_eq!(reading_name("True peak", -126.0, "dBTP"), "True peak: -126.0 dBTP");
     }
 }

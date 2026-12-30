@@ -7,22 +7,21 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use orion_model::{ClipContent, ClipId};
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::{ClipContent, ClipId};
-use soundcraft_ui_egui::{Services, SoundApp};
 
 fn harness() -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -86,7 +85,7 @@ fn notes(app: &SoundApp, clip: u64) -> usize {
 
 #[test]
 fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
@@ -94,11 +93,11 @@ fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
     app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
     app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     for _ in 0..6 {
         frame(&ctx, &mut app, vec![]);
     }
-    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap();
     let (a, m, b) =
         (pos2(body.left() + 200.0, body.top() + 60.0), pos2(body.left() + 300.0, body.top() + 60.0), pos2(body.left() + 400.0, body.top() + 60.0));
     for at in [a, m, b] {
@@ -162,16 +161,16 @@ fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
 /// frame, or a note added further on (#2919).
 #[test]
 fn an_erase_drag_ends_when_a_command_replaces_or_adds_a_note() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     for _ in 0..6 {
         frame(&ctx, &mut app, vec![]);
     }
-    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap();
     let at = |x: f32| pos2(body.left() + x, body.top() + 60.0);
     app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
     for x in [200.0, 300.0, 400.0] {
@@ -250,16 +249,16 @@ fn an_erase_drag_ends_when_a_command_replaces_or_adds_a_note() {
 
 #[test]
 fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     for _ in 0..6 {
         frame(&ctx, &mut app, vec![]);
     }
-    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap();
     let at = |x: f32| pos2(body.left() + x, body.top() + 60.0);
     app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
     for x in [200.0, 300.0, 400.0] {
@@ -315,10 +314,10 @@ fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
 
 #[test]
 fn in_a_narrow_editor_the_toolbar_stays_clear_of_the_tool_palette() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(800.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(800.0, 900.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -345,7 +344,7 @@ fn in_a_narrow_editor_the_toolbar_stays_clear_of_the_tool_palette() {
 fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable() {
     // The editor at the narrowest the dock lets it be (420 px wide), drawn on its own.
     const WIDTH: f32 = 420.0;
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
     // Off the grid, with a gap and a middling velocity, so each toolbar operation changes the notes.
     for (start, length) in [(37, 200), (1000, 100)] {
@@ -353,13 +352,13 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
     }
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     let setup = |ctx: &egui::Context| {
-        soundcraft_ui_egui::framework::install_headless(ctx);
-        soundcraft_ui_egui::fonts::install(ctx, false);
+        orion_ui_egui::framework::install_headless(ctx);
+        orion_ui_egui::fonts::install(ctx, false);
     };
     let mut h = Harness::builder().with_context_setup(setup).with_size(vec2(WIDTH, 320.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             let editor = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 320.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| soundcraft_ui_egui::panels::midi_editor::show(app, ui));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| orion_ui_egui::panels::midi_editor::show(app, ui));
         },
         app,
     );
@@ -427,18 +426,18 @@ fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
 /// also once the button comes up, and Undo has nothing new. Without Escape the same drag edits the note.
 #[test]
 fn escape_drops_a_note_move_or_trim() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
     app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
     let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
+    orion_ui_egui::framework::install_headless(&ctx);
     for _ in 0..6 {
         frame(&ctx, &mut app, vec![]);
     }
-    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap();
     let at = pos2(body.left() + 300.0, body.top() + 60.0);
     click(&ctx, &mut app, at);
     app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();

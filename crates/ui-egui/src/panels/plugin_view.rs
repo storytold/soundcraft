@@ -1,5 +1,5 @@
 //! The view drawn above a built-in plugin's parameters, from the plugin's own description
-//! (`soundcraft_dsp::PluginView`): an equalizer's response with a node per band.
+//! (`orion_dsp::PluginView`): an equalizer's response with a node per band.
 //!
 //! Every change goes through `mix.insert_params`, the command presets use (the parameter list's
 //! sliders use its one-value form, `mix.insert_param`), so the control channel, the CLI and agents
@@ -11,9 +11,9 @@ use std::sync::Arc;
 use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotKind, PlotNode, ResponsePlot};
 use craft_behavior::{CancelReason, EditEvent, Mixed};
 use craft_ui::contract::{Bind, Show as _, Validity};
+use orion_dsp::{EqBand, EqView, PluginInfo, Unit};
+use orion_model::{Insert, TrackId};
 use serde_json::{Map, Value, json};
-use soundcraft_dsp::{EqBand, EqView, PluginInfo, Unit};
-use soundcraft_model::{Insert, TrackId};
 
 use super::eq_graph::{Graph, Rim};
 use super::{SoundApp, Tokens, Ui};

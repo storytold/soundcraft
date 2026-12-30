@@ -1,27 +1,26 @@
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
+use orion_ui_egui::dialogs::Dialog;
+use orion_ui_egui::{Services, SoundApp};
 use serde_json::json;
-use soundcraft_ui_egui::dialogs::Dialog;
-use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The Keys track's MIDI clip in the editor with its first two notes selected, the Rename Track dialog open or not.
 fn harness(rename: bool) -> Harness<'static, SoundApp> {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     if rename {
         app.dialogs.open_rename_track(keys, "Keys");
     }
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     for _ in 0..3 {
         h.step();
     }
@@ -102,9 +101,9 @@ fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
 
 mod during_a_trim {
     use egui::{CursorIcon, Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+    use orion_model::{ClipContent, ClipId};
+    use orion_ui_egui::{Services, SoundApp};
     use serde_json::json;
-    use soundcraft_model::{ClipContent, ClipId};
-    use soundcraft_ui_egui::{Services, SoundApp};
 
     fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) -> CursorIcon {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
@@ -128,18 +127,18 @@ mod during_a_trim {
     }
 
     fn holding_a_trim() -> (egui::Context, SoundApp, u64, Pos2) {
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(orion_engine::demo::demo_engine(), None, Services::default());
         app.ui.show_midi_editor = true;
         let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
         app.run("edit.select", json!({"clips": [clip]})).unwrap();
         app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
         app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
         let ctx = egui::Context::default();
-        soundcraft_ui_egui::framework::install_headless(&ctx);
+        orion_ui_egui::framework::install_headless(&ctx);
         for _ in 0..6 {
             frame(&ctx, &mut app, vec![]);
         }
-        let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+        let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap();
         let rows = [(200.0, 40.0), (300.0, 60.0), (400.0, 80.0)];
         for (x, y) in rows {
             let at = pos2(body.left() + x, body.top() + y);
@@ -218,7 +217,7 @@ mod during_a_trim {
         let (ctx, mut app, clip, at) = holding_a_trim();
         frame(&ctx, &mut app, vec![button(at, false)]);
         let before = notes(&app, clip);
-        let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap().min;
+        let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("orion-midi-body"))).unwrap().min;
         let drag = |app: &mut SoundApp, from: Pos2, to: Pos2| {
             for event in [Event::PointerMoved(from), button(from, true), Event::PointerMoved(from.lerp(to, 0.5)), Event::PointerMoved(to)] {
                 frame(&ctx, app, vec![event]);
@@ -262,7 +261,7 @@ fn shift_and_the_arrows_move_the_piano_keys_an_octave_and_the_plain_arrows_a_sem
         .unwrap()
         .focus();
     h.run_steps(2);
-    let name = |pitch| format!("Piano keys, {}:", soundcraft_midi::note_name(pitch));
+    let name = |pitch| format!("Piano keys, {}:", orion_midi::note_name(pitch));
     assert!(keys_label(&h).starts_with(&name(60)), "the keys start on middle C: {}", keys_label(&h));
     key(&mut h, Key::ArrowUp, Modifiers::SHIFT);
     assert!(keys_label(&h).starts_with(&name(72)), "Shift+Up goes up an octave: {}", keys_label(&h));
@@ -302,7 +301,7 @@ fn clicking_a_piano_key_leaves_the_keyboard_to_the_roll_and_the_transport() {
     let notes = |h: &Harness<'_, SoundApp>| {
         let id = h.state().midi.clip.expect("the edited clip");
         match &h.state().engine.session().find_clip(id).unwrap().1.content {
-            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.clone(),
+            orion_model::ClipContent::Midi { sequence } => sequence.notes.clone(),
             _ => Vec::new(),
         }
     };

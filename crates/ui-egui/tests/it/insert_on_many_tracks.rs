@@ -6,21 +6,21 @@ use egui::accesskit::{Live, Role};
 use egui::{Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use orion_model::Insert;
+use orion_ui_egui::shortcuts::display_shortcut;
+use orion_ui_egui::{MainWindow, Services, SoundApp};
 use serde_json::json;
-use soundcraft_model::Insert;
-use soundcraft_ui_egui::shortcuts::display_shortcut;
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 const NAMES: [&str; 3] = ["Vox", "Gtr", "Bass"];
 
 /// Vox and Gtr selected (Gtr's slot A taken), Bass not.
 fn harness() -> Harness<'static, SoundApp> {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     for name in NAMES {
         engine.execute("track.new", &json!({"name": name})).unwrap();
     }
     let s = engine.session_mut();
-    let id = |s: &soundcraft_model::Session, name: &str| s.track_by_name(name).unwrap().id;
+    let id = |s: &orion_model::Session, name: &str| s.track_by_name(name).unwrap().id;
     let (vox, gtr) = (id(s, "Vox"), id(s, "Gtr"));
     s.track_mut(gtr).unwrap().mixer.inserts[0] = Some(Insert::new("gain"));
     s.edit.selected_tracks = vec![vox, gtr];
@@ -28,10 +28,10 @@ fn harness() -> Harness<'static, SoundApp> {
 }
 
 /// The Mix window over `engine`, `width` points wide.
-fn build(engine: soundcraft_engine::Engine, width: f32) -> Harness<'static, SoundApp> {
+fn build(engine: orion_engine::Engine, width: f32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
-    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(orion_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
         |ui, app: &mut SoundApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -42,13 +42,13 @@ fn build(engine: soundcraft_engine::Engine, width: f32) -> Harness<'static, Soun
     h
 }
 
-fn effect() -> &'static soundcraft_dsp::PluginInfo {
-    soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != "gain").unwrap()
+fn effect() -> &'static orion_dsp::PluginInfo {
+    orion_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != "gain").unwrap()
 }
 
 /// Opens the quick menu of Vox's empty slot A (a right-click; a click opens the slot panel) and picks `plugin` with
 /// `mods` held.
-fn pick_on_vox(h: &mut Harness<SoundApp>, plugin: &soundcraft_dsp::PluginInfo, mods: Modifiers) {
+fn pick_on_vox(h: &mut Harness<SoundApp>, plugin: &orion_dsp::PluginInfo, mods: Modifiers) {
     h.get_by_label("Insert A for Vox").click_secondary();
     h.run_steps(3);
     h.get_by_label(&format!("{:?}", plugin.category)).hover();
@@ -104,7 +104,7 @@ fn the_picker_search_describes_the_modifiers() {
 #[test]
 fn a_long_summary_stays_inside_a_narrow_mix_window() {
     const WIDTH: f32 = 480.0;
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let mut h = build(engine, WIDTH);
     let summary = "Inserted Compressor/Limiter on 1 track; 3 skipped: slot in use (1), no inserts on this kind of track (1), no free insert slot (1)";
@@ -133,7 +133,7 @@ fn text_shapes(h: &Harness<SoundApp>, text: &str) -> Vec<(egui::Rect, egui::Rect
 /// summary is laid out again rather than painted from a layout made against the old atlas.
 #[test]
 fn the_mix_summary_is_laid_out_again_when_the_font_atlas_is_rebuilt() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let mut h = build(engine, 800.0);
     let summary = "Inserted Compressor/Limiter on 1 track";
@@ -151,7 +151,7 @@ fn the_mix_summary_is_laid_out_again_when_the_font_atlas_is_rebuilt() {
 #[test]
 fn a_long_session_name_leaves_the_edit_summary_on_screen() {
     const WIDTH: f32 = 960.0;
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     engine.session_mut().name = "W".repeat(200);
     let mut h = build(engine, WIDTH);
@@ -168,7 +168,7 @@ fn a_long_session_name_leaves_the_edit_summary_on_screen() {
 
 #[test]
 fn a_multiline_session_name_stays_a_single_status_caption() {
-    let mut engine = soundcraft_engine::Engine::default();
+    let mut engine = orion_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
     let name = "Mix\nNotes\r\nSession\u{2028}Draft".to_string();
     engine.session_mut().name.clone_from(&name);
