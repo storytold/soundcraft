@@ -3474,6 +3474,22 @@ fn a_missing_linked_aiff_does_not_pick_up_a_wav_with_the_same_stem() {
 }
 
 #[test]
+fn linked_aiff_c_preview_names_the_unsupported_container() {
+    let (f, path) = linked_aiff(1, "aif", 48000);
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 9600]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Aiff).with_bit_depth(BitDepth::Float32);
+    let bytes = craft_audio::encode(&audio, &options).unwrap();
+    assert_eq!(&bytes[8..12], b"AIFC");
+    std::fs::write(&path, bytes).unwrap();
+    let mut e = existing();
+    let before = e.session().to_json().unwrap();
+    let params = json!({"path": f.path(), "media_dir": path.parent().unwrap()});
+    let message = e.execute("file.preview_aaf", &params).unwrap_err().to_string();
+    assert!(message.contains("Room tone.aif") && message.contains("AIFF-C"), "{message}");
+    assert_eq!(e.session().to_json().unwrap(), before);
+}
+
+#[test]
 fn linked_aiff_rechecks_channel_count_rate_length_and_container() {
     let (f, path) = linked_aiff(1, "aif", 48000);
     let params = json!({"path": f.path(), "media_dir": path.parent().unwrap()});

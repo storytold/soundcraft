@@ -5794,6 +5794,9 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         // Start both readers at zero on the same authorized handle, including on Windows.
         let mut header = [0; 12];
         file.read_exact(&mut header).and_then(|()| file.rewind()).map_err(|e| invalid(e.to_string()))?;
+        if header.starts_with(b"FORM") && &header[8..] == b"AIFC" {
+            return Err(invalid("AAF import does not support AIFF-C. Convert this file to PCM AIFF or WAV.".into()));
+        }
         let aiff = crate::aaf::is_pcm_aiff(&header);
         let (channels, frames, sample_rate) = if aiff {
             let decoder = craft_audio::Decoder::open(file, None, &Default::default()).map_err(|e| invalid(e.to_string()))?;
