@@ -1027,8 +1027,7 @@ fn linked_wav_gain_and_dissolves_preview_with_notices() {
 /// looks for the file, so a missing recording whose master clip is longer than its descriptor
 /// fails the whole read. The older reader skips missing recordings before that check. Retrying
 /// with it keeps the valid audio importable, with the missing file reported.
-#[test]
-fn a_missing_wav_whose_edit_overruns_its_descriptor_imports_through_the_older_reader() {
+fn aaf_requiring_the_older_reader() -> DocAaf {
     use craft_aaf::model::{CItem, Document};
     use craft_aaf::time::{FrameRate, Tick};
     use soundcraft_interchange::aaf::{AafOptions, read_turnover_from};
@@ -1050,7 +1049,12 @@ fn a_missing_wav_whose_edit_overruns_its_descriptor_imports_through_the_older_re
     let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(std::fs::canonicalize(&f.dir).unwrap()) };
     let shared = read_turnover_from(std::fs::File::open(f.path()).unwrap(), &options, &mut media).unwrap_err().to_string();
     assert!(shared.contains("SourceClip exceeds file length"), "the shared reader alone refuses the file: {shared}");
+    f
+}
 
+#[test]
+fn a_missing_wav_whose_edit_overruns_its_descriptor_imports_through_the_older_reader() {
+    let f = aaf_requiring_the_older_reader();
     let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
     let plan = &p["plan"];
     let missing: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("Missing media")).collect();
@@ -1061,6 +1065,27 @@ fn a_missing_wav_whose_edit_overruns_its_descriptor_imports_through_the_older_re
     assert_eq!(clips.len(), 1, "the Good.wav edit");
     let gone = |s: &soundcraft_model::Source| s.name == "Gone.wav" || std::path::Path::new(&s.path).file_name().is_some_and(|n| n == "Gone.wav");
     assert!(!e.session().sources.iter().any(gone));
+}
+
+#[test]
+fn the_older_reader_keeps_the_format_of_the_relinked_recording() {
+    let f = aaf_requiring_the_older_reader();
+    // The original Good.wav still exists with samples of +0.25. The chosen folder
+    // has the exact name and descriptor, but its recording is an AIFF at −0.5.
+    let folder = f.dir.join("Relinked");
+    std::fs::create_dir(&folder).unwrap();
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![-0.5; 96000]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Aiff).with_bit_depth(BitDepth::Int16);
+    std::fs::write(folder.join("Good.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": folder})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": folder, "selected": [0]})).unwrap();
+    let s = e.session();
+    assert_eq!(s.sources.len(), 1);
+    let source = &s.sources[0];
+    assert_eq!(source.format, soundcraft_model::FileFormat::Aiff);
+    assert_eq!(s.pool.get(source.id).unwrap().channel(0).unwrap()[0], -0.5);
 }
 
 #[test]
