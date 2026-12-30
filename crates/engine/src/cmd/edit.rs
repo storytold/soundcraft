@@ -424,13 +424,21 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let follow = s.edit.automation_follows_edit;
     let replace = Some(s.edit.selection).filter(|r| sh && given.is_none() && !r.is_empty());
     let s = e.session_mut();
-    let (mut pasted, mut skipped_lanes) = (0, 0);
+    let (mut pasted, mut skipped_lanes, mut length) = (0, 0, cb.length);
     for (i, t) in tracks.iter().enumerate() {
         let Some(clips) = cb.tracks.get(i) else { continue };
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
-        pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
+        let mut clips = clips.clone();
+        // Shuffle lays the clips after a paste out in samples, so there they keep the length they had.
+        for (c, place) in clips.iter_mut().filter(|_| !sh).filter_map(|c| cb.midi_places.get(&c.id).map(|place| (c, place))) {
+            c.start = c.start.saturating_add(at);
+            place.fit(s, *t, c, at);
+            c.start = c.start.saturating_sub(at);
+            length = length.max(c.end());
+        }
+        pasted += ops::paste(s, *t, at, &clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
         if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i), s.track_mut(*t)) {
             for l in lanes {
                 if super::not_automatable(tr, &l.param).is_some() {
@@ -451,7 +459,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     if pasted != 0 || (replace.is_some() && !cb.tracks.is_empty()) {
         retain_existing_clip_selection(s);
     }
-    s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
+    s.edit.selection = soundcraft_time::Range::new(at, at.saturating_add(length));
     e.clipboard = cb;
     Ok(json!({"pasted": pasted, "skipped_lanes": skipped_lanes}))
 }
@@ -1113,12 +1121,29 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
+    let span = ops::movable_span(s, &ids);
     let n = if ids.is_empty() { 0 } else { ops::move_clips(s, &ids, step, &[]) };
-    s.edit.selection = s.edit.selection.shifted(step);
+    s.edit.selection = nudged_selection(s, range, step, &ids, span);
     if s.edit.selection.start < 0 {
         s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
     }
     Ok(json!({"moved": n, "by": step}))
+}
+
+/// Selection `r` moved by `step` with clips `ids`, which covered `span` before. MIDI clips get another length where the
+/// tempo is another one: a selection that held them all still does, so the next nudge or cut takes them whole.
+fn nudged_selection(
+    s: &Session,
+    r: soundcraft_time::Range,
+    step: Samples,
+    ids: &[ClipId],
+    span: Option<soundcraft_time::Range>,
+) -> soundcraft_time::Range {
+    let mut moved = r.shifted(step);
+    if let (Some(old), Some(new)) = (span.filter(|old| r.start <= old.start && old.end <= r.end), ops::movable_span(s, ids)) {
+        moved.end = moved.end.saturating_add(new.len()).saturating_sub(old.len());
+    }
+    moved
 }
 
 /// Moves clips one track up or down (see [`ops::next_destinations`]) without changing their time.
@@ -1183,12 +1208,13 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
     let moving: Vec<&Clip> = tracks.iter().filter_map(|&t| s.track(t)).flat_map(|tr| tr.clips().iter().filter(inside)).collect();
     let step = moving.iter().map(|c| c.start).min().map_or(step, |at| step.max(at.saturating_neg()));
     let ids: Vec<ClipId> = moving.iter().map(|c| c.id).collect();
+    let span = ops::movable_span(&s, &ids);
     let n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(&mut s, &ids, step, &[]) };
     if n > 0 {
         *e.session_mut() = s;
     }
     let s = e.session_mut();
-    s.edit.selection = range.shifted(step);
+    s.edit.selection = nudged_selection(s, range, step, &ids, span);
     if s.edit.selection.start < 0 {
         // The selection moves by the material's step and stops at 0, so its end stays on the
         // material. With no material it moves whole, as a selection does.

@@ -20,6 +20,7 @@ mod hostile_sessions;
 mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
+mod midi_across_tempo;
 mod midi_offset;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;
