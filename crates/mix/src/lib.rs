@@ -305,7 +305,7 @@ pub struct MixEngine {
     /// Bands held soloed for listening (see [`BandAudition`]).
     auditions: Auditions,
     /// The tracks with watched inserts, and which slots, one bit each ([`Self::watch_inserts`]).
-    watched: [Option<(TrackId, u32)>; MAX_WATCHED_TRACKS],
+    watched: Box<[Option<(TrackId, u32)>]>,
     sample_rate: f32,
     max_block: usize,
     strips: HashMap<TrackId, Strip>,
@@ -521,7 +521,7 @@ impl MixEngine {
         let max_block = max_block.clamp(16, 16_384);
         MixEngine {
             auditions: [None; MAX_AUDITIONS],
-            watched: [None; MAX_WATCHED_TRACKS],
+            watched: vec![None; MAX_WATCHED_TRACKS].into_boxed_slice(),
             sample_rate: if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 },
             max_block,
             strips: HashMap::new(),
@@ -1193,7 +1193,7 @@ impl MixEngine {
     /// 0 stops it. It holds while the track comes and goes. Past [`MAX_WATCHED_TRACKS`] tracks, another one isn't
     /// measured. No allocation, and no change to the sound.
     pub fn watch_inserts(&mut self, track: TrackId, slots: u32) {
-        for entry in &mut self.watched {
+        for entry in self.watched.iter_mut() {
             if entry.is_some_and(|(id, _)| id == track) {
                 *entry = None;
             }
@@ -1211,7 +1211,7 @@ impl MixEngine {
 
     /// Watch the inserts `old` watched: this engine takes its place.
     pub fn watch_as(&mut self, old: &MixEngine) {
-        self.watched = old.watched;
+        self.watched.copy_from_slice(&old.watched);
         self.place_watched();
     }
 
