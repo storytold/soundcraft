@@ -6213,6 +6213,26 @@ fn a_locate_and_a_punch_on_the_fly_read_by_one_callback_start_the_midi_take_at_t
     }
 }
 
+/// A 48 kHz session on a 44.1 kHz device: a callback of 512 device frames plays about 557 session
+/// frames, and the render runs ahead of that in blocks of up to 512, so part of a rendered block
+/// is still to be played when the callback ends. The playhead the UI reads (and a punch on the fly
+/// arms at) is the session frame the next callback plays first, not how far the render got: after
+/// each callback it is the start plus the session frames played so far, to within a frame.
+#[test]
+fn the_playhead_at_another_device_rate_is_the_next_frame_out_not_the_render() {
+    let (mut st, tx, ..) = keyboard_session();
+    st.device_rate = 44_100.0;
+    let from = 100_000;
+    tx.send(Cmd::Play { id: 0, from, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * 512];
+    for k in 1..=40_i64 {
+        st.fill(&mut out, 2);
+        let played = (k * 512 * 48_000) as f64 / 44_100.0;
+        let at = st.shared.position.load(Ordering::Relaxed);
+        assert!(((from as f64 + played) - at as f64).abs() <= 1.0, "callback {k}: the playhead {at}, played to {}", from as f64 + played);
+    }
+}
+
 /// A device buffer of 1024 frames renders two blocks of 512 in one callback. A punch on the fly
 /// whose input is armed while the second block renders reads the playhead the callback started
 /// at, as one armed during the first block does: both start with the input block that comes after
