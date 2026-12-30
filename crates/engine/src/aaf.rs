@@ -7,7 +7,7 @@ mod linked;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Media, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
@@ -101,8 +101,11 @@ pub fn import_into(engine: &Engine, params: &Value) -> Result<(Session, Value)> 
         Some(v) => v.as_i64().filter(|n| n.abs_diff(0) <= MAX_POSITION as u64).ok_or_else(|| bad("invalid track offset in samples"))?,
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let (built, decode) =
-        if let Some(token) = plan_value.get("embedded_aaf") { embedded::import(token, params)? } else { external(engine, plan_value, params)? };
+    let (built, decode) = if let Some(token) = plan_value.get("embedded_aaf") {
+        embedded::import(token, params, engine.src_quality())?
+    } else {
+        external(engine, plan_value, params)?
+    };
     #[cfg(target_arch = "wasm32")]
     let (built, decode) = external(engine, plan_value, params)?;
     finish(destination, mapping, offset, media, built, decode)
@@ -171,11 +174,30 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         linked += usize::from(src.media_identity.is_some());
         target.sources.push(src);
     }
-    let mut track_ids = Vec::new();
+    let (mut track_ids, mut renamed) = (Vec::new(), Vec::new());
+    // The names in the session and in the file: a number must not make a name that another of its tracks has.
+    let mut taken: HashSet<String> = target.tracks.iter().chain(&incoming.tracks).map(|t| t.name.clone()).collect();
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        track.name = target.unique_track_name(&track.name);
-        let name = track.name.clone();
+        let unique = |base: &str| {
+            let name = target.unique_track_name(base);
+            if name == track.name || !taken.contains(&name) {
+                return name;
+            }
+            (1u64..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n)).unwrap_or(name)
+        };
+        let mut name = unique(&track.name);
+        if name.chars().nth(MAX_NAME_CHARS).is_some() {
+            // Its number makes it too long, and cut back it would be the taken name again.
+            let mut base = track.name.clone();
+            soundcraft_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
+            name = unique(&base);
+        }
+        taken.insert(name.clone());
+        if name != track.name {
+            renamed.push(format!("Track {} is renamed to {name}", track.name));
+        }
+        track.name.clone_from(&name);
         for playlist in &mut track.playlists {
             playlist.name = name.clone();
             for clip in &mut playlist.clips {
@@ -189,6 +211,7 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         target.tracks.push(track);
     }
     let mut warnings = built.report.warnings;
+    warnings.append(&mut renamed);
     let (mut markers, mut outside) = (0usize, 0usize);
     // Numbers after the highest one in use, then any free one below it.
     let used: HashSet<u32> = target.markers.iter().map(|m| m.number).collect();
@@ -293,12 +316,13 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             if !Path::new(&src.path).is_absolute() {
                 return Err(bad("source paths must be absolute"));
             }
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
         }
     }
     let media_dir = media_dir.to_owned();
     #[cfg(any(unix, windows))]
     let mut finder = crate::io::managed::Finder::for_import(engine, Path::new(&media_dir));
+    let quality = engine.src_quality();
     let _ = engine;
     let decode: Decode = Box::new(move |incoming: &mut Session| {
         for (src, file) in incoming.sources.iter_mut().zip(&files) {
@@ -310,14 +334,14 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 continue;
             }
             // Confined again right before the read, in case the folder changed since the check above.
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir))?;
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir), true)?;
             let changed = || bad(format!("media changed since analysis: {}", src.path));
             // A long WAV plays from where it is until the session is saved, which copies it. One
             // that has to be converted is read whole.
             #[cfg(any(unix, windows))]
             if crate::io::managed::plays_from_disk(file.frames, file.channels) {
                 let described = (file.sample_rate, file.channels, file.frames);
-                let loaded = crate::io::managed::load_described(src, Path::new(&src.path), rate, described)?;
+                let loaded = crate::io::managed::load_described(src, Path::new(&src.path), (rate, quality), described)?;
                 let streamed = soundcraft_mix::streamed(&loaded.audio).is_some();
                 // Only a converted one was counted as held whole.
                 if loaded.metadata.0 != soundcraft_model::FileFormat::Wav || streamed == (file.sample_rate != rate) {
@@ -337,7 +361,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 return Err(changed());
             }
             let (_, buffer) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
-            let buffer = crate::io::at_rate(buffer, rate, crate::io::MAX_IMPORT_SAMPLES)
+            let buffer = crate::io::at_rate(buffer, rate, quality, crate::io::MAX_IMPORT_SAMPLES)
                 .map_err(|e| bad(format!("{}: {}", src.path, e.message("too long to convert"))))?;
             incoming.pool.insert(src.id, Arc::new(SourceAudio::new(buffer)));
         }

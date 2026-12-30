@@ -1,6 +1,6 @@
 # SoundCraft roadmap: milestones and what's next
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (IR Reverb: 29 built-in processors; previously trivial: AU editors hosted, #501; previously trivial: M14: phase-1 mix-engine verification harness; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-28 · **Change:** trivial (current focus: device, rate and buffer choice is in; previously trivial: mix blocks follow the device callback, up to 512 samples; previously minor: G-02: MIDI output to external gear landed; previously trivial: IR Reverb: 29 built-in processors; previously trivial: AU editors hosted, #501; previously trivial: M14: phase-1 mix-engine verification harness; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Forward-looking plan. Status and numbers: [`../ROADMAP.md`](../ROADMAP.md) and
 [`target-app-parity.md`](target-app-parity.md); the ranked work list: [`gaps.md`](gaps.md).
@@ -10,8 +10,8 @@ Hours are Opus 5.5 agent-hours.
 
 1. **Merge or close the open bug-fix PRs** (#123–#134, #146, #148, #75) and fix the rest of the
    correctness backlog (G-04). ≈ 15–25 h.
-2. **Audio interface basics** (G-01): device selection, buffer size, duplex stream, ASIO. ≈ 25–40 h.
-3. **MIDI devices** (G-02): input to armed tracks and instruments is in; current physical checks on macOS and Windows, output, thru to gear and clock remain. ≈ 12–22 h.
+2. **Audio interface basics** (G-01): duplex stream on one clock, hardware input mapping, ASIO in official builds; device, rate and buffer choice is in. ≈ 25–40 h.
+3. **MIDI devices** (G-02): input to armed tracks and instruments is in, and tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB); current physical input checks on macOS and Windows, thru to gear and clock remain. ≈ 8–15 h.
 4. **macOS plugin hosting** (G-05): library-validation entitlement now (#153), then embedded CLAP editors on macOS; AU editors are hosted (#501). ≈ 5–10 h.
 5. **A PR CI that runs `cargo xtask ci`** on Linux, macOS and Windows (G-14). ≈ 5–10 h.
 
@@ -22,7 +22,7 @@ main platform). Any **no** keeps SoundCraft **pre-alpha**, and those rows are th
 
 | Workflow | Works end to end? | Evidence | Hours to pass |
 |---|---|---|---:|
-| Record audio from a chosen interface at a chosen buffer size, monitor, punch, keep the takes | **no** | Device, rate and buffer are chosen in the Playback Engine window and, in the desktop app, by `setup.playback_engine` (headless returns `applied: false`). The mix still runs in fixed 512-sample blocks. Separate input and output streams. Takes are written to disk as they record (#84; long takes continue in a new file, #888). | 35–55 |
+| Record audio from a chosen interface at a chosen buffer size, monitor, punch, keep the takes | **no** | Device, rate and buffer are chosen in the Playback Engine window and, in the desktop app, by `setup.playback_engine` (headless returns `applied: false`). Mix blocks follow the device callback, up to 512 samples. Separate input and output streams. Takes are written to disk as they record (#84; long takes continue in a new file, #888). | 35–55 |
 | Record MIDI from a controller and play it back through an instrument | **unverified** | Linux live hardware play and virtual recording checked. macOS virtual record, save, reopen and playback checked on main; earlier Windows virtual recording checked. Current physical checks and a Windows record-and-playback check are still needed (G-02). See [MIDI input verification](midi-input.md#midi-input-verification). | 2–4 |
 | Edit: select, trim, fade, comp playlists, Slip/Shuffle/Grid | yes (rough) | Every Edit menu command; property-tested with undo; open bugs #3, #5, #140 don't block the workflow | — |
 | Mix with built-in and third-party plugins, sends, busses, automation | partial (passes on CLAP/AU) | 29 built-in processors; CLAP and AU host on the signed macOS build, but its missing entitlement blocks third-party VST3 (#153). AU editors (Cocoa views) on macOS; VST3 windows on macOS, Windows and Linux/X11 | 1–2 (entitlement) |
@@ -88,6 +88,7 @@ There is no `cargo xtask scorecard` in this repo; the measured number is `cargo 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-24 | minor | MIDI output to external gear landed (G-02 shrunk, 8–15 h left) |
 | 2026-12-15 | trivial | 29 built-in processors with the IR Reverb (#1118) |
 | 2026-12-12 | trivial | M14: phase-1 mix-engine verification harness (summing/pan/fader/block-size; f64 oracle, known-bad case); Pro Tools comparison and wider cases remain. Estimate 20–30 → 15–25 h remaining |
 | 2026-12-10 | trivial | AU editors hosted (#501): current focus item 4 and the mix row |
