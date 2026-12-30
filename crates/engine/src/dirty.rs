@@ -12,11 +12,12 @@ pub(super) fn same_document(saved: &Session, doc: &Session) -> bool {
 
 /// Whether a named value in `edit.values` is navigation/view state rather than saved document state.
 fn is_navigation_value(name: &str) -> bool {
-    name.starts_with("playlist.recent.") || name == crate::cmd::view::MIDI_ZOOM_KEY
+    name.starts_with("playlist.recent.") || name == crate::cmd::MIDI_HELD_CLIP || name == crate::cmd::view::MIDI_ZOOM_KEY
 }
 
 /// Borrow the settings kept by name. Which playlist a track showed before is not one: it is where Toggle Recent
-/// Playlist goes; neither is the Edit window's MIDI vertical zoom.
+/// Playlist goes. Nor is the clip the MIDI Editor stays on (it follows the selection), nor the Edit window's MIDI
+/// vertical zoom.
 fn settings(edit: &EditState) -> impl Iterator<Item = (&String, &f64)> {
     edit.values.iter().filter(|(name, _)| !is_navigation_value(name))
 }

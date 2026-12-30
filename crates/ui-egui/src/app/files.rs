@@ -425,6 +425,17 @@ impl SoundApp {
             self.ui.say(status.clone());
             status
         })?;
+        self.recover_claimed(left, claim, by_command)
+    }
+
+    /// Recover `left`, which `claim` holds until it is recovered and autosaved again, so no other
+    /// SoundCraft opens it meanwhile. The caller has made sure that nothing is being recorded.
+    pub(crate) fn recover_claimed(
+        &mut self,
+        left: &soundcraft_engine::autosave::Leftover,
+        claim: soundcraft_engine::autosave::Claim,
+        by_command: bool,
+    ) -> Result<serde_json::Value, String> {
         self.settle_take_tail();
         let (mut keep_current, take_note) = self.preserve_unplaced_take()?;
         if !keep_current && self.autosave_dir.is_some() && self.has_unsaved_changes() {

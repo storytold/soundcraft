@@ -61,6 +61,7 @@ pub enum Dialog {
         demo: bool,
         template: String,
     },
+    TrackBounce(crate::track_bounce::Request),
     Bounce {
         path: String,
         format: EncodeFormat,
@@ -412,6 +413,7 @@ impl Dialogs {
             Dialog::NewTracks(_) => "new_tracks",
             Dialog::SendToNewTrack(_) => "send_new_track",
             Dialog::NewSession { .. } => "new_session",
+            Dialog::TrackBounce(_) => "track_bounce",
             Dialog::Bounce { .. } => "bounce",
             Dialog::ClipGain { .. } => "clip_gain",
             Dialog::ScrollToTrack(_) => "scroll_to_track",
@@ -821,6 +823,7 @@ impl Dialogs {
                 self.template_roots = Some(soundcraft_engine::file_access::current());
                 Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() }
             }
+            "track.bounce" => Dialog::TrackBounce(crate::track_bounce::Request::new(e, e.session().edit.selected_tracks.clone(), &home)),
             "file.bounce_mix" => {
                 let dir = e
                     .path
@@ -1444,6 +1447,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::SendToNewTrack(_) => "New Track",
         Dialog::NewSession { .. } => "New Session",
+        Dialog::TrackBounce(_) => "Bounce Tracks to Audio",
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::ScrollToTrack(_) => "Scroll to Track",
@@ -1541,6 +1545,7 @@ fn show_shared_form(
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
+    crate::track_bounce::show(app, ctx);
     crate::bounce::show(app, ctx);
     crate::freeze::show(app, ctx);
     crate::import::show(app, ctx);
@@ -1617,6 +1622,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
             Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
             Dialog::SendToNewTrack(d) => action = d.show(ui, enter).map(|params| ("mix.send_new_track".into(), params)),
+            Dialog::TrackBounce(request) => {
+                action = request.form(ui, &mut app.engine, enter, first_frame).map(|params| ("track.bounce".into(), params));
+            }
             Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                 bounce_file_row(app, ui, path, format);
                 ui.horizontal(|ui| {
@@ -1891,7 +1899,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 // Discarding here is the whole point: carry `replace: true` so the command doesn't refuse it (#2027, #3446).
                 let discard = || {
                     let mut params = then.1.clone();
-                    if let (true, Value::Object(map)) = (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
+                    if let (true, Value::Object(map)) =
+                        (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close" | "session.revert"), &mut params)
+                    {
                         map.insert("replace".into(), json!(true));
                     }
                     (then.0.clone(), params)
@@ -1993,7 +2003,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &mut d, &cmd, params);
+        keep = submit_dialog(app, ctx, &mut d, &cmd, params);
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
@@ -2093,6 +2103,18 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
 
     dialog_buttons(ui, "Relink Audio", enter, ready, false, true)
         .then(|| ("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})))
+}
+
+fn submit_dialog(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, cmd: &str, params: Value) -> bool {
+    let Dialog::TrackBounce(request) = d else {
+        return run_dialog_action(app, d, cmd, params);
+    };
+    if let Err(error) = crate::track_bounce::start(app, ctx, &params) {
+        request.reject(params, error.clone());
+        app.ui.say(error);
+        return true;
+    }
+    false
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.

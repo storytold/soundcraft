@@ -334,6 +334,8 @@ pub(crate) struct Strip {
     pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
+    pub(crate) bounce_skip_source: bool,
+    pub(crate) bounce_skip_fader: bool,
     pub(crate) muted: bool,
     /// The interface is monitoring this live input. Keep its input meter, skip software routing.
     pub(crate) direct_monitor: bool,
@@ -936,6 +938,8 @@ impl Strip {
             chase: true,
             restore_controllers: false,
             clips_played: false,
+            bounce_skip_source: false,
+            bounce_skip_fader: false,
             muted: false,
             direct_monitor: false,
             input_level: [0.0; MAX_CHANNELS],
@@ -1314,7 +1318,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         let tail = (s.sample_rate.as_f64() * AUDITION_TAIL_SECS) as usize;
         let mine = live.audition.iter().filter(|a| a.track == t.id).map(|a| a.event);
         strip.live.audition(inst.plugin.as_mut(), mine, live.audition_lost, frames, tail);
-        if !live.monitor_only {
+        if !live.monitor_only && !strip.bounce_skip_source {
             schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live, chase);
             strip.clips_played = true;
         } else {
@@ -1521,6 +1525,9 @@ fn fader_levels<'a>(t: &'a Track, vca: Option<&'a Track>) -> ([Level<'a>; 2], Le
 fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
     let (faders, trim) = fader_levels(t, vca);
     strip.muted |= vca.is_some_and(|v| v.mixer.mute);
+    if strip.bounce_skip_fader && !strip.muted {
+        return;
+    }
     let ramp = fader_ramp(&mut strip.fader_db, faders, strip.clock, frames);
     let levels = if strip.muted {
         [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)]
@@ -1725,6 +1732,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 i.plugin.flush_edits();
             }
         }
+        TrackKind::Audio if strip.bounce_skip_source => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder if crate::plays_live_input(t) => {
             monitor_input(t, strip, live, frames);
@@ -1874,6 +1882,7 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
     strip.latency = latency.min(MAX_LATENCY);
 }
 
+/// Sets the parameters for a block that starts at `pos`.
 pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
     push_params(slot, ins, t, i, pos);
     // A built-in plugin glides to a new value, and a reset ends the glide. Nothing has played yet
@@ -1884,11 +1893,19 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 }
 
 fn push_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, pos: Samples) {
-    apply_params_at(slot, ins, t, i, pos, pos);
+    apply_params_at(slot, ins, t, i, (pos, 0), pos);
 }
 
-/// Sets the parameters for `pos`, inside a block that starts at `block`.
-pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, t: &Track, i: usize, block: Samples, pos: Samples) {
+/// Sets the parameters for `pos`, which is at sample `offset` of a block whose sound starts at `block`.
+/// A plugin that takes points gets them at that place of its next `process` call.
+pub(crate) fn apply_params_at(
+    slot: &mut PluginSlot,
+    ins: &soundcraft_model::Insert,
+    t: &Track,
+    i: usize,
+    (block, offset): (Samples, usize),
+    pos: Samples,
+) {
     // Automation lanes address insert slots by index and the instrument (`INSTRUMENT_SLOT`) by
     // `INSTRUMENT_AUTO_SLOT`, so the instrument never picks up slot A's lanes.
     // Out-of-range inserts still apply stored values, but release all holds and skip audition.
@@ -1941,8 +1958,8 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
         order.dedup_by(|later, kept| name(*later) == name(*kept));
     }
-    // A hosted plugin gets the whole block at once, so it keeps the value at the block's start.
-    let pos = if super::is_third_party(&ins.plugin) { pos } else { step_at(driving(&order, lanes), pos).0 };
+    // A plugin that takes one value a block gets the one at the block's start.
+    let pos = if super::is_third_party(&ins.plugin) && !slot.plugin.takes_points() { pos } else { step_at(driving(&order, lanes), pos).0 };
     // The strip was lined up with the latency at the block's start.
     let latency_params = slot.plugin.latency_params();
     let pos = |param: &str| if latency_params.contains(&param) { block } else { pos };
@@ -1981,7 +1998,7 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
     let mut solo_lane = None;
     for range in [start..end, 0..start] {
         let mut next = order.iter().copied().peekable();
-        if !apply_values(slot, ins, range.start.min(stored)..range.end.min(stored), |k, val| {
+        if !apply_values(slot, ins, range.start.min(stored)..range.end.min(stored), offset, |k, val| {
             if let Some(band) = audition
                 && k == crate::AUDITION_PARAM
             {
@@ -2007,7 +2024,11 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
             if keys.peek() != Some(&n) {
                 if n == crate::AUDITION_PARAM && built_in {
                     solo_lane = Some(lane);
-                } else if !drive_unstored_lane(slot, n, lane, pos(n)) {
+                } else if !drive_unstored_lane(slot, n, lane, pos(n), offset) {
+                    if offset > 0 {
+                        defer(slot, index);
+                        continue;
+                    }
                     slot.deferred_target = index;
                     slot.lanes = order;
                     return;
@@ -2016,8 +2037,11 @@ pub(crate) fn apply_params_at(slot: &mut PluginSlot, ins: &soundcraft_model::Ins
         }
     }
     slot.lanes = order;
-    // Every stored value has been given to the plugin once.
-    slot.restoring = false;
+    // Every stored value has been given to the plugin once. Only a block's start says so: inside a
+    // block the refused ones are passed over.
+    if offset == 0 {
+        slot.restoring = false;
+    }
     // An insert stored without `solo` plays its audition, its lane or the plugin's default, whatever was
     // last sent (the stored-values pass never visits a key the map lacks).
     // Built-ins only: a third-party plugin's baseline is its saved state, not its defaults.
@@ -2131,7 +2155,7 @@ fn release_inactive_holds(slot: &mut PluginSlot, ins: &soundcraft_model::Insert,
 }
 
 /// False when the plugin's queue is full, as in [`drive_hold`].
-fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples) -> bool {
+fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane, pos: Samples, offset: usize) -> bool {
     let Some(param) = plugin_param_index(slot, name) else { return true };
     let index = match slot.params.get(param).and_then(|s| s.hold) {
         Some(i) => i,
@@ -2151,11 +2175,11 @@ fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane,
             i
         }
     };
-    drive_hold(slot, index, lane, pos)
+    drive_hold(slot, index, lane, pos, offset)
 }
 
 /// False when the plugin's queue is full: the lane's value is sent again.
-fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples) -> bool {
+fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: Samples, offset: usize) -> bool {
     let Some((param, last, settled)) = slot.holds.get(index).map(|h| (h.param, h.last, h.settled)) else { return true };
     // An active lane has points, so the fallback is never used.
     let value = lane.value_at(pos, 0.0);
@@ -2165,7 +2189,7 @@ fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: S
     // raw lane target would stay true forever when the plugin clamps or rounds the write.
     let diverged = slot.plugin.param(id).is_some_and(|live| live_differs_from_lane(live, settled));
     if changed || diverged {
-        if slot.plugin.admit_param(id, value) == ParamAdmission::Retry {
+        if admit_at(slot.plugin.as_mut(), offset, id, value) == ParamAdmission::Retry {
             return false;
         }
         let settled_now = slot.plugin.param(id).unwrap_or(value);
@@ -2175,6 +2199,18 @@ fn drive_hold(slot: &mut PluginSlot, index: usize, lane: &AutomationLane, pos: S
         }
     }
     true
+}
+
+fn admit_at(plugin: &mut dyn Plugin, offset: usize, id: &str, value: f32) -> ParamAdmission {
+    if offset > 0 { plugin.admit_param_at(offset, id, value) } else { plugin.admit_param(id, value) }
+}
+
+/// The plugin had no room for the target `index` inside the block: the first one refused is where the
+/// next block starts.
+fn defer(slot: &mut PluginSlot, index: usize) {
+    if slot.deferred_target == 0 {
+        slot.deferred_target = index;
+    }
 }
 
 /// Lines `applied` up with the stored keys. When they are not the ones of last time (another
@@ -2202,11 +2238,13 @@ fn prepare_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) {
 /// Sends the stored values in this part of the map that changed since last time. `value` maps the
 /// stored value to the one to play, and says whether a lane gives it: then it is also sent again when
 /// an edit in a third-party plugin's own window moved the plugin off it, as in [`drive_hold`].
-/// Stops at the first refusal for lack of room, and is false then.
+/// Stops at the first refusal for lack of room, and is false then. Inside a block (`offset` past 0)
+/// it goes on: a parameter that already has a value in the block still gets its last one.
 fn apply_values(
     slot: &mut PluginSlot,
     ins: &soundcraft_model::Insert,
     range: std::ops::Range<usize>,
+    offset: usize,
     mut value: impl FnMut(&str, f32) -> (f32, bool),
 ) -> bool {
     if range.is_empty() {
@@ -2236,8 +2274,14 @@ fn apply_values(
             // asking a full queue about every pending target, even when it never drains.
             // This bound is per apply_params call: delay-compensated aux/master inserts can
             // be visited in both latency discovery and processing in a single audio block.
-            let admission = if restore { slot.plugin.admit_restored_param(k, val) } else { slot.plugin.admit_param(k, val) };
+            let admission = if restore { slot.plugin.admit_restored_param(k, val) } else { admit_at(slot.plugin.as_mut(), offset, k, val) };
             if admission == ParamAdmission::Retry {
+                if offset > 0 {
+                    if slot.deferred_target == 0 {
+                        slot.deferred_target = index;
+                    }
+                    continue;
+                }
                 slot.deferred_target = index;
                 return false;
             }

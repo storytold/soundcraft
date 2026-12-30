@@ -114,7 +114,7 @@ fn reverting_a_session_brings_back_its_plugin_settings() {
     app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
     app.capture_plugin_states();
     assert_eq!(stored(&app), Some(gain_state(1.5)));
-    app.run("session.revert", json!({})).unwrap();
+    app.run("session.revert", json!({"replace": true})).unwrap();
     next_frame(&app);
     assert_eq!(live(&app), gain_state(0.5));
     let _ = std::fs::remove_dir_all(&dir);

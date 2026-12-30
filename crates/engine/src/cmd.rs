@@ -34,6 +34,7 @@ mod media;
 mod merge_strip;
 pub(crate) mod midi;
 pub(crate) mod midi_clipboard;
+mod midi_options;
 mod midi_overlaps;
 mod midi_range;
 mod midi_set;
@@ -41,6 +42,7 @@ mod mix;
 pub(crate) mod more_util;
 mod options;
 mod param_key;
+mod patterns;
 mod plugin_params;
 mod plugin_presets;
 mod plugin_state;
@@ -55,6 +57,7 @@ mod strip_silence;
 mod surround;
 mod tab;
 pub(crate) mod track;
+mod track_bounce;
 pub(crate) mod track_more;
 mod track_paths;
 mod track_rename;
@@ -119,7 +122,10 @@ pub use midi::{
     midi_reference_tracks, scientific_note_name, session_key_at,
 };
 pub(crate) use midi::{scale_setting, set_scale_setting};
+pub(crate) use midi_options::{HELD_KEY as MIDI_HELD_CLIP, KEPT_BY_UNDO as MIDI_OPTIONS_KEPT_BY_UNDO, hold_clip};
+pub use midi_options::{MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
+pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected_midi_clip};
 pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
@@ -128,6 +134,7 @@ pub use mix::{output_routes_to_track, route_to_track_destinations, route_to_trac
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 pub use track::{can_create_track, can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
+pub use track_bounce::{TrackBounceJob, track_bounce_job};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -204,6 +211,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
+        v.extend(track_bounce::specs());
         v.extend(track_rename::specs());
         v.extend(clip::specs());
         v.extend(event::specs());
@@ -218,6 +226,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_options::specs());
+        v.extend(patterns::specs());
         v.extend(midi_range::specs());
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());

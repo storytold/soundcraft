@@ -46,7 +46,7 @@ fn body(ctx: &egui::Context) -> Rect {
 /// A point inside the piano roll, below the editor's header and right of its keys.
 fn in_roll(ctx: &egui::Context) -> Pos2 {
     let b = body(ctx);
-    pos2(b.left() + 300.0, b.top() + 60.0)
+    pos2(b.left() + 300.0, b.top() + 130.0)
 }
 
 fn key(key: Key, modifiers: Modifiers) -> Event {
@@ -220,11 +220,9 @@ fn the_focused_time_scroll_bar_moves_along_the_clip_by_keyboard() {
     assert_eq!(on.x_zoom, end.x_zoom, "the keys move the view without zooming it");
 }
 
-/// The hint ends before the toolbar where the two share the header, and the toolbar, Fit with it, moves to a row of
-/// its own where it would not fit.
+/// The toolbar, Fit with it, has rows of its own under the header's hint.
 #[test]
 fn the_header_hint_and_the_toolbar_with_fit_never_overlap() {
-    let mut rows = std::collections::HashSet::new();
     for width in [900.0, 1100.0, 1300.0, 1600.0] {
         let h = harness_sized(width);
         let hint = h.get_by_label_contains("drag: move/select").rect();
@@ -232,9 +230,8 @@ fn the_header_hint_and_the_toolbar_with_fit_never_overlap() {
         let (first, fit) = (button("Actions"), button("Fit"));
         assert!(!hint.intersects(first) && !hint.intersects(fit), "{width}: the hint {hint:?} runs into {first:?} or {fit:?}");
         assert!(fit.right() <= body(&h.ctx).right(), "{width}: Fit {fit:?} is cut off");
-        rows.insert(first.top() > hint.bottom());
+        assert!(first.top() >= hint.bottom() && fit.top() >= hint.bottom(), "{width}: the toolbar is under the hint");
     }
-    assert_eq!(rows.len(), 2, "both layouts were seen");
 }
 
 /// The piano roll, as the editor last drew it.
