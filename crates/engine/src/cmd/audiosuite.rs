@@ -1,13 +1,15 @@
 //! AudioSuite-style offline processing of selected clips.
 use super::{CommandSpec, bad, clip_ids_param, has_selection, range_param, str_param, tracks_param};
-use soundcraft_time::Range;
+use soundcraft_time::{Range, Samples};
 
 use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
-use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampSelection};
+use soundcraft_dsp::Transport;
+use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampMap, SpeedRampSelection};
+#[cfg(test)]
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, TrackKind};
+use soundcraft_model::{Clip, ClipContent, Session, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -71,13 +73,16 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     if !known {
         return Err(bad("audiosuite.process", format!("unknown process `{name}`")));
     }
+    if soundcraft_dsp::keeps_file(&name) {
+        return Err(bad("audiosuite.process", format!("`{name}` plays a file, and AudioSuite has none to load into it: use it as an insert")));
+    }
     if soundcraft_dsp::is_generator(&name) && p.get("clips").is_none() && p.get("clip").is_none() {
         let r = range_param(e, "audiosuite.process", p)?;
         if !r.is_empty() {
             return generate(e, p, &name, &params, r);
         }
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "audiosuite.process", p)?;
     if ids.is_empty() {
         return Err(bad("audiosuite.process", "select audio clips first"));
     }
@@ -168,7 +173,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             "varispeed" => soundcraft_dsp::offline::resample(&audio, sr.hz(), to),
             "speed_ramp" => soundcraft_dsp::offline::speed_ramp(&audio, change, selection, fades),
             plugin => {
-                apply(plugin, &params, &mut audio, srf)?;
+                apply(plugin, &params, &mut audio, srf, &tempo_at(e.session(), clip.start))?;
                 audio
             }
         };
@@ -178,8 +183,9 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
         let new_name = format!("{}-{}", clip.name, short(&name));
+        let folder = crate::io::RenderFolder::for_session(e);
         let s = e.session_mut();
-        let src = crate::io::add_source(s, &new_name, buf, None, FileFormat::Wav);
+        let src = crate::io::add_rendered(s, folder.as_ref(), &new_name, buf);
         let mut nc: Clip = clip.clone();
         nc.name = new_name;
         nc.content = ClipContent::Audio { source: src, offset: 0 };
@@ -187,14 +193,131 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.clamp_fades();
         // The render already has the clip's stretch applied; keeping it would stretch the new file again.
         nc.stretch = 1.0;
-        if !keeps_gain {
+        if soundcraft_mix::clip_gain_bypassed(s, id) {
+            // It isn't in the new audio, so the clip keeps it, bypassed, moved with the audio.
+            if name == "speed_ramp" {
+                let len = usize::try_from(clip.length).unwrap_or(0);
+                ramp_gain_line(&mut nc, &clip, &SpeedRampMap::new(len, change, selection));
+            } else {
+                fit_gain_line(&mut nc, &clip, name == "reverse");
+            }
+        } else if !keeps_gain {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
+        // A ramp runs between normal speed and a stop, so its length says nothing about the tempo: Extend and Fit To
+        // average the same speed. Only the stretch already in the audio comes out of the recorded tempo.
+        let new_len = if name == "speed_ramp" { clip.length } else { nc.length };
+        let same_time = nc.length == clip.length && !soundcraft_dsp::is_generator(&name) && name != "reverse";
         super::more_util::replace_clip(s, track, id, nc);
+        super::more_util::audio_rendered(s, &clip, new_len);
+        // A warped clip's points stay on its sound, which is now in the new file, as long as the process keeps its time.
+        if same_time {
+            super::clip::rendered_anew(s, &clip, 1.0);
+        }
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
+}
+
+/// Stretch the gain line `c` has from `old` to the length of `c`, turned around with `reverse`.
+fn fit_gain_line(c: &mut Clip, old: &Clip, reverse: bool) {
+    if old.gain_env.is_empty() {
+        return;
+    }
+    if reverse {
+        let last = old.length.saturating_sub(1);
+        c.gain_env = old.gain_env.iter().rev().map(|&(at, db)| (last.saturating_sub(at), db)).filter(|p| p.0 >= 0).collect();
+        // The points at or past the old end are gone: the level there starts the line.
+        if c.gain_env.first().is_none_or(|p| p.0 > 0) {
+            c.gain_env.insert(0, (0, old.env_db_at(last)));
+        }
+    }
+    let scale = c.length as f64 / old.length.max(1) as f64;
+    for (at, _) in &mut c.gain_env {
+        *at = soundcraft_time::to_samples(*at as f64 * scale);
+    }
+    c.gain_env.dedup_by_key(|p| p.0);
+}
+
+/// A point of a gain line that a speed ramp is moving: where it is in the new audio, the position
+/// in the old audio played there, and its level.
+#[derive(Clone, Copy)]
+struct Ramped {
+    at: usize,
+    source: f64,
+    db: f32,
+}
+
+/// How far, in dB, a straight piece of a ramped gain line may be from the curve it stands for.
+const RAMP_TOLERANCE_DB: f32 = 0.1;
+
+/// Bend the gain line `c` has from `old` along with the audio `ramp` moves. The breakpoints follow
+/// their audio, those on audio that is no longer played give way to the level at that end, and
+/// where the ramp curves a sloped piece it gets more breakpoints.
+fn ramp_gain_line(c: &mut Clip, old: &Clip, ramp: &SpeedRampMap) {
+    if old.gain_env.is_empty() {
+        return;
+    }
+    let end = ramp.out_len();
+    let (first, last) = (ramp.source(0), ramp.source(end));
+    let end_point = |at: usize, source: f64| Ramped { at, source, db: old.env_db_at(soundcraft_time::to_samples(source)) };
+    let mut points = Vec::new();
+    if old.gain_env.iter().any(|p| (p.0 as f64) < first) {
+        points.push(end_point(0, first));
+    }
+    for &(at, db) in &old.gain_env {
+        let source = at as f64;
+        if source < first || source > last {
+            continue;
+        }
+        // The first output position that has reached this one.
+        let (mut low, mut high) = (0, end);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if ramp.source(mid) < source {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        // The end of the played audio is the end of the new one, however flat the ramp is there.
+        points.push(Ramped { at: if source >= last { end } else { low }, source, db });
+    }
+    if old.gain_env.iter().any(|p| p.0 as f64 > last) {
+        points.push(end_point(end, last));
+    }
+    let mut line = Vec::with_capacity(points.len());
+    let mut from: Option<Ramped> = None;
+    for to in points {
+        if let Some(from) = from {
+            follow_ramp(&mut line, ramp, from, to);
+        }
+        line.push((i64::try_from(to.at).unwrap_or(c.length), to.db));
+        from = Some(to);
+    }
+    line.dedup_by_key(|p| p.0);
+    c.gain_env = line;
+}
+
+/// Add to `line` the breakpoints between `from` and `to` that keep it on the curve `ramp` makes of
+/// the straight piece between their positions in the old audio.
+fn follow_ramp(line: &mut Vec<(i64, f32)>, ramp: &SpeedRampMap, from: Ramped, to: Ramped) {
+    let span = to.source - from.source;
+    if to.at.saturating_sub(from.at) < 2 || span <= 0.0 {
+        return;
+    }
+    let at = from.at + (to.at - from.at) / 2;
+    let source = ramp.source(at);
+    let db = from.db + (to.db - from.db) * ((source - from.source) / span).clamp(0.0, 1.0) as f32;
+    let straight = from.db + (to.db - from.db) * ((at - from.at) as f32 / (to.at - from.at) as f32);
+    if (db - straight).abs() <= RAMP_TOLERANCE_DB {
+        return;
+    }
+    let mid = Ramped { at, source, db };
+    follow_ramp(line, ramp, from, mid);
+    line.push((i64::try_from(at).unwrap_or(i64::MAX), db));
+    follow_ramp(line, ramp, mid, to);
 }
 
 /// Fill `r` on each selected audio track with a new clip from the generator `name`, over
@@ -221,9 +344,10 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
         let frames = usize::try_from(r.len()).unwrap_or(0).min(crate::io::render_limit(channels));
         let clip_name = format!("{}-{}", t.name, short(name));
         let mut audio = vec![vec![0.0; frames]; channels];
-        apply(name, params, &mut audio, sr.as_f64() as f32)?;
+        apply(name, params, &mut audio, sr.as_f64() as f32, &tempo_at(e.session(), r.start))?;
+        let folder = crate::io::RenderFolder::for_session(e);
         let s = e.session_mut();
-        let src = crate::io::add_source(s, &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio }, None, FileFormat::Wav);
+        let src = crate::io::add_rendered(s, folder.as_ref(), &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio });
         let id = s.new_clip_id();
         crate::edit::place_clip(s, track, Clip::audio(id, &clip_name, src, 0, r.start, i64::try_from(frames).unwrap_or(0)));
         clips.push(id.0);
@@ -234,13 +358,23 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
     Ok(json!({"processed": clips.len(), "process": name, "clips": clips}))
 }
 
-/// Run plugin `id` with `params` over `audio`, in place.
-fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32) -> Result<()> {
+/// The song's tempo and meter at `at`, for a process that follows them. A tempo change inside the
+/// clip isn't followed.
+fn tempo_at(s: &Session, at: Samples) -> Transport {
+    // To the nearest tick: a clip on the bar of a change starts on a whole sample, which can be just before the bar.
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
+    let meter = s.tempo.meter_at_tick(tick);
+    Transport { tempo: s.tempo.tempo_at_tick(tick), numerator: meter.numerator, denominator: meter.denominator, ..Transport::default() }
+}
+
+/// Run plugin `id` with `params` over `audio`, in place, at the tempo in `transport`.
+fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32, transport: &Transport) -> Result<()> {
     let Some(mut pl) = soundcraft_dsp::create(id) else { return Err(bad("audiosuite.process", format!("cannot create `{id}`"))) };
     pl.prepare(srf, 1024, audio.len().max(1));
     for (k, v) in params {
         pl.set_param(k, *v);
     }
+    pl.set_transport(transport);
     soundcraft_dsp::offline::apply_plugin(audio, pl.as_mut(), srf);
     Ok(())
 }
@@ -254,7 +388,7 @@ fn short(n: &str) -> String {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{ChannelFormat, Session, TrackKind};
+    use soundcraft_model::{ChannelFormat, TrackKind};
 
     fn gained_clip() -> (crate::Engine, soundcraft_model::ClipId) {
         let mut s = Session::default();
@@ -268,6 +402,20 @@ mod tests {
         crate::edit::place_clip(&mut s, t, c);
         s.edit.selected_clips = vec![id];
         (crate::Engine::new(s), id)
+    }
+
+    #[test]
+    fn a_clip_on_the_bar_of_a_change_takes_the_new_tempo_and_meter() {
+        let mut s = Session::default();
+        let bar = 4 * soundcraft_time::TICKS_PER_QUARTER;
+        s.tempo.set_tempo(0, 130.0).unwrap();
+        s.tempo.set_tempo(bar, 95.0).unwrap();
+        s.tempo.set_meter(bar, 3, 4).unwrap();
+        let at = s.tempo.tick_to_samples(bar, s.sample_rate);
+        let now = tempo_at(&s, at);
+        assert_eq!((now.tempo, now.numerator, now.denominator), (95.0, 3, 4));
+        let before = tempo_at(&s, at - 480);
+        assert_eq!((before.tempo, before.numerator, before.denominator), (130.0, 4, 4));
     }
 
     #[test]
@@ -431,6 +579,29 @@ mod tests {
         let c = e.session().tracks[0].clips()[0].clone();
         assert!(c.length <= 64 * 4 + 64, "stretched once, not compounded: {}", c.length);
         assert_eq!(e.session().sources.len(), 2, "one new source, not one per listing");
+    }
+
+    #[test]
+    fn a_process_that_follows_the_song_renders_what_the_insert_plays() {
+        for (link, tempo, beats) in [(1, 90.0, 4), (1, 150.0, 3), (0, 90.0, 3)] {
+            let mut s = Session::default();
+            s.tempo.set_tempo(0, tempo).unwrap();
+            s.tempo.set_meter(0, beats, 4).unwrap();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Pad"));
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 96_000]; 2] };
+            let src = crate::io::add_source(&mut s, "pad", audio, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(&mut s, t, Clip::audio(id, "pad", src, 0, 0, 96_000));
+            let mut e = Engine::new(s);
+            let play = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, 96_000), 512);
+            let params = json!({"link_tempo": link});
+            e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "auto_pan", "params": params})).unwrap();
+            let inserted = play(&e);
+            e.execute("edit.undo", &json!({})).unwrap();
+            e.execute("audiosuite.process", &json!({"process": "auto_pan", "params": params, "clips": [id.0]})).unwrap();
+            let apart = play(&e).iter().zip(&inserted).flat_map(|(a, b)| a.iter().zip(b)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(apart < 1e-3, "link {link}, {tempo} bpm, {beats}/4: {apart}");
+        }
     }
 
     #[test]

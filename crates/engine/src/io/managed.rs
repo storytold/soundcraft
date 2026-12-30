@@ -14,10 +14,10 @@ use craft_media::mxf::{self, SoundFormat, TrackKind};
 use craft_media_catalog::{Availability, Candidate, Catalog, Identity, MediaInfo, MediaKind, ScanMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use soundcraft_model::{FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
+use soundcraft_model::{ChannelFormat, FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
 
 use super::import::{MAX_IMPORT_SAMPLES, at_rate};
-use crate::{Engine, EngineError, Result, file_access};
+use crate::{Engine, EngineError, Result, SrcQuality, file_access};
 
 /// This computer's Media Folders. Off by default: nothing is searched until it is turned on.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +237,8 @@ pub(crate) struct Finder {
     catalog: Option<std::result::Result<Catalog, String>>,
     scanned: bool,
     import_root: Option<PathBuf>,
+    /// What a recording at another rate is converted at ([`Engine::src_quality`]).
+    quality: SrcQuality,
 }
 
 impl Finder {
@@ -253,7 +255,14 @@ impl Finder {
     }
 
     fn base(e: &Engine) -> Self {
-        Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), catalog: None, scanned: false, import_root: None }
+        Self {
+            settings: e.media_catalog.clone(),
+            index: e.catalog_index.clone(),
+            catalog: None,
+            scanned: false,
+            import_root: None,
+            quality: e.src_quality(),
+        }
     }
 
     /// Check the selected folder on the opened file, then keep that handle.
@@ -285,7 +294,7 @@ impl Finder {
     pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
         let how = How { described: Some((src.sample_rate, src.channels, src.frames)), ..How::default() };
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate), how)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate, self.quality), how)?;
         check_source(src, path, rate, loaded)
     }
 
@@ -334,6 +343,7 @@ impl Finder {
                     catalog: None,
                     scanned: false,
                     import_root: Some(super::canonical_path(parent)?),
+                    quality: self.quality,
                 };
                 let file = hint.open_candidate(saved)?;
                 let mxf = mxf::open(&file).map_err(error)?;
@@ -486,8 +496,9 @@ fn paths<'a>(found: impl IntoIterator<Item = &'a Candidate>) -> String {
 pub(crate) struct Loaded {
     pub audio: Arc<SourceAudio>,
     pub digest: [u8; 32],
-    /// The file's format and its time stamp at the session's rate.
-    pub metadata: (FileFormat, u64),
+    /// The file's format, its time stamp at the session's rate, and the format of a new track made
+    /// for it.
+    pub metadata: (FileFormat, u64, ChannelFormat),
 }
 
 /// Whether a PCM recording of `frames` in `channels` is long enough to be played from disk.
@@ -519,6 +530,8 @@ pub(crate) fn linked_cost(frames: u64, channels: u16) -> Option<u64> {
 pub(crate) struct Want<'a> {
     /// The session's sample rate.
     pub rate: u32,
+    /// How a recording at another rate is converted.
+    pub quality: SrcQuality,
     /// Decode it into memory, however long it is.
     pub whole: bool,
     /// Where its overview is kept when it plays from disk; `None` builds it each time.
@@ -527,8 +540,8 @@ pub(crate) struct Want<'a> {
 
 impl Want<'_> {
     /// Played from disk when it is long, with nothing kept.
-    pub(crate) fn streamed(rate: u32) -> Self {
-        Want { rate, whole: false, overviews: None }
+    pub(crate) fn streamed(rate: u32, quality: SrcQuality) -> Self {
+        Want { rate, quality, whole: false, overviews: None }
     }
 }
 
@@ -541,9 +554,9 @@ pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Opti
 
 /// [`load`] for a file being imported, giving up (with an error) as soon as `stop` says to: a long
 /// file is read twice, for its digest and for its waveform.
-pub(crate) fn load_until(path: &Path, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
+pub(crate) fn load_until(path: &Path, rate: u32, quality: SrcQuality, stop: &dyn Fn() -> bool) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate), How { stop, ..How::default() })
+    load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate, quality), How { stop, ..How::default() })
 }
 
 /// How [`load_open`] reads a file, beside what is wanted of it.
@@ -565,7 +578,7 @@ fn load_open(
     path: &Path,
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
-    Want { rate, whole, overviews }: Want<'_>,
+    Want { rate, quality, whole, overviews }: Want<'_>,
     How { described, stop }: How<'_>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
@@ -578,6 +591,7 @@ fn load_open(
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
+    let mut decoded = None;
     let (audio, metadata) = match identity {
         Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
             let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
@@ -609,18 +623,19 @@ fn load_open(
                     keep,
                 )
                 .map_err(|e| fail(&e))?;
-                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
+                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0, ChannelFormat::Mono) });
             }
             if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
                 return Err(fail(&"file is empty or too large to load"));
             }
             let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
-            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0))
+            let format = super::import::new_track_format(channels.len());
+            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0, format))
         }
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
-            let info = dec.info();
+            let info = dec.info().clone();
             // An import counts a long recording at the session's rate as playing from disk, never as
             // held whole.
             let streams = info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
@@ -628,7 +643,8 @@ fn load_open(
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm;
             // Checked before any audio is decoded, as above.
-            if described.is_some_and(|d| d != (info.sample_rate, info.channels, info.frames) || !streams || FileFormat::of(info) != FileFormat::Wav) {
+            if described.is_some_and(|d| d != (info.sample_rate, info.channels, info.frames) || !streams || FileFormat::of(&info) != FileFormat::Wav)
+            {
                 return Err(fail(&"media changed since analysis"));
             }
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
@@ -636,12 +652,13 @@ fn load_open(
             {
                 return Err(fail(&other));
             }
-            let metadata = super::import::metadata(info, rate);
+            let metadata = super::import::metadata(&info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
             if !whole && streams && info.sample_rate == rate && samples >= threshold {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, soundcraft_mix::Scan { stop, keep })
-                    .map_err(|e| fail(&e))?
-                    .ok_or_else(|| fail(&"cannot stream recording"))?;
+                let audio =
+                    soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, soundcraft_mix::Scan { stop, keep, recorded: None })
+                        .map_err(|e| fail(&e))?
+                        .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
@@ -655,14 +672,19 @@ fn load_open(
                     out.extend(samples);
                 }
             }
+            decoded = Some(info);
             (audio, metadata)
         }
     };
-    let audio = at_rate(audio, rate, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
+    let audio = at_rate(audio, rate, quality, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
-    Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata })
+    let audio = Arc::new(SourceAudio::new(audio));
+    if let Some(info) = decoded {
+        super::in_memory::note(&audio, &info, rate);
+    }
+    Ok(Loaded { audio, digest, metadata })
 }
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
@@ -674,10 +696,10 @@ pub(crate) fn load_source(src: &Source, path: &Path, want: Want<'_>) -> Result<L
 
 /// [`load_source`] for a WAV of an AAF import, which must have this sample rate, channel count and
 /// length in frames.
-pub(crate) fn load_described(src: &Source, path: &Path, rate: u32, described: (u32, u16, u64)) -> Result<Loaded> {
+pub(crate) fn load_described(src: &Source, path: &Path, (rate, quality): (u32, SrcQuality), described: (u32, u16, u64)) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
     let how = How { described: Some(described), ..How::default() };
-    let loaded = load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate), how)?;
+    let loaded = load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate, quality), how)?;
     check_source(src, path, rate, loaded)
 }
 
@@ -705,6 +727,7 @@ pub struct Refresh {
     settings: Settings,
     index: Option<PathBuf>,
     rate: u32,
+    quality: SrcQuality,
     missing: Vec<Source>,
     samples: std::collections::HashSet<SourceId>,
     roots: Option<Arc<file_access::AutomationRoots>>,
@@ -724,7 +747,7 @@ pub struct Refreshed {
 impl Refresh {
     pub fn new(e: &Engine) -> Result<Self> {
         if !e.media_catalog.enabled {
-            return Err(error("turn on the Media Catalog in Preferences first"));
+            return Err(error("turn on the Media Catalog in Settings first"));
         }
         e.media_catalog.validate_search()?;
         let s = e.session();
@@ -738,6 +761,7 @@ impl Refresh {
             settings: e.media_catalog.clone(),
             index: e.catalog_index.clone(),
             rate: s.sample_rate.hz(),
+            quality: e.src_quality(),
             missing,
             samples,
             roots: file_access::current(),
@@ -761,7 +785,14 @@ impl Refresh {
         files.retain(|(_, path, _)| !self.settings.folder_of(path).is_some_and(|f| away.contains(f)));
         offline.extend(away);
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
-        let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)), scanned: true, import_root: None };
+        let mut finder = Finder {
+            settings: self.settings,
+            index: self.index,
+            catalog: Some(Ok(catalog)),
+            scanned: true,
+            import_root: None,
+            quality: self.quality,
+        };
         let mut found = Vec::new();
         let mut cache = HashMap::new();
         for src in self.missing {
@@ -794,7 +825,7 @@ impl Refresh {
                         .find_saved(identity, src.reference.digest, saved.as_deref())
                         .and_then(|(path, digest)| {
                             finder
-                                .load_candidate(&src, &path, Some(digest), Want { rate: self.rate, whole, overviews: None })
+                                .load_candidate(&src, &path, Some(digest), Want { rate: self.rate, quality: self.quality, whole, overviews: None })
                                 .map(|l| (path, l.digest, l.audio))
                         })
                         .map_err(|err| err.to_string())
@@ -940,8 +971,8 @@ mod tests {
         let src = s.source(id).unwrap();
         for (bytes, ok) in [(wav, true), (caf, false)] {
             std::fs::write(&path, bytes).unwrap();
-            assert!(load(&path, None, None, Want::streamed(48_000)).is_ok(), "both are readable audio");
-            assert_eq!(load_described(src, &path, 48_000, (48_000, 1, 1000)).is_ok(), ok);
+            assert!(load(&path, None, None, Want::streamed(48_000, SrcQuality::Better)).is_ok(), "both are readable audio");
+            assert_eq!(load_described(src, &path, (48_000, SrcQuality::Better), (48_000, 1, 1000)).is_ok(), ok);
         }
     }
 
@@ -968,7 +999,7 @@ mod tests {
         let direct = if selected.ends_with("copy.mxf") { &path } else { &copy };
         assert!(finder.agrees(identity, direct, digest).is_err());
         assert!(finder.find(identity, None).is_err());
-        let err = finder.load_candidate(&src, &selected, Some(digest), Want::streamed(48_000)).err().unwrap();
+        let err = finder.load_candidate(&src, &selected, Some(digest), Want::streamed(48_000, SrcQuality::Better)).err().unwrap();
         assert!(err.to_string().contains("audio changed"), "{err}");
     }
 }
