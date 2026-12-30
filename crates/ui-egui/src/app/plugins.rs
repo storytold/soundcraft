@@ -117,8 +117,9 @@ impl SoundApp {
             let states;
             (states, failed) = self.read_plugin_states(&slots, false);
             failed.extend(self.store_plugin_states(states));
-            // A slot that now reads and stores holds nothing back any more.
-            self.editor_states_unread.retain(|k| failed.contains(k));
+            // Of the slots that failed, those with a change are remembered, as the poll forgets them.
+            let changed: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).copied().collect();
+            self.unstored_plugins = failed.iter().filter(|k| changed.contains(k)).copied().collect();
         }
         // Anything still queued belongs to a track the capture did not return. A save must not
         // write the session without those values, and `state: null` would clear a stored blob.
@@ -249,7 +250,7 @@ impl SoundApp {
         if copied {
             // The recovery copy is of no use any more: the next frame writes over it, or removes it with nothing unsaved.
             self.autosaved_rev = u64::MAX;
-            self.recovery_copied = true;
+            self.late_copy = crate::LateCopy::Stands;
         }
         states
     }
@@ -293,16 +294,20 @@ impl SoundApp {
         let queued = queued.map(|e| ((e.track, instrument), e.param.clone(), e.value));
         let now = self.clock_now();
         let kept = self.export_edits.iter().filter(|e| e.current(self)).map(|e| &e.edit);
+        // Once one report of a value is an edit, the next ones are too.
+        let mut edited = std::collections::HashSet::new();
         let fresh = kept.chain(reports).filter(|(t, slot, param, value)| {
-            let undone =
-                |m: &HistoryMove| m.plugin == (*t, *slot) && now.saturating_duration_since(m.at) < HISTORY_ECHO && m.left.contains_key(param);
             // An instrument's own state has its values. Only one the session holds too would undo that on opening.
             let kept_beside_state = *slot != instrument || self.session_instrument_param(*t, param).is_some();
-            value.is_finite()
+            let taken = value.is_finite()
                 && kept_beside_state
                 && current(*t, *slot)
-                && !self.history_moves.iter().any(undone)
-                && !self.linked_echoes.is_echo(&(*t, *slot, param.clone()), *value)
+                && (edited.contains(&(*t, *slot, param)) || !self.would_be_history_echo(*t, *slot, param, *value, now))
+                && !self.would_be_linked_echo(*t, *slot, param, *value);
+            if taken {
+                edited.insert((*t, *slot, param));
+            }
+            taken
         });
         let fresh = fresh.map(|(t, slot, param, value)| ((*t, *slot), param.clone(), *value));
         let params = queued.chain(fresh).map(|(at, param, value)| (at, param, value, self.untouched(at.0, at.1))).collect();
@@ -1000,7 +1005,7 @@ impl SoundApp {
             let queued = self.queued_instrument_tracks();
             self.persist_queued_instrument_params(&queued);
             self.editor_states.clear();
-            self.editor_states_unread.clear();
+            self.unstored_plugins.clear();
             self.panel_corrections.clear();
             return;
         };
@@ -1013,7 +1018,7 @@ impl SoundApp {
         let reported = reports.iter().map(|e| (e.0, e.1)).chain(changed.iter().copied());
         let closed: Vec<_> = self.editor_states.iter().copied().chain(reported).filter(|&(t, slot)| !p.editor_open(t, slot)).collect();
         let mut pending = std::mem::take(&mut self.editor_states);
-        let mut read = Vec::new();
+        let mut asked = Vec::new();
         let reported = reports.clone();
         let (edits, states, missed) = editor_changes(
             &mut pending,
@@ -1021,18 +1026,20 @@ impl SoundApp {
             changed,
             |k| closed.contains(&k),
             |due| {
-                read = due.to_vec();
+                asked.extend_from_slice(due);
                 self.read_plugin_states_after(due, true, &Vec::new(), &reported).0
             },
         );
         self.editor_states = pending;
+        // (one read only in case keeps the change it couldn't give before)
+        self.unstored_plugins.retain(|k| !asked.contains(k) || settled.contains(k));
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
-        read.retain(|k| {
+        asked.retain(|k| {
             let answered = states.iter().any(|(t, slot, _)| (*t, *slot) == *k);
             !answered && !settled.contains(k) && self.player.as_ref().is_some_and(|p| p.reads_state(k.0, k.1))
         });
-        self.finish_editor_capture(edits, states, &missed, read);
+        self.finish_editor_capture(edits, states, &missed, asked);
     }
 
     /// As [`Self::apply_editor_edits`], now and with every open window given its turn first: for a
@@ -1063,8 +1070,8 @@ impl SoundApp {
         for k in unread {
             // An instrument's queued parameters stored instead of its state are the edit, in the session.
             let stored_instead = k.1 == soundcraft_mix::INSTRUMENT_SLOT && queued.contains(&k.0) && !left.contains(&k.0);
-            if !stored_instead && !self.editor_states_unread.contains(&k) {
-                self.editor_states_unread.push(k);
+            if !stored_instead && !self.unstored_plugins.contains(&k) {
+                self.unstored_plugins.push(k);
             }
         }
     }
@@ -1142,10 +1149,10 @@ impl SoundApp {
         // What is stored holds nothing back; what couldn't be stored (too large, say) does.
         let stored: Vec<(TrackId, usize)> = states.iter().map(|(t, slot, _)| (*t, *slot)).collect();
         let failed = self.store_plugin_states(states);
-        self.editor_states_unread.retain(|k| !stored.contains(k));
+        self.unstored_plugins.retain(|k| !stored.contains(k));
         for k in &failed {
-            if !self.editor_states_unread.contains(k) {
-                self.editor_states_unread.push(*k);
+            if !self.unstored_plugins.contains(k) {
+                self.unstored_plugins.push(*k);
             }
         }
         failed
@@ -1300,13 +1307,7 @@ impl SoundApp {
     /// that shows the values it is given is shown the session's value again. For one that doesn't
     /// (CLAP) only the values before and after the step are echoes, and the plugin gets its value again.
     fn is_history_echo(&mut self, t: TrackId, slot: usize, param: &str, value: f32, now: web_time::Instant) -> bool {
-        // Every step taken back or brought back a moment ago counts, not only the last.
-        let recent = self.history_moves.iter().filter(|m| m.plugin == (t, slot) && now.saturating_duration_since(m.at) < HISTORY_ECHO);
-        let mut lefts = recent.filter_map(|m| m.left.get(param)).peekable();
-        if lefts.peek().is_none() {
-            return false;
-        }
-        let left = lefts.any(|left| left.is_some_and(|was| same_value(was, value)));
+        let Some(left) = self.left_by_history(t, slot, param, value, now) else { return false };
         let Some(held) = self.held_param((t, slot), param) else { return left };
         if same_value(held, value) || self.show_restored_param((t, slot), param, held) {
             return true;
@@ -1315,6 +1316,36 @@ impl SoundApp {
             self.resend_param((t, slot), param);
         }
         left
+    }
+
+    /// What [`Self::is_history_echo`] would say, without showing or sending the plugin anything.
+    fn would_be_history_echo(&self, t: TrackId, slot: usize, param: &str, value: f32, now: web_time::Instant) -> bool {
+        let Some(left) = self.left_by_history(t, slot, param, value, now) else { return false };
+        left || self.held_param((t, slot), param).is_some_and(|held| same_value(held, value) || self.editor_shows_values(t, slot))
+    }
+
+    /// Whether [`Self::store_editor_changes`] would take this report for the echo of a linked edit, without showing the
+    /// plugin anything.
+    fn would_be_linked_echo(&self, t: TrackId, slot: usize, param: &str, value: f32) -> bool {
+        self.linked_echoes.is_echo(&(t, slot, param.to_string()), value)
+            && insert_value(self.engine.session(), t, slot, param).is_none_or(|held| same_value(held, value) || self.editor_shows_values(t, slot))
+    }
+
+    /// `None` unless Undo or Redo changed the parameter a moment ago; then whether `value` is one it was changed from.
+    fn left_by_history(&self, t: TrackId, slot: usize, param: &str, value: f32, now: web_time::Instant) -> Option<bool> {
+        // Every step taken back or brought back a moment ago counts, not only the last.
+        let recent = self.history_moves.iter().filter(|m| m.plugin == (t, slot) && now.saturating_duration_since(m.at) < HISTORY_ECHO);
+        let mut lefts = recent.filter_map(|m| m.left.get(param)).peekable();
+        lefts.peek()?;
+        Some(lefts.any(|left| left.is_some_and(|was| same_value(was, value))))
+    }
+
+    fn editor_shows_values(&self, t: TrackId, slot: usize) -> bool {
+        #[cfg(test)]
+        if self.editor_corrections.is_some() {
+            return true;
+        }
+        self.player.as_ref().is_some_and(|p| p.editor_shows_values(t, slot))
     }
 
     /// Takes what plugins' windows reported and the session doesn't have yet, before Undo or Redo: the
@@ -2069,6 +2100,25 @@ mod tests {
             app.run("mix.insert_transfer", json!({"track": t, "slot": moved, "to_track": t, "to_slot": 3})).unwrap();
             let moved_to = app.engine.session().track(track).unwrap().mixer.inserts[3].clone().unwrap();
             assert_eq!(moved_to.params.get("threshold"), Some(&-12.0), "insert {moved}");
+        }
+    }
+
+    /// Closing the session is the last time its plugins are read: a change in a window still waiting for its turn is
+    /// asked about, wherever that window stands in the queue.
+    #[test]
+    fn closing_asks_about_the_last_edit_of_a_window_still_waiting_for_its_turn() {
+        for changed in 0..2 {
+            let (mut app, t, _) = app_with_editors();
+            let track = soundcraft_model::TrackId(t);
+            let player = app.player.as_ref().unwrap();
+            let turned = [(); 2].map(|()| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            for (slot, turned) in turned.iter().enumerate() {
+                player.set_editor(track, slot, SlowWindow::new(turned, ("threshold", -12.0)));
+            }
+            assert!(player.idle().is_empty(), "a frame before any knob is turned");
+            app.engine.mark_clean();
+            turned[changed].store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})), "insert {changed}");
         }
     }
 

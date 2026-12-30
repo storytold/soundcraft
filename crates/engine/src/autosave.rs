@@ -1300,8 +1300,9 @@ struct Writer {
     answer_time: Duration,
     /// The settings being read, and the plugin the last recovery copy was made for.
     reading: Option<(Arc<Mutex<Reading>>, Option<Slot>)>,
-    /// What [`UNANSWERED`] should say of the newest copy, which is written: only the note couldn't be.
-    owed_note: Option<Unanswered>,
+    /// What [`UNANSWERED`] should hold beside the newest copy in the open folder, while it couldn't be brought to that,
+    /// and when that was tried last. It goes only once that is done, or with the folder.
+    owed_note: Option<(Note, Instant)>,
 }
 
 impl Writer {
@@ -1314,7 +1315,7 @@ impl Writer {
                 (Some(_), _) if self.written.is_err() => Duration::MAX,
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
-            let wait = wait.min(self.copy_unanswered());
+            let wait = wait.min(self.copy_unanswered()).min(self.write_owed_note());
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => {
                     self.received += 1;
@@ -1333,7 +1334,9 @@ impl Writer {
                 Ok(Job::Close(keep)) => {
                     if keep {
                         self.write_pending();
+                        self.settle_owed_note();
                     }
+                    self.owed_note = None;
                     // A handle to this session must never follow the next one.
                     {
                         let mut state = self.published.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1362,6 +1365,7 @@ impl Writer {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.write_pending();
+                    self.settle_owed_note();
                     return;
                 }
             }
@@ -1388,8 +1392,6 @@ impl Writer {
         let Some((slot, plugin, since)) = &r.asking else { return self.answer_time };
         let left = self.answer_time.saturating_sub(since.elapsed());
         if *copied_for == Some(*slot) || !left.is_zero() {
-            drop(r);
-            self.write_owed_note();
             return if left.is_zero() { self.answer_time } else { left };
         }
         *copied_for = Some(*slot);
@@ -1416,21 +1418,32 @@ impl Writer {
         self.answer_time
     }
 
-    /// Tries the note again that couldn't be written beside its copy, while that copy is the newest.
-    fn write_owed_note(&mut self) {
-        let Some(u) = self.owed_note.take() else { return };
-        let Some(a) = &mut self.folder else { return };
-        let written = a.ensure_locked().and_then(|held| if held { write_note(&a.dir, &u) } else { Ok(()) });
-        if let Err(err) = written {
-            log::warn!("{err}");
-            self.owed_note = Some(u);
+    /// Tries an owed note again each time a plugin would have been waited for, also once every plugin has answered: the
+    /// copy it belongs to is what recovery offers until another one is written. Returns when to look again.
+    fn write_owed_note(&mut self) -> Duration {
+        let left = |tried: &Instant| self.answer_time.saturating_sub(tried.elapsed());
+        match self.owed_note.as_ref().map(|(_, tried)| left(tried)) {
+            None => return Duration::MAX,
+            Some(left) if !left.is_zero() => return left,
+            Some(_) => self.settle_owed_note(),
+        }
+        if self.owed_note.is_some() { self.answer_time } else { Duration::MAX }
+    }
+
+    fn settle_owed_note(&mut self) {
+        let (Some((note, tried)), Some(a)) = (&mut self.owed_note, &mut self.folder) else { return };
+        *tried = Instant::now();
+        match a.ensure_locked().and_then(|held| if held { put_note(&a.dir, note) } else { Ok(false) }) {
+            Ok(true) => self.owed_note = None,
+            // (the folder isn't there now, and may come back)
+            Ok(false) => {}
+            Err(err) => log::warn!("{err}"),
         }
     }
 
     fn write_pending(&mut self) {
         let Some(Snapshot { session, origin, recording, unanswered }) = self.pending.take() else { return };
         self.last = Some(Instant::now());
-        self.owed_note = None;
         let mut folders_noted = true;
         // This write goes over the last one: how that went no longer matters.
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1443,6 +1456,8 @@ impl Writer {
                     old.copies.clear();
                     old.stamps.clear();
                     self.previous.push(old);
+                    // (that note is about the copy in the old folder)
+                    self.owed_note = None;
                 }
             }
             let Some(a) = &mut self.folder else { return Ok(()) };
@@ -1492,28 +1507,22 @@ impl Writer {
             };
             // The name of the plugin is there before the copy it belongs to, and goes after that is replaced. A copy
             // that can't be written leaves the last one, with its own.
-            let note = a.dir.join(UNANSWERED);
-            let last = std::fs::read(&note).ok();
-            if let Some(u) = &unanswered
-                && let Err(err) = write_note(&a.dir, u)
+            let last = self.owed_note.as_ref().map_or_else(|| std::fs::read(a.dir.join(UNANSWERED)).ok(), |(note, _)| note.clone());
+            let new = unanswered.as_ref().map(serde_json::to_vec).transpose().map_err(|err| EngineError::Io(err.to_string()))?;
+            if new.is_some()
+                && let Err(err) = put_note(&a.dir, &new)
             {
                 log::warn!("{err}");
-                self.owed_note = Some(u.clone());
             }
             let wrote = a.write(&session, origin.as_deref(), recording.as_ref().map(|(r, stopped)| (r, *stopped)));
             // Recovery takes the newest checkpoint, also when something failed after it was published.
-            match (a.published, &unanswered, last) {
-                (true, Some(_), _) | (false, None, _) | (true, None, None) => {}
-                (false, Some(_), Some(last)) => {
-                    self.owed_note = None;
-                    if let Err(err) = write_atomically(&note, &last) {
-                        log::warn!("{err}");
-                    }
-                }
-                (true, None, Some(_)) | (false, Some(_), None) => {
-                    self.owed_note = None;
-                    let _ = std::fs::remove_file(&note);
-                }
+            let note = if a.published { new } else { last };
+            // (a failed write that named no plugin left the note alone, and what is owed)
+            if a.published || unanswered.is_some() {
+                self.owed_note = put_note(&a.dir, &note).err().map(|err| {
+                    log::warn!("{err}");
+                    (note, Instant::now())
+                });
             }
             wrote?;
             // Retire reachable predecessors only once a new snapshot is committed.
@@ -1555,10 +1564,21 @@ impl Writer {
     }
 }
 
-/// Writes [`UNANSWERED`] into the autosave folder `dir`.
-fn write_note(dir: &Path, u: &Unanswered) -> Result<()> {
-    let text = serde_json::to_string(u).map_err(|err| EngineError::Io(err.to_string()))?;
-    write_atomically(&dir.join(UNANSWERED), text.as_bytes())
+/// What [`UNANSWERED`] holds; `None` without the file.
+type Note = Option<Vec<u8>>;
+
+/// Brings [`UNANSWERED`] in the autosave folder `dir` to `note`. True once it is there.
+fn put_note(dir: &Path, note: &Note) -> Result<bool> {
+    let path = dir.join(UNANSWERED);
+    match note {
+        Some(text) if std::fs::read(&path).is_ok_and(|there| there == *text) => {}
+        Some(text) => write_atomically(&path, text)?,
+        None => match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(io_error(&path, err)),
+            _ => {}
+        },
+    }
+    Ok(true)
 }
 
 fn report(failure: &Mutex<Option<String>>, e: String) {
@@ -8233,6 +8253,62 @@ mod tests {
         std::fs::remove_dir(&blocker).unwrap();
         wait_for(|| noted(&root).is_some_and(|(_, plugin)| plugin == "B"));
         drop((reading, saver));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first copy is still what recovery offers when the next write fails: its note is written once that works,
+    /// though the plugin has answered by then.
+    #[test]
+    fn a_note_still_owed_outlives_a_write_that_failed() {
+        let dir = folder("note-after-a-failed-write");
+        let (root, (mut e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap();
+        saver.worked();
+        let folder = std::fs::read_dir(&root).unwrap().flatten().find(|d| d.path().join(SESSION).is_file()).unwrap().path();
+        let blocker = folder.join("unanswered-plugin.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        wait_for(|| saver.worked());
+        reading.answered(None);
+        reading.finish();
+        // In the way of the next checkpoint.
+        std::fs::remove_file(folder.join(SESSION)).unwrap();
+        std::fs::create_dir(folder.join(SESSION)).unwrap();
+        e.session_mut().name = "Later".into();
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap_err();
+        assert!(noted(&root).is_none());
+        std::fs::remove_dir(&blocker).unwrap();
+        wait_for(|| noted(&root).is_some_and(|(_, plugin)| plugin == "A"));
+        assert_ne!(leftovers(&root).first().map(|l| l.name.as_str()), Some("Later"));
+        drop(saver);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_that_could_not_be_removed_goes_later() {
+        let dir = folder("note-in-use");
+        let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, KnownSettings::default());
+        reading.asking(a, "A");
+        wait_for(|| saver.worked());
+        reading.answered(None);
+        reading.finish();
+        let note = noted(&root).unwrap().0.join(UNANSWERED);
+        let text = std::fs::read(&note).unwrap();
+        // (a folder can't be removed as a file)
+        std::fs::remove_file(&note).unwrap();
+        std::fs::create_dir(&note).unwrap();
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap();
+        std::fs::remove_dir(&note).unwrap();
+        std::fs::write(&note, text).unwrap();
+        wait_for(|| !note.exists());
+        drop(saver);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1471,6 +1471,11 @@ impl Player {
         self.side().editor_show_param((track, slot), id, value)
     }
 
+    /// Whether the plugin in this slot has an editor that shows the values it is given.
+    pub fn editor_shows_values(&self, track: TrackId, slot: usize) -> bool {
+        self.side().editors.get(&(track, slot)).is_some_and(|e| e.shows_host_values())
+    }
+
     /// Sends the plugin in this slot the session's value of a parameter again, in case it changed it
     /// by itself: the audio thread sends only values that changed in the session.
     pub fn resend_param(&self, track: TrackId, slot: usize, id: &'static str) {
