@@ -344,6 +344,10 @@ impl Action {
         }
         let (auto, rect) = ui.allocate_space(size.max(self.minimum));
         let id = auto.with("action");
+        let text_start = |ui: &Ui, size| {
+            let align = egui::Align2([ui.layout().horizontal_align(), egui::Align::Center]);
+            align.align_size_within_rect(size, rect.shrink2(egui::vec2(pad.x, 0.))).min
+        };
         if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
             return ui.interact(rect, id, egui::Sense::hover());
         }
@@ -435,7 +439,7 @@ impl Action {
                 );
             }
             if formatted || selected {
-                let start = rect.center() - text.size() * 0.5;
+                let start = if self.minimum.x > 0. { text_start(ui, text.size()) } else { rect.center() - text.size() * 0.5 };
                 ui.painter().with_clip_rect(rect).galley(start, text, style.fg_stroke.color);
             }
             response
@@ -456,8 +460,7 @@ impl Action {
             }
             let mut response = button.show_at(ui, rect).response;
             if paint_label {
-                let align = egui::Align2([ui.layout().horizontal_align(), egui::Align::Center]);
-                let start = align.align_size_within_rect(text.size(), rect.shrink2(egui::vec2(pad.x, 0.))).min;
+                let start = text_start(ui, text.size());
                 ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
             }
             if self.frame && response.has_focus() {

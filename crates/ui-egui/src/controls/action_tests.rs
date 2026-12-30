@@ -217,3 +217,31 @@ fn the_bit_depth_field_keeps_its_width_when_the_caption_fits() {
         output.textures_delta.clear();
     }
 }
+
+#[test]
+fn short_preset_names_keep_the_same_left_edge_when_selected() {
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    for selected in [false, true] {
+        let mut left = 0.;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    let name = egui::RichText::new("Warm").size(12.);
+                    let row = ui.add(Action::choice(selected, name).min_size(vec2(260., 24.)));
+                    left = row.rect.left() + ui.spacing().button_padding.x;
+                });
+            });
+            output.textures_delta.clear();
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Warm" => Some(t.pos.x),
+                    _ => None,
+                })
+                .unwrap();
+            assert!((text - left).abs() < 0.5, "{selected:?} {text} instead of {left}");
+        }
+    }
+}
