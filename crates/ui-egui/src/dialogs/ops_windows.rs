@@ -148,10 +148,10 @@ fn result_line(ui: &mut egui::Ui, r: &Result<Value, String>) {
     match r {
         Ok(v) => {
             let s = v.to_string();
-            ui.caption(egui::RichText::new(clip(s, 160)).small().color(Tokens::current().counter_text));
+            ui.add(crate::controls::report_text(egui::RichText::new(clip(s, 160)).small().color(Tokens::current().counter_text)));
         }
         Err(e) => {
-            ui.caption(egui::RichText::new(e).small().color(Tokens::current().rec));
+            ui.add(crate::controls::report_text(egui::RichText::new(e).small().color(Tokens::current().rec)));
         }
     }
 }
@@ -255,7 +255,7 @@ fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples
     match range {
         Ok(range) => Some(range),
         Err(error) => {
-            ui.caption(error.guidance());
+            ui.add(crate::controls::report_text(error.guidance()));
             None
         }
     }
@@ -385,7 +385,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         });
         if !app.ops.beat_result.is_empty() {
             let s = app.ops.beat_result.clone();
-            ui.caption(egui::RichText::new(clip(s, 300)).small());
+            ui.add(crate::controls::report_text(egui::RichText::new(clip(s, 300)).small()));
         }
     });
     app.ui.show_beat_detective = open;

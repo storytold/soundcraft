@@ -175,3 +175,40 @@ fn non_unicode_path_in_relink_is_announced_in_an_inline_notice() {
     let notice = h.get_by_role_and_label(egui::accesskit::Role::Alert, "The selected path is not valid Unicode.");
     assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&notice).live(), egui::accesskit::Live::Polite);
 }
+
+#[test]
+fn audio_health_copies_the_clip_problem_and_path_as_one_selection() {
+    let mut app = SoundApp::new(Engine::default(), None, Services::default());
+    app.ui.show_audio_health = true;
+    app.audio_health_report = Some(Ok(json!({
+        "audio_clips": 1, "issue_count": 1,
+        "issues": [{
+            "track": "Track 2", "playlist": "Main", "clip": "Bass", "active": true,
+            "message": "Offline audio source", "path": "/Media/Bass.wav"
+        }]
+    })));
+    let mut h = harness(app);
+    steps(&mut h);
+    let line = "Track 2 / Main / Bass";
+    let clip = h.get_by_role_and_label(egui::accesskit::Role::Label, line).rect();
+    let path = h.get_by_role_and_label(egui::accesskit::Role::Label, "/Media/Bass.wav").rect();
+    let drag = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let start = egui::pos2(clip.left() + 0.1, clip.center().y);
+    let end = egui::pos2(path.right() - 0.1, path.center().y);
+    h.event(Event::PointerMoved(start));
+    h.step();
+    h.event(drag(start, true));
+    h.step();
+    h.event(Event::PointerMoved(end));
+    h.step();
+    h.event(drag(end, false));
+    h.step();
+    let modifiers = if cfg!(target_os = "macos") { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::COMMAND };
+    h.event(Event::Key { key: Key::C, physical_key: None, pressed: true, repeat: false, modifiers });
+    h.step();
+    let copied = h.output().platform_output.commands.iter().find_map(|command| match command {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(copied, Some("Track 2 / Main / Bass\nOffline audio source\n/Media/Bass.wav"));
+}

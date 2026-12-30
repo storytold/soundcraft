@@ -120,6 +120,13 @@ impl EditorUi for Ui {
     }
 }
 
+/// A user can drag across several report lines, including a path, and copy
+/// them as one selection. Craft's SelectableText selects one run at a time
+/// and takes press focus away from the session or dialog.
+pub fn report_text(text: impl Into<WidgetText>) -> egui::Label {
+    egui::Label::new(text).selectable(true)
+}
+
 /// Resolve existing typography roles, including font overrides and coloured
 /// document runs, without flattening data and prose to the same face.
 pub struct Caption(WidgetText, Option<TextWrapMode>);

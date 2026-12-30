@@ -204,7 +204,7 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                     if named(ui.compact_action(text("Remove")), &crate::localized_format!("Remove {folder}", folder = shown)).clicked() {
                         remove = Some(i);
                     }
-                    ui.add(crate::controls::Caption::new(&shown).truncate()).on_hover_text(&shown);
+                    ui.add(crate::controls::report_text(&shown).truncate()).on_hover_text(&shown);
                 });
             }
         });
@@ -338,14 +338,14 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
                     if let Some(&i) = linked.get(row) {
                         source_row(app, ui, i);
                     } else if let Some(problem) = app.media.problems.get(row - heard) {
-                        ui.add(crate::controls::Caption::new(problem).truncate()).on_hover_text(problem);
+                        ui.add(crate::controls::report_text(problem).truncate()).on_hover_text(problem);
                     } else if let Some(file) = files.get(row - heard - problems).and_then(|&i| app.media.files.get(i)) {
                         let name = file_name(&file.path);
                         let label = crate::localized_format!("Link {name}", name = name);
                         if named(ui.compact_action(text("Link")), &label).clicked() {
                             link = Some(file.path.clone());
                         }
-                        ui.add(crate::controls::Caption::new(name.as_str()).truncate()).on_hover_text(file.path.display().to_string());
+                        ui.add(crate::controls::report_text(name.as_str()).truncate()).on_hover_text(file.path.display().to_string());
                     }
                 });
             }
@@ -364,18 +364,17 @@ fn source_row(app: &SoundApp, ui: &mut egui::Ui, index: usize) {
     match &src.reference.location {
         Some(Err(why)) => {
             let label = crate::localized_format!("{name}: offline", name = src.name);
-            let shown =
-                ui.add(crate::controls::Caption::new(egui::RichText::new(&label).color(Tokens::current().text)).truncate()).on_hover_text(why);
+            let shown = ui.add(crate::controls::report_text(egui::RichText::new(&label).color(Tokens::current().text)).truncate()).on_hover_text(why);
             named(shown, &format!("{label}. {why}"));
         }
         Some(Ok(path))
             if app.engine.session().pool.get(src.id).and_then(|audio| soundcraft_mix::streamed(audio)).is_some_and(|s| s.playback_error()) =>
         {
             let label = crate::localized_format!("{name}: playback read failed", name = src.name);
-            ui.add(crate::controls::Caption::new(label).truncate()).on_hover_text(path.display().to_string());
+            ui.add(crate::controls::report_text(label).truncate()).on_hover_text(path.display().to_string());
         }
         Some(Ok(path)) => {
-            ui.add(crate::controls::Caption::new(&src.name).truncate()).on_hover_text(path.display().to_string());
+            ui.add(crate::controls::report_text(&src.name).truncate()).on_hover_text(path.display().to_string());
         }
         None => {}
     }

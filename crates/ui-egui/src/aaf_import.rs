@@ -245,7 +245,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 if let Some(error) = &state.error {
-                    ui.caption(egui::RichText::new(error).color(ui.visuals().error_fg_color));
+                    ui.add(crate::controls::report_text(egui::RichText::new(error).color(ui.visuals().error_fg_color)));
                 }
                 ui.rule();
                 let preview = state.preview.clone();
@@ -316,7 +316,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                     ui.caption(t["clips"].to_string());
                                     if ok {ui.caption("New Track");} else {
                                         let reason=crate::localization::error_text(t["problem"].as_str().unwrap_or(""));
-                                        ui.caption(egui::RichText::new(crate::localized_format!("Cannot import: {}",reason)).color(ui.visuals().warn_fg_color));
+                                        ui.add(crate::controls::report_text(egui::RichText::new(crate::localized_format!("Cannot import: {}",reason)).color(ui.visuals().warn_fg_color)));
                                     }
                                     ui.end_row();
                                 }
@@ -327,7 +327,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     let warnings=preview.as_ref().and_then(|p|p["warnings"].as_array());
                     ui.collapsing(format!("Compatibility and media report ({} notices)",warnings.map_or(0,Vec::len)),|ui|{
                         ScrollArea::vertical().id_salt("aaf_warnings").max_height(130.0).show(ui,|ui|{
-                            if let Some(warnings)=warnings {for w in warnings{ui.caption(RichText::new(w.as_str().unwrap_or("")).small());}}
+                            if let Some(warnings)=warnings {for w in warnings{ui.add(crate::controls::report_text(RichText::new(w.as_str().unwrap_or("")).small()));}}
                         });
                     });
                     ui.caption(format!("{} tracks selected",state.selected.iter().filter(|x|**x).count()));
@@ -395,11 +395,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     for why in offline(Some(report)) {
-                        ui.caption(egui::RichText::new(why).color(ui.visuals().warn_fg_color));
+                        ui.add(crate::controls::report_text(egui::RichText::new(why).color(ui.visuals().warn_fg_color)));
                     }
                     if let Some(warnings) = report["warnings"].as_array() {
                         for w in warnings {
-                            ui.caption(w.as_str().unwrap_or(""));
+                            ui.add(crate::controls::report_text(w.as_str().unwrap_or("")));
                         }
                     }
                 });

@@ -159,7 +159,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let g = match grid(app, &ctx, clip.0) {
         Ok(g) => g,
         Err(e) => {
-            ui.caption(crate::localization::error_text(&e));
+            ui.add(crate::controls::report_text(crate::localization::error_text(&e)));
             return;
         }
     };

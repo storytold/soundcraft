@@ -51,7 +51,7 @@ pub(super) fn session_info(app: &mut SoundApp, ctx: &egui::Context) {
         let text = soundcraft_engine::inspect::session_text(&app.engine);
         // Fills the window, so the scroll bar sits at its right edge rather than after the text.
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(text).font(mono(11.0))).selectable(true));
+            ui.add(crate::controls::report_text(egui::RichText::new(text).font(mono(11.0))));
         });
     });
     app.ui.show_session_info = open;

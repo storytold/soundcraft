@@ -46,7 +46,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                             error: String::new(),
                         });
                     }
-                    ui.add(egui::Label::new(format!("{} — {}", src.name, src.path)).selectable(true));
+                    ui.add(crate::controls::report_text(format!("{} — {}", src.name, src.path)));
                 });
             }
         });
@@ -57,31 +57,35 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
         let Some(result) = &app.audio_health_report else { return };
         match result {
             Ok(report) => {
-                ui.caption(crate::localized_format!("{} audio clips checked · {} issues", report["audio_clips"], report["issue_count"]));
-                ui.caption(match report["active_audio_end_seconds"].as_f64() {
+                ui.add(crate::controls::report_text(crate::localized_format!(
+                    "{} audio clips checked · {} issues",
+                    report["audio_clips"],
+                    report["issue_count"]
+                )));
+                ui.add(crate::controls::report_text(match report["active_audio_end_seconds"].as_f64() {
                     Some(seconds) => crate::localized_format!("Active audio ends at {seconds:.2} seconds", seconds = seconds),
                     None => crate::localization::text("Active audio end time is unknown (invalid session sample rate)").to_owned(),
-                });
+                }));
                 ui.caption(crate::localization::text("Includes alternate takes and muted clips. Refresh after editing."));
                 ui.rule();
                 if report["healthy"] == true {
-                    ui.caption(crate::localization::text("All audio clips have loaded media within source bounds."));
+                    ui.add(crate::controls::report_text(crate::localization::text("All audio clips have loaded media within source bounds.")));
                 }
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     if let Some(issues) = report["issues"].as_array() {
                         for issue in issues {
                             ui.group(|ui| {
                                 let text = |key: &str| issue[key].as_str().unwrap_or("");
-                                ui.caption(crate::localized_format!(
+                                ui.add(crate::controls::report_text(crate::localized_format!(
                                     "{} / {} / {}{}",
                                     text("track"),
                                     text("playlist"),
                                     text("clip"),
                                     if issue["active"] == true { "" } else { crate::localization::text(" (alternate playlist)") }
-                                ));
-                                ui.caption(crate::localization::text(text("message")));
+                                )));
+                                ui.add(crate::controls::report_text(crate::localization::text(text("message"))));
                                 if let Some(path) = issue["path"].as_str() {
-                                    ui.add(egui::Label::new(path).selectable(true));
+                                    ui.add(crate::controls::report_text(path));
                                 }
                             });
                         }
@@ -91,7 +95,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.caption(crate::localization::text("Checks loaded media only, not files on disk, signal levels, plugins or routing."));
             }
             Err(error) => {
-                ui.caption(crate::localization::error_text(&error.to_string()));
+                ui.add(crate::controls::report_text(crate::localization::error_text(&error.to_string())));
             }
         }
     });
@@ -179,7 +183,7 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
         let per_min = f64::from(s.sample_rate.hz()) * 60.0 * 3.0 / 1_048_576.0;
         ui.caption(crate::localized_format!("Recording at 24-bit uses {per_min:.1} MB per mono track-minute", per_min = per_min));
         if let Some(p) = &app.engine.path {
-            ui.add(egui::Label::new(crate::localized_format!("Session file: {p}", p = p)).selectable(true));
+            ui.add(crate::controls::report_text(crate::localized_format!("Session file: {p}", p = p)));
         }
     });
     app.ui.show_disk_usage = open;
@@ -1072,7 +1076,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     };
     // A system that does not answer keeps the ports it last listed: they and their switches stay, under the message.
     if let Some(e) = m.error() {
-        ui.caption(egui::RichText::new(crate::localization::error_text(e)).color(ui.visuals().warn_fg_color));
+        ui.add(crate::controls::report_text(egui::RichText::new(crate::localization::error_text(e)).color(ui.visuals().warn_fg_color)));
         if m.ports().is_empty() {
             return;
         }
@@ -1350,27 +1354,30 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
                 }
             });
             let output = egui::RichText::new(output);
-            ui.caption(if lost { output.color(ui.visuals().warn_fg_color) } else { output });
+            ui.add(crate::controls::report_text(if lost { output.color(ui.visuals().warn_fg_color) } else { output }));
             ui.end_row();
             super::more_outputs::state(app, ui);
             if let Some(note) = buffer_note(app) {
                 ui.caption("");
-                ui.caption(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.add(crate::controls::report_text(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color)));
                 ui.end_row();
             }
             ui.caption(crate::localization::text("Input"));
-            ui.caption(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
-                let name = open_name(&r.device_name, &r.device_id, app.ui.audio.input.as_deref());
-                crate::localized_format!("{} · {} Hz · {} ch", name, r.sample_rate, r.channels)
-            }));
+            ui.add(crate::controls::report_text(app.recorder.as_ref().map_or(
+                crate::localization::text("opened on first record or monitor").to_string(),
+                |r| {
+                    let name = open_name(&r.device_name, &r.device_id, app.ui.audio.input.as_deref());
+                    crate::localized_format!("{} · {} Hz · {} ch", name, r.sample_rate, r.channels)
+                },
+            )));
             ui.end_row();
             if let Some(note) = input_buffer_note(app) {
                 ui.caption("");
-                ui.caption(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.add(crate::controls::report_text(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color)));
                 ui.end_row();
             }
             ui.caption(crate::localization::text("Latency"));
-            ui.caption(latency_line(app));
+            ui.add(crate::controls::report_text(latency_line(app)));
             ui.end_row();
             ui.caption(crate::localization::text("Record offset"));
             ui.horizontal(|ui| {

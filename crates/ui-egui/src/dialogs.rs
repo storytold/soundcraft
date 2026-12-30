@@ -1219,21 +1219,25 @@ fn path_prompt_form(
         if preview["ready"] != true {
             let missing = preview["missing_audio"].as_u64().unwrap_or_default();
             let invalid = preview["invalid_audio"].as_u64().unwrap_or_default();
-            ui.caption(crate::localized_format!("Restore missing or invalid audio before copying (missing: {}, invalid: {}).", missing, invalid));
+            ui.add(crate::controls::report_text(crate::localized_format!(
+                "Restore missing or invalid audio before copying (missing: {}, invalid: {}).",
+                missing,
+                invalid
+            )));
             buttons_enabled(ui, "Copy", false, false);
             return None;
         }
         let linked = preview["linked_audio"].as_u64().unwrap_or_default();
         if linked > 0 {
-            ui.caption(crate::localized_format!("Audio sources that will stay linked outside the copy: {}.", linked));
+            ui.add(crate::controls::report_text(crate::localized_format!("Audio sources that will stay linked outside the copy: {}.", linked)));
         }
         ui.caption(crate::localization::text("Video and external plugin assets are not checked."));
     }
     if replaces {
-        ui.caption(crate::localized_format!(
+        ui.add(crate::controls::report_text(crate::localized_format!(
             "“{}” already exists. Do you want to replace it?",
             file.file_name().unwrap_or_default().to_string_lossy()
-        ));
+        )));
     }
     if buttons(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces) {
         params[key] = json!(path);
@@ -1696,7 +1700,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         announce(ctx, warning.clone(), Politeness::Polite);
                         *previous = Some(p.clone());
                     }
-                    ui.caption(warning);
+                    ui.add(crate::controls::report_text(warning));
                 } else if previous.take().is_some() {
                     announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
                 }
@@ -1728,7 +1732,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 // The question this pass draws: what a Remove in the next pass answers, even when this one rewords it.
                 let drawn = message.clone();
                 // A live region: the question can change while the keyboard focus stays on Remove.
-                let question = ui.caption(message.as_str());
+                let question = ui.add(crate::controls::report_text(message.as_str()));
                 let _ = question.ctx.accesskit_node_builder(question.id, |node| node.set_live(egui::accesskit::Live::Polite));
                 // Only a fresh Enter or Space presses Remove: a held key's repeats must not answer the reworded question.
                 if buttons(ui, "Remove", enter) {
@@ -1766,7 +1770,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             }
             Dialog::DeleteTracks { tracks, names, message } => {
                 ui.set_max_width(340.0);
-                ui.caption(message.as_str());
+                ui.add(crate::controls::report_text(message.as_str()));
                 // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
                 if buttons_focused(ui, "Delete", enter, first_frame) {
                     if delete_tracks_unchanged(app.engine.session(), tracks, names) {

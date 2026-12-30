@@ -1956,7 +1956,7 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
                 }
             }
             if let Some(e) = &app.midi.humanize_error {
-                ui.caption(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec));
+                ui.add(crate::controls::report_text(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec)));
             }
             let p = humanize_params(&app.ops, Some(target))?;
             soundcraft_engine::cmd::humanize_preview(app.engine.session(), cid, &p).ok()
