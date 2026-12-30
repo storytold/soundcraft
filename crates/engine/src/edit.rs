@@ -311,8 +311,13 @@ pub(crate) fn curve_for_clip(
     out
 }
 
-/// The place in `to` of the bar and beat that is at `at` in `from`, wherever between two ticks it is.
+/// The place in `to` of the bar and beat that is at `at` in `from`, wherever between two ticks it is. What is on the sample
+/// of a tick there is on the sample of that tick here: a sample off a bar line is several at a slower tempo.
 fn at_same_beat(at: Samples, from: TimeCtx<'_>, to: TimeCtx<'_>) -> Samples {
+    let whole = from.ticks(at);
+    if from.tempo.tick_to_samples(whole, from.sr) == at {
+        return to.tempo.tick_to_samples(whole, to.sr).clamp(-MAX_POSITION, MAX_POSITION);
+    }
     let ticks = from.tempo.samples_to_ticks_f(at, from.sr);
     let tick = ticks.floor();
     let [before, after] = [0, 1].map(|n| to.tempo.tick_to_samples((tick as i64).saturating_add(n), to.sr));
@@ -325,7 +330,11 @@ fn at_same_beat(at: Samples, from: TimeCtx<'_>, to: TimeCtx<'_>) -> Samples {
 /// that kept its length in samples would end before its last notes at a slower tempo.
 pub(crate) fn midi_track_at_same_beats(tr: &mut soundcraft_model::Track, from: TimeCtx<'_>, to: TimeCtx<'_>) {
     let place = |at: Samples| at_same_beat(at, from, to);
-    tr.automation.iter_mut().for_each(|lane| place_points(&mut lane.points, |p| &mut p.at, place));
+    for lane in &mut tr.automation {
+        // A ramp over a tempo change gets a point there, or the notes in it would play at other levels.
+        lane.points = with_tempo_points(&lane.points, &lane.param, (from, 0), (to, 0));
+        place_points(&mut lane.points, |p| &mut p.at, place);
+    }
     tr.playlists.iter_mut().for_each(|pl| drop_collapsed(&mut pl.clips, place));
     for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
         let (start, end) = (c.start, c.end());
