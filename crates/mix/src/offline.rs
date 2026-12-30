@@ -14,39 +14,29 @@ pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 /// order). The mix's delay-compensation latency is removed, so the result lines up with the
 /// timeline.
 pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, None, range, block, |_, _| {}).0
+    render_in_memory(s, None, range, block)
 }
 
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
 pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, Some(bus), range, block, |_, _| {}).0
+    render_in_memory(s, Some(bus), range, block)
 }
 
-/// The audio, and the finished render, which knows the plugins that are missing from it.
-/// `after` is called behind each block, with the render and the number of samples rendered before the block.
-fn render_in_memory(
-    s: &Session,
-    bus: Option<BusId>,
-    range: Range,
-    block: usize,
-    mut after: impl FnMut(&RangeRender, usize),
-) -> (Vec<Vec<f32>>, RangeRender) {
+/// Renders the main mix, or `bus`, over `range` into memory (capped at [`MAX_RENDER_SAMPLES`]).
+fn render_in_memory(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Vec<Vec<f32>> {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
     let mut render = RangeRender::new(s, bus, Range::new(range.start, range.start + len as i64), block);
-    let mut before = 0;
     let prepared = (len > block.clamp(16, 16_384)).then(|| prepare_validity(s, MAX_VALIDITY_BYTES)).flatten();
     while let Some((chunk, n)) = render.next_block_inner(s, prepared.as_deref()) {
         for (o, c) in out.iter_mut().zip(chunk) {
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
-        after(&render, before);
-        before = render.done;
     }
-    (out, render)
+    out
 }
 
 /// Channels of the main mix, or of `bus` (none for an unknown bus).
