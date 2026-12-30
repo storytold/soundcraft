@@ -186,10 +186,19 @@ Debian's zsh reads instead.
   signed can't be checked or installed this way. For a system-wide installation, use `--system`
   instead of `--user` in each command.
 
+  Before installing a prerelease bundle, check where an installed SoundCraft came from
+  (`flatpak info --user --show-origin ai.storyteller.soundcraft`). If it is the shared ArtCraft
+  remote (`artcraft-oci`, or the name you gave it), first run
+  `flatpak uninstall --user ai.storyteller.soundcraft`, without `--delete-data` so your data
+  stays. The prerelease then gets its own origin. Installed over the shared one, it would empty
+  that remote's address, and no ArtCraft app would update from it any more. A Nightly bundle is a
+  prerelease too; its app ID is `ai.storyteller.soundcraft.nightly`.
+
   A stable bundle's origin updates from the ArtCraft OCI repository, but a signed one only when
   the `release` environment variable `LINUX_OCI_SIGNATURES_READY` is `1` (set it once the
-  signature service is live); otherwise the bundle has no update source, as a prerelease never
-  has. A bundle can't give its origin the signature lookaside, so a stable bundle with the update
+  signature service is live). Otherwise it sets no update source: a new installation has none,
+  and an existing origin keeps the one it has. A prerelease bundle always sets an empty one. A
+  bundle can't give its origin the signature lookaside, so a stable bundle with the update
   source, installed by hand, fails its first update with `no valid signatures` until the lookaside
   is set once. The Launcher will do this itself once it sets the working address; until then set
   it by hand. The lookaside

@@ -130,24 +130,26 @@ OUT="$DIST/$BASENAME.flatpak"
 # A release build (the shared release workflow sets SIGNING_FPR, SIGNING_PUBKEY and GNUPGHOME)
 # signs the commit and embeds the public key, so Flatpak verifies the bundle when installing it.
 GPG_KEYS=()
+REPO_URL=(--repo-url="$OCI_REPO")
 if [[ -n "${SIGNING_FPR:-}" ]]; then
   flatpak build-sign "$WORK/repo" "$FLATPAK_ID" "$FLATPAK_BRANCH" --gpg-sign="$SIGNING_FPR" --gpg-homedir="${GNUPGHOME:?}"
   GPG_KEYS=(--gpg-keys="${SIGNING_PUBKEY:?}")
   # A signed bundle's origin verifies updates, which needs the signature service to be live: until
-  # the `release` environment variable LINUX_OCI_SIGNATURES_READY is 1, the bundle has no update
-  # source, so `flatpak update` has nothing to fail on. The shared release workflow may pass the
-  # value on as OCI_SIGNATURES_READY, so a 1 under either name keeps the source.
-  if [[ "${OCI_SIGNATURES_READY:-}" != 1 && "${LINUX_OCI_SIGNATURES_READY:-}" != 1 ]]; then OCI_REPO=""; fi
+  # the `release` environment variable LINUX_OCI_SIGNATURES_READY is 1, a stable bundle sets no
+  # update source, so a new installation has nothing for `flatpak update` to fail on. The shared
+  # release workflow may pass the value on as OCI_SIGNATURES_READY, so a 1 under either name keeps
+  # the source. --repo-url is left out, not emptied: an empty value would also clear the address of
+  # an existing origin, which can be the shared artcraft-oci remote of every ArtCraft app.
+  if [[ -n "$OCI_REPO" && "${OCI_SIGNATURES_READY:-}" != 1 && "${LINUX_OCI_SIGNATURES_READY:-}" != 1 ]]; then REPO_URL=(); fi
 else
   warn "SIGNING_FPR is not set: $BASENAME.flatpak is unsigned"
 fi
 # --runtime-repo lets `flatpak install` fetch the freedesktop runtime from Flathub if missing.
 # --repo-url sets the installed origin's update source: the ArtCraft OCI repository, or for a
-# prerelease, or a signed bundle while LINUX_OCI_SIGNATURES_READY isn't 1, an explicitly empty
-# one, so installing it over a stable bundle clears that source.
+# prerelease an explicitly empty one, so installing it over a stable bundle clears that source.
 # build-bundle can't set the origin's signature lookaside; docs/releasing.md has the one-time
 # `flatpak remote-modify --signature-lookaside` step for a stable bundle installed by hand.
-flatpak build-bundle --runtime-repo="$FLATHUB" --repo-url="$OCI_REPO" "${GPG_KEYS[@]}" "$WORK/repo" "$OUT" "$FLATPAK_ID" "$FLATPAK_BRANCH"
+flatpak build-bundle --runtime-repo="$FLATHUB" "${REPO_URL[@]}" "${GPG_KEYS[@]}" "$WORK/repo" "$OUT" "$FLATPAK_ID" "$FLATPAK_BRANCH"
 echo "wrote $OUT"
 if [[ "$OCI" = 1 ]]; then
   OUT_OCI="$DIST/$BASENAME-oci"
