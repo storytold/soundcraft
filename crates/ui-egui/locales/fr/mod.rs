@@ -394,6 +394,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "End to Insertion" => "Fin au point d'insertion",
         "Czech" => "Tchèque",
         "English" => "Anglais",
+        "Polish" => "Polonais",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
         "EQ 7-Band" => "EQ 7-Band",

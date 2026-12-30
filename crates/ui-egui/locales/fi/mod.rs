@@ -1752,6 +1752,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable Session File Auto Backup" => "Ota sessiotiedoston automaattinen varmuuskopio käyttöön",
         "Enable Track Notes Dialog" => "Ota raidan muistiinpanot -valintaikkuna käyttöön",
         "English" => "Englanti",
+        "Polish" => "Puola",
         "Portuguese (Brazil)" => "Portugali (Brasilia)",
         "Finnish" => "Suomi",
         "French" => "Ranska",

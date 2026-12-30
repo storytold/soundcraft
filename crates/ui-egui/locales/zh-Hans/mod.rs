@@ -820,6 +820,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Plug it back in, then use Reconnect audio device in Setup › Playback Engine." => "请重新连接，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。",
         "Plug-in management arrives in a later update." => "插件管理功能将在后续版本中推出。",
         "Plugin Automation" => "插件自动化",
+        "Polish" => "波兰语",
         "Portuguese (Brazil)" => "葡萄牙语（巴西）",
         "Post-Roll Amount" => "后卷量",
         "Post-roll" => "后卷",

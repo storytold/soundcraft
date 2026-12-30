@@ -10,6 +10,8 @@ mod es;
 mod fi;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/pl/mod.rs"]
+mod pl;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/zh-Hans/mod.rs"]
@@ -41,12 +43,23 @@ pub enum Language {
     Finnish,
     #[serde(rename = "cs")]
     Czech,
+    #[serde(rename = "pl")]
+    Polish,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 8] =
-        [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::German, Self::Finnish, Self::Czech];
+    pub const ALL: [Self; 9] = [
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::French,
+        Self::Spanish,
+        Self::SimplifiedChinese,
+        Self::German,
+        Self::Finnish,
+        Self::Czech,
+        Self::Polish,
+    ];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -59,6 +72,7 @@ impl Language {
             Self::German => "de",
             Self::Finnish => "fi",
             Self::Czech => "cs",
+            Self::Polish => "pl",
         }
     }
 
@@ -73,6 +87,7 @@ impl Language {
             Self::German => "German",
             Self::Finnish => "Finnish",
             Self::Czech => "Czech",
+            Self::Polish => "Polish",
         }
     }
 
@@ -84,7 +99,9 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech | Self::Polish => {
+                number.replace('.', ",")
+            }
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -100,6 +117,7 @@ impl Language {
             Self::German => de::translate(source).unwrap_or(source),
             Self::Finnish => fi::translate(source).unwrap_or(source),
             Self::Czech => cs::translate(source).unwrap_or(source),
+            Self::Polish => pl::translate(source).unwrap_or(source),
         }
     }
 }
@@ -154,6 +172,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::German => de::ERROR_TEMPLATES,
         Language::Finnish => fi::ERROR_TEMPLATES,
         Language::Czech => cs::ERROR_TEMPLATES,
+        Language::Polish => pl::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -290,6 +309,7 @@ pub(crate) fn has_entry(language: Language, source: &str) -> bool {
         Language::Spanish => es::translate(source).is_some(),
         Language::SimplifiedChinese => zh_hans::translate(source).is_some(),
         Language::Czech => cs::translate(source).is_some(),
+        Language::Polish => pl::translate(source).is_some(),
         Language::German => de::translate(source).is_some(),
         Language::Finnish => fi::translate(source).is_some(),
     }
@@ -454,6 +474,38 @@ mod tests {
     }
 
     #[test]
+    fn polish_is_selectable_and_uses_english_fallback_and_decimal_comma() {
+        let pl = Language::Polish;
+        assert_eq!(Language::parse(" PL "), Some(pl));
+        assert_eq!(pl.text("Appearance"), "Wygląd");
+        assert_eq!(pl.text("Polish"), "Polski");
+        assert_eq!(pl.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        assert_eq!(pl.localize_decimal("-1234.50"), "-1234,50");
+        let _scope = enter(pl);
+        assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        assert_eq!(format_positional("{:.1} dB", &[Arg::new(&-6.04_f64)]), "-6,0 dB");
+        assert_eq!(
+            format_named("Delete {n} tracks ({names})?", &[("n", Arg::new(&3)), ("names", Arg::new(&"Kick"))]),
+            "Usunąć ścieżki (liczba: 3; Kick)?"
+        );
+    }
+
+    #[test]
+    fn polish_partial_catalog_entries_keep_their_keys_and_placeholders() {
+        let entries = catalog_entries(include_str!("../locales/pl/mod.rs"));
+        assert!(!entries.is_empty());
+        let keys: std::collections::BTreeSet<_> = entries.iter().map(|(key, _)| key).collect();
+        assert_eq!(keys.len(), entries.len(), "duplicate Polish key");
+        for (source, translation) in &entries {
+            assert_eq!(placeholders(source), placeholders(translation), "{source:?}");
+            assert_eq!(super::pl::translate(source), Some(translation.as_str()), "{source:?}");
+        }
+        for language in Language::ALL {
+            assert!(super::has_entry(Language::Polish, language.native_name()));
+        }
+    }
+
+    #[test]
     fn simplified_chinese_translates_the_language_menu() {
         // `Language::native_name` is English source text; the menu draws it through the catalog, so
         // a Chinese interface must name every language it offers in Chinese.
@@ -480,6 +532,7 @@ mod tests {
             ("es", super::es::translate),
             ("cs", super::cs::translate),
             ("fi", super::fi::translate),
+            ("pl", super::pl::translate),
         ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
             assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
@@ -755,6 +808,7 @@ mod tests {
             ("zh-Hans", super::zh_hans::translate),
             ("cs", super::cs::translate),
             ("fi", super::fi::translate),
+            ("pl", super::pl::translate),
         ] {
             let (found, missing) = scan_source_strings(lookup);
             assert!(missing.len() < found, "{locale}: the scan found {found} strings and the catalog lacks {}", missing.len());

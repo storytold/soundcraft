@@ -83,6 +83,13 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `assets/app-icon/soundcraft-nightly.ico` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
 | `docs/images/` | SoundCraft contributors | screenshots of SoundCraft rendered from the synthesised demo session | MIT OR Apache-2.0 |
 
+## Polish interface catalog
+
+`crates/ui-egui/locales/pl/mod.rs` contains original AI-assisted translations (OpenAI ChatGPT)
+from SoundCraft's own English source and reference menu keys, under MIT OR Apache-2.0. No other
+product's translated strings or assets were consulted. The wording was reviewed by the contributor,
+a native Polish speaker. Maintainer review and full application testing are pending.
+
 ## Code
 
 CleanQ, the 24-band dynamic EQ (`crates/dsp/src/plugins/cleanq.rs`, `crates/dsp/src/plugins/cleanq/`,
