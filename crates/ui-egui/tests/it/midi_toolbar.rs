@@ -46,10 +46,10 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
 fn controls(view: &str) -> Vec<&'static str> {
     let mut names = vec!["Piano roll", "Step Sequencer", "Fretboard", "Follow track selection"];
     if view != "step_grid" {
-        names.extend(["Select", "Draw", "Erase", "Actions", "Grid: ", "Length: ", "Quantize", "Strength", "Swing"]);
+        names.extend(["Select", "Draw", "Erase", "Actions", "Humanize…", "Grid: ", "Length: ", "Quantize", "Strength", "Swing"]);
     }
     if view == "piano_roll" {
-        names.push("Note color: ");
+        names.extend(["Note color: ", "Scale root", "Scale", "Fit"]);
     }
     names
 }
@@ -325,7 +325,7 @@ fn the_midi_keyboard_follows_the_track_selection_while_the_editor_does_not() {
         .build_ui_state(|ui, app: &mut SoundApp| soundcraft_ui_egui::panels::windows::show(app, ui.ctx()), app);
     h.run_steps(3);
     // The keys are drawn just above this text.
-    let text = h.get_by_label_contains("Click keys to step-enter notes").rect();
+    let text = h.get_by_label_contains("Click and hold keys to play").rect();
     let key = pos2(text.min.x + 8.0, text.min.y - 16.0);
     h.hover_at(key);
     h.run_steps(1);

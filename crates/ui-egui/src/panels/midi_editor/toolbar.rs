@@ -1,7 +1,7 @@
 //! The MIDI Editor's toolbar, under its title strip (#2443): the view switch and the tools, the
-//! Actions menu, the menus for note color, grid and note length, Quantize with its strength and
-//! swing, and the switch that keeps the editor on the selected track. Everything it changes goes
-//! through a registered command.
+//! Actions menu and Humanize, the menus for note color, grid and note length, the scale pickers,
+//! Quantize with its strength and swing, Fit, and the switch that keeps the editor on the selected
+//! track. Everything it changes goes through a registered command.
 //!
 //! The controls come in groups, as high as the Edit window's own toolbar buttons. With room the
 //! rows are [`FULL`]: a small label stands above each menu and field. A group that doesn't fit
@@ -9,15 +9,18 @@
 //! they all get lower, if that helps: [`COMPACT`] has the label beside the value, and where that
 //! still leaves too little, [`BARE`] has the values alone and the tooltips name them. No control is
 //! ever left out or cut off.
-use super::{announce, clip_notes, follow_note_map, header_radio, tool_icon_and_name, view_icon_and_name};
+use super::{announce, clip_notes, follow_note_map, header_radio, humanize_popup, tool_icon_and_name, view_icon_and_name};
 use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, bold, regular};
 use crate::toolbar::{note_value_id, note_value_name};
+use crate::widgets::{SelectorLabels, selector_box_named};
 use egui::{Align2, Color32, FontId, Id, Key, Popup, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView, MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
-use soundcraft_midi::Note;
+use soundcraft_engine::cmd::{
+    MidiEditorTool, MidiEditorView, MidiNoteColor, MidiNoteLength, MidiQuantize, ScaleChoice, midi_editor_scale, midi_follows_track, session_key_at,
+};
+use soundcraft_midi::{Note, Scale, pitch_class_name};
 use soundcraft_model::ClipId;
 use soundcraft_time::{GridValue, NoteValue};
 
@@ -82,30 +85,38 @@ enum Item {
     View(MidiEditorView),
     Tool(MidiEditorTool),
     Actions,
+    Humanize,
     Color,
     Grid,
     Length,
+    ScaleRoot,
+    Scale,
     Quantize,
     Strength,
     Swing,
+    Fit,
     FollowTrack,
 }
 
 /// The groups shown in `view`. The Step Sequencer edits steps, so the note tools and settings
-/// don't apply to it, and the neck doesn't color its notes. Without a clip there is nothing for
-/// the clip's controls to act on.
+/// don't apply to it. The neck doesn't color its notes, has no rows for a scale to highlight and
+/// always shows whole. Without a clip there is nothing for the clip's controls to act on.
 fn groups(view: MidiEditorView, has_clip: bool) -> Vec<Vec<Item>> {
     let mut groups = vec![MidiEditorView::ALL.map(Item::View).to_vec()];
     if view != MidiEditorView::StepGrid {
         groups.push(MidiEditorTool::ALL.map(Item::Tool).to_vec());
         if has_clip {
-            groups.push(vec![Item::Actions]);
+            groups.push(vec![Item::Actions, Item::Humanize]);
             let color = (view == MidiEditorView::PianoRoll).then_some(Item::Color);
             groups.push(color.into_iter().chain([Item::Grid, Item::Length]).collect());
+            if view == MidiEditorView::PianoRoll {
+                groups.push(vec![Item::ScaleRoot, Item::Scale]);
+            }
             groups.push(vec![Item::Quantize, Item::Strength, Item::Swing]);
         }
     }
-    groups.push(vec![Item::FollowTrack]);
+    let fit = (has_clip && view == MidiEditorView::PianoRoll).then_some(Item::Fit);
+    groups.push(fit.into_iter().chain([Item::FollowTrack]).collect());
     groups
 }
 
@@ -219,13 +230,58 @@ fn field_label(item: Item) -> &'static str {
     if item == Item::Swing { text("Swing") } else { text("Strength") }
 }
 
+/// The widest a scale picker gets; a longer value (a translation, say) ends in "…" and is whole in
+/// the tooltip.
+const PICKER_MAX_W: f32 = 200.0;
+
+/// A scale picker's width without its label: as wide as the value it shows.
+fn picker_width(ui: &Ui, value: &str) -> f32 {
+    // The selector's own text size, and the room it keeps for its arrow and margins.
+    let text_w = text_width(ui, value, regular((CONTROL_H * 0.62).clamp(8.0, 12.0)));
+    (text_w + CONTROL_H * 0.8 + 8.0).ceil().min(PICKER_MAX_W)
+}
+
+/// A scale picker's label and the value it shows, for the clip `cid`.
+fn scale_labelled(app: &SoundApp, item: Item, cid: ClipId) -> (&'static str, String) {
+    let s = app.engine.session();
+    let at = s.find_clip(cid).map_or(0, |(_, c)| c.start);
+    let choice = midi_editor_scale(s);
+    if item == Item::ScaleRoot {
+        let root = choice.resolve(s, at).map_or("–", |k| pitch_class_name(k.root));
+        return (text("Scale root"), root.to_owned());
+    }
+    let value = match (choice, session_key_at(s, at)) {
+        (ScaleChoice::Follow, Some(k)) => {
+            let key = format!("{} {}", pitch_class_name(k.root), text(k.scale.label()));
+            crate::localized_format!("Session key: {key}", key = key)
+        }
+        (ScaleChoice::Follow, None) => text("Session key: none").to_owned(),
+        (ScaleChoice::Off, _) => text("None").to_owned(),
+        (ScaleChoice::Fixed(k), _) => text(k.scale.label()).to_owned(),
+    };
+    (text("Scale"), value)
+}
+
 /// A control's width. A menu is as wide as the longest of its plain values, so choosing another
 /// moves nothing beside it; only a longer one (a triplet) makes it wider.
-fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size) -> f32 {
+fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size, clip: Option<ClipId>) -> f32 {
     match item {
         Item::View(_) => size.view_w,
         Item::Tool(_) | Item::Quantize | Item::FollowTrack => size.icon_w,
         Item::Actions => text_width(ui, text("Actions"), font()) + PAD + 4.0 + CARET_W,
+        Item::Humanize => text_width(ui, text("Humanize…"), font()) + 2.0 * PAD,
+        Item::Fit => (text_width(ui, text("Fit"), font()) + 2.0 * PAD).max(size.icon_w),
+        Item::ScaleRoot | Item::Scale => {
+            let Some(cid) = clip else { return 0.0 };
+            let (label, value) = scale_labelled(app, item, cid);
+            let button = picker_width(ui, &value);
+            match size.labels {
+                // As wide as the other menus at least, which also keeps the two labels apart.
+                Labels::Above => button.max(text_width(ui, &label.to_uppercase(), label_font())).max(64.0),
+                Labels::Beside => text_width(ui, label, font()) + 5.0 + button,
+                Labels::InTooltip => button,
+            }
+        }
         Item::Strength | Item::Swing => {
             let label = field_label(item);
             match size.labels {
@@ -264,14 +320,19 @@ enum Run {
     Quantize,
     /// A step of the selected notes' velocity.
     Velocity { label: &'static str, add: i64 },
+    /// Show the whole clip.
+    Fit,
+    /// The Humanize button, every frame: its popup shows under it while open.
+    Humanize(egui::Response),
 }
 
-/// Draw the toolbar from `top` down in the editor `full`; returns its bottom edge.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: Option<ClipId>, grid_ticks: i64) -> f32 {
+/// Draw the toolbar from `top` down in the editor `full`; returns its bottom edge, and the live
+/// preview of Humanize while its popup is open.
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: Option<ClipId>, grid_ticks: i64) -> (f32, Option<Vec<Note>>) {
     let t = Tokens::current();
     let groups = groups(MidiEditorView::current(app.engine.session()), clip.is_some());
     let place = |size: Size| {
-        let widths: Vec<Vec<f32>> = groups.iter().map(|g| g.iter().map(|i| width(app, ui, *i, size)).collect()).collect();
+        let widths: Vec<Vec<f32>> = groups.iter().map(|g| g.iter().map(|i| width(app, ui, *i, size, clip)).collect()).collect();
         let placed = flow(&widths, full.width() - 2.0 * MARGIN);
         (size, widths, placed)
     };
@@ -302,11 +363,15 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
                 ui.painter().vline(r.min.x - GROUP_GAP / 2.0, r.y_range(), Stroke::new(1.0, t.border_light));
             }
             before = Some(*row);
-            runs.extend(control(app, ui, *item, r, size));
+            runs.extend(control(app, ui, *item, r, size, clip));
         }
     }
+    let mut preview = None;
     for run in runs {
-        run_one(app, ui, run, clip);
+        match (run, clip) {
+            (Run::Humanize(button), Some(cid)) => preview = humanize_popup(app, &button, cid),
+            (run, _) => run_one(app, ui, run, clip),
+        }
     }
     // Quantize clicked in the frame before: by now a percentage that was being typed is set.
     let frame = ui.ctx().cumulative_frame_nr();
@@ -321,7 +386,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
             run_on_notes(app, cid, text("Quantize"), "event.quantize", params);
         }
     }
-    bar.max.y
+    (bar.max.y, preview)
 }
 
 /// Where a click on Quantize waits for the next frame: the frame it came in and its clip.
@@ -341,6 +406,9 @@ fn run_one(app: &mut SoundApp, ui: &Ui, run: Run, clip: Option<ClipId>) {
             ui.data_mut(|d| d.insert_temp(quantize_key(ui), clicked));
             ui.ctx().request_repaint();
         }
+        (Run::Fit, _) => {
+            let _ = app.run("ui.midi_fit", json!({}));
+        }
         (Run::Notes { label, id, params }, Some(cid)) => run_on_notes(app, cid, label, id, params),
         (Run::Velocity { label, add }, Some(cid)) => {
             match app.run_note_edit("midi.notes_velocity", json!({"clip": cid.0, "indices": app.midi.selected, "add": add})) {
@@ -355,7 +423,7 @@ fn run_one(app: &mut SoundApp, ui: &Ui, run: Run, clip: Option<ClipId>) {
     }
 }
 
-fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Option<Run> {
+fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, clip: Option<ClipId>) -> Option<Run> {
     let s = app.engine.session();
     match item {
         Item::View(view) => {
@@ -373,12 +441,18 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
             resp.clicked().then(|| Run::Set("midi.editor_tool", json!({"tool": tool.id()})))
         }
         Item::Actions => actions(app, ui, r),
+        Item::Humanize => {
+            let tip = text("Add random variation to velocity, timing and duration");
+            Some(Run::Humanize(text_button(ui, r, "midi_humanize", text("Humanize…"), tip)))
+        }
+        Item::Fit => text_button(ui, r, "midi_fit", text("Fit"), text("Show the whole clip")).clicked().then_some(Run::Fit),
+        Item::ScaleRoot | Item::Scale => scale_picker(app, ui, item, r, size, clip?),
         Item::Color => {
             let current = MidiNoteColor::current(s);
             labelled_menu(app, ui, item, r, size, |ui| {
                 let (mut run, mut focus) = (None, None);
                 for color in MidiNoteColor::ALL {
-                    let resp = ui.radio(color == current, color_name(color));
+                    let resp = crate::widgets::radio(ui, color == current, color_name(color));
                     if color == current {
                         focus = Some(resp.id);
                     }
@@ -413,7 +487,7 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
                 MidiNoteLength::Note { value, dotted, triplet } => Some((value, dotted, triplet)),
             };
             labelled_menu(app, ui, item, r, size, |ui| {
-                let grid = ui.radio(current.is_none(), text("Grid"));
+                let grid = crate::widgets::radio(ui, current.is_none(), text("Grid"));
                 ui.separator();
                 // Triplet and Dotted change a fixed length, so they wait for one.
                 let (picked, focus) = note_values(ui, &MidiNoteLength::VALUES, current, current.is_some());
@@ -451,6 +525,82 @@ fn control(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
             });
             resp.clicked().then(|| Run::Set("midi.follow_track", json!({"on": !on})))
         }
+    }
+}
+
+/// A button showing its name.
+fn text_button(ui: &mut Ui, r: Rect, key: &str, label: &str, tip: &str) -> egui::Response {
+    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let color = paint_button(ui, r, false, resp.hovered(), resp.has_focus());
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(), color);
+    resp.on_hover_text(tip)
+}
+
+/// The scale pickers: a root, and a scale or follow the session key or none.
+fn scale_picker(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, cid: ClipId) -> Option<Run> {
+    let t = Tokens::current();
+    let (name, value) = scale_labelled(app, item, cid);
+    match size.labels {
+        Labels::Above => above(ui, r, name),
+        Labels::Beside => {
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, font(), t.text);
+        }
+        Labels::InTooltip => {}
+    }
+    let width = picker_width(ui, &value);
+    let field = if size.labels == Labels::Beside { Rect::from_min_max(pos2(r.max.x - width, r.min.y), r.max) } else { r };
+    let s = app.engine.session();
+    let choice = midi_editor_scale(s);
+    let shown = choice.resolve(s, s.find_clip(cid).map_or(0, |(_, c)| c.start));
+    let tooltip = format!("{name}: {value}");
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("midi_scale", item == Item::Scale)).max_rect(field));
+    let resp = selector_box_named(&mut child, field.width(), CONTROL_H, &value, t.text, SelectorLabels { name, value: &value, tooltip: &tooltip });
+    let mut pick: Option<Value> = None;
+    picker_menu(&resp, |ui| {
+        if item == Item::ScaleRoot {
+            for pc in 0..12u8 {
+                if ui.selectable_label(shown.is_some_and(|k| k.root == pc), pitch_class_name(pc)).clicked() {
+                    // A root on its own keeps the scale shown, or starts at Major.
+                    let scale = shown.map_or(Scale::Major, |k| k.scale);
+                    pick = Some(json!({"scale": scale.id(), "root": pc}));
+                }
+            }
+        } else {
+            if ui.selectable_label(choice == ScaleChoice::Follow, text("Follow Session Key")).clicked() {
+                pick = Some(json!({"scale": "follow"}));
+            }
+            if ui.selectable_label(choice == ScaleChoice::Off, text("None")).clicked() {
+                pick = Some(json!({"scale": "none"}));
+            }
+            ui.separator();
+            for scale in Scale::ALL {
+                let on = matches!(choice, ScaleChoice::Fixed(k) if k.scale == scale);
+                if ui.selectable_label(on, text(scale.label())).clicked() {
+                    // Choosing a scale while following keeps the followed root.
+                    let root = shown.map_or(0, |k| k.root);
+                    pick = Some(json!({"scale": scale.id(), "root": root}));
+                }
+            }
+        }
+        if pick.is_some() {
+            // A choice by Enter is not a pointer click, so close the menu here.
+            ui.close();
+        }
+    });
+    pick.map(|p| Run::Set("midi.scale", p))
+}
+
+/// Show `menu` under the selector `resp`, handing focus back to the selector when the menu
+/// closes by a key or an assistive technology's choice, so the keyboard stays on the picker. A
+/// mouse click that closes it, on an item or elsewhere, leaves the keyboard to the roll.
+fn picker_menu(resp: &egui::Response, menu: impl FnOnce(&mut Ui)) {
+    let id = egui::Popup::default_response_id(resp);
+    let was_open = egui::Popup::is_id_open(&resp.ctx, id);
+    egui::Popup::menu(resp).show(menu);
+    let clicked = resp.ctx.input(|i| i.pointer.any_click());
+    if was_open && !clicked && !egui::Popup::is_id_open(&resp.ctx, id) {
+        resp.request_focus();
     }
 }
 
@@ -557,7 +707,7 @@ fn note_values(ui: &mut Ui, values: &[NoteValue], current: Option<NoteLength>, m
     let (mut picked, mut focus) = (None, None);
     for v in values {
         let on = current.is_some_and(|(c, _, _)| c == *v);
-        let resp = ui.radio(on, note_value_name(*v));
+        let resp = crate::widgets::radio(ui, on, note_value_name(*v));
         if value == *v {
             focus = Some(resp.id);
         }

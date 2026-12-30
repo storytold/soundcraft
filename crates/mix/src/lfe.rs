@@ -5,7 +5,7 @@
 //! filtered.
 
 use super::pan::{Matrix, PanSpec, build_matrix};
-use super::{ChannelFormat, MAX_CHANNELS, PanLaw, Session, Speaker, SurroundPan};
+use super::{ChannelFormat, PANNED_CHANNELS, PanLaw, Session, Speaker, SurroundPan};
 use soundcraft_dsp::biquad::{Biquad, FilterType};
 
 /// The session value (`EditState::values`) holding the corner frequency in Hz; 0 or absent is off.
@@ -27,7 +27,7 @@ pub(crate) struct LfeSplit {
     /// Everything but the LFE send.
     pub(crate) rest: Matrix,
     /// The LFE send's gain from each source channel.
-    pub(crate) gains: [f32; MAX_CHANNELS],
+    pub(crate) gains: [f32; PANNED_CHANNELS],
     /// The destination's LFE channel.
     pub(crate) channel: usize,
 }
@@ -40,7 +40,7 @@ pub(crate) fn split(src_fmt: ChannelFormat, ns: usize, dst_fmt: ChannelFormat, n
     let full = build_matrix(src_fmt, ns, dst_fmt, nd, spec, law);
     let dry = SurroundPan { lfe_db: -144.0, ..*sp };
     let rest = build_matrix(src_fmt, ns, dst_fmt, nd, &PanSpec { stereo: spec.stereo, surround: Some(&dry) }, law);
-    let mut gains = [0.0f32; MAX_CHANNELS];
+    let mut gains = [0.0f32; PANNED_CHANNELS];
     for (g, (with, without)) in gains.iter_mut().zip(full.iter().zip(rest.iter())) {
         *g = with.get(channel).copied().unwrap_or(0.0) - without.get(channel).copied().unwrap_or(0.0);
     }
@@ -49,7 +49,7 @@ pub(crate) fn split(src_fmt: ChannelFormat, ns: usize, dst_fmt: ChannelFormat, n
 
 /// The gains that put a one-channel feed on destination `channel`.
 pub(crate) fn onto(channel: usize) -> Matrix {
-    let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+    let mut m = Matrix::SILENT;
     if let Some(g) = m.first_mut().and_then(|row| row.get_mut(channel)) {
         *g = 1.0;
     }
@@ -132,7 +132,7 @@ impl LfeFeed {
 
     /// Mix `src` with `gains` and low-pass it at `hz` into [`LfeFeed::buf`], for the frames of
     /// `span`. Never allocates.
-    pub(crate) fn filter(&mut self, hz: f32, sample_rate: f32, src: &[Vec<f32>], span: std::ops::Range<usize>, gains: &[f32; MAX_CHANNELS]) {
+    pub(crate) fn filter(&mut self, hz: f32, sample_rate: f32, src: &[Vec<f32>], span: std::ops::Range<usize>, gains: &[f32; PANNED_CHANNELS]) {
         if self.set != (hz, sample_rate) {
             for (stage, q) in self.stages.iter_mut().zip(BUTTERWORTH_4) {
                 stage.set(FilterType::LowPass, hz, q, 0.0, sample_rate);
@@ -239,6 +239,24 @@ impl LfeFeeds {
         }
         self.out.prepare(max_block);
         self.sends.iter_mut().for_each(|f| f.prepare(max_block));
+    }
+
+    /// Whether [`LfeFeeds::prepare`] has nothing left to make for so many sends.
+    pub(crate) fn has_room(&self, sends: usize) -> bool {
+        self.sends.len() >= sends && self.out.buf.first().is_some_and(|b| !b.is_empty())
+    }
+
+    /// Goes on in `room`, feeds prepared for more sends, with what these hold. Allocates and frees nothing.
+    pub(crate) fn move_to(&mut self, room: &mut LfeFeeds) {
+        if room.sends.len() > self.sends.len() {
+            for (mine, theirs) in self.sends.iter_mut().zip(&mut room.sends) {
+                std::mem::swap(mine, theirs);
+            }
+            std::mem::swap(&mut self.sends, &mut room.sends);
+        }
+        if self.out.buf.first().map_or(0, Vec::len) < room.out.buf.first().map_or(0, Vec::len) {
+            std::mem::swap(&mut self.out, &mut room.out);
+        }
     }
 
     /// End a block of `frames` (see [`LfeFeed::settle`]).

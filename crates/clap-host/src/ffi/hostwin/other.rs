@@ -18,6 +18,7 @@ impl HostWindow {
     pub fn set_sizer(&mut self, _sizer: &std::sync::Arc<super::sizer::GuiSizer>) {}
     pub fn set_resizable(&self, _resizable: bool) {}
     pub fn raise(&self) {}
+    pub fn set_title(&self, _title: &str) {}
     /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
     pub fn service(&self) {}
 

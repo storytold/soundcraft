@@ -273,10 +273,12 @@ fn quantize_settings(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn follow_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    let clip = given(p, "clip")
+        .map(|v| v.as_u64().map(ClipId).ok_or_else(|| bad("midi.follow_track", "`clip` must be a clip id (a number)")))
+        .transpose()?;
     if let Some(on) = given(p, "on") {
         let on = on.as_bool().ok_or_else(|| bad("midi.follow_track", "on must be true or false"))?;
         // Checked before anything is set.
-        let clip = given(p, "clip").map(|_| super::clip_id(p, "midi.follow_track")).transpose()?;
         if clip.is_some_and(|id| e.session().find_clip(id).is_none()) {
             return Err(bad("midi.follow_track", "no such clip"));
         }

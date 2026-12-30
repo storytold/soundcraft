@@ -110,8 +110,8 @@ fn clip_of_selected_track(s: &Session, open: Option<ClipId>) -> Option<ClipId> {
 /// The pattern a command acts on: `clip`, or the one the MIDI Editor edits.
 fn source(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, Clip)> {
     let s = e.session();
-    let id = if p.get("clip").is_some() {
-        clip_id(p, cmd)?
+    let id = if let Some(v) = p.get("clip") {
+        v.as_u64().map(ClipId).ok_or_else(|| bad(cmd, "`clip` must be a clip id (a number)"))?
     } else {
         edited_midi_clip(s).ok_or_else(|| bad(cmd, "no pattern to start from: select a MIDI clip, or pass `clip`"))?
     };
