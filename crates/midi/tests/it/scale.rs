@@ -116,6 +116,29 @@ fn the_nearest_scale_note_is_in_the_scale_and_no_other_is_closer() {
     assert_eq!(KeyScale::parse("C major").unwrap().nearest(61), 60);
 }
 
+#[test]
+fn at_the_ends_of_i64_the_maths_stays_in_the_scale() {
+    for root in 0..12 {
+        for scale in Scale::ALL {
+            let k = KeyScale::new(root, scale);
+            // A pitch and its class 0–11 are in the scale together.
+            let in_key = |p: i64| k.contains(p.rem_euclid(12) as i32);
+            for p in (i64::MIN..=i64::MIN + 12).chain(i64::MAX - 12..=i64::MAX) {
+                let q = k.nearest(p);
+                assert!(in_key(q), "{k:?} {p} -> {q}");
+                let closest =
+                    (0..=12).flat_map(|d| [p.checked_sub(d), p.checked_add(d)]).flatten().filter(|r| in_key(*r)).map(|r| r.abs_diff(p)).min();
+                assert_eq!(Some(q.abs_diff(p)), closest, "{k:?} {p} -> {q}");
+                for n in [i64::MIN, -1, 1, i64::MAX] {
+                    let s = k.step(p, n);
+                    assert!(in_key(s), "{k:?} {p} {n} -> {s}");
+                }
+                assert!(in_key(k.pitch_of_degree(k.degree_floor(p))), "{k:?} {p}");
+            }
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn scale_arithmetic_never_panics(root in 0u8..12, scale in 0usize..12, pitch in any::<i32>(), steps in any::<i64>()) {

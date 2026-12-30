@@ -457,6 +457,8 @@ pub struct NoteDrag {
     pub start: egui::Pos2,
     pub dx_ticks: i64,
     pub dy_semi: i64,
+    /// The pitch of the row the pointer is on: where a move with Snap to Scale aims.
+    pub pointer_pitch: i32,
     /// Alt (Option on macOS) is held: the move copies the notes and leaves them in place.
     pub copy: bool,
 }
@@ -1062,8 +1064,8 @@ impl PitchMove {
     }
 }
 
-/// Scale steps a drag of `rows` rows moves the selection when the grabbed note is at `pitch`:
-/// the grabbed note lands on the in-scale row nearest the pointer.
+/// Scale steps that move the selection when the grabbed note, at `pitch`, is dragged to a row
+/// `rows` above its own: the grabbed note lands on the in-scale row nearest that one.
 fn drag_scale_steps(k: KeyScale, pitch: u8, rows: i64) -> i64 {
     if rows == 0 {
         return 0;
@@ -1146,10 +1148,13 @@ impl<'a> Roll<'a> {
 
     /// How far the note move `d` takes the selection up or down: by the rows the pointer moved or,
     /// with Snap to Scale, by the scale steps that put the grabbed note on the in-scale row nearest
-    /// the pointer.
+    /// the pointer's row. Either way a pointer moved less than half a row changes no pitch.
     fn pitch_move(&self, d: &NoteDrag) -> PitchMove {
         match self.scale_snap.zip(self.sequence.notes.get(d.index)) {
-            Some((k, n)) => PitchMove::Steps(k, drag_scale_steps(k, n.pitch, d.dy_semi)),
+            Some((k, n)) => {
+                let rows = if d.dy_semi == 0 { 0 } else { i64::from(d.pointer_pitch) - i64::from(n.pitch) };
+                PitchMove::Steps(k, drag_scale_steps(k, n.pitch, rows))
+            }
             None => PitchMove::Semitones(d.dy_semi),
         }
     }
@@ -2417,7 +2422,7 @@ fn note_pointer(
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
-            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0, copy: false });
+            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0, pointer_pitch: g.pitch_at(p.y), copy: false });
         } else {
             app.midi.band = Some(p);
         }
@@ -2454,6 +2459,7 @@ fn note_pointer(
     {
         d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
         d.dy_semi = -((p.y - d.start.y) / g.row_h).round() as i64;
+        d.pointer_pitch = g.pitch_at(p.y);
         d.copy = ui.input(|i| i.modifiers.alt);
     }
     // egui ends the drag on Escape as on a release: drop it first, so it isn't committed.
@@ -4306,6 +4312,27 @@ mod tests {
             above_root.sort_unstable();
             assert_eq!(above_root, expected, "one scale step each (copy: {alt})");
         }
+    }
+
+    #[test]
+    fn a_snapped_drag_goes_by_the_row_the_pointer_is_on_wherever_the_note_was_grabbed() {
+        let mut rig = NoteRig::new();
+        let root = rig.notes()[0].pitch;
+        rig.app.run("midi.scale", json!({"scale": "major", "root": root % 12})).unwrap();
+        rig.app.run("midi.scale_snap", json!({"on": true})).unwrap();
+        // Grab the note just under its row's top edge.
+        let body = rig.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+        let v = rig.app.midi.view;
+        let top = body.top() + HEADER_H + f32::from(127 - root) * v.row_h - v.scroll;
+        assert!((top..top + v.row_h).contains(&rig.at.y), "the row the note was drawn in");
+        rig.at.y = top + 2.0;
+        // The pointer ends two rows up, though it moved less than a row and a half.
+        let away = rig.at - vec2(0.0, v.row_h * 1.4);
+        rig.down();
+        rig.frame(vec![egui::Event::PointerMoved(away)]);
+        assert_eq!(rig.app.midi.audition.sounding(rig.track), Some(root + 2), "it sounds the pointer's row");
+        rig.up(away);
+        assert_eq!(rig.notes()[0].pitch, root + 2, "and lands on it");
     }
 
     #[test]
