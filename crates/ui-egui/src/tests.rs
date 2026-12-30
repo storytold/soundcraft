@@ -2962,8 +2962,8 @@ fn holding_rewind_or_fast_forward_during_a_pass_ends_the_take_on_release() {
         app.handle_transport(1.0 / 60.0);
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
-        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100 });
-        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0 });
+        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100, arrived: 0 });
+        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0, arrived: 0 });
         let mut h = transport_harness(app);
         assert!(h.state().engine.transport.recording);
         let at = toolbar_key(&h, label);
@@ -3243,6 +3243,42 @@ fn a_hovering_file_is_measured_and_its_drop_lands_without_a_second_read() {
     drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
     drop_frame(&mut app, &ctx, Some(p), &[], &[]);
     assert_eq!(app.file_drops.hover_frames(), None);
+}
+
+/// Files dropped together are heard once, with the last one, also when the first was read while it hovered and is
+/// placed before the others are in the queue.
+#[test]
+fn files_dropped_together_are_heard_once_when_the_first_was_ready() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, _) = drop_app();
+    let (first, second) = (drop_tone("heard-first.wav"), drop_tone("heard-second.wav"));
+    let p = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some()))
+        .unwrap();
+    for (dropped, last) in
+        [(vec![first.as_path(), second.as_path()], "Imported heard-second.wav"), (vec![first.as_path()], "Imported heard-first.wav")]
+    {
+        for _ in 0..2_000 {
+            drop_frame(&mut app, &ctx, Some(p), &[&first], &[]);
+            if app.file_drops.hover_frames().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.file_drops.hover_frames().is_some(), "the first file is ready");
+        let before = app.ui.announcements;
+        drop_frame(&mut app, &ctx, Some(p), &[], &dropped);
+        for _ in 0..2_000 {
+            if !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+        }
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements - before), (last, 1));
+    }
 }
 
 /// A file at another rate that hovered before the drop is converted at the quality set for imports, as one picked in
