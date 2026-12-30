@@ -93,3 +93,52 @@ fn a_selected_choice_uses_the_application_selection_colours() {
     }
     crate::theme::apply(&ctx, false);
 }
+
+#[test]
+fn offscreen_captions_pickers_and_links_skip_painting_while_keeping_accessibility() {
+    use super::Picker;
+    let _palette = crate::theme::lock_test_palette();
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    crate::theme::apply(&ctx, false);
+    ctx.enable_accesskit();
+
+    const ROWS: usize = 100;
+    let mut out = egui::FullOutput::default();
+    for _ in 0..3 {
+        out = ctx.run_ui(RawInput::default(), |ui| {
+            egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                for i in 0..ROWS {
+                    ui.horizontal(|ui| {
+                        ui.caption(format!("Caption row {i}"));
+                        Picker::new(("pick_row", i)).selected_text(format!("Option {i}")).show_ui(ui, |_| {});
+                        ui.web_link(format!("Link {i}"), "https://example.com");
+                    });
+                }
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    let drawn_captions = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("Caption row "))).count();
+    let drawn_pickers = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("Option "))).count();
+    let drawn_links = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("Link "))).count();
+    assert!(drawn_captions > 0 && drawn_captions < ROWS / 4, "only visible captions paint, drew {drawn_captions} of {ROWS}");
+    assert!(drawn_pickers > 0 && drawn_pickers < ROWS / 4, "only visible pickers paint, drew {drawn_pickers} of {ROWS}");
+    assert!(drawn_links > 0 && drawn_links < ROWS / 4, "only visible links paint, drew {drawn_links} of {ROWS}");
+
+    let update = out.platform_output.accesskit_update.expect("accesskit update");
+    let last = ROWS - 1;
+    assert!(
+        update.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Label && n.value() == Some(&format!("Caption row {last}"))),
+        "offscreen caption keeps its Label role and value"
+    );
+    assert!(
+        update.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ComboBox && n.value() == Some(&format!("Option {last}"))),
+        "offscreen closed picker keeps its ComboBox role and value"
+    );
+    assert!(
+        update.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Link && n.label() == Some(&format!("Link {last}"))),
+        "offscreen web link keeps its Link role and label"
+    );
+}

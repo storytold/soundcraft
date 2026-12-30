@@ -20,6 +20,9 @@ const PREFERENCES_FOOTER_HEIGHT: f32 = 40.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
 const PREFERENCES_SCREEN_MARGIN: f32 = 24.0;
 const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
+/// Minimum width and extra horizontal padding for disabled placeholder value fields.
+const UNAVAILABLE_VALUE_MIN_WIDTH: f32 = 96.0;
+const UNAVAILABLE_VALUE_EXTRA_WIDTH: f32 = 4.0;
 
 /// One of the pages exposed by the Preferences window, in shortcut order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -1478,7 +1481,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     // Wide enough for all of the text and the field's own inset on both sides.
                     let font = egui::TextStyle::Body.resolve(ui.style());
                     let text = ui.painter().layout_no_wrap(shown.clone(), font, egui::Color32::PLACEHOLDER).size().x;
-                    let width = 96.0_f32.max(text + 4.0 * ui.spacing().button_padding.x + 4.0);
+                    let width = UNAVAILABLE_VALUE_MIN_WIDTH.max(text + 4.0 * ui.spacing().button_padding.x + UNAVAILABLE_VALUE_EXTRA_WIDTH);
                     ui.add(crate::controls::Input::new(&mut shown).desired_width(width)).labelled_by(caption.id);
                 });
             })

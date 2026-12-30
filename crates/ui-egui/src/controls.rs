@@ -4,11 +4,14 @@
 use craft_ui::buttons::{ActiveLook, Button, ToggleButton};
 
 use craft_ui::contract::{Bind, Props, Show};
-use craft_ui::display::{Divider, Elide, Text};
+use craft_ui::display::Divider;
 use craft_ui::fonts::FontRef;
 use craft_ui::menu::MenuItem;
 use craft_ui::primitives::DocRun;
 use egui::{Color32, Response, TextStyle, TextWrapMode, Ui, Vec2, Widget, WidgetText};
+
+/// Minimum width for a progress bar when the available row is narrower.
+const PROGRESS_MIN_WIDTH: f32 = 96.0;
 /// Keep a set of mutually exclusive choices in a single keyboard group.
 pub fn options<'a, T: craft_behavior::Value>(ui: &mut Ui, name: &'static str, current: &mut T, choices: impl IntoIterator<Item = (T, &'a str)>) {
     use craft_ui::choice::{Radio, RadioGroup};
@@ -50,7 +53,7 @@ impl EditorUi for Ui {
     }
     fn progress(&mut self, fraction: f32) -> Response {
         // Use the full row in Bounce, Open and Task Manager so long jobs have room to show progress.
-        let size = egui::vec2(self.available_size_before_wrap().x.max(96.), self.spacing().interact_size.y);
+        let size = egui::vec2(self.available_size_before_wrap().x.max(PROGRESS_MIN_WIDTH), self.spacing().interact_size.y);
         let (id, rect) = self.allocate_space(size);
         craft_ui::display::Progress::new(fraction).id(id).show_at(self, rect)
     }
@@ -81,8 +84,17 @@ impl EditorUi for Ui {
     }
 
     fn web_link(&mut self, text: impl Into<String>, url: impl Into<String>) -> Response {
+        let label = text.into();
         let url = url.into();
-        let link = craft_ui::buttons::Link::new(text.into()).show(self);
+        let mut link = craft_ui::buttons::Link::new(label.clone());
+        let size = link.measure_in(self, craft_behavior::Proposal::Ideal);
+        let (id, rect) = self.allocate_space(size);
+        if craft_ui::runtime::measure::active(self.ctx()) || (!self.is_rect_visible(rect) && !self.memory(|m| m.has_focus(id))) {
+            let response = self.interact(rect, id, egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, self.is_enabled(), &label));
+            return response;
+        }
+        let link = link.id(id).show_at(self, rect);
         if link.clicked() {
             self.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
@@ -100,8 +112,9 @@ impl EditorUi for Ui {
     fn rule(&mut self) -> Response {
         let horizontal = self.layout().is_horizontal();
         let room = if self.is_sizing_pass() { Vec2::ZERO } else { self.available_size_before_wrap() };
+        let thickness = craft_ui::runtime::env::Env::of(self).tokens.space.gap.stack;
         let (divider, size) =
-            if horizontal { (Divider::vertical(), egui::vec2(6., room.y)) } else { (Divider::horizontal(), egui::vec2(room.x, 6.)) };
+            if horizontal { (Divider::vertical(), egui::vec2(thickness, room.y)) } else { (Divider::horizontal(), egui::vec2(room.x, thickness)) };
         let (id, rect) = self.allocate_space(size);
         divider.id(id).show_at(self, rect)
     }
@@ -129,22 +142,28 @@ impl Widget for Caption {
 
 fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
-    // DocRun cannot express a background per section. Keep the source
-    // layout intact for badges whose foreground depends on that backing.
-    if galley.job.sections.iter().any(|s| s.format.background != Color32::TRANSPARENT) {
-        return ui.add(egui::Label::new(galley).selectable(false));
-    }
     let (id, rect) = ui.allocate_space(galley.size());
     let rect = ui.layout().align_size_within_rect(galley.size(), rect);
-    let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
-    // Some glyphs extend past their advance. Only extend the paint box, leaving the
-    // caption's layout, accessibility bounds and intentional truncation unchanged.
-    let overhang = if how == Elide::Off { (galley.mesh_bounds.right() - galley.rect.right()).max(0.).ceil() } else { 0. };
-    let paint = egui::Rect::from_min_size(rect.min, rect.size() + egui::vec2(overhang, 0.));
-    let mut response = paint_text(ui, &galley, id, paint, how, ui.visuals().text_color());
-    if overhang > 0. {
-        restore_bounds(ui, &mut response, rect);
+    let mut response = ui.interact(rect, id, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+    if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_rect_visible(rect) {
+        return response;
     }
+    if galley.elided {
+        let job = egui::text::LayoutJob {
+            sections: galley.job.sections.clone(),
+            text: galley.job.text.clone(),
+            language: galley.job.language.clone(),
+            ..Default::default()
+        };
+        response = response.on_hover_text(job);
+    }
+    let pos = match galley.job.halign {
+        egui::Align::LEFT => rect.left_top(),
+        egui::Align::Center => rect.center_top(),
+        egui::Align::RIGHT => rect.right_top(),
+    };
+    ui.painter().galley(pos, galley, ui.visuals().text_color());
     response
 }
 fn text_runs(galley: &egui::Galley, ink: Color32) -> Vec<DocRun<'_>> {
@@ -167,17 +186,6 @@ fn text_runs(galley: &egui::Galley, ink: Color32) -> Vec<DocRun<'_>> {
             span
         })
         .collect()
-}
-fn paint_text(ui: &mut Ui, galley: &egui::Galley, id: egui::Id, rect: egui::Rect, how: Elide, ink: Color32) -> Response {
-    let runs = text_runs(galley, ink);
-    let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
-    if galley.job.text.is_empty() {
-        // An empty caption would own no accessibility node, so the live region some callers hang on it (the plugin
-        // browser's note) could not be set. egui's own label registers one for empty text too.
-        ui.interact(rect, id, egui::Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), ""));
-    }
-    ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
-    response
 }
 
 pub struct Action {
@@ -486,6 +494,22 @@ impl Picker {
             return egui::InnerResponse { inner: None, response: ui.allocate_response(size, egui::Sense::hover()) };
         }
         let (_, rect) = ui.allocate_space(size);
+        let open = egui::Popup::is_id_open(ui.ctx(), list);
+        if !open && !ui.is_rect_visible(rect) && !ui.memory(|m| m.has_focus(id)) {
+            let response = ui.interact(rect, id, egui::Sense::click());
+            response.widget_info(|| {
+                let mut info = egui::WidgetInfo::new(egui::Role::ComboBox);
+                info.enabled = ui.is_enabled();
+                info.current_text_value = Some(value.clone());
+                info
+            });
+            ui.ctx().accesskit_node_builder(id, |node| {
+                node.set_role(egui::accesskit::Role::ComboBox);
+                node.set_value(value);
+                node.set_expanded(false);
+            });
+            return egui::InnerResponse { response, inner: None };
+        }
         let button = Button::new(value.clone())
             .variant(craft_ui::buttons::FILLED)
             .id(id)
@@ -494,7 +518,7 @@ impl Picker {
             .align(craft_ui::primitives::HAlign::Start)
             .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
             .popup(craft_ui::contract::PopupKind::Listbox)
-            .expanded(egui::Popup::is_id_open(ui.ctx(), list))
+            .expanded(open)
             .show_at(ui, rect);
         let keyed = button.response.enabled()
             && button.response.has_focus()
