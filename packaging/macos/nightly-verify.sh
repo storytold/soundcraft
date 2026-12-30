@@ -52,10 +52,11 @@ if [[ "$EXPECT" == signed ]]; then
   mac_nightly_check_signature "$(codesign -d --verbose=2 "$APP" 2>&1)" "$TEAM" \
     || mac_nightly_die 'the bundle is not the required Developer ID signature'
   mac_nightly_validate_staple "$APP" || mac_nightly_die 'no notarization ticket is stapled into the bundle'
-  for attempt in 1 2 3 4 5; do
+  # spctl's lookup can lag minutes behind notarytool's "Accepted" (nightly-sign.sh).
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
     assessment="$(spctl --assess --type execute -vv "$APP" 2>&1)" || true
     mac_nightly_check_assessment "$assessment" && break
-    [[ "$attempt" = 5 ]] || sleep 10
+    [[ "$attempt" = 10 ]] || sleep 30
   done
   printf '%s\n' "$assessment"
   mac_nightly_check_assessment "$assessment" || mac_nightly_die 'Gatekeeper does not accept the bundle as notarized'

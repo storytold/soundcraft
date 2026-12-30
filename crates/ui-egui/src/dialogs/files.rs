@@ -1,7 +1,9 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on.
+/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on. A
+/// plugin editor change the session hasn't taken yet counts as a change (`SoundApp::has_unsaved_changes`):
+/// Save reads its state, and closing without the question would drop it with the autosave.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     ask_before_replacing(app, id, params, false)
 }
@@ -22,7 +24,8 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
     if app.engine.transport.recording {
         return false;
     }
-    if !unread && !app.engine.is_dirty() {
+    app.settle_take_tail();
+    if !unread && !app.has_unsaved_changes() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
@@ -66,24 +69,29 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 }
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
-/// first), an AAF or OMF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). While a session is being opened, the file waits for it. A name that is not valid Unicode goes on the status line.
+/// first), an AAF or OMF opens the Session Data window, MIDI imports, a movie imports as File ›
+/// Import › Video does (its picture on the Video track and its audio, #2237), and anything else
+/// imports as audio. Movies and audio are read in the background so a long file doesn't freeze the
+/// window (#597, #2252). While a session is being opened, the file waits for it. A name that is not
+/// valid Unicode goes on the status line.
 /// While a notice about a plugin that crashed is up, the file waits until it is closed, and then for a session being opened.
-pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+/// False when the file could not be opened or imported (the failure is logged); true when it was,
+/// when the question to save first is open instead, when it waits, or when an audio file was queued to import.
+pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
     // First: a session that opens drops the files that wait for the notice.
     if app.opening.hold(path) {
-        return;
+        return true;
     }
     if !app.plugin_crash_notices.is_empty() {
         app.open_after_crash_notice.push((path.to_path_buf(), soundcraft_engine::file_access::current()));
-        return;
+        return true;
     }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
-            app.ui.status = crate::localization::error_text(&e.to_string());
-            return;
+            app.ui.say(crate::localization::error_text(&e.to_string()));
+            return false;
         }
     };
     let lower = p.to_ascii_lowercase();
@@ -93,14 +101,24 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         app.run("window.import_aaf", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
+    } else if crate::edit_window::file_drop::is_movie(path) {
+        let at = app.engine.session().edit.selection.start;
+        crate::import::open_movie(app, json!({"path": p, "at": at}));
+        Ok(Value::Null)
     } else {
         let at = app.engine.session().edit.selection.start;
         crate::import::start(app, json!({"path": p, "at": at}));
         Ok(Value::Null)
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         log::warn!("{p}: {e}");
     }
+    r.is_ok()
+}
+
+/// Whether `open_path` opens `path` as a session (by its extension), rather than importing it.
+pub fn opens_session(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".scraft"))
 }
 
 /// What `SaveChanges` carries on with to open the session the browser read.
@@ -130,6 +148,8 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
+    // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
+    app.settle_take_tail();
     let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
@@ -144,7 +164,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         Err(e) => {
             // The open session stays, and so does the take waiting to be placed in it.
             app.take_plan = waiting_take;
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
         }
     }
 }
@@ -212,7 +232,7 @@ pub(super) fn templates_folder(dir: &std::path::Path) -> Option<String> {
     Some(text)
 }
 
-pub(super) fn default_dir() -> String {
+pub(crate) fn default_dir() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
         std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into())
