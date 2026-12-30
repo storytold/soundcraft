@@ -794,6 +794,8 @@ struct TakeTail {
 struct PostRollTake {
     /// Its "Record" step, when it put anything in the session.
     step: Option<u64>,
+    /// One take of this pass, to distinguish Undo from eviction of a live Record step.
+    number: Option<u64>,
     files: Vec<std::path::PathBuf>,
 }
 

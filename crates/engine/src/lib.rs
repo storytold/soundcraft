@@ -1654,6 +1654,12 @@ impl Engine {
         Arc::make_mut(&mut self.takes).push(take);
     }
 
+    /// Takes in the current document's history, newest first. Unlike clip ids these numbers are
+    /// never handed out again by Undo, and moving the history also moves the list.
+    pub fn recorded_take_numbers(&self) -> impl Iterator<Item = u64> {
+        self.takes.iter().rev().map(|t| t.number)
+    }
+
     /// Whether the session holds a recording that the session as last saved doesn't, so closing
     /// without saving loses it. After another session was written over the session's file
     /// ([`Self::wrote_other_session`]), nothing of what the session holds is in it until a save.
@@ -2134,17 +2140,20 @@ impl Engine {
         if !later.all(|doc| untouched(doc)) {
             return false;
         }
-        let strip = |doc: &mut Arc<Session>| {
-            let doc = Arc::make_mut(doc);
-            for (id, i, was, _) in &lists {
+        let strip = |arc: &mut Arc<Session>| {
+            let with_take = Arc::clone(arc);
+            let doc = Arc::make_mut(arc);
+            for (id, i, was, now) in &lists {
                 if let Some(playlist) = doc.track_mut(*id).and_then(|t| t.playlists.get_mut(*i)) {
                     playlist.clips.clone_from(was);
+                    clip_effects::bring_back(&before, doc, was, now);
                 }
             }
             doc.sources.retain(|s| !sources.contains(&s.id));
             for id in &sources {
                 doc.pool.remove(*id);
             }
+            clip_effects::forget_gone(&with_take, arc);
         };
         for entry in self.undo.iter_mut().skip(at + 1).chain(&mut self.redo) {
             strip(&mut entry.doc);

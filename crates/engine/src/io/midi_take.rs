@@ -1181,6 +1181,44 @@ mod tests {
         assert!(e.session().track(keys).unwrap().clips().is_empty() && e.session().midi_originals.is_empty());
     }
 
+    /// Restore Performance still has the original timing after Cancel Take, even in the history of later mix edits.
+    #[test]
+    fn discarding_a_quantized_punch_restores_the_performance_it_covered() {
+        let range = Range::new(0, 96_000);
+        for punch in [range, Range::new(48_000, 96_000), Range::new(48_000, 80_000)] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+            let notes = [ev(22_000, 0, 0x90, 60, 100), ev(28_000, 0, 0x80, 60, 0), ev(70_000, 0, 0x90, 62, 100), ev(76_000, 0, 0x80, 62, 0)];
+            let old = add_midi_recording(&mut e, range, &notes, &[], false).clips[0];
+            let before = e.session_arc();
+            let played = &before.midi_originals[&old.0];
+            assert_ne!(&sequence(&e, keys, range), played);
+
+            let replacement = [ev(71_000, 0, 0x90, 64, 100), ev(75_000, 0, 0x80, 64, 0)];
+            let take = add_midi_recording(&mut e, punch, &replacement, &[], false).clips[0];
+            let step = e.undo_step().unwrap();
+            assert!(e.session().midi_originals.contains_key(&take.0));
+            e.execute("mix.mute", &json!({"tracks": [keys.0], "value": true})).unwrap();
+            e.execute("mix.volume", &json!({"track": keys.0, "db": -3.0})).unwrap();
+            assert!(e.undo());
+            assert!(e.discard_take(step));
+
+            let check = |e: &Engine, muted, db| {
+                assert_eq!(e.session().midi_originals, before.midi_originals);
+                let mix = &e.session().track(keys).unwrap().mixer;
+                assert_eq!((mix.mute, mix.volume_db), (muted, db));
+            };
+            check(&e, true, 0.0);
+            assert!(e.undo());
+            check(&e, false, 0.0);
+            assert!(e.redo() && e.redo());
+            check(&e, true, -3.0);
+            e.execute("event.restore_performance", &json!({"clips": [old.0]})).unwrap();
+            assert_eq!(&sequence(&e, keys, range), played);
+        }
+    }
+
     /// Quantized notes of `keys` (press, release) in ticks, all of one pitch, over `range` ticks.
     fn quantized(grid: &str, range: std::ops::Range<i64>, pass: MidiPass, keys: &[(i64, i64)]) -> Vec<(i64, i64)> {
         let mut e = Engine::default();

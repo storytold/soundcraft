@@ -1312,6 +1312,7 @@ impl SoundApp {
         // What Cancel Take in the post-roll deletes, and how it knows the step this take makes.
         let files = plan.takes.iter().map(|t| t.path.clone()).chain(takes.iter().map(|(_, path)| path.clone())).collect();
         let step_before = self.engine.undo_step();
+        let prior = self.engine.recorded_take_numbers().next();
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
         // record start, which is stamped exactly.
         let looped = if plan.pass.is_none() { play_loop } else { None };
@@ -1382,7 +1383,8 @@ impl SoundApp {
         soundcraft_engine::io::add_loop_playlists(&mut self.engine, &mut placed);
         if self.pass_ended && self.engine.transport.playing {
             let step = self.engine.undo_step().filter(|step| Some(*step) != step_before);
-            self.post_roll_take = Some(PostRollTake { step, files });
+            let number = self.engine.recorded_take_numbers().next().filter(|n| Some(*n) != prior);
+            self.post_roll_take = Some(PostRollTake { step, number, files });
         }
         let ids = &placed.clips;
         // A recorder error alone keeps nothing: a take that failed before its first frame leaves
@@ -1501,11 +1503,14 @@ impl SoundApp {
     /// ([`Self::cancel_take_requested`]); the status line is in the interface's language.
     /// `rest` is what was asked for after it ([`Self::stop_before`]).
     fn cancel_take(&mut self, rest: &[TransportRequest]) -> serde_json::Value {
+        let stop = |app: &mut Self| {
+            app.stop_before(rest);
+            json!({"result": "stopped", "reason": "no take was recording; playback stopped"})
+        };
         let placed_in_post_roll = self.engine.transport.playing && self.post_roll_take.is_some();
         if !(self.engine.transport.recording || self.pass_ended && self.take_tail.is_some() || placed_in_post_roll) {
             if self.is_playing() {
-                self.stop_before(rest);
-                return json!({"result": "stopped", "reason": "no take was recording; playback stopped"});
+                return stop(self);
             }
             return json!({"result": "nothing", "reason": "no take was recording and the transport was stopped"});
         }
@@ -1515,6 +1520,14 @@ impl SoundApp {
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
         let discarded = if placed_in_post_roll { self.discard_post_roll_take() } else { Some(self.discard_recording()) };
         let Some((left, plan_cleared)) = discarded else {
+            // Undo removed the take and a later edit or history limit dropped it from Redo. Stop
+            // without deleting files. An evicted live take or pending placement still needs a refusal.
+            if self.take_plan.is_none()
+                && let Some(number) = self.post_roll_take.as_ref().and_then(|take| take.number)
+                && !self.engine.recorded_take_numbers().any(|n| n == number)
+            {
+                return stop(self);
+            }
             return self.refuse_cancel("Cannot cancel the take: its track or the Undo history changed since the punch-out");
         };
         self.stop_before(rest);
@@ -5406,6 +5419,52 @@ mod tests {
             app.handle_transport(0.0);
             assert!(!app.is_playing());
             assert_eq!(takes(&app).len(), usize::from(jumped), "after a jump, Cancel Take is Stop");
+        }
+    }
+
+    /// After Undo and a new edit there is no take to discard. Evicting a live step must still refuse.
+    #[test]
+    fn cancel_take_in_post_roll_stops_after_an_undone_take_leaves_redo() {
+        for (redo, evict, direct) in [(false, false, false), (false, false, true), (false, true, false), (true, false, false), (true, true, true)] {
+            let mut app = midi_punch_with_post_roll(96_000);
+            app.engine.transport.position = 388_800;
+            app.punch_out_for_post_roll(4_800);
+            assert_eq!(takes(&app).len(), 1);
+            // An editor can move the history directly, as CleanQ does, or through the commands.
+            if direct && !redo {
+                assert!(app.engine.undo());
+            } else {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            assert!(takes(&app).is_empty());
+            if redo {
+                if direct {
+                    assert!(app.engine.redo());
+                } else {
+                    app.run("edit.redo", json!({})).unwrap();
+                }
+                assert_eq!(takes(&app).len(), 1);
+            }
+            if redo || !evict {
+                app.run("mix.mute", json!({"tracks": ["Keys"], "value": true})).unwrap();
+            }
+            if evict {
+                app.engine.set_history_limit(1);
+            }
+            assert!(!app.engine.can_redo() && app.is_playing());
+            app.remote_request = true;
+            let reply = app.run("transport.cancel_take", json!({})).unwrap();
+            let expected = if !redo {
+                "stopped"
+            } else if evict {
+                "refused"
+            } else {
+                "cancelled"
+            };
+            assert_eq!(reply["result"], expected, "{reply}");
+            assert_eq!(app.engine.session().tracks[0].mixer.mute, redo || !evict);
+            assert_eq!(app.is_playing(), redo && evict);
+            assert_eq!(takes(&app).len(), usize::from(redo && evict));
         }
     }
 

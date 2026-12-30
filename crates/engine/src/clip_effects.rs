@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
-use soundcraft_model::{ClipContent, ClipId, Session, Track};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, Track};
 use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -371,6 +371,40 @@ pub(crate) fn forget_gone(before: &Session, s: &mut Arc<Session>) {
     let edit = &mut Arc::make_mut(s).edit;
     edit.values.retain(|key, _| setting_owner(key).is_none_or(|clip| !gone.contains(&clip)));
     edit.flags.retain(|key| owner(key).is_none_or(|clip| !gone.contains(&clip)));
+}
+
+/// Restore the settings and performances that Record removed when it covered or cut clips.
+/// Leave later changes to surviving clips alone. The caller drops the new clips' settings with [`forget_gone`].
+pub(crate) fn bring_back(before: &Session, s: &mut Session, was: &[Clip], now: &[Clip]) {
+    let mut added: HashMap<_, _> = now.iter().map(|c| (c.id, c)).collect();
+    let mut covered = BTreeSet::new();
+    for clip in was {
+        let kept = added.remove(&clip.id);
+        if kept == Some(clip) {
+            continue;
+        }
+        if let Some(played) = before.midi_originals.get(&clip.id.0) {
+            s.midi_originals.insert(clip.id.0, played.clone());
+        }
+        if kept.is_none() {
+            covered.insert(clip.id);
+        } else if kept.is_some_and(|c| c.content != clip.content)
+            && let Some(raw) = raw_swing_state(before, clip.id)
+        {
+            let prefix = step_swing_state_prefix(clip.id);
+            s.edit.flags.retain(|key| !key.starts_with(&prefix));
+            s.edit.flags.insert(format!("{prefix}{raw}"));
+        }
+    }
+    if !covered.is_empty() {
+        let restore = |key: &str| setting_owner(key).is_some_and(|id| covered.contains(&id));
+        s.edit.values.extend(before.edit.values.iter().filter(|(key, _)| restore(key)).map(|(key, value)| (key.clone(), *value)));
+        s.edit.flags.extend(before.edit.flags.iter().filter(|key| restore(key)).cloned());
+    }
+    // The take and any new pieces left by the punch also had their own copy for Restore Performance.
+    for id in added.keys() {
+        s.midi_originals.remove(&id.0);
+    }
 }
 
 /// Drops what Step Swing remembers of the notes and aftertouch that an edit, which found the session as `before`, took

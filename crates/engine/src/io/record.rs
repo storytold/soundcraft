@@ -3387,6 +3387,57 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What is kept beside the clips a take covers, their Clip Effects and what Step Swing remembers, comes back with them.
+    #[test]
+    fn discarding_a_take_gives_back_the_settings_of_the_clips_it_covered() {
+        use super::super::midi_take::{MidiTakeEvent, add_midi_recording};
+        let dir = std::env::temp_dir().join(format!("soundcraft-discard-effects-{}", std::process::id()));
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let base = dir.join("Audio Files/Base.wav");
+        write_take(&base, 1_000);
+        let clip = add_recording(&mut e, 5_000, vec![(vox, base)], None)[0];
+        e.execute("clip.effects_set", &json!({"clip": clip.0, "params": {"gain": 6.0}})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": false})).unwrap();
+        let keys = e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [keys], "value": true})).unwrap();
+        let ev = |at, status, data1| MidiTakeEvent { at, device: 0, status, data1, data2: 100 };
+        // One note on each sixteenth of a bar.
+        let notes: Vec<_> = (0..16).flat_map(|i| [ev(i * 6_000, 0x90, 60), ev(i * 6_000 + 3_000, 0x80, 60)]).collect();
+        let part = add_midi_recording(&mut e, Range::new(0, 96_000), &notes, &[], false).clips[0];
+        e.execute("midi.step_swing", &json!({"clip": part.0, "amount": 50})).unwrap();
+        let before = e.session_arc();
+        let kept = |s: &Session| (s.edit.values.clone(), s.edit.flags.clone(), s.tracks.clone());
+
+        let take = dir.join("Audio Files/Vox_01.wav");
+        write_take(&take, 3_000);
+        finish_recording(
+            &mut e,
+            &Recording {
+                start: 4_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![],
+                new_playlists: false,
+            },
+            vec![(vox, take)],
+        );
+        let step = e.undo_step().unwrap();
+        assert!(!e.session().edit.values.keys().any(|key| key.starts_with("clip_fx.")), "the covered clip's went with it");
+        assert!(e.discard_take(step));
+        assert_eq!(kept(e.session()), kept(&before), "an audio take over a whole clip");
+
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &[ev(60_000, 0x90, 64), ev(70_000, 0x80, 64)], &[], false);
+        let step = e.undo_step().unwrap();
+        assert_ne!(e.session().edit.flags, before.edit.flags, "what the cut took from the swing is forgotten");
+        assert!(e.discard_take(step));
+        assert_eq!(kept(e.session()), kept(&before), "a MIDI take over half a clip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_loop_take_whose_file_cannot_be_read_reports_it_beside_no_clips() {
         // Past the middle of the first pass, but the take's file is missing: placement says the
