@@ -741,13 +741,15 @@ fn a_plugin_that_cannot_be_loaded_keeps_its_settings() {
     missing.params.insert("7".into(), 0.25);
     missing.preset = "Warm".into();
     missing.set_state_bytes(b"what the plugin saved");
-    let lane = AutoParam::Plugin { slot: 1, param: "7".into() };
+    let lanes = [1, soundcraft_model::INSTRUMENT_AUTO_SLOT].map(|slot| AutoParam::Plugin { slot, param: "7".into() });
     let track = &mut e.session_mut().tracks[0];
     track.instrument = Some(missing.clone());
     // Beside one that loads, whose settings are read from the live plugin at every save.
     track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
     track.mixer.inserts[1] = Some(missing.clone());
-    track.lane_mut(&lane).set_point(480, 0.75);
+    for lane in &lanes {
+        track.lane_mut(lane).set_point(480, 0.75);
+    }
     let path = dir.join("Song.scraft").to_string_lossy().into_owned();
     e.execute("session.save_as", &json!({"path": path})).unwrap();
 
@@ -777,7 +779,10 @@ fn a_plugin_that_cannot_be_loaded_keeps_its_settings() {
         for (place, found) in [("insert", &track.mixer.inserts[1]), ("instrument", &track.instrument)] {
             assert_eq!(serde_json::to_value(found).unwrap(), serde_json::to_value(&missing).unwrap(), "{what}, {place}");
         }
-        assert_eq!(track.lane(&lane).map(|l| l.points.len()), Some(1), "{what}: its automation");
+        for lane in &lanes {
+            let points = track.lane(lane).map(|l| l.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>());
+            assert_eq!(points, Some(vec![(480, 0.75)]), "{what}: its automation ({lane:?})");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -464,7 +464,8 @@ fn undoing_the_first_param_edit_is_heard_on_the_same_engine() {
 }
 
 /// A song with a hosted effect and a hosted instrument sounds the same after it is saved and opened again, in either
-/// format: the settings only the plugin knows (its saved state), the ones the session holds, and the automation.
+/// format: the effect keeps the settings only the plugin knows (its saved state), the ones the session holds and its
+/// automation, and the instrument is heard (and, for CLAP, keeps its Volume value).
 #[test]
 fn a_song_with_hosted_plugins_sounds_the_same_after_it_is_saved_and_opened() {
     use soundcraft_midi::{Note, Sequence};
@@ -489,11 +490,19 @@ fn a_song_with_hosted_plugins_sounds_the_same_after_it_is_saved_and_opened() {
         seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480 });
         let id = s.new_clip_id();
         s.track_mut(keys).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "n", 0, LEN, seq));
+        let sound = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, LEN), 512);
+        let without_instrument = sound(&e);
         e.execute("mix.instrument", &json!({"track": keys.0, "plugin": synth})).unwrap();
+        let with_instrument = sound(&e);
+        assert_ne!(with_instrument, without_instrument, "{format}: the instrument is heard");
+        if format == "CLAP" {
+            e.execute("mix.insert_params", &json!({"track": keys.0, "slot": "instrument", "params": {"12": 0.5}})).unwrap();
+            let quieter = sound(&e);
+            assert_ne!(quieter, with_instrument, "{format}: the instrument's value is heard");
+        }
         for slot in 0..3 {
             e.execute("mix.insert", &json!({"track": vox.0, "slot": slot, "plugin": gain})).unwrap();
         }
-        let sound = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, LEN), 512);
         let plain = sound(&e);
 
         // Slot a: turned in the plugin's own window, so only its state has it. Slot b: a lane. Slot c: a value of the session.

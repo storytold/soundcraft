@@ -1305,6 +1305,9 @@ mod tests {
                 *value += 1.0;
             }
             mixer.sends[0].as_mut().unwrap().pre_fader = true;
+            for value in e.session_mut().track_mut(keys).unwrap().instrument.as_mut().unwrap().params.values_mut() {
+                *value += 1.0;
+            }
         }
         e.execute("track.save_preset", &json!({"path": path})).unwrap();
         e.execute("edit.select", &json!({"tracks": ["Lead", "Pad"]})).unwrap();
@@ -1320,6 +1323,7 @@ mod tests {
             assert_eq!(to.mixer.output, was.mixer.output, "{name}: keeps its own output");
         }
         assert!(before.track_by_name("Lead").unwrap().mixer.inserts != keys.mixer.inserts, "the preset had something to change");
+        assert_ne!(before.track_by_name("Lead").unwrap().instrument, keys.instrument, "the preset had an instrument to change");
         assert_eq!(s.track_by_name("Lead").unwrap().instrument, keys.instrument);
         assert_eq!(s.track_by_name("Pad").unwrap().instrument, None, "an audio track takes the mix, not the instrument");
         e.execute("edit.undo", &json!({})).unwrap();

@@ -157,6 +157,9 @@ fn a_note_written_in_one_view_shows_and_changes_in_the_others() {
     show(&mut h, STEPS);
     assert_eq!(cell(&h, open, 1).accesskit_node().toggled(), Some(Toggled::True), "the fretboard's note");
     assert_eq!(cell(&h, open, 5).accesskit_node().toggled(), Some(Toggled::False));
+    // The row can be scrolled out below, behind the velocity lane.
+    cell(&h, open, 5).scroll_to_me();
+    h.run_steps(3);
     cell(&h, open, 5).click();
     h.run_steps(3);
     let both = notes(&h, clip);
@@ -165,7 +168,7 @@ fn a_note_written_in_one_view_shows_and_changes_in_the_others() {
     // The piano roll edits both: up a semitone.
     show(&mut h, PIANO);
     let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
-    h.hover_at(egui::pos2(body.center().x, body.top() + 60.0));
+    h.hover_at(body.center());
     h.run_steps(2);
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.run_steps(2);
