@@ -1,7 +1,7 @@
 # 0001. Decision records
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16 and on 2026-12-22)
+- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16, on 2026-12-22 and on 2026-12-30)
 - **Sponsor:** s0lidr0ck, SoundCraft maintainer (see decision 13)
 - **Scope:** storytold/soundcraft only
 
@@ -57,6 +57,8 @@ later, that is a separate craft-contrib RFC, with SoundCraft as the pilot.
 10. **Compliance.** A record can be accepted before the code meets it. Known gaps are listed in
    the record's `## Compliance` section, and each gap's issue is filed and linked there before
    the record is accepted. A PR that closes a gap removes it from the list and cites the record.
+   Removing a closed gap, or the table row of an exception that no longer exists, is not an
+   amendment (decision 8) and needs no objection window: the record then permits no more than before.
 11. **Lessons.** Mistakes worth not repeating go in [`docs/lessons.md`](../lessons.md), one
    entry each, linked from the decisions README. A lesson that becomes a rule moves into a
    record and the entry links to it.

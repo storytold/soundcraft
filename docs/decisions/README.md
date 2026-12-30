@@ -54,7 +54,8 @@ first, renumber yours before merging.
 - **Superseded by NNNN**: replaced by a later record, which links back.
 
 An accepted record changes only through an amendment (see 0001) or a new record that supersedes
-it.
+it. Taking out a closed gap, or the row of an exception that is gone, is neither (0001,
+decision 10).
 
 ## Template
 
