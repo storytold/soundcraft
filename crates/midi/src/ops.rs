@@ -1,4 +1,5 @@
-//! MIDI editing operations (Event Operations): quantize, transpose, velocity, duration, split.
+//! MIDI editing operations (Event Operations): quantize, transpose, reverse, invert, velocity, duration,
+//! humanize, split.
 //!
 //! All operations work in place on a slice of notes and never change the slice length, so they
 //! can be applied to a selection. Randomised operations use a deterministic [`XorShift`] seeded
@@ -131,6 +132,26 @@ pub fn transpose(notes: &mut [Note], semitones: i32) {
     }
 }
 
+/// Plays the notes backwards within their own span, from the earliest start to the latest end:
+/// the last note to end becomes the first to start. Each note keeps its length, pitch and
+/// velocity, so reversing twice restores the notes. The caller re-sorts.
+pub fn reverse(notes: &mut [Note]) {
+    let (Some(first), Some(last)) = (notes.iter().map(|n| n.start).min(), notes.iter().map(Note::end).max()) else { return };
+    for n in notes.iter_mut() {
+        n.start = first.saturating_add(last.saturating_sub(n.end()));
+    }
+}
+
+/// Mirrors the pitches between the highest and the lowest: those two swap and the rest follow,
+/// so the notes keep their range (and stay within 0..=127). Inverting twice restores the notes.
+pub fn invert(notes: &mut [Note]) {
+    let (Some(low), Some(high)) = (notes.iter().map(|n| n.pitch).min(), notes.iter().map(|n| n.pitch).max()) else { return };
+    for n in notes.iter_mut() {
+        // `high - pitch` and the sum both stay within low..=high, so neither can overflow.
+        n.pitch = low + (high - n.pitch);
+    }
+}
+
 /// Velocity change for [`change_velocity`]. Results are clamped to 1..=127.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VelocityOp {
@@ -189,11 +210,192 @@ pub fn change_velocity_with_seed(notes: &mut [Note], op: VelocityOp, seed: u64) 
         VelocityOp::Humanize(amount) => {
             let mut rng = XorShift::new(seed);
             for n in notes.iter_mut() {
-                let d = round_i64(rng.next_signed() * f64::from(amount));
-                n.velocity = clamp_vel(i64::from(n.velocity) + d);
+                n.velocity = jitter_velocity(n.velocity, amount, &mut rng);
             }
         }
     }
+}
+
+/// `velocity` moved by a random amount of up to ± `amount`, kept in 1..=127.
+fn jitter_velocity(velocity: u8, amount: u8, rng: &mut XorShift) -> u8 {
+    clamp_vel(i64::from(velocity) + round_i64(rng.next_signed() * f64::from(amount)))
+}
+
+/// Options for [`humanize`]: how far each property may move, either way. Zero leaves it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HumanizeOptions {
+    /// Velocity steps (results stay in 1..=127).
+    pub velocity: u8,
+    /// Ticks for note starts; lengths are kept. Notes never move below tick 0 (or below their own
+    /// start, if that is already negative). Negative values count as 0.
+    pub timing: i64,
+    /// Fraction of each note's own length, 0..=1. Lengths stay >= 1 tick.
+    pub duration: f32,
+    /// Where the notes' clip stops playing them. `None`: no limit.
+    pub clip_end: Option<ClipEnd>,
+}
+
+/// Where a clip stops playing its notes, for [`HumanizeOptions::clip_end`]. A note that played
+/// whole still does, moved earlier rather than cut short where its length allows; one that only
+/// started inside the clip still starts inside it; one that started at or after its end still
+/// does, and is not moved later.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipEnd {
+    /// The first start at which the clip no longer plays a note.
+    pub at: i64,
+    /// The latest note-off the clip plays where it falls; a later one is cut short. `at - 1` when
+    /// the clip ends between ticks, since a note-off on `at` then falls after its end.
+    pub last_off: i64,
+    /// The earliest start playback gives a note: one written before it starts there, and its
+    /// note-off moves with it. 0 with no MIDI delay (playback starts no note before the clip
+    /// does); `d` with a delay of `-d` ticks.
+    pub first_on: i64,
+    /// What playback multiplies each length by before it cuts the note-off (a track's duration
+    /// setting, say), truncating to at least 1 tick. 1.0 plays lengths as written.
+    pub length_scale: f64,
+}
+
+impl ClipEnd {
+    /// How long playback holds a note of `length` ticks.
+    fn played(&self, length: i64) -> i64 {
+        let scale = if self.length_scale.is_finite() && self.length_scale > 0.0 { self.length_scale } else { 1.0 };
+        ((length as f64 * scale) as i64).max(1)
+    }
+
+    /// Where playback starts a note written at `start`.
+    fn onset(&self, start: i64) -> i64 {
+        start.max(self.first_on)
+    }
+
+    /// The longest length up to `length` that playback holds for no more than `room` ticks; at
+    /// least 1.
+    fn longest_within(&self, length: i64, room: i64) -> i64 {
+        let (mut lo, mut hi) = (1, length.max(1));
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            if self.played(mid) <= room {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+}
+
+/// Seed offsets that give timing and duration their own random streams, so switching one property
+/// on or off does not change what the others draw.
+const TIMING_STREAM: u64 = 0x7153_D3A1_0000_0002;
+const DURATION_STREAM: u64 = 0x0D0A_710E_0000_0003;
+
+/// Randomises velocities, start times and lengths of `notes` (all of them, or the `targets`
+/// indices; out-of-range indices are ignored) by up to the amounts in `opts`, deterministically for
+/// a given `seed`.
+///
+/// Two notes of the same pitch and channel that did not overlap before never overlap after, so a
+/// note-off never cuts the next note-on short: each changed note stays inside the span from the
+/// middle of the gap before it to the middle of the gap after it, which the untouched notes also
+/// bound. A note moves only as far as it still fits there at its length; one made longer than
+/// fits is cut at the limit, never below its old length. Notes that already overlap a same-key
+/// note (stacked duplicates, say) get no limit from it.
+pub fn humanize(notes: &mut [Note], targets: Option<&[usize]>, opts: &HumanizeOptions, seed: u64) {
+    let picked = match targets {
+        None => vec![true; notes.len()],
+        Some(t) => {
+            let mut v = vec![false; notes.len()];
+            for &i in t {
+                if let Some(p) = v.get_mut(i) {
+                    *p = true;
+                }
+            }
+            v
+        }
+    };
+    let timing = opts.timing.max(0);
+    let duration = unit(opts.duration);
+    let moves = timing > 0 || duration > 0.0;
+    let windows = if moves { same_key_windows(notes) } else { Vec::new() };
+    let mut vel_rng = XorShift::new(seed);
+    let mut time_rng = XorShift::new(seed ^ TIMING_STREAM);
+    let mut len_rng = XorShift::new(seed ^ DURATION_STREAM);
+    for (i, n) in notes.iter_mut().enumerate() {
+        if !picked.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        if opts.velocity > 0 {
+            n.velocity = jitter_velocity(n.velocity, opts.velocity, &mut vel_rng);
+        }
+        if !moves {
+            continue;
+        }
+        let mut start = n.start;
+        if timing > 0 {
+            let d = round_i64(time_rng.next_signed() * timing as f64);
+            start = start.saturating_add(d).max(n.start.min(0));
+        }
+        let mut length = n.length;
+        if duration > 0.0 {
+            length = round_i64(n.length as f64 * (1.0 + len_rng.next_signed() * duration)).max(1);
+        }
+        let (lo, hi) = windows.get(i).copied().unwrap_or((i64::MIN, i64::MAX));
+        // Only as late as the note still fits at its old length, or its new one if shorter.
+        let latest = hi.saturating_sub(length.min(n.length).max(1));
+        start = if lo <= latest { start.clamp(lo, latest) } else { n.start };
+        if let Some(clip_end) = &opts.clip_end {
+            (start, length) = inside_clip(n, start, length, clip_end);
+        }
+        let end = start.saturating_add(length).min(hi);
+        n.start = start;
+        n.length = end.saturating_sub(start).max(1);
+    }
+}
+
+/// `start` and `length` for the note `n`, kept where its clip plays it as before: see [`ClipEnd`].
+/// The start lies between `start` and `n`'s own, and the length is no longer than `length`, so the
+/// bounds [`humanize`] has already applied still hold.
+fn inside_clip(n: &Note, start: i64, length: i64, clip: &ClipEnd) -> (i64, i64) {
+    if n.start >= clip.at {
+        return (start.min(n.start).max(clip.at), length);
+    }
+    if clip.onset(n.start).saturating_add(clip.played(n.length)) > clip.last_off {
+        return (start.min(clip.at.saturating_sub(1)), length);
+    }
+    // It played whole, so it still does: no later than its new length fits (or its old start), and
+    // cut to fit from where playback then starts it.
+    let start = start.min(clip.last_off.saturating_sub(clip.played(length)).max(n.start));
+    (start, clip.longest_within(length, clip.last_off.saturating_sub(clip.onset(start))))
+}
+
+/// For each note, the span `(earliest start, latest end)` it may occupy without reaching a note of
+/// the same pitch and channel it does not already overlap: from the middle of the gap after the
+/// latest such note that ends before it starts, to the middle of the gap before the earliest one
+/// that starts after it ends. Unbounded sides are `i64::MIN` / `i64::MAX`.
+fn same_key_windows(notes: &[Note]) -> Vec<(i64, i64)> {
+    let mut windows = vec![(i64::MIN, i64::MAX); notes.len()];
+    let mut by_start: Vec<(u8, u8, i64, usize)> = notes.iter().enumerate().map(|(i, n)| (n.channel, n.pitch, n.start, i)).collect();
+    by_start.sort_unstable();
+    for key in by_start.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let mut by_end: Vec<(i64, usize)> = key.iter().filter_map(|&(.., i)| notes.get(i).map(|n| (n.end(), i))).collect();
+        by_end.sort_unstable();
+        for &(.., i) in key {
+            let (Some(n), Some(w)) = (notes.get(i), windows.get_mut(i)) else { continue };
+            let after = key.partition_point(|&(_, _, start, _)| start < n.end());
+            if let Some(&(_, _, next, _)) = key.get(after..).and_then(|k| k.iter().find(|&&(.., j)| j != i)) {
+                w.1 = middle(n.end(), next);
+            }
+            let before = by_end.partition_point(|&(end, _)| end <= n.start);
+            if let Some(&(previous, _)) = by_end.get(..before).and_then(|k| k.iter().rev().find(|&&(_, j)| j != i)) {
+                w.0 = middle(previous, n.start);
+            }
+        }
+    }
+    windows
+}
+
+/// The tick halfway from `a` to `b`.
+fn middle(a: i64, b: i64) -> i64 {
+    // Between `a` and `b`, so it fits in an i64.
+    ((i128::from(a) + i128::from(b)) / 2) as i64
 }
 
 /// Duration change for [`change_duration`]. Lengths are always kept >= 1 tick.
