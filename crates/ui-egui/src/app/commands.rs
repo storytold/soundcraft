@@ -2,11 +2,12 @@ use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
-/// Whether command `id` saves or renders what the plugins are set to.
+/// Whether command `id` saves or renders what the hosted plugins are set to.
+/// Track Bounce only renders built-ins. Capturing hosted state would edit the session even on refusal.
 fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
-        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit")
 }
 
 /// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.
@@ -266,6 +267,8 @@ impl SoundApp {
     fn announce_opened(&mut self, result: &Value, take_note: Option<String>) {
         if let Some(missing) = result["missing"].as_array() {
             self.ui.say(crate::dialogs::opened(&self.engine.session().name, missing.len(), take_note));
+            // The solo mode the session plays in, if it differs, is said after this.
+            self.solo_after_open = true;
         }
     }
 
@@ -324,17 +327,13 @@ impl SoundApp {
         self.copy_to_send_status = Some(self.ui.status.clone());
     }
 
-    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
-    /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
-    /// unneeded, unless a take Stop couldn't read still waits in its plan, or an import that plays
-    /// its original and that Undo or Redo can bring back is not saved yet.
+    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// kept when `keep`), or of one a save made unneeded, unless a take Stop couldn't read still
+    /// waits in its plan, or an import that plays its original and that Undo or Redo can bring back
+    /// is not saved yet.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
-        // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
-        if matches!(id, "session.save" | "session.save_as") {
-            self.editor_states_unread.clear();
-            if !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
-                self.recovery_retention = crate::RecoveryRetention::PendingSave;
-            }
+        if matches!(id, "session.save" | "session.save_as") && !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
+            self.recovery_retention = crate::RecoveryRetention::PendingSave;
         }
         if replacing {
             self.release_autosave(keep);
@@ -781,6 +780,7 @@ impl SoundApp {
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
+                self.follow_solo_mode_after(id, &v);
                 if id == "app.quit" {
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.

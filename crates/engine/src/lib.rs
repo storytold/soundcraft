@@ -2018,6 +2018,14 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
+    /// Undo or Redo keeps the solo mode in effect: solos the document it restores held outside PFL
+    /// (whose own mode was `restored`) don't come back into PFL, as a switch to PFL clears them.
+    fn keep_pfl_clear(&mut self, restored: Option<soundcraft_mix::ListenMode>) {
+        if cmd::afl_pfl::history_brings_solos_into_pfl(&self.doc, restored) {
+            cmd::afl_pfl::clear_for_pfl(Arc::make_mut(&mut self.doc), restored);
+        }
+    }
+
     /// Restore the previous document while retaining current edit mode, tool, view, Options and Setup
     /// settings, tracks' MIDI settings and live input flags (and, during a record pass, the inputs of
     /// the audio tracks being recorded).
@@ -2034,6 +2042,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2041,6 +2050,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
@@ -2069,6 +2079,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2076,6 +2087,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
