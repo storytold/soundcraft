@@ -142,3 +142,78 @@ fn offscreen_captions_pickers_and_links_skip_painting_while_keeping_accessibilit
         "offscreen web link keeps its Link role and label"
     );
 }
+
+#[test]
+fn long_actions_and_choices_stay_inside_their_column() {
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    let long = "A recording session name with far too many words for a single line in this column";
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            ui.set_max_width(220.);
+            let width = ui.available_width();
+            let short = ui.action("Singer").rect;
+            for row in [ui.action(long), ui.choice(false, long), ui.choice(true, long)] {
+                assert!(row.rect.width() <= width + 0.5, "{row:?}");
+                assert!(row.rect.height() > short.height());
+            }
+        });
+        output.textures_delta.clear();
+        let wraps = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==long && t.galley.rows.len()>1 && !t.galley.elided))
+            .count();
+        assert_eq!(wraps, 3, "each button paints its entire name");
+    }
+}
+
+#[test]
+fn the_picker_and_its_wrapping_caption_share_the_column() {
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    let name = "A long translated caption for choosing a sound or a file";
+    for value in ["Singer", "A value that cannot fit into the remaining width of the panel on one line"] {
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                ui.set_max_width(230.);
+                let width = ui.available_width();
+                let row = ui.scope(|ui| super::Picker::from_label(name).selected_text(value).show_ui(ui, |_| {}).response.rect);
+                assert!(row.response.rect.width() <= width + 0.5, "{:?}", row.response.rect);
+                assert!(row.response.rect.height() > row.inner.height());
+            });
+            output.textures_delta.clear();
+            assert!(
+                output.shapes.iter().any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==name && t.galley.rows.len()>1 && !t.galley.elided))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_radio_group_uses_the_same_compact_height_as_other_fields() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui(|ui| {
+        super::options(ui, "Mode", &mut 1u8, [(1u8, "Choice"), (2u8, "Loop")]);
+    });
+    h.run();
+    for name in ["Choice", "Loop"] {
+        assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::RadioButton, name).rect().height(), 20.);
+    }
+}
+
+#[test]
+fn the_bit_depth_field_keeps_its_width_when_the_caption_fits() {
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            ui.set_max_width(170.);
+            let width = ui.spacing().combo_width;
+            let row = ui.scope(|ui| super::Picker::from_label("Bit Depth").selected_text("24-bit").show_ui(ui, |_| {}).response.rect);
+            assert_eq!(row.inner.width(), width);
+            assert!(row.response.rect.width() <= 170.5);
+        });
+        output.textures_delta.clear();
+    }
+}

@@ -22,7 +22,7 @@ pub fn options<'a, T: craft_behavior::Value>(ui: &mut Ui, name: &'static str, cu
     let horizontal = ui.layout().is_horizontal();
     let items = |ui: &mut Ui| {
         for (value, label) in &choices {
-            Radio::new(value.clone()).label((*label).to_owned()).show(ui);
+            Radio::new(value.clone()).label((*label).to_owned()).size(craft_theme::ControlSize::Sm).show(ui);
         }
     };
     RadioGroup::new(name, Bind::bound(current)).show(ui, |ui, _| {
@@ -321,24 +321,23 @@ impl Action {
         let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
         // A plain choice reuses its Craft layout for painting. The menu supplies
         // hover and selection colours after hit testing.
+        let shortcut = self.key.as_ref().filter(|k| !k.text().is_empty()).map_or(0., |k| {
+            let gap = craft_ui::runtime::env::Env::of(ui).tokens.space.gap.section;
+            ui.painter().layout_no_wrap(k.text().to_owned(), TextStyle::Button.resolve(ui.style()), ui.visuals().weak_text_color()).size().x + gap
+        });
         let text = if let Some(choices) = choices {
             choices.layout(ui, &label)
-        } else if in_menu && !menu && ui.wrap_mode() == TextWrapMode::Wrap {
-            styled.into_galley(ui, Some(TextWrapMode::Wrap), (ui.available_width() - 2. * pad.x).max(0.), TextStyle::Button)
+        } else if ui.wrap_mode() == TextWrapMode::Wrap {
+            styled.into_galley(ui, Some(TextWrapMode::Wrap), (ui.available_width() - 2. * pad.x - shortcut).max(0.), TextStyle::Button)
         } else {
             styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button)
         };
+        // Keep the measured line breaks on Craft's button and shortcut faces.
+        let formatted = formatted || text.rows.len() > 1;
         let mut size = text.size() + 2. * pad;
+        size.x += shortcut;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
-        }
-        if let Some(k) = &self.key
-            && !k.text().is_empty()
-        {
-            let gap = craft_ui::runtime::env::Env::of(ui).tokens.space.gap.section;
-            size.x +=
-                ui.painter().layout_no_wrap(k.text().to_owned(), TextStyle::Button.resolve(ui.style()), ui.visuals().weak_text_color()).size().x
-                    + gap;
         }
         if ui.wrap_mode() == TextWrapMode::Truncate {
             size.x = size.x.min(ui.available_width());
@@ -566,12 +565,27 @@ impl Picker {
         if let Some(label) = self.label.take() {
             return ui
                 .horizontal(|ui| {
-                    let result = self.show_ui(ui, contents);
-                    let name = ui.caption(label);
+                    // Keep the normal field width when its caption fits. On
+                    // narrow rows a long caption can use half and wrap below.
+                    let row = (ui.available_width() - ui.spacing().item_spacing.x).max(0.);
+                    let width = self.width.unwrap_or(ui.spacing().combo_width);
+                    let caption = if row < 2. * width {
+                        let text = label.clone().into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body);
+                        text.size().x.min(0.5 * row)
+                    } else {
+                        width
+                    };
+                    let space = row - caption;
+                    let result = self.width(width.min(space)).show_with_limit(ui, space, contents);
+                    let name = ui.add(Caption::new(label).wrap());
                     egui::InnerResponse { response: result.response.labelled_by(name.id), inner: result.inner }
                 })
                 .inner;
         }
+        self.show_with_limit(ui, f32::INFINITY, contents)
+    }
+
+    fn show_with_limit<R>(self, ui: &mut Ui, limit: f32, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
         let id = ui.make_persistent_id(self.widget_key);
         let list = id.with("popup");
         let value = self.value.text().to_owned();
@@ -580,7 +594,7 @@ impl Picker {
             let text = self.value.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Button);
             width = width.max(text.size().x + ui.spacing().icon_width + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x);
         }
-        let size = egui::vec2(width, ui.spacing().interact_size.y);
+        let size = egui::vec2(width.min(limit), ui.spacing().interact_size.y);
         if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
             return egui::InnerResponse { inner: None, response: ui.allocate_response(size, egui::Sense::hover()) };
         }

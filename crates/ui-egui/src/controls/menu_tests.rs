@@ -98,3 +98,36 @@ fn an_unbound_menu_label_wraps_without_clipping_its_final_glyph() {
         assert!(ink.right() <= clip.right(), "cut off the last letter at {clip:?}, ink {ink:?}");
     }
 }
+
+#[test]
+fn a_long_menu_command_wraps_beside_its_shortcut() {
+    let ctx = Context::default();
+    crate::framework::install_headless(&ctx);
+    let long = "A recording session name with far too many words for a single line in this menu";
+    for _ in 0..3 {
+        let mut row = Rect::NOTHING;
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            menu(ui, |ui| {
+                let width = ui.available_width();
+                let short = ui.action("Singer");
+                row = ui.add(Action::new(long).shortcut_text("Ctrl+Shift+R")).rect;
+                assert!(row.width() <= width + 0.5);
+                assert!(row.height() > short.rect.height());
+            });
+        });
+        output.textures_delta.clear();
+        let ink = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label && !t.galley.elided => Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (name, shortcut) = (ink(long), ink("Ctrl+Shift+R"));
+        assert!(row.expand(1.).contains_rect(name) && row.expand(1.).contains_rect(shortcut));
+        assert!(name.right() < shortcut.left());
+    }
+}
