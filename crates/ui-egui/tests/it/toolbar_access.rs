@@ -32,8 +32,8 @@ fn toggled(h: &Harness<'_, SoundApp>, name: &str) -> Option<Toggled> {
 #[test]
 fn every_clickable_toolbar_control_has_a_role_and_a_name() {
     let h = harness();
-    // The toolbar band runs from the edit-mode buttons down to the transport's second row.
-    let top = h.get_by_label("SHUFFLE").rect().min.y;
+    // The toolbar band runs from the toolbar's top, where Smart Tool's strip is, down to the transport's second row.
+    let top = h.get_by_role_and_label(Role::Toolbar, "Edit toolbar").rect().min.y;
     let bottom = h.get_by_label("Return to Zero (Home)").rect().max.y;
     let mut seen = 0;
     for node in h.query_all(by().predicate(|n| n.data().supports_action(Action::Click))) {
@@ -85,6 +85,22 @@ fn readouts_that_open_a_menu_say_so_and_option_switches_report_their_state() {
     h.get_by_role_and_label(Role::Button, "Count Off").click();
     h.run_steps(2);
     assert_ne!(toggled(&h, "Count Off"), before, "Count Off's reported state follows the option");
+    for (tool, on) in [("smart", Toggled::True), ("grabber", Toggled::False)] {
+        h.state_mut().run("edit.tool", json!({"tool": tool})).unwrap();
+        h.run_steps(2);
+        assert_eq!(toggled(&h, "Smart Tool"), Some(on), "Smart Tool's reported state with the {tool} tool");
+    }
+    // The names stay put, so the description carries the value each one shows.
+    for (name, command) in [("Grid Value", "view.grid"), ("Nudge Value", "view.nudge")] {
+        let shown = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, name).accesskit_node().description();
+        h.state_mut().run(command, json!({"value": "1/4"})).unwrap();
+        h.run_steps(2);
+        let quarter = shown(&h);
+        assert!(quarter.is_some(), "{name} reports its value");
+        h.state_mut().run(command, json!({"value": "1/8"})).unwrap();
+        h.run_steps(2);
+        assert_ne!(shown(&h), quarter, "{name}'s reported value follows the setting");
+    }
 }
 
 #[test]
@@ -97,4 +113,10 @@ fn the_transport_window_names_its_buttons_as_the_toolbar_does() {
     assert!(named(&h, "Rewind") > before, "the Transport window adds its own Rewind button");
     let ids = h.query_all(by().predicate(|n| n.label().is_some_and(|l| l.starts_with("transport.")))).count();
     assert_eq!(ids, 0, "no control is named by its command id");
+    let controls = h.get_by_role_and_label(Role::Toolbar, "Transport controls");
+    let state = |name| controls.get_by_role_and_label(Role::Button, name).accesskit_node().toggled();
+    assert_eq!(state("Record (F12 or Cmd+Space)"), Some(Toggled::False));
+    for momentary in ["Return to Zero (Home)", "Rewind", "Stop (Space)", "Fast Forward", "Go to End (End)"] {
+        assert_eq!(state(momentary), None, "{momentary} runs an action and has no pressed state");
+    }
 }

@@ -139,9 +139,13 @@ fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Toke
     if m == EditMode::Shuffle && state.locked {
         icons::draw(p, Rect::from_center_size(cell.center(), vec2(15.0, 15.0)), "lock", fg);
     } else {
-        let txt = if m == EditMode::Grid && state.cur == EditMode::GridRelative { "REL GRID" } else { label };
-        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(txt), bold(10.5), fg);
+        p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(mode_text(m, state.cur, label)), bold(10.5), fg);
     }
+}
+
+/// The English word on the cell of mode `m` while `cur` is the edit mode: Grid's cell tells Relative Grid apart.
+fn mode_text(m: EditMode, cur: EditMode, label: &str) -> &str {
+    if m == EditMode::Grid && cur == EditMode::GridRelative { "REL GRID" } else { label }
 }
 
 /// The Shuffle, Spot, Slip and Grid mode selector with its keyboard hints and relative-grid state.
@@ -180,11 +184,13 @@ fn edit_modes(app: &mut SoundApp, ui: &mut Ui) {
             let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
             // The first of its keys that was not given to another command, or a dash.
             let key = keys.into_iter().find(|k| !given_away(k)).unwrap_or("–");
-            let button = keys::button(ui.scope_id().with(("mode", label)), label).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
+            // The word on the cell, in the interface language; the id stays with the English one.
+            let name = crate::localization::text(mode_text(m, state.cur, label));
+            let button = keys::button(ui.scope_id().with(("mode", label)), name).selected(on).tooltip(edit_mode_tooltip(m, state.locked, &cmd, key));
             let resp = button.show_at(ui, cell).response;
             draw_mode_cell(ui.painter(), cell, &resp, &t, m, &state, label);
             // One of four, where craft-ui's button is a switch.
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             if resp.clicked() {
                 mode_click(app, m, ui.input(|i| i.modifiers));
             }
@@ -513,10 +519,13 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         if !clips_markers {
             draw_compact_note_icon(ui.painter(), gr, grid, t.counter_text);
         }
-        paint_numerals(ui.painter(), pos2(gr.max.x - 14.0, gr.center().y), crate::localization::text(&grid_label), 11.0, t.counter_text);
+        let grid_text = crate::localization::text(&grid_label);
+        paint_numerals(ui.painter(), pos2(gr.max.x - 14.0, gr.center().y), grid_text, 11.0, t.counter_text);
         let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
         show_focus(ui.painter(), gr, &gresp);
         expose_menu_button(&gresp, crate::localization::text("Grid Value"));
+        // The value is only painted: a screen reader gets it as the description.
+        gresp.ctx.accesskit_node_builder(gresp.id, |node| node.set_description(grid_text));
         value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
         ui.painter().text(
             pos2(r.min.x + 8.0, r.min.y + 33.5),
@@ -527,11 +536,13 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         );
         let nr = Rect::from_min_max(pos2(r.min.x + 50.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
         draw_compact_note_icon(ui.painter(), nr, nudge, t.counter_text);
-        paint_numerals(ui.painter(), pos2(nr.max.x - 14.0, nr.center().y), compact_grid_label(app.engine.session(), nudge), 11.0, t.counter_text);
+        let nudge_text = compact_grid_label(app.engine.session(), nudge);
+        paint_numerals(ui.painter(), pos2(nr.max.x - 14.0, nr.center().y), &nudge_text, 11.0, t.counter_text);
         ui.painter().hline(r.min.x + 6.0..=r.max.x - 6.0, r.min.y + 22.5, Stroke::new(1.0, t.counter_rule));
         let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
         show_focus(ui.painter(), nr, &nresp);
         expose_menu_button(&nresp, crate::localization::text("Nudge Value"));
+        nresp.ctx.accesskit_node_builder(nresp.id, |node| node.set_description(nudge_text));
         value_menu(app, &nresp, "view.nudge", nudge, nudge_follow, false, false);
         for rr in [gr, nr] {
             icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
