@@ -6846,6 +6846,32 @@ mod export_replacement_tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// The copy an interrupted save keeps can be damaged itself. One that is cut short, or whose first lines no
+    /// longer say what it holds, is never written over the preset, and it stays, since it may be all there is.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_copy_of_an_interrupted_save_is_never_put_back() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("damaged-copy");
+        let file = dir.join("Vox.json");
+        std::fs::write(&file, b"cut sh").unwrap();
+        let m = std::fs::metadata(&file).unwrap();
+        let copy = encode_saving_copy(m.dev(), m.ino(), b"the old contents", b"cut short");
+        let header = copy.len() - b"the old contents".len() - b"cut short".len();
+        let mut damaged: Vec<Vec<u8>> = (0..copy.len()).map(|end| copy[..end].to_vec()).collect();
+        damaged.push([copy.as_slice(), b"!"].concat());
+        for lengths in ["", "16", "16 9 1", "-16 9", "17 9", "18446744073709551615 9", "18446744073709551616 9", "18446744073709551615 26"] {
+            let head = format!("{} {} {lengths}\n", m.dev(), m.ino());
+            damaged.push([SAVING_COPY_MAGIC, head.as_bytes(), &copy[header..]].concat());
+        }
+        for copy in damaged {
+            std::fs::write(saving_backup(&file), &copy).unwrap();
+            assert!(recover_interrupted_save(&file).is_err(), "{:?}", String::from_utf8_lossy(&copy));
+            assert_eq!(std::fs::read(&file).unwrap(), b"cut sh");
+            assert_eq!(std::fs::read(saving_backup(&file)).unwrap(), copy, "the copy stays");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// Access taken away from the file while its export is being written is not given back by
     /// the new file, which was made with the mode the old one had: nothing is replaced. (Where a
     /// file is written in place it stays the same file, and there is nothing to undo.)

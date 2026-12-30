@@ -239,3 +239,41 @@ fn a_closed_app_set_to_error_says_so() {
     assert!(failed && text.contains("isn't running"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A damaged settings file never keeps SoundCraft or `mcp` from starting, and never lets agents in: cut short
+/// anywhere it counts as no settings, and a value that makes no sense leaves the others as they were saved.
+#[test]
+fn a_damaged_settings_file_lets_no_agent_in() {
+    let dir = folder("damaged");
+    let file = dir.join(agents::SETTINGS_FILE);
+    let mut saved = AgentSettings::default();
+    saved.when_app_closed = WhenAppClosed::Error;
+    agents::write_settings(&dir, &saved, true).unwrap();
+    let whole = std::fs::read(&file).unwrap();
+    assert!(agents::read_agents(&dir).1);
+    for end in 0..whole.len() {
+        std::fs::write(&file, &whole[..end]).unwrap();
+        let (settings, let_in) = agents::read_agents(&dir);
+        assert!(!let_in && settings == AgentSettings::default(), "cut after {end} bytes");
+    }
+    for at in 0..whole.len() {
+        for byte in [0, b'"', b'{', b'9', 0xff] {
+            let mut damaged = whole.clone();
+            damaged[at] = byte;
+            std::fs::write(&file, damaged).unwrap();
+            agents::read_agents(&dir);
+        }
+    }
+    let good: Value = serde_json::from_slice(&whole).unwrap();
+    for key in good.as_object().unwrap().keys() {
+        for odd in [json!(null), json!(-1), json!(1e300), json!("\u{0}"), json!([[]]), json!({"a": {}})] {
+            let mut damaged = good.clone();
+            damaged[key] = odd.clone();
+            std::fs::write(&file, damaged.to_string()).unwrap();
+            let (settings, let_in) = agents::read_agents(&dir);
+            assert_eq!(let_in, key != agents::CONNECT_AGENTS, "{key}: {odd}");
+            assert!(key == "whenAppClosed" || settings.when_app_closed == WhenAppClosed::Error, "{key}: {odd}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
