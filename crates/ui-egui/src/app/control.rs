@@ -147,6 +147,8 @@ impl SoundApp {
             "midi_output_error": self.player.as_ref().and_then(|p| p.midi_output_error()),
             "midi_output_status": self.player.as_ref().map(|p| p.midi_sync_status()),
             "status": self.ui.status,
+            // The AFL/PFL listen bus's peak on each channel of its path, as last taken from playback.
+            "listen_peaks": self.meter_snapshot.listen.to_vec(),
         })
     }
 }

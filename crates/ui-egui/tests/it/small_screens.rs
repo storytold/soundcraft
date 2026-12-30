@@ -508,7 +508,7 @@ fn a_new_swipe_over_the_notes_scrolls_them() {
 fn the_momentum_of_a_swipe_from_the_toolbar_leaves_the_notes_alone() {
     let mut h = harness(SMALL, open_piano_roll);
     let rows = h.state().midi.view.scroll;
-    let toolbar = h.get_by_role_and_label(Role::ComboBox, "Scale").rect().center();
+    let toolbar = h.get_by_role_and_label(Role::Button, "Humanize…").rect().center();
     h.hover_at(toolbar);
     h.run_steps(1);
     // As far as the panel goes: with a wide system font the toolbar takes two lines, and the notes begin further down.
@@ -570,7 +570,7 @@ fn the_wheel_scrolls_the_notes_once_the_pointer_is_taken_there() {
 fn a_slip_of_the_mouse_keeps_the_wheel_from_the_toolbar_off_the_notes() {
     let mut h = harness(SMALL, open_piano_roll);
     let rows = h.state().midi.view.scroll;
-    let toolbar = h.get_by_role_and_label(Role::ComboBox, "Scale").rect().center();
+    let toolbar = h.get_by_role_and_label(Role::Button, "Humanize…").rect().center();
     for step in 0..30 {
         h.hover_at(toolbar + vec2(if step % 2 == 0 { 0.0 } else { 2.0 }, 0.0));
         wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -12.0));
