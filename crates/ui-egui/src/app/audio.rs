@@ -2174,10 +2174,12 @@ fn input_failure_status(message: &str, output_reopened: bool, was_playing: bool)
         return crate::localized_format!("No audio input: {e}", e = message);
     }
     let then = crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.");
+    // The advice follows the device's own words: end them with one full stop, whether they came with one or not.
+    let cause = format!("{}.", message.trim_end_matches(|c: char| c == '.' || c.is_whitespace()));
     if was_playing {
-        crate::localized_format!("Playback stopped: {cause} {then}", cause = message, then = then)
+        crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
     } else {
-        crate::localized_format!("Audio input: {what} {then}", what = message, then = then)
+        crate::localized_format!("Audio input: {what} {then}", what = cause, then = then)
     }
 }
 
@@ -2192,11 +2194,14 @@ mod audio_input_tests {
     fn a_failed_shared_capture_says_playback_stopped_and_how_to_retry() {
         let reconnect = "Use Reconnect audio device in Setup › Playback Engine.";
         let playing = input_failure_status("duplex build refused", true, true);
-        assert!(playing.starts_with("Playback stopped: duplex build refused"), "{playing}");
+        assert!(playing.starts_with("Playback stopped: duplex build refused. "), "{playing}");
         assert!(playing.ends_with(reconnect), "{playing}");
         let stopped = input_failure_status("duplex build refused", true, false);
-        assert!(stopped.starts_with("Audio input: duplex build refused"), "{stopped}");
+        assert!(stopped.starts_with("Audio input: duplex build refused. "), "{stopped}");
         assert!(stopped.ends_with(reconnect), "{stopped}");
+        // A device's words that end their own sentence get no second full stop.
+        assert_eq!(input_failure_status("duplex build refused.", true, true), playing);
+        assert_eq!(input_failure_status("duplex build refused.", true, false), stopped);
         assert_eq!(input_failure_status("no audio input device", false, true), "No audio input: no audio input device");
     }
 
