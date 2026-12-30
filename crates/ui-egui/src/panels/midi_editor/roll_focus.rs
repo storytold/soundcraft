@@ -385,9 +385,12 @@ fn grid_line_after(tick: i64, grid: i64) -> i64 {
 fn note_after(g: &Roll<'_>, current: &Note) -> Option<Note> {
     let end = |n: &Note| n.start.saturating_add(n.length);
     let mut start = grid_line_after(end(current), g.grid_ticks);
-    // In order of their starts, so one pass finds the gap.
-    for n in g.sequence.notes.iter().filter(|n| (n.pitch, n.channel) == (current.pitch, current.channel)) {
-        if n.start < start.saturating_add(current.length) && end(n) > start {
+    let mut same: Vec<&Note> = g.sequence.notes.iter().filter(|n| (n.pitch, n.channel) == (current.pitch, current.channel)).collect();
+    // In order of their starts, so one pass finds the gap: an older session may hold them in another.
+    same.sort_by_key(|n| n.start);
+    for n in same {
+        // Only as far as the clip goes, where the new note is cut.
+        if n.start < start.saturating_add(current.length).min(g.len_ticks) && end(n) > start {
             start = grid_line_after(end(n), g.grid_ticks);
         }
     }
@@ -435,9 +438,7 @@ fn change_velocity(app: &mut SoundApp, g: &Roll<'_>, clip: ClipId, base_tick: i6
             Err(e) => return announce(app, e),
         };
         // Notes stored out of order are sorted by this. The focus went along with the command already.
-        let focused = app.midi.note_cursor;
         app.midi.follow_moves(&reply);
-        app.midi.note_cursor = focused;
         app.midi.seen_notes = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
     }
     let Some(n) = app.midi.seen_notes.get(app.midi.note_cursor).copied() else { return };

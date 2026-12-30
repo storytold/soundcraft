@@ -50,6 +50,15 @@ fn notes(h: &Harness<'_, SoundApp>, clip: u64) -> Vec<Note> {
     }
 }
 
+/// Change the clip's notes as stored, past the commands that keep them in order.
+fn store(h: &mut Harness<'_, SoundApp>, clip: u64, change: impl FnOnce(&mut [Note])) {
+    let id = soundcraft_model::ClipId(clip);
+    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = h.state_mut().engine.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+        change(&mut sequence.notes);
+    }
+    h.run_steps(2);
+}
+
 /// The published notes: each one's name and whether it is selected.
 fn published(h: &Harness<'_, SoundApp>) -> Vec<(String, bool)> {
     h.query_all_by_role(Role::ListBoxOption)
@@ -620,11 +629,53 @@ fn an_added_note_goes_to_the_first_gap_and_stays_in_the_clip() {
     let of_pitch: Vec<Note> = notes(&h, clip).into_iter().filter(|n| n.pitch == 60).collect();
     assert!(of_pitch.len() > 2, "Enter added notes");
     assert!(of_pitch.windows(2).all(|w| w[0].start + w[0].length <= w[1].start), "notes of one pitch overlap: {of_pitch:?}");
-    let s = h.state().engine.session();
-    let c = s.find_clip(soundcraft_model::ClipId(clip)).unwrap().1;
-    let len = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
+    let len = clip_ticks(&h, clip);
     assert!(of_pitch.last().unwrap().start < len, "a note was added past the clip's end");
     assert!(said(&h).iter().any(|w| w.contains("No room")), "the full clip said nothing: {:?}", said(&h));
+}
+
+/// The clip's length in ticks.
+fn clip_ticks(h: &Harness<'_, SoundApp>, clip: u64) -> i64 {
+    let s = h.state().engine.session();
+    let c = s.find_clip(soundcraft_model::ClipId(clip)).unwrap().1;
+    s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate)
+}
+
+/// Notes stored out of order, as an older session may hold them, hide no taken place from Enter.
+#[test]
+fn an_added_note_lands_on_no_note_stored_out_of_order() {
+    let (mut h, clip) = harness(&[60, 60, 60]);
+    store(&mut h, clip, |notes| {
+        for (n, start) in notes.iter_mut().zip([0, 2 * STEP, STEP]) {
+            (n.start, n.length) = (start, STEP);
+        }
+    });
+    focus_roll(&mut h);
+    press(&mut h, Key::Home);
+    press(&mut h, Key::Enter);
+    let mut now = notes(&h, clip);
+    assert_eq!(now.len(), 4, "Enter added a note");
+    now.sort_by_key(|n| n.start);
+    assert!(now.windows(2).all(|w| w[0].start + w[0].length <= w[1].start), "the added note overlaps another: {now:?}");
+}
+
+/// A note that starts where the clip ends leaves the room before it free.
+#[test]
+fn an_added_note_takes_the_room_left_before_a_note_at_the_clips_end() {
+    let (mut h, clip) = harness(&[60, 60]);
+    let len = clip_ticks(&h, clip);
+    // Between the first note and the clip's end is room for part of another only.
+    let free = (len / STEP - 1) * STEP;
+    store(&mut h, clip, |notes| {
+        (notes[0].start, notes[0].length) = (free - 4 * STEP, 4 * STEP);
+        notes[1].start = len;
+    });
+    focus_roll(&mut h);
+    press(&mut h, Key::Home);
+    press(&mut h, Key::Enter);
+    let now = notes(&h, clip);
+    assert_eq!(now.len(), 3, "Enter found no room: {:?}", said(&h));
+    assert!(now.iter().any(|n| n.start >= free && n.start < len && n.start + n.length <= len), "no note in the free room: {now:?}");
 }
 
 #[test]
@@ -678,11 +729,7 @@ fn a_velocity_at_its_limit_adds_no_undo_step() {
 #[test]
 fn the_focus_keeps_its_note_when_a_velocity_change_sorts_the_notes() {
     let (mut h, clip) = harness(&[60, 64]);
-    let id = soundcraft_model::ClipId(clip);
-    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = h.state_mut().engine.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
-        sequence.notes.reverse();
-    }
-    h.run_steps(2);
+    store(&mut h, clip, <[Note]>::reverse);
     focus_roll(&mut h);
     press(&mut h, Key::Home);
     // With a selection the focus would follow that.
@@ -696,4 +743,24 @@ fn the_focus_keeps_its_note_when_a_velocity_change_sorts_the_notes() {
     assert!(now[0].start < now[1].start, "the notes were sorted");
     assert!(velocity(&now, 64) > velocity(&before, 64) + 5, "both presses went to the focused note");
     assert_eq!(velocity(&now, 60), velocity(&before, 60), "and none to the other");
+}
+
+/// The header's velocity buttons sort such notes too, and take the focus along once.
+#[test]
+fn the_velocity_buttons_keep_the_focused_note() {
+    let (mut h, clip) = harness(&[60, 64]);
+    store(&mut h, clip, <[Note]>::reverse);
+    focus_roll(&mut h);
+    h.state_mut().midi.selected = vec![0, 1];
+    h.state_mut().midi.note_cursor = 0;
+    h.run_steps(2);
+    let on = |h: &Harness<'_, SoundApp>| notes(h, clip)[h.state().midi.note_cursor].pitch;
+    let before = on(&h);
+    h.get_by_role_and_label(Role::Button, "Actions").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Vel +10").click();
+    h.run_steps(3);
+    let now = notes(&h, clip);
+    assert!(now[0].start < now[1].start, "the notes were sorted");
+    assert_eq!(on(&h), before, "the focus went to the other note");
 }
