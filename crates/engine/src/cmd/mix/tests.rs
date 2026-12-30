@@ -4427,3 +4427,54 @@ fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
     assert!(!held(&e).active);
     e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
 }
+
+#[test]
+fn a_linked_delay_moves_both_sides_and_unlinks_without_a_change() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay"})).unwrap();
+    // As an old song has it: only the settings there were.
+    let ins = e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap();
+    ins.params = [("time".to_string(), 400.0)].into();
+    let value = |e: &Engine, id: &str| e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap().params.get(id).copied();
+    let r = e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"feedback": 60}})).unwrap();
+    assert_eq!((r["set"].as_u64(), value(&e, "right_feedback")), (Some(1), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "link", "value": "Off"})).unwrap();
+    assert_eq!((value(&e, "right_time"), value(&e, "right_feedback")), (Some(400.0), Some(60.0)));
+    e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "right_time", "value": 100})).unwrap();
+    assert_eq!((value(&e, "time"), value(&e, "right_time")), (Some(400.0), Some(100.0)));
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((value(&e, "link"), value(&e, "right_time")), (None, None), "one step for both sides");
+}
+
+#[test]
+fn a_linked_delay_is_inserted_with_both_sides_alike() {
+    let mut e = Engine::new(Session::default());
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Delay"));
+    let mut times = |params: Value| {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    };
+    assert_eq!(times(json!({"time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"right_time": 500})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "link": 0})), (500.0, 500.0));
+    assert_eq!(times(json!({"time": 500, "right_time": 100, "link": 0})), (500.0, 100.0));
+}
+
+#[test]
+fn a_grouped_delay_keeps_its_own_right_side_unless_it_is_linked_itself() {
+    let mut e = Engine::new(Session::default());
+    let tracks = [0, 1].map(|_| e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+    for (t, params) in tracks.iter().zip([json!({}), json!({"link": 0, "right_time": 100})]) {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "mod_delay", "params": params})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "attributes": ["insert_a_controls"]})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": tracks[0].0, "slot": 0, "param": "time", "value": 500})).unwrap();
+    let times = tracks.map(|t| {
+        let ins = e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap();
+        (ins.params["time"], ins.params["right_time"])
+    });
+    assert_eq!(times, [(500.0, 500.0), (500.0, 100.0)]);
+}
