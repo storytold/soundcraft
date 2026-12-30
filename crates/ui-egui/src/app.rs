@@ -111,6 +111,8 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            pass_dropouts: 0,
+            take_skipped: false,
             #[cfg(test)]
             arm_in_test: None,
             take_tail: None,
