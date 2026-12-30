@@ -6,6 +6,8 @@ use crate::OVERVIEW_FRAMES;
 use craft_audio::peak_file::{PeakBucket, PeakBuilder, PeakFile, PeakFileError, PeakLevels, PeakOptions, SourceIdentity};
 use std::fs::File;
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 /// Buckets of every channel read from a peak file at once: well under the most one read returns,
@@ -78,10 +80,99 @@ impl BuiltOverview {
     }
 }
 
+/// Frames a [`RecordedOverview`] sums up at a time: whole runs of [`OVERVIEW_FRAMES`].
+const RECORDED_FRAMES: usize = OVERVIEW_FRAMES << 8;
+
+/// The overview of a take file, summed up while the file is written, so placing the take doesn't
+/// read all of it again. It takes no more memory than the overview of the placed take does.
+pub struct RecordedOverview {
+    channels: usize,
+    /// The runs that are done.
+    done: Overview,
+    /// The frames after them.
+    part: PeakBuilder,
+    frames: u64,
+}
+
+struct Recorded {
+    path: PathBuf,
+    source: SourceIdentity,
+    overview: Overview,
+}
+
+/// Those of the take files that are written and not placed yet.
+static RECORDED: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
+
+impl RecordedOverview {
+    pub fn new(channels: usize) -> Option<RecordedOverview> {
+        Some(RecordedOverview { channels, done: Overview::new(channels), part: builder(channels).ok()?, frames: 0 })
+    }
+
+    /// Adds the next frames, channels interleaved. `None` when it can't be built any more.
+    pub fn push(mut self, mut samples: &[f32]) -> Option<RecordedOverview> {
+        while !samples.is_empty() {
+            let room = (RECORDED_FRAMES - self.part.frames() as usize) * self.channels;
+            let (now, rest) = samples.split_at(room.min(samples.len()));
+            self.part.push_interleaved(now).ok()?;
+            self.frames += (now.len() / self.channels) as u64;
+            if now.len() == room {
+                self = self.close()?;
+            }
+            samples = rest;
+        }
+        Some(self)
+    }
+
+    /// Moves the frames in `part` to the runs that are done.
+    fn close(mut self) -> Option<RecordedOverview> {
+        let part = std::mem::replace(&mut self.part, builder(self.channels).ok()?);
+        self.done.push(part.finish().ok()?.level(0)?);
+        Some(self)
+    }
+
+    /// Keeps it for placing the file at `path`, which is closed and holds these frames, until
+    /// [`forget_recorded`].
+    pub fn keep(self, path: &Path, rate: u32) {
+        let (channels, frames) = (self.channels, self.frames);
+        // Nothing is left over when the frames end with a whole run, as in a take file that is full.
+        let done = if self.part.frames() == 0 { Some(self) } else { self.close() };
+        let Some(mut overview) = done.map(|o| o.done) else { return };
+        // It grew with the take, and the placed take holds it for as long as the session is open.
+        overview.peaks.iter_mut().for_each(Vec::shrink_to_fit);
+        overview.power.iter_mut().for_each(Vec::shrink_to_fit);
+        let Some(source) = File::open(path).ok().and_then(|f| identity(&f, stamp(&f)?.1, rate, channels, frames)) else { return };
+        let mut kept = RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|r| r.path != path);
+        kept.push(Recorded { path: path.to_path_buf(), source, overview });
+    }
+}
+
+/// Takes the overview kept for the file at `path`, open as `file`, if the file is still as it was
+/// written.
+pub(crate) fn take_recorded(path: &Path, file: &File, rate: u32, channels: usize, frames: u64) -> Option<Overview> {
+    let kept = {
+        let mut all = RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = all.iter().position(|r| r.path == path)?;
+        all.swap_remove(at)
+    };
+    (identity(file, stamp(file)?.1, rate, channels, frames)? == kept.source).then_some(kept.overview)
+}
+
+/// Lets go of the overviews still kept for the take files `paths`, once their take is placed: a
+/// short file, or one the take left out, has no use for its own.
+pub fn forget_recorded(paths: &[PathBuf]) {
+    RECORDED.lock().unwrap_or_else(PoisonError::into_inner).retain(|r| !paths.contains(&r.path));
+}
+
 /// The size and last change of an open file.
 fn stamp(file: &File) -> Option<(u64, SystemTime)> {
     let m = file.metadata().ok()?;
     Some((m.len(), m.modified().ok()?))
+}
+
+/// What the open file `audio`, last changed at `modified`, holds. Its position moves.
+fn identity(mut audio: &File, modified: SystemTime, rate: u32, channels: usize, frames: u64) -> Option<SourceIdentity> {
+    SourceIdentity::of_file(&mut audio, Some(modified), rate, u16::try_from(channels).ok()?, frames).ok()
 }
 
 /// One open of a [`Keep`]: which take it is, noted before any of its audio is read.
@@ -96,8 +187,7 @@ impl<'a> Kept<'a> {
     /// each open.
     pub fn new(keep: Keep<'a>, rate: u32, channels: usize, frames: u64) -> Option<Kept<'a>> {
         let stamp = stamp(keep.audio)?;
-        let mut audio = keep.audio;
-        let source = SourceIdentity::of_file(&mut audio, Some(stamp.1), rate, u16::try_from(channels).ok()?, frames).ok()?;
+        let source = identity(keep.audio, stamp.1, rate, channels, frames)?;
         Some(Kept { keep, stamp, source })
     }
 
@@ -237,6 +327,23 @@ mod tests {
             assert_eq!(drawn(&second), drawn(&fresh), "{name}");
             assert_eq!(second.decode_whole().unwrap().channels, fresh.decode_whole().unwrap().channels, "{name}: the take plays the same");
         }
+    }
+
+    #[test]
+    fn a_recorded_overview_takes_no_more_memory_than_a_scanned_one() {
+        let dir = Scratch::new("room");
+        let path = dir.0.join("take.wav");
+        // A minute, mono.
+        let samples: Vec<f32> = (0..48_000 * 60).map(|i| (i % 2_001) as f32 / 1_100.0 - 0.8).collect();
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, samples.len() as u64).unwrap();
+        bytes.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        let room = |st: &StreamedAudio| (st.overview()[0].len(), st.overview()[0].capacity(), st.power()[0].capacity());
+        let scanned = built(&path);
+        samples.chunks(4_800).try_fold(RecordedOverview::new(1).unwrap(), |o, s| o.push(s)).unwrap().keep(&path, 48_000);
+        let recorded = built(&path);
+        assert!(recorded.overview_loaded() && !scanned.overview_loaded());
+        assert_eq!(room(&recorded), room(&scanned), "runs, room for their peaks, room for their power");
     }
 
     /// The take's bytes as its decoder reads them, counted.
