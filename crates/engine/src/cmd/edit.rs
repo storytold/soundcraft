@@ -2295,6 +2295,38 @@ mod tests {
         assert_eq!(points(&e), [5_000, 20_000, 30_000, 55_000], "the option off: the points stay");
     }
 
+    /// Dropped back on its own slot in Shuffle, a clip moves nothing and the lane stays as it was. Two clips that change
+    /// places leave the points after them alone, also those in the open space in front of a locked clip.
+    #[test]
+    fn a_shuffle_move_leaves_the_automation_past_the_clips_it_moves() {
+        use soundcraft_model::AutoParam;
+        for by in [-10, 10, 400, -1_000] {
+            let (mut e, t, ids) = trim_session(&[(0, 1_000, 0), (1_000, 1_000, 9_000), (5_000, 1_000, 18_000)]);
+            let s = e.session_mut();
+            s.edit.automation_follows_edit = true;
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == ids[2]).unwrap().time_locked = true;
+            for (at, value) in [(100, -3.0), (1_500, -6.0), (4_500, -9.0)] {
+                s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, value);
+            }
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Pan(0));
+            e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+            let lane = |e: &Engine| e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+            let (clips, before) = (bounds(&e, t), lane(&e));
+            e.execute("edit.move_clips", &json!({"clips": [ids[1]], "by": by})).unwrap();
+            let after = lane(&e);
+            if by == -1_000 {
+                assert_eq!(bounds(&e, t)[..2], [(0, 1_000, 9_000), (1_000, 2_000, 0)], "they change places");
+                for at in (2_000..7_000).step_by(100) {
+                    assert!((after.value_at(at, 0.0) - before.value_at(at, 0.0)).abs() < 1e-3, "at {at}: {after:?}");
+                }
+                assert!(after.points.iter().any(|p| (p.at, p.value) == (4_500, -9.0)), "{after:?}");
+            } else {
+                assert_eq!((bounds(&e, t), after.points), (clips, before.points), "by {by}: nothing moved");
+            }
+            assert!(e.session().track(t).unwrap().lane(&AutoParam::Pan(0)).unwrap().points.is_empty(), "by {by}: a lane without points gets none");
+        }
+    }
+
     /// Two runs on one track, either side of a locked clip: each automation point moves once, by
     /// where it was before the nudge, forwards and back.
     #[test]

@@ -3035,6 +3035,33 @@ fn lift_all(s: &mut Session, track: TrackId, moving: &HashSet<ClipId>, why: Lift
         .collect()
 }
 
+/// Which clips a track has, and from where to where.
+fn places(t: &Track) -> HashSet<(ClipId, Samples, Samples)> {
+    t.clips().iter().map(|c| (c.id, c.start, c.end())).collect()
+}
+
+/// Past the last clip that changed its place since `was`, nothing on the track moved: from there on the lanes get back
+/// what they had, `automation`. Taking a clip out of a gap that stays open and putting one in again clears points there.
+fn put_back_unmoved_automation(t: &mut Track, was: &HashSet<(ClipId, Samples, Samples)>, automation: Vec<AutomationLane>) {
+    let Some(still) = was.symmetric_difference(&places(t)).map(|c| c.2).max() else {
+        t.automation = automation;
+        return;
+    };
+    for old in automation.into_iter().filter(|l| !l.points.is_empty()) {
+        let lane = t.lane_mut(&old.param);
+        if lane.points.is_empty() {
+            *lane = old;
+            continue;
+        }
+        let heard = [(still - 1, lane.value_at(still - 1, 0.0)), (still, old.value_at(still, 0.0))];
+        lane.clear_range(still, Samples::MAX);
+        for p in old.points.iter().filter(|p| p.at >= still) {
+            lane.set_point(p.at, p.value);
+        }
+        keep_levels(lane, &heard);
+    }
+}
+
 /// The movable clips `ids` grouped by the track they land on (per `dest`): each destination and
 /// the start of its earliest clip, which Shuffle lands on a slot; the others keep their distance.
 pub fn shuffle_groups(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec<(TrackId, Samples)> {
@@ -3063,6 +3090,12 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         shuffle_groups(s, ids, dest).into_iter().map(|(d, first)| (d, first, shuffle_slot(s, d, first.saturating_add(delta), ids))).collect();
     let moving: HashSet<ClipId> = ids.iter().copied().collect();
     let sources: Vec<TrackId> = s.tracks.iter().filter(|t| t.clips().iter().any(|c| moving.contains(&c.id) && !locked(c))).map(|t| t.id).collect();
+    let before: Vec<_> = sources
+        .iter()
+        .filter(|t| s.edit.automation_follows_edit && lands(dest, **t) == **t)
+        .filter_map(|t| s.track(*t))
+        .map(|t| (t.id, places(t), t.automation.clone()))
+        .collect();
     let mut lifted = Vec::new();
     for t in sources {
         let d = lands(dest, t);
@@ -3092,6 +3125,11 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         if let Some(pl) = s.track_mut(d).and_then(|t| t.playlist_mut()) {
             pl.clips.extend(placed);
             pl.sort();
+        }
+    }
+    for (t, was, automation) in before {
+        if let Some(t) = s.track_mut(t) {
+            put_back_unmoved_automation(t, &was, automation);
         }
     }
     Ok((lifted.len(), left_out.len()))
