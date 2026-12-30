@@ -340,6 +340,66 @@ fn clearing_part_of_a_clip_or_all_of_it_leaves_no_performance_behind() {
     }
 }
 
+/// The clips `e` keeps a performance for.
+fn kept(e: &Engine) -> Vec<ClipId> {
+    e.session().midi_originals.keys().copied().map(ClipId).collect()
+}
+
+#[test]
+fn deleting_a_track_leaves_no_performance_behind() {
+    let (mut e, track, first) = quantized_take(&[(60, 20)]);
+    // One clip on a playlist the track doesn't play, one on the playlist it does, and one on another track.
+    e.execute("track.playlist_new", &json!({"track": track})).unwrap();
+    let s = e.session_mut();
+    let other = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (second, stays) = (s.new_clip_id(), s.new_clip_id());
+    for (t, id) in [(track, second), (other, stays)] {
+        let clip = Clip::midi(id, "clip", at(0), 960 * TICK, Sequence::default());
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+        s.midi_originals.insert(id.0, Sequence::default());
+    }
+    assert_eq!(kept(&e), [first, second, stays]);
+    e.execute("track.delete", &json!({"tracks": [track]})).unwrap();
+    assert_eq!(kept(&e), [stays]);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kept(&e), [first, second, stays], "undo brings the performances back");
+}
+
+#[test]
+fn deleting_an_unused_playlist_leaves_no_performance_behind() {
+    let (mut e, track, id) = quantized_take(&[(60, 20)]);
+    e.execute("track.playlist_new", &json!({"track": track})).unwrap();
+    assert_eq!(kept(&e), [id], "the clip is on the playlist left");
+    e.execute("track.playlist_delete_unused", &json!({"track": track})).unwrap();
+    assert!(kept(&e).is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kept(&e), [id]);
+}
+
+#[test]
+fn clearing_a_clip_in_the_clip_list_leaves_no_performance_behind() {
+    let (mut e, track, id) = quantized_take(&[(60, 20)]);
+    e.execute("clip.clear", &json!({"clips": [id]})).unwrap();
+    assert!(clip_ids(&e, track).is_empty() && kept(&e).is_empty());
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kept(&e), [id]);
+}
+
+#[test]
+fn unlooping_leaves_no_performance_of_the_copies_behind() {
+    for mode in ["remove", "flatten"] {
+        let (mut e, track, id) = quantized_take(&[(60, 20)]);
+        e.execute("clip.loop", &json!({"clip": id, "count": 3})).unwrap();
+        let clips = clip_ids(&e, track);
+        assert_eq!(clips.len(), 3);
+        e.execute("event.flatten_performance", &json!({"clips": clips})).unwrap();
+        assert_eq!(kept(&e), clips, "each copy has one of its own");
+        e.execute("clip.unloop", &json!({"clip": id, "mode": mode})).unwrap();
+        assert_eq!(kept(&e), clip_ids(&e, track), "{mode}");
+        assert_eq!(kept(&e).len(), if mode == "remove" { 1 } else { 3 });
+    }
+}
+
 #[test]
 fn a_clip_moved_over_another_keeps_its_own_performance() {
     let (mut e, track, id) = quantized_take(&[(60, 20), (62, 1900)]);

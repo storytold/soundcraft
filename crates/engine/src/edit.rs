@@ -1052,10 +1052,15 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
             gone.extend(pl.clips.extract_if(.., |c| ids.contains(&c.id)).map(|c| c.id));
         }
     }
-    for id in &gone {
+    forget_performances(s, &gone);
+    gone.len()
+}
+
+/// Drops the kept performances of the clips `gone`, which were removed from the session.
+pub(crate) fn forget_performances<'a>(s: &mut Session, gone: impl IntoIterator<Item = &'a ClipId>) {
+    for id in gone {
         s.midi_originals.remove(&id.0);
     }
-    gone.len()
 }
 
 /// `c` with each crossfade fade that an edge of `range` cuts turned into points on its clip gain line, to be
