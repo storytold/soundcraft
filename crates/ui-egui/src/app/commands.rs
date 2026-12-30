@@ -158,6 +158,13 @@ impl SoundApp {
         }
     }
 
+    /// Say which record-enabled tracks can't be recorded.
+    fn explain_refused_takes(&mut self, result: &Value) {
+        if let Some(why) = result["warnings"].as_array() {
+            self.ui.say(why.iter().filter_map(Value::as_str).map(crate::localization::error_text).collect::<Vec<_>>().join(". "));
+        }
+    }
+
     /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
     /// it; `sent` stays true only when it is in the player's queue.
     fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
@@ -285,12 +292,14 @@ impl SoundApp {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
             self.editor_states_unread.clear();
+            if !self.engine.is_dirty() && self.engine.needs_recovery_copy() {
+                self.recovery_retention = crate::RecoveryRetention::PendingSave;
+            }
         }
         if replacing {
-            self.recovered_by_command = false;
             self.release_autosave(keep);
-        } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
-            self.recovered_by_command = false;
+        } else if id.starts_with("session.save") && !self.engine.is_dirty() && !self.engine.needs_recovery_copy() && self.take_plan.is_none() {
+            self.recovery_retention = crate::RecoveryRetention::Normal;
             // (an import Redo can bring back may have its autosave's copy as all that is left of it)
             if !self.engine.plays_unsaved_original() {
                 self.release_autosave(false);
@@ -302,8 +311,20 @@ impl SoundApp {
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
             matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
-        if let Some(why) = result["warning"].as_str().filter(|_| says) {
-            self.ui.say(crate::localization::error_text(why));
+        let mut warning = result["warning"].as_str().filter(|_| says).map(crate::localization::error_text);
+        if let Some(folder) = result["recovery_folder"].as_str() {
+            let notice = if result["recovery_acknowledged"] == true {
+                crate::localized_format!("Saved with missing audio. Recovery files are still in {folder}.", folder = folder)
+            } else {
+                crate::localized_format!("Saved with missing audio. Recovery may appear again. Check {folder}.", folder = folder)
+            };
+            warning = Some(match warning {
+                Some(why) => format!("{why}\n{notice}"),
+                None => notice,
+            });
+        }
+        if let Some(why) = warning {
+            self.ui.say(why);
         }
     }
 
@@ -515,6 +536,33 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Say that a Merge Markers left copied track markers out, on the status line and to screen
+    /// readers, and take that warning back when a later paste skips none. It is its own function so
+    /// the command dispatcher stays within its complexity budget.
+    fn report_merge_marker_skips(&mut self, id: &str, v: &Value) {
+        if id != "edit.paste_merge_markers" {
+            return;
+        }
+        let skipped = v["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            let warning = if skipped == 1 {
+                crate::localized_format!("1 copied track marker was skipped: its track is gone")
+            } else {
+                crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
+            };
+            self.ui.status = warning.clone();
+            self.ui.announcement = warning.clone();
+            self.ui.announcements += 1;
+            self.ui.merge_markers_warning = warning;
+        } else {
+            // A later paste that skips nothing takes back its own warning, not another message.
+            if self.ui.status == self.ui.merge_markers_warning {
+                self.ui.status.clear();
+            }
+            self.ui.merge_markers_warning.clear();
+        }
+    }
+
     /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
     /// The count is the open input's, or a cached answer probed off the UI thread (`input_width`): the audio driver
     /// is never asked synchronously on startup, device changes, or during an edit, as it can stall. While neither is
@@ -542,6 +590,11 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        self.finish_picks_for(id)?;
+        // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
+        // window's own picks come here only after it (`pick_tried`).
+        let names_one = command_names_hosted_plugin(id, &params);
+        let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
             && bounce::refuses_session_switch(self)
@@ -645,9 +698,11 @@ impl SoundApp {
                     self.queue_restored_send_pre_fader(&before);
                     self.show_restored_params(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.drop_picks_of_undone_tracks(id, &before);
                     self.end_undone_rides();
                     crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
+                self.keep_engine_preferences(id);
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
@@ -680,6 +735,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                self.report_merge_marker_skips(id, &v);
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
@@ -736,7 +792,10 @@ impl SoundApp {
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
                     "track.merge_to_stereo" => self.report_merge(&v),
-                    "mix.record_arm" => self.report_record_safe(&v),
+                    "mix.record_arm" => {
+                        self.report_record_safe(&v);
+                        self.explain_refused_takes(&v);
+                    }
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "event.move_song_start" => self.report_song_start(&v),
                     "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
@@ -747,6 +806,7 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.follow_record_changes(id, &v);
                 self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
@@ -756,6 +816,28 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// After command `id` answered `v`: say why a record enable left audio tracks as they were,
+    /// and, during a record pass, let the MIDI takes follow the tracks put in or out of record (or
+    /// given another input) from now, not from the next frame.
+    fn follow_record_changes(&mut self, id: &str, v: &Value) {
+        if id == "mix.record_arm" && v["unchanged"].as_array().is_some_and(|left| !left.is_empty()) {
+            // Other tracks changed, but not every audio track: say why, as a refusal does.
+            let why = soundcraft_engine::EngineError::audio_record_arm_locked();
+            self.ui.status = crate::localization::error_text(&why.to_string());
+        }
+        if self.engine.transport.recording && !id.starts_with("transport.") {
+            self.follow_midi_record_changes(false);
+        }
+    }
+
+    /// The engine keeps the Sample Rate Conversion Quality, this computer's preference: keep the
+    /// saved one with it however `setup.src_quality` was reached (Preferences, an agent, a script).
+    fn keep_engine_preferences(&mut self, id: &str) {
+        if id == "setup.src_quality" {
+            self.ui.src_quality = self.engine.src_quality().id().into();
         }
     }
 
@@ -981,5 +1063,32 @@ fn left_out_automation(v: &Value) -> Option<String> {
         0 => None,
         1 => Some(crate::localized_format!("1 automation lane left out: its parameter can't be automated on that plugin")),
         n => Some(crate::localized_format!("{n} automation lanes left out: their parameters can't be automated on those plugins", n = n)),
+    }
+}
+
+fn command_names_hosted_plugin(id: &str, params: &Value) -> bool {
+    let hosted = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).is_some_and(soundcraft_mix::is_third_party);
+    let row_instrument =
+        id == "track.new" && params.get("rows").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|row| hosted(row, "instrument")));
+    hosted(params, "plugin") || hosted(params, "instrument") || row_instrument
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_names_hosted_plugin;
+    use serde_json::json;
+
+    #[test]
+    fn command_waiting_guard_checks_top_level_and_track_new_row_plugins() {
+        assert!(command_names_hosted_plugin("mix.insert", &json!({"plugin": "clap:test.fx"})));
+        assert!(command_names_hosted_plugin("mix.instrument", &json!({"instrument": "vst3:test.synth"})));
+        assert!(!command_names_hosted_plugin("mix.insert", &json!({"plugin": "eq_7band"})));
+        assert!(command_names_hosted_plugin(
+            "track.new",
+            &json!({"rows": [{"kind": "audio"}, {"kind": "instrument", "instrument": "clap:test.synth"}]})
+        ));
+        assert!(command_names_hosted_plugin("track.new", &json!({"rows": [{"kind": "instrument", "instrument": "vst3:test.synth"}]})));
+        assert!(!command_names_hosted_plugin("track.new", &json!({"rows": [{"kind": "instrument", "instrument": "subtractive_synth"}]})));
+        assert!(!command_names_hosted_plugin("other.cmd", &json!({"rows": [{"kind": "instrument", "instrument": "clap:test.synth"}]})));
     }
 }

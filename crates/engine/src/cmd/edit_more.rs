@@ -1027,6 +1027,8 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     nc.sync_point = scale(c.sync_point).clamp(0, nc.length);
     replace_clip(s, t, c.id, nc);
     super::more_util::audio_rendered(s, &c, target.len());
+    // A warped clip's points stay on its sound, which is now `ratio` times as long in the new file.
+    super::clip::rendered_anew(s, &c, ratio);
     s.edit.selected_clips = vec![c.id];
     Ok(json!({"clip": c.id, "source": src, "ratio": ratio}))
 }
@@ -1254,21 +1256,41 @@ fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {
-    if e.clipboard.markers.is_empty() { Err("no markers on the clipboard".into()) } else { Ok(()) }
+    if e.clipboard.markers.is_empty() && e.clipboard.dropped_markers == 0 { Err("no markers on the clipboard".into()) } else { Ok(()) }
 }
 
 fn paste_merge_markers(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.paste_merge_markers";
-    if e.clipboard.markers.is_empty() {
+    if e.clipboard.markers.is_empty() && e.clipboard.dropped_markers == 0 {
         return Err(bad(id, "no markers on the clipboard (copy a range that contains markers)"));
     }
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let copied = e.clipboard.markers.clone();
+    let mut skipped = e.clipboard.dropped_markers;
+    // A track marker cannot be placed if its track was deleted after copying.
+    let gone = e.clipboard.gone_tracks.clone();
+    let missing_track =
+        |s: &Session, m: &soundcraft_model::MemoryLocation| m.track.is_some_and(|track| gone.contains(&track) || s.track(track).is_none());
+    let present = |s: &Session, m: &soundcraft_model::MemoryLocation, start| {
+        s.markers
+            .iter()
+            .any(|x| x.start == start && x.kind == m.kind && x.name == m.name && x.track == m.track && (m.track.is_some() || x.ruler == m.ruler))
+    };
+    let doc = e.session();
+    if !copied.iter().any(|m| !missing_track(doc, m) && !present(doc, m, at.saturating_add(m.start))) {
+        // Nothing to place: leave the document, its history and Redo alone.
+        skipped += copied.iter().filter(|m| missing_track(doc, m)).count();
+        return Ok(json!({"added": 0, "skipped": skipped}));
+    }
     let s = e.session_mut();
     let mut added = 0;
     for m in copied {
         let start = at.saturating_add(m.start);
-        if s.markers.iter().any(|x| x.start == start && x.name == m.name && x.ruler == m.ruler) {
+        if missing_track(s, &m) {
+            skipped += 1;
+            continue;
+        }
+        if present(s, &m, start) {
             continue;
         }
         let new = s.add_marker(&m.name, m.kind, start, start.saturating_add(m.end - m.start));
@@ -1276,10 +1298,11 @@ fn paste_merge_markers(e: &mut Engine, p: &Value) -> Result<Value> {
             x.comments = m.comments;
             x.color = m.color;
             x.ruler = m.ruler;
+            x.track = m.track;
         }
         added += 1;
     }
-    Ok(json!({"added": added}))
+    Ok(json!({"added": added, "skipped": skipped}))
 }
 
 #[cfg(test)]
@@ -1302,6 +1325,142 @@ mod tests {
         assert!(e.session().markers.iter().any(|m| m.name == first.name && m.start == at + first.start - r["start"].as_i64().unwrap()));
         // Pasting again at the same place adds nothing.
         assert_eq!(e.execute("edit.paste_merge_markers", &json!({"at": at})).unwrap()["added"], 0);
+    }
+
+    #[test]
+    fn merge_markers_preserves_selected_track_lanes_and_the_global_ruler() {
+        let mut s = Session::default();
+        let selected = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let unselected = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Cue", "at": 10, "track": selected.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Cue", "at": 10})).unwrap();
+        e.execute("markers.add", &json!({"name": "Other", "at": 10, "track": unselected.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [selected.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        let copied: Vec<_> = e.session().markers.iter().filter(|m| m.start == 110).collect();
+        assert_eq!(copied.len(), 2);
+        assert!(copied.iter().any(|m| m.name == "Cue" && m.track == Some(selected)));
+        assert!(copied.iter().any(|m| m.name == "Cue" && m.track.is_none()));
+        assert_eq!(e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap()["added"], 0);
+    }
+
+    #[test]
+    fn merge_markers_reports_lane_markers_it_cannot_place() {
+        let mut s = Session::default();
+        let lane = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Ruler", "at": 10})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.session_mut().tracks.retain(|t| t.id != lane);
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(1)));
+        assert!(e.session().markers.iter().all(|m| m.start != 110 || m.track.is_none()));
+    }
+
+    #[test]
+    fn a_replaced_session_keeps_only_ruler_markers_on_the_clipboard() {
+        let mut s = Session::default();
+        let lane = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Ruler", "at": 10})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        let mut other = Session::default();
+        let unrelated = other.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        assert_eq!(unrelated, lane, "ids restart in every session");
+        e.replace_session(other);
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(1)));
+        assert!(e.session().markers.iter().all(|m| m.track.is_none()));
+    }
+
+    #[test]
+    fn merge_markers_reports_when_only_lane_markers_were_copied_and_left() {
+        let mut s = Session::default();
+        let lane = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.replace_session(Session::default());
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn a_merge_markers_that_places_nothing_keeps_redo() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let lane = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        while e.session().track(lane).is_some() {
+            assert!(e.undo());
+        }
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+        assert!(e.redo(), "the redo branch survives a paste that placed nothing");
+    }
+
+    #[test]
+    fn a_track_made_after_an_undo_does_not_take_the_copied_lane_marker() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let first = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": first.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [first.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        while e.session().track(first).is_some() {
+            assert!(e.undo());
+        }
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        assert_eq!(e.session().tracks[0].id, first, "the new track reuses the undone track's ID");
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+        assert!(e.session().markers.is_empty());
+    }
+
+    #[test]
+    fn an_undone_track_delete_gives_the_copied_lane_marker_its_track_back() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let lane = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("track.delete", &json!({"tracks": [lane.0]})).unwrap();
+        assert!(e.session().track(lane).is_none());
+        assert!(e.undo());
+        assert!(e.session().track(lane).is_some(), "undo brought the track back");
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
+        assert!(e.session().markers.iter().any(|m| m.start == 110 && m.track == Some(lane)));
+    }
+
+    #[test]
+    fn a_redone_track_make_gives_the_copied_lane_marker_its_track_back() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let lane = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        while e.session().track(lane).is_some() {
+            assert!(e.undo());
+        }
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)), "no track while it is undone");
+        while e.session().track(lane).is_none() {
+            assert!(e.redo());
+        }
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
     }
 
     fn session_with_clips(starts: &[(Samples, Samples)]) -> (Engine, soundcraft_model::TrackId, Vec<ClipId>) {

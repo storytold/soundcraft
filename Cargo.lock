@@ -3821,6 +3821,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -6736,6 +6738,7 @@ dependencies = [
  "craft-update",
  "eframe",
  "egui",
+ "fmv-macos-events",
  "image",
  "log",
  "muda 0.22.3",
@@ -6935,11 +6938,13 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "asio-sys",
  "coreaudio-rs",
  "cpal",
  "craft-audio",
  "log",
  "midir",
+ "objc2-core-foundation",
  "serde",
  "serde_json",
  "soundcraft-clap-host",

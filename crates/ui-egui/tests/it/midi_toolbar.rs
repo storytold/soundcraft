@@ -67,7 +67,7 @@ fn in_a_narrow_editor_the_hint_ends_in_an_ellipsis_before_the_toolbar_and_reads_
     assert!(shown.max.x <= 700.0, "the hint {shown:?} runs past the editor");
     // Where the toolbar shares the hint's row, the hint stops short of it.
     assert!(!shown.y_range().intersects(first.y_range()) || shown.max.x <= first.min.x, "the hint {shown:?} runs under the first button {first:?}");
-    let whole = |l: &str| l.starts_with("Melody ·") && l.ends_with("Delete: remove");
+    let whole = |l: &str| l.starts_with("Melody ·") && l.contains("Delete: remove") && l.ends_with("Alt+wheel: row height");
     // A label's text is its accessible value, as for `ui.label`.
     assert!(h.query_by(|n| n.role() == Role::Label && n.value().is_some_and(|v| whole(&v))).is_some(), "the whole hint isn't readable");
 }

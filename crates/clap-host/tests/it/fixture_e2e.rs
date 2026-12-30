@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 11);
+    assert_eq!(found.len(), 12);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -454,5 +454,59 @@ impl PrivateDir {
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+mod invalid_id {
+    use std::cell::RefCell;
+
+    use super::fixture_dir;
+
+    const INVALID: &str = "clap:org.soundcraft.test.invalid_id";
+    /// A gain-like fixture with valid ids that no other test in this binary asks for, so its parameters
+    /// are first read inside `warnings_of` rather than served from the cache.
+    const VALID: &str = "clap:org.soundcraft.test.reporter";
+
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.level() <= log::Level::Warn
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                WARNINGS.with(|w| w.borrow_mut().push(r.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        static CAPTURE: Capture = Capture;
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Warn);
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let out = f();
+        (out, WARNINGS.with(|w| w.borrow_mut().drain(..).collect()))
+    }
+
+    #[test]
+    fn a_plugin_reporting_the_invalid_id_is_warned_about_and_keeps_the_parameter() {
+        fixture_dir();
+        let (info, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(INVALID).unwrap());
+        assert!(warned.len() == 1 && warned[0].contains("CLAP_INVALID_ID") && warned[0].contains("Gain"), "{warned:?}");
+        let ids: Vec<&str> = info.params.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![u32::MAX.to_string().as_str(), "3"], "the parameter stays listed");
+    }
+
+    #[test]
+    fn a_plugin_with_valid_ids_is_not_warned_about() {
+        fixture_dir();
+        let (_, warned) = warnings_of(|| soundcraft_clap_host::plugin_info(VALID).unwrap());
+        assert!(warned.is_empty(), "{warned:?}");
     }
 }

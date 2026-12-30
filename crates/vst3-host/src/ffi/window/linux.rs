@@ -105,6 +105,13 @@ impl HostWindow {
         }
     }
 
+    pub fn set_title(&self, title: &str) {
+        match self {
+            HostWindow::X11(w) => w.set_title(title),
+            HostWindow::Wayland(w) => w.set_title(title),
+        }
+    }
+
     /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
     pub fn service(&self) {
         if let HostWindow::X11(w) = self {

@@ -72,7 +72,16 @@ pub struct ClapPlugin {
 
 impl ClapPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
-        let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
+        let ids: Vec<u32> = info
+            .params
+            .iter()
+            .map(|p| {
+                p.id.parse::<u32>().unwrap_or_else(|e| {
+                    log::warn!("clap: parameter id {:?} is not a number: {e}", p.id);
+                    u32::MAX
+                })
+            })
+            .collect();
         let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map(|v| p.clamp(v as f32))).collect();
         let known = read.iter().map(Option::is_some).collect();
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
@@ -593,7 +602,7 @@ impl Plugin for ClapPlugin {
     fn open_editor(&mut self) -> Result<(), String> {
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         let link = self.inst.gui().ok_or_else(|| "this plugin has no editor".to_string())?;
-        link.open(self.info.name)
+        link.open(self.info.name, self.info.name)
     }
 
     fn close_editor(&mut self) {
@@ -604,7 +613,7 @@ impl Plugin for ClapPlugin {
 
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         let window = self.inst.gui().is_some();
-        Some(Box::new(ClapEditor { link: self.inst.link(), info: self.info, ids: self.ids.clone(), window }))
+        Some(Box::new(ClapEditor { link: self.inst.link(), info: self.info, ids: self.ids.clone(), window, track: None }))
     }
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
@@ -625,6 +634,8 @@ struct ClapEditor {
     ids: Vec<u32>,
     /// The plugin has an editor (`clap.gui`).
     window: bool,
+    /// The name of the track the plugin sits on, for the window title.
+    track: Option<String>,
 }
 
 impl PluginEditor for ClapEditor {
@@ -654,7 +665,13 @@ impl PluginEditor for ClapEditor {
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle();
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
-        self.link.open(self.info.name)
+        self.link.open(self.info.name, &soundcraft_dsp::editor_title(self.info.name, self.track.as_deref()))
+    }
+
+    fn set_track_name(&mut self, name: &str) {
+        self.link.set_track_name(name);
+        self.track = Some(name.to_string());
+        self.link.set_title(&soundcraft_dsp::editor_title(self.info.name, Some(name)));
     }
 
     fn close(&mut self) {
