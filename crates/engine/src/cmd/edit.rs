@@ -623,10 +623,13 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
                         continue;
                     }
                     if !curve {
+                        // Shuffle made `room`, and what is behind it was pushed along with its own automation.
+                        let (points, len) =
+                            if sh { (ops::shuffled_points(s, *t, l, (at, room), &cb, (copied, clips)), room) } else { (l.points.clone(), cb.length) };
                         let Some(tr) = s.track_mut(*t) else { continue };
                         let dst = tr.lane_mut(&l.param);
-                        dst.clear_range(at, at + cb.length);
-                        for pt in &l.points {
+                        dst.clear_range(at, at + len);
+                        for pt in &points {
                             dst.set_point(pt.at + at, pt.value);
                         }
                     } else {
