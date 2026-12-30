@@ -247,3 +247,31 @@ fn manual_clear_is_preserved_when_the_window_reopens() {
     }
     assert!(h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
 }
+
+/// #2295: the note value chosen in the window reaches the analysis, and Every hit leaves it out.
+#[test]
+fn the_window_analyzes_by_the_subdivision_chosen() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let hats = app.engine.session().track_by_name("Hats").unwrap();
+    let (track, start) = (hats.id, hats.clips()[0].start);
+    let end = start + 48_000 * 8;
+    app.run("edit.select", json!({"tracks": [track.0], "start": start, "end": end, "exact": true})).unwrap();
+    let count = |app: &mut SoundApp, p: Value| {
+        let mut all = json!({"tracks": [track.0], "start": start, "end": end});
+        all.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        app.run("event.beat_detective", all).unwrap()["count"].as_u64().unwrap()
+    };
+    let (every, quarters) = (count(&mut app, json!({})), count(&mut app, json!({"subdivision": "1/4"})));
+    assert!(quarters > 0 && quarters < every, "{quarters} of {every}");
+    let mut h = harness(app);
+    h.run_steps(2);
+    let shown = |h: &Harness<'_, SoundApp>| serde_json::from_str::<Value>(&h.state().ops.beat_result).unwrap()["count"].as_u64().unwrap();
+    click(&mut h, "Analyze");
+    assert_eq!(shown(&h), every);
+    h.get_by_role_and_label(Role::ComboBox, "Subdivision").click();
+    h.run_steps(2);
+    h.get_by_label("1/4 note").click();
+    h.run_steps(2);
+    click(&mut h, "Analyze");
+    assert_eq!(shown(&h), quarters);
+}

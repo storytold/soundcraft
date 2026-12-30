@@ -73,6 +73,6 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         ui.add(egui::Label::new(line));
     }
     if let Some(i) = picked {
-        app.undo_later_steps(n.saturating_sub(i + 1));
+        app.undo_back_to(i);
     }
 }
