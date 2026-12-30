@@ -113,6 +113,7 @@ impl SoundApp {
             #[cfg(test)]
             arm_in_test: None,
             take_tail: None,
+            post_roll_take: None,
             take_unread: false,
             take_notice: None,
             take_just_ended: false,

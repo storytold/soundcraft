@@ -114,15 +114,16 @@ pub fn refused_takes(s: &Session) -> Vec<String> {
 }
 
 impl Recording {
-    /// Whether decoding all armed tracks together would reach the disk streaming threshold.
-    pub fn large_capture(&self, frames: u64, session_rate: u32) -> bool {
-        // Allow for upsampling a device take. Busses already record at the session
-        // rate, even if an input is open for monitoring at a lower rate.
-        let frames = if self.rate != 0 && self.rate < session_rate && self.takes.iter().any(|t| !t.bus) {
-            frames.saturating_mul(u64::from(session_rate)).div_ceil(u64::from(self.rate))
+    /// Whether decoding all armed tracks together would reach the disk streaming threshold. The longest take has
+    /// `input_frames` at the input's rate or `session_frames` at the session's, which a bus records at.
+    pub fn large_capture(&self, input_frames: u64, session_frames: u64, session_rate: u32) -> bool {
+        // Allow for upsampling a device take.
+        let input_frames = if self.rate != 0 && self.rate < session_rate {
+            input_frames.saturating_mul(u64::from(session_rate)).div_ceil(u64::from(self.rate))
         } else {
-            frames
+            input_frames
         };
+        let frames = input_frames.max(session_frames);
         let channels = self.takes.iter().fold(0_u64, |n, t| n.saturating_add(t.channels as u64));
         frames.saturating_mul(channels) >= super::session::stream_min_samples()
     }
@@ -433,7 +434,7 @@ fn finish_recording_as(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 }
 
 /// Deletes `files`, take files nothing was placed from, and leaves those a source names, in the session, in a document
-/// Undo or Redo can bring back, or in the session as last saved. Returns those that couldn't be deleted, with the reason;
+/// Undo or Redo can bring back, or in the session as last saved, and the linked ones a copied clip would play once pasted. Returns those that couldn't be deleted, with the reason;
 /// a file that is already gone isn't one of them.
 pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
@@ -442,8 +443,9 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
     let named: std::collections::HashSet<&str> =
         std::iter::once(e.session()).chain(e.kept_docs()).flat_map(|s| s.sources.iter().map(|src| src.path.as_str())).collect();
+    let copied = e.clipboard.sources.iter().filter(|c| super::linked(&c.source)).map(|c| c.source.path.as_str());
     let mut used = std::collections::HashSet::new();
-    for path in named {
+    for path in named.into_iter().chain(copied) {
         let path = Path::new(path);
         used.insert(super::resolved(path));
         if let Some(d) = dir.as_deref().filter(|_| path.is_relative()) {
@@ -454,8 +456,10 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     // can't be searched, say) is, so it is named.
     files
         .iter()
+        // A take already given its name in a Media Folder is deleted under that name.
+        .map(|path| take_file(path).0)
         .filter(|path| !used.contains(&super::resolved(path)))
-        .filter_map(|path| super::remove_file(path).err().filter(|_| !super::is_gone(path)))
+        .filter_map(|path| super::remove_file(&path).err().filter(|_| !super::is_gone(&path)))
         .map(|err| err.to_string())
         .collect()
 }

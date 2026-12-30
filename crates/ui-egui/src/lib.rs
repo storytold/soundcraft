@@ -789,6 +789,14 @@ struct TakeTail {
     end: TakeEnd,
 }
 
+/// A take an automatic punch-out has placed while its post-roll still plays: until the transport stops or goes
+/// elsewhere, Cancel Take takes it back.
+struct PostRollTake {
+    /// Its "Record" step, when it put anything in the session.
+    step: Option<u64>,
+    files: Vec<std::path::PathBuf>,
+}
+
 /// How a record pass ended, as it was at that moment: a punch in its tail is finished on a later
 /// frame, when the transport may be elsewhere.
 struct TakeEnd {
@@ -986,6 +994,7 @@ pub struct SoundApp {
     arm_in_test: Option<ArmInTest>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
+    post_roll_take: Option<PostRollTake>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
     take_unread: bool,
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault
