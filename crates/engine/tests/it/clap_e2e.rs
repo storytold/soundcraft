@@ -241,10 +241,10 @@ fn clips_moved_to_another_track_bring_no_automation_of_a_parameter_the_plugin_th
     }
 }
 
-/// What the other track can't take stays on the old one, unless later clips close up over its time.
+/// A refused parameter stays on the old track. Clips that close up keep the level of both parameters.
 #[test]
 fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not_automate() {
-    for (closes, left) in [(false, Some(1)), (true, Some(0))] {
+    for closes in [false, true] {
         let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
         if closes {
             let s = e.session_mut();
@@ -255,7 +255,12 @@ fn a_clip_shuffled_to_another_track_leaves_behind_what_the_plugin_there_does_not
         let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0})).unwrap();
         assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(1)), "closes up: {closes}");
         assert_eq!(mode_and_gain_points(&e, to, 0), [None, Some(1)], "closes up: {closes}");
-        assert_eq!(mode_and_gain_points(&e, from, 0), [left, Some(0)], "closes up: {closes}");
+        assert_eq!(mode_and_gain_points(&e, from, 0), [Some(1), Some(usize::from(closes))], "closes up: {closes}");
+        let source = e.session().track(from).unwrap();
+        for (id, at) in [("3", if closes { Some(0) } else { Some(500) }), ("7", closes.then_some(0))] {
+            let lane = source.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap();
+            assert_eq!(lane.points.first().map(|p| (p.at, p.value)), at.map(|at| (at, 1.0)), "parameter {id}, closes up: {closes}");
+        }
     }
 }
 
@@ -312,7 +317,7 @@ fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_th
     let track = e.session().track(track).unwrap();
     for id in ["3", "7"] {
         let points = &track.lane(&AutoParam::Plugin { slot: 0, param: id.into() }).unwrap().points;
-        assert_eq!(points.iter().map(|p| p.at).collect::<Vec<_>>(), [1500], "parameter {id}");
+        assert_eq!(points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(), [(0, 1.0), (1500, 1.0)], "parameter {id}");
     }
 }
 

@@ -2018,8 +2018,17 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, tool, view, Options settings, tracks' MIDI
-    /// settings and live input flags (and, during a record pass, the inputs of the audio tracks being recorded).
+    /// Undo or Redo keeps the solo mode in effect: solos the document it restores held outside PFL
+    /// (whose own mode was `restored`) don't come back into PFL, as a switch to PFL clears them.
+    fn keep_pfl_clear(&mut self, restored: Option<soundcraft_mix::ListenMode>) {
+        if cmd::afl_pfl::history_brings_solos_into_pfl(&self.doc, restored) {
+            cmd::afl_pfl::clear_for_pfl(Arc::make_mut(&mut self.doc), restored);
+        }
+    }
+
+    /// Restore the previous document while retaining current edit mode, tool, view, Options and Setup
+    /// settings, tracks' MIDI settings and live input flags (and, during a record pass, the inputs of
+    /// the audio tracks being recorded).
     pub fn undo(&mut self) -> bool {
         self.part_undone_states();
         let Some(mut h) = self.undo.pop() else { return false };
@@ -2033,6 +2042,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2040,6 +2050,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
@@ -2057,8 +2068,9 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode, tool, view, Options settings, tracks' MIDI
-    /// settings and live input flags (and, during a record pass, the inputs of the audio tracks being recorded).
+    /// Restore the next document while retaining current edit mode, tool, view, Options and Setup
+    /// settings, tracks' MIDI settings and live input flags (and, during a record pass, the inputs of
+    /// the audio tracks being recorded).
     pub fn redo(&mut self) -> bool {
         let Some(mut h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
@@ -2067,6 +2079,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2074,6 +2087,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
@@ -2125,11 +2139,12 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands, MIDI Track Offsets and MIDI Real-Time Properties make no undo step,
-    /// so Undo and Redo keep each of these settings as it is now, unless the step itself changed it
-    /// (Create Click Track turns Click on) and it is still as the step left it: then it moves with
-    /// the step. A track's MIDI setting the step changed always moves with it, also when it was set
-    /// since. The step goes from `from` to `to`; `midi_moved` collects the MIDI settings it changed.
+    /// The `options.*` commands, the MIDI and click setup, MIDI Track Offsets and MIDI Real-Time
+    /// Properties make no undo step, so Undo and Redo keep each of these settings as it is now,
+    /// unless the step itself changed it. Then it moves with the step: a track's MIDI settings
+    /// always, the others (Create Click Track turns Click on) only while they are still as the step
+    /// left them. The step goes from `from` to `to`; `midi_moved` collects the tracks' MIDI settings
+    /// it changed.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(

@@ -1352,6 +1352,25 @@ fn swung_notes_stay_swung_after_a_start_trim() {
     }
 }
 
+/// So does the cut that Delete Fades makes at the start of a crossfade's later clip.
+#[test]
+fn swung_notes_stay_swung_after_delete_fades() {
+    for (cut, swung, straight) in [(2 * SIXTEENTH, vec![320], vec![240]), (SIXTEENTH, vec![80, 560], vec![0, 480])] {
+        let (mut e, clip) = swung_two();
+        let s = e.session_mut();
+        let track = s.tracks[0].id;
+        // An earlier clip reaches twice as far into this one as it gives up.
+        s.find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = CLIP_LEN;
+        let before = s.new_clip_id();
+        let earlier = soundcraft_model::Clip::midi(before, "before", CLIP_LEN - 2 * cut * 25, 4 * cut * 25, Default::default());
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.insert(0, earlier);
+        e.execute("edit.fades_delete", &json!({"tracks": [track], "start": 0, "end": 3 * CLIP_LEN})).unwrap();
+        assert_eq!(starts(&mut e, clip, 36), swung, "cut by {cut} ticks");
+        swing(&mut e, clip, 0);
+        assert_eq!(starts(&mut e, clip, 36), straight, "cut by {cut} ticks");
+    }
+}
+
 /// A copy of part of a swung clip has its swing state counted from where the part begins.
 #[test]
 fn a_copy_of_the_end_of_a_swung_clip_stays_swung() {
