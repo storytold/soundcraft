@@ -241,43 +241,7 @@ impl Panel<'_> {
             }
             let end = |edge: bool| if edge { 4 } else { 1 };
             let corners = CornerRadius { nw: end(i == 0), sw: end(i == 0), ne: end(i == last), se: end(i == last) };
-            let fill = match (on, self.lit) {
-                (true, true) => self.color,
-                (true, false) => t.text_dim,
-                _ if resp.hovered() => t.button_hi,
-                _ => t.button,
-            };
-            let face = cell.shrink2(vec2(0.5, 0.0));
-            // The Flat look paints only the chosen key.
-            let flat = self.skin.is_some_and(|skin| skin.flat);
-            if !flat {
-                ui.painter().rect_filled(face, corners, fill);
-            } else if on || resp.hovered() {
-                ui.painter().rect_filled(cell, 4.0, fill);
-            }
-            let number = choice.split(' ').next().filter(|n| n.parse::<u8>().is_ok());
-            let ink = match self.skin {
-                Some(skin) if skin.hardware => skin.key(ui.painter(), face, [on, self.lit], t.text),
-                Some(skin) if skin.flat && !on => t.text,
-                Some(skin) => {
-                    skin.sheen(ui.painter(), face, 2.0);
-                    t.text_on(fill)
-                }
-                None => t.text_on(fill),
-            };
-            self.words(
-                ui,
-                (cell.center(), Align2::CENTER_CENTER),
-                number.unwrap_or(text(choice)),
-                if on { bold(11.0) } else { regular(11.0) },
-                ink,
-                width - 4.0,
-            );
-            if on {
-                // A line under the words: the choice is told by more than its colour.
-                let under = cell.center().x - 6.0..=cell.center().x + 6.0;
-                ui.painter().hline(under, cell.bottom() - 3.0, Stroke::new(1.5, ink));
-            }
+            self.segment_key(ui, (cell, corners), choice, on, resp.hovered());
             if resp.has_focus() {
                 focus_ring(ui.painter(), cell);
             }
@@ -285,6 +249,48 @@ impl Panel<'_> {
         }
         if let Some(x) = picked {
             self.set(ui, p, x);
+        }
+    }
+
+    /// One key of [`Self::segments`] in `cell`, its corners rounded as `corners`.
+    fn segment_key(&self, ui: &Ui, (cell, corners): (Rect, CornerRadius), choice: &str, on: bool, hovered: bool) {
+        let t = Tokens::current();
+        let fill = match (on, self.lit) {
+            (true, true) => self.color,
+            (true, false) => t.text_dim,
+            _ if hovered => t.button_hi,
+            _ => t.button,
+        };
+        let face = cell.shrink2(vec2(0.5, 0.0));
+        // The Flat look paints only the chosen key.
+        let flat = self.skin.is_some_and(|skin| skin.flat);
+        if !flat {
+            ui.painter().rect_filled(face, corners, fill);
+        } else if on || hovered {
+            ui.painter().rect_filled(cell, 4.0, fill);
+        }
+        let number = choice.split(' ').next().filter(|n| n.parse::<u8>().is_ok());
+        let ink = match self.skin {
+            Some(skin) if skin.hardware => skin.key(ui.painter(), face, [on, self.lit], t.text),
+            Some(skin) if skin.flat && !on => t.text,
+            Some(skin) => {
+                skin.sheen(ui.painter(), face, 2.0);
+                t.text_on(fill)
+            }
+            None => t.text_on(fill),
+        };
+        self.words(
+            ui,
+            (cell.center(), Align2::CENTER_CENTER),
+            number.unwrap_or(text(choice)),
+            if on { bold(11.0) } else { regular(11.0) },
+            ink,
+            cell.width() - 4.0,
+        );
+        if on {
+            // A line under the words: the choice is told by more than its colour.
+            let under = cell.center().x - 6.0..=cell.center().x + 6.0;
+            ui.painter().hline(under, cell.bottom() - 3.0, Stroke::new(1.5, ink));
         }
     }
 
