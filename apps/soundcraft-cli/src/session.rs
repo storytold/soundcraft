@@ -7,6 +7,9 @@ use soundcraft_engine::{Engine, EngineError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// The app's autosave folder in its settings folder.
+const AUTOSAVE: &str = "Autosave";
+
 /// Runs one command. Those that play, record or list devices go to `devices`. One only the open
 /// window can carry out (`window.plugin`, say) says it needs the window, rather than that it is
 /// unknown or `{}`.
@@ -49,6 +52,7 @@ fn load_engine(args: &EngineArgs, settings: Option<&Path>, err: &mut dyn Write) 
     let mut e = load_session(args, err)?;
     if let Some(dir) = settings {
         e.set_settings_dir(dir);
+        e.recovery.folder = Some(dir.join(AUTOSAVE));
     }
     Ok(e)
 }
@@ -60,6 +64,7 @@ fn load_engine(args: &EngineArgs, settings: Option<&Path>, err: &mut dyn Write) 
 pub(crate) fn with_user_settings(e: &mut Engine) {
     if let Some(dir) = settings_dir() {
         e.set_settings_dir(&dir);
+        e.recovery.folder = Some(dir.join(AUTOSAVE));
     }
 }
 

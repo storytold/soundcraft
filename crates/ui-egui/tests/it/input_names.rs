@@ -39,6 +39,19 @@ fn every_input_of_every_window_has_a_name() {
                 menus::invoke_menu(h.state_mut(), id, "");
                 assert!(h.state().dialogs.open_name().is_some(), "{id} opened no dialog: {}", h.state().ui.status);
             }
+            // They act on the clip the MIDI Editor shows.
+            "ui.midi_view"
+            | "ui.midi_zoom"
+            | "ui.midi_fit"
+            | "ui.midi_zoom_in"
+            | "ui.midi_zoom_out"
+            | "ui.midi_zoom_in_vertical"
+            | "ui.midi_zoom_out_vertical" => {
+                let app = h.state_mut();
+                app.ui.show_midi_editor = true;
+                app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
+                assert_eq!(app.run(id, json!({})).err(), None, "{id}");
+            }
             _ => assert_eq!(h.state_mut().run(id, json!({})).err(), None, "{id}"),
         }
         h.run_steps(2);

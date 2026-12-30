@@ -5,6 +5,7 @@ use soundcraft_automation::agents::{self, LiveConfig};
 use soundcraft_automation::{ControlTarget, Headless, Remote, mcp::Server};
 use soundcraft_engine::Engine;
 use soundcraft_engine::file_access::{self, AutomationRoots};
+use soundcraft_engine::recovery::Keeper;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -37,7 +38,7 @@ fn setup(args: &McpArgs) -> Result<Setup, CliError> {
 /// The note `--connect` prints: it still works for one release.
 pub(crate) const CONNECT_DEPRECATED: &str = "soundcraft-cli: --connect is deprecated and will be removed in a later release: \
 plain `soundcraft-cli mcp` works in the open SoundCraft window once it lets agents in (without the suite's AI-MCP flag, \
-Preferences › AI Agents › Let AI agents use this window; with it, the ArtCraft Launcher's Settings › AI agents switch)";
+Settings › AI Agents › Let AI agents use this window; with it, the ArtCraft Launcher's Settings › AI agents switch)";
 
 /// The app's autosave folder, which the window looks in for unsaved work when it starts.
 fn autosaves() -> Option<PathBuf> {
@@ -63,6 +64,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
                 // SOUNDCRAFT_CONFIG_DIR names a folder).
                 let mut e = Engine::default();
                 super::session::with_user_settings(&mut e);
+                e.recovery.keeper = Keeper::Commands;
                 Ok(Headless::new(e).with_devices(super::devices::for_mcp(autosaves())))
             }),
         );
@@ -76,6 +78,8 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
         // The marks are read and written per command, under the roots: roots that hold the
         // settings folder keep them, roots that leave it out keep them for this run only.
         super::session::with_user_settings(&mut e);
+        // An agent's session can run for hours: a crash or a closed client must not lose its work.
+        e.recovery.keeper = Keeper::Commands;
         // Confined to the roots, the process can't reach the app's folder.
         let folder = roots.as_ref().map_or_else(autosaves, |r| r.write_folders().next().map(|dir| dir.join("SoundCraft Autosave")));
         let mut h = Headless::new(e).with_devices(super::devices::for_mcp(folder));
