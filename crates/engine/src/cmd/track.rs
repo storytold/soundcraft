@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New...",
             ["Track"],
             Some("Cmd+Shift+N"),
-            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder, name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
+            "{count?: 1, format?: mono|stereo|5.1…, kind?: audio|aux|master|midi|instrument|vca|folder (sums its members through a bus)|basic_folder (only groups them), name?, timebase?: samples|ticks, instrument?: plugin id, rows?: [objects with the same fields] (1–128 tracks total)}",
             always,
             new_track
         ),
@@ -440,13 +440,6 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": ids}))
 }
 
-/// Whether `track.new` (and so the New Tracks dialog) can make a track of this kind. A basic
-/// folder loads, plays its members and saves, but creating one waits for the rest of the
-/// basic-folder feature.
-pub fn can_create_track(kind: TrackKind) -> bool {
-    kind != TrackKind::BasicFolder
-}
-
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
 pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
@@ -454,10 +447,7 @@ pub(super) fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInpu
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
     };
-    if !can_create_track(kind) {
-        return Err(bad("track.new", format!("creating a {} is not supported yet", kind.label())));
-    }
-    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
+    let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument) || kind.is_folder() {
         ChannelFormat::Stereo
     } else {
         ChannelFormat::Mono
