@@ -48,6 +48,10 @@ impl StreamedAudio {
         match self.0 {}
     }
 
+    pub fn playback_error(&self) -> bool {
+        match self.0 {}
+    }
+
     pub fn whole_reads(&self) -> u64 {
         match self.0 {}
     }
