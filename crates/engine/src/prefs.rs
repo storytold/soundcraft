@@ -77,6 +77,7 @@ pub const METERS: &[&str] =
 pub const PREFS: &[Pref] = &[
     // Display
     check("track_numbers_with_hidden", "Track Position Numbers Stay with Hidden Tracks", true),
+    check("opening_animation", "Opening Animation", true),
     check("tool_tips", "Function Tool Tips", true),
     number("tool_tip_delay", "Tool Tip Delay", [0.4, 0.0, 5.0, 0.1], "s"),
     number("edit_length", "Edit Window Default Length", [0.0, 0.0, 36_000.0, 5.0], "s"),

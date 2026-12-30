@@ -74,7 +74,7 @@ jobs:
       LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
       ARTCRAFT_SERVICES_DISPATCH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}
   flatpak-oci:
-    if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
+    if: github.repository == 'storytold/soundcraft' && (github.event_name == 'release' || inputs.flatpak-oci-tag != '')
     permissions:
       contents: read
       packages: write

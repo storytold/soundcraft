@@ -807,8 +807,9 @@ fn a_track_held_by_its_header_is_moved_where_it_is_let_go() {
     // The colour strip, beside the keys, on a menu, and the name.
     for at in [vec2(6.0, 40.0), vec2(60.0, 80.0), vec2(60.0, 48.0), vec2(60.0, 8.0)] {
         let (mut h, id, row) = harness("Kick", "medium", "window.edit");
-        h.state_mut().run("edit.select_none", json!({})).unwrap();
-        h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+        // Every track is selected, as they are when they were just made.
+        let all: Vec<_> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+        h.state_mut().engine.session_mut().edit.selected_tracks = all;
         let before = names(&h);
         let from = pos2(row[0], row[1]) + at;
         let rows = h.state().edit_layout.rows.clone();
@@ -820,7 +821,8 @@ fn a_track_held_by_its_header_is_moved_where_it_is_let_go() {
         assert_eq!(names(&h), before, "{at:?}");
 
         let undo = h.state().engine.undo_history().len();
-        hold_and_move(&mut h, from, 0.5, to);
+        // Drawn away at once or after a while.
+        hold_and_move(&mut h, from, if at.x < 10.0 { 0.0 } else { 0.5 }, to);
         let mut want = before.clone();
         let kick = want.iter().position(|n| n == "Kick").unwrap();
         let name = want.remove(kick);
@@ -833,12 +835,12 @@ fn a_track_held_by_its_header_is_moved_where_it_is_let_go() {
 }
 
 #[test]
-fn keys_and_quick_drags_on_a_header_move_no_track() {
+fn the_keys_of_a_header_move_no_track() {
     let (mut h, id, row) = harness("Kick", "medium", "window.edit");
     let before = names(&h);
     let below = h.state().edit_layout.rows.iter().skip_while(|(t, _)| *t != id.0).nth(2).unwrap().1;
-    // Held on Mute, and drawn off the strip at once.
+    // Held on Mute, and drawn off it at once.
     hold_and_move(&mut h, pos2(row[0] + 91.0, row[1] + 28.0), 1.0, pos2(row[0] + 91.0, below[3] - 2.0));
-    hold_and_move(&mut h, pos2(row[0] + 6.0, row[1] + 40.0), 0.0, pos2(row[0] + 6.0, below[3] - 2.0));
+    hold_and_move(&mut h, pos2(row[0] + 91.0, row[1] + 28.0), 0.0, pos2(row[0] + 91.0, below[3] - 2.0));
     assert_eq!(names(&h), before);
 }

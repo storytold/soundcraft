@@ -1,6 +1,6 @@
 //! The track colour picker: a wheel of hues and saturations with a brightness slider, the palette's swatches and the user's
 //! own colours. It opens beside a track's colour, at the end of its header in the Edit window or on its strip in the Mix
-//! window, and colours the track, or all the selected ones when it is one of them, while the pointer moves.
+//! window, renames the track, and colours the track, or all the selected ones when it is one of them, while the pointer moves.
 
 use crate::SoundApp;
 use crate::localization::text;
@@ -28,6 +28,8 @@ pub(crate) struct Picker {
     color: Hsva,
     /// What is typed as its code, while it is.
     code: Option<String>,
+    /// What is typed as the track's name, while it is.
+    name: Option<String>,
     /// The first track's colour when the picker opened.
     was: [u8; 3],
     /// Counts the gestures: what one does is one undo step.
@@ -60,7 +62,7 @@ pub(crate) fn open(app: &mut SoundApp, ctx: &egui::Context, tracks: Vec<TrackId>
     let gesture = app.track_color.as_ref().map_or(0, |p| p.gesture) + 1;
     // Open already, it stays where it was put, for the next track.
     let new = app.track_color.as_ref().is_none_or(|p| p.viewport != ctx.viewport_id());
-    app.track_color = Some(Picker { tracks, viewport: ctx.viewport_id(), beside, color: hsv(was), code: None, was, gesture, new });
+    app.track_color = Some(Picker { tracks, viewport: ctx.viewport_id(), beside, color: hsv(was), code: None, name: None, was, gesture, new });
 }
 
 /// A click on a track's colour: selects the track as its name does, and, without a key held, opens the picker. A track that is
@@ -87,10 +89,8 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if first.color != p.color.to_srgb() {
         p.color = hsv(first.color);
     }
-    let title = match p.tracks.len() {
-        1 => first.name.clone(),
-        n => crate::localized_format!("{n} tracks", n = n),
-    };
+    let several = p.tracks.len();
+    let title = (several > 1).then(|| crate::localized_format!("{n} tracks take this color", n = several));
     if ctx.input(|i| i.pointer.any_pressed()) {
         p.gesture += 1;
     }
@@ -105,7 +105,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if p.new {
         window = window.current_pos(p.beside.right_top() + vec2(6.0, 0.0));
     }
-    let shown = window.show(ctx, |ui| contents(app, ui, &mut p, &title));
+    let shown = window.show(ctx, |ui| contents(app, ui, &mut p, title.as_deref()));
     crate::panels::escape_window(ctx, &shown, &mut open);
     // The floating windows' Escape is the main window's; the Mix window can have one of its own.
     if ctx.viewport_id() != egui::ViewportId::ROOT && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -117,9 +117,15 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn contents(app: &mut SoundApp, ui: &mut Ui, p: &mut Picker, title: &str) {
+fn contents(app: &mut SoundApp, ui: &mut Ui, p: &mut Picker, title: Option<&str>) {
     ui.set_width(PALETTE_COLUMNS as f32 * (SWATCH + GAP) - GAP);
-    ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate());
+    // The track that was clicked is the one renamed, also when others take the colour with it.
+    if let Some((track, name)) = p.tracks.first().and_then(|t| Some((*t, app.engine.session().track(*t)?.name.clone()))) {
+        name_field(app, ui, &mut p.name, track, &name);
+    }
+    if let Some(title) = title {
+        ui.add(egui::Label::new(egui::RichText::new(title).small()).truncate());
+    }
     ui.horizontal(|ui| {
         if wheel(ui, &mut p.color) {
             paint(app, p);
@@ -134,6 +140,28 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, p: &mut Picker, title: &str) {
     }
     ui.add_space(4.0);
     own_colors(app, ui, p);
+}
+
+/// The track's name, written over to rename it: Enter or a click elsewhere takes it, Escape leaves it.
+fn name_field(app: &mut SoundApp, ui: &mut Ui, typed: &mut Option<String>, track: TrackId, name: &str) {
+    ui.horizontal(|ui| {
+        let label = ui.label(text("Name"));
+        let mut shown = typed.clone().unwrap_or_else(|| name.to_owned());
+        let field = ui.add(egui::TextEdit::singleline(&mut shown).desired_width(ui.available_width() - 8.0)).labelled_by(label.id);
+        if field.changed() {
+            *typed = Some(shown);
+        }
+        if field.lost_focus() {
+            let left = ui.input(|i| i.key_pressed(Key::Escape));
+            if let Some(new) = typed.take()
+                && !left
+                && !new.trim().is_empty()
+                && new.trim() != name
+            {
+                let _ = app.run("track.rename", json!({"track": track.0, "name": new.trim()}));
+            }
+        }
+    });
 }
 
 /// Colours the tracks as the picker is.

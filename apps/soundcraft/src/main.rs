@@ -444,6 +444,10 @@ fn main() -> eframe::Result {
     {
         std::process::exit(code);
     }
+    // A copy of this program that puts an update of the app in place.
+    if let Some(code) = soundcraft_ui_egui::app_update::finish(&helper_args) {
+        std::process::exit(code);
+    }
     soundcraft_engine::register_plugin_ui_thread();
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // The compiled identity, so About and diagnostics report the Nightly feed version verbatim.
@@ -642,7 +646,12 @@ fn main() -> eframe::Result {
         {
             app.services.at_exit = Some(Box::new(finish_at_exit));
         }
-        app.ui.show_dashboard = app.ui.dashboard_at_start && files.is_empty() && app.engine.path.is_none() && app.leftovers.is_empty();
+        app.report_update();
+        let nothing_to_open = files.is_empty() && app.engine.path.is_none() && app.leftovers.is_empty();
+        app.ui.show_dashboard = app.ui.dashboard_at_start && nothing_to_open;
+        if nothing_to_open {
+            app.play_opening();
+        }
         for f in &files {
             dialogs::open_path(&mut app, f);
         }

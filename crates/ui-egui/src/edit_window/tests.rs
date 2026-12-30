@@ -2928,8 +2928,7 @@ fn dragging_a_name_plate_down_drops_it_where_released() {
     let mut h = harness(4);
     let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
     let before = order(&h);
-    // `track.new` selects the tracks it makes, and a selected plate brings the whole selection.
-    h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0]];
+    // `track.new` selects the tracks it makes: only the one that is taken moves.
     let grab = row(&h, 0).min + vec2(40.0, 12.0);
     let release = pos2(grab.x, row(&h, 2).min.y);
     drag(&mut h, grab, release);
@@ -2938,13 +2937,14 @@ fn dragging_a_name_plate_down_drops_it_where_released() {
 }
 
 #[test]
-fn dragging_a_selected_name_plate_brings_the_selection_in_order() {
+fn dragging_a_selected_name_plate_with_ctrl_brings_the_selection_in_order() {
     let mut h = harness(4);
     let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
     let before = order(&h);
     h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0], before[1]];
     let grab = row(&h, 0).min + vec2(40.0, 12.0);
     let release = pos2(grab.x, row(&h, 3).min.y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
     drag(&mut h, grab, release);
     let want: Vec<TrackId> = [2, 0, 1, 3].iter().map(|&i| before[i]).collect();
     assert_eq!(order(&h), want);

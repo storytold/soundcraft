@@ -326,6 +326,7 @@ fn holding_past_each_track_view_edge_scrolls_and_drops_once() {
             let (view, before) = r.visible_rows(surface);
             assert!(before.len() >= 5, "{surface:?}: {before:?}");
             let (track, grab) = before[if down { 0 } else { before.len() - 1 }];
+            // Selected with another, it is still taken alone.
             let selection = [track, before[before.len() / 2].0];
             r.app.run("edit.select", json!({"tracks": selection})).unwrap();
             r.frame(vec![]);

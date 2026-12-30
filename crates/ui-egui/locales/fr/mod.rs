@@ -1930,6 +1930,22 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "these clips have no kept performance: they are as they were played" => {
             "ces clips n'ont pas d'interprétation gardée : ils sont tels qu'ils ont été joués"
         }
+        "{n} tracks take this color" => "{n} pistes prennent cette couleur",
+        "Opening Animation" => "Animation d'ouverture",
+        "Looking for updates on GitHub…" => "Recherche des mises à jour sur GitHub…",
+        "Orion-Studio is up to date." => "Orion-Studio est à jour.",
+        "Check Again" => "Rechercher à nouveau",
+        "The update failed: {reason}" => "La mise à jour a échoué : {reason}",
+        "Try Again" => "Réessayer",
+        "Download and Install" => "Télécharger et installer",
+        "This copy isn't replaced by itself: download the new one from its page." => {
+            "Cette copie ne se remplace pas toute seule : téléchargez la nouvelle depuis sa page."
+        }
+        "Open the Download Page" => "Ouvrir la page de téléchargement",
+        "The update is installed when Orion-Studio closes." => "La mise à jour s'installe à la fermeture d'Orion-Studio.",
+        "Restart Now" => "Redémarrer maintenant",
+        "Version {version} is available" => "La version {version} est disponible",
+        "Orion-Studio was updated to version {version}" => "Orion-Studio a été mis à jour en version {version}",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
@@ -5678,4 +5694,12 @@ error_templates! {
     "a Windows security policy blocked it, such as Smart App Control. Look for a newer, signed version." => "une règle de sécurité de Windows l'a bloqué, comme Smart App Control. Cherchez une version plus récente et signée.",
     "a Windows component it needs is missing, often an older Microsoft Visual C++ Redistributable (2005 or 2008). Install that, then retry it." => "il manque un composant Windows, souvent un ancien Microsoft Visual C++ Redistributable (2005 ou 2008). Installez-le, puis réessayez.",
     "the plug-in could not be loaded: {why}" => "le plug-in n'a pas pu être chargé : {why}",
+    "GitHub was asked too often: try again in an hour" => "GitHub a reçu trop de demandes : réessayez dans une heure",
+    "the Orion-Studio repository can't be read on GitHub" => "le dépôt d'Orion-Studio n'est pas accessible sur GitHub",
+    "Orion-Studio was still running" => "Orion-Studio était encore ouvert",
+    "the downloaded file was changed" => "le fichier téléchargé a été modifié",
+    "GitHub refused the request (HTTP {status})" => "GitHub a refusé la demande (HTTP {status})",
+    "couldn't reach GitHub ({why})" => "GitHub est injoignable ({why})",
+    "couldn't reach {host} ({why})" => "{host} est injoignable ({why})",
+    "the download doesn't match its published checksum, so it wasn't installed" => "le fichier téléchargé ne correspond pas à la somme publiée : il n'a pas été installé",
 }

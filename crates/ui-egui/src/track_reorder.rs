@@ -4,7 +4,7 @@ use serde_json::json;
 use soundcraft_model::TrackId;
 
 /// Stroke width of the line that marks the drop gap.
-pub const DROP_MARKER_WIDTH: f32 = 2.0;
+pub const DROP_MARKER_WIDTH: f32 = 3.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
@@ -32,12 +32,14 @@ struct TrackDrag {
     focused: bool,
     /// Where the button went down: let go there, the track stays.
     from: Option<Pos2>,
+    /// Ctrl was held: the whole selection comes along.
+    selection: bool,
 }
 
 impl TrackDrag {
     fn new(app: &SoundApp, ctx: &Context, track: TrackId, view: View) -> TrackDrag {
-        let (focused, from) = ctx.input(|i| (i.focused, i.pointer.press_origin()));
-        TrackDrag { track, view, viewport_id: ctx.viewport_id(), document: app.doc_epoch, focused, from }
+        let (focused, from, selection) = ctx.input(|i| (i.focused, i.pointer.press_origin(), i.modifiers.command));
+        TrackDrag { track, view, viewport_id: ctx.viewport_id(), document: app.doc_epoch, focused, from, selection }
     }
 }
 
@@ -52,31 +54,32 @@ pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: V
     }
 }
 
-/// Picks `track` up when the button is held on `head`, its header or strip, but not on `keys`, nor on a control that is dragged itself.
-/// `own` is the name plate, which picks it up as well.
+/// Picks `track` up when the button is pressed on `head`, its header or strip, and drawn away or held: not on `keys`, nor on
+/// a control that is dragged itself. `own` is the name plate, which picks it up as well.
 pub(crate) fn begin_held(app: &SoundApp, ui: &Ui, track: TrackId, view: View, head: Rect, keys: Rect, own: egui::Id) {
     let ctx = ui.ctx();
-    let Some((from, since)) = ui.input(|i| {
+    let Some((from, since, still)) = ui.input(|i| {
         let p = &i.pointer;
         let (from, since) = (p.press_origin()?, p.press_start_time()?);
-        let still = p.primary_down() && !p.secondary_down() && p.latest_pos().is_some_and(|at| at.distance(from) <= STILL);
-        (still && !i.modifiers.any()).then_some((from, i.time - since))
+        let still = p.latest_pos().is_some_and(|at| at.distance(from) <= STILL);
+        (p.primary_down() && !p.secondary_down()).then_some((from, i.time - since, still))
     }) else {
         return;
     };
     let on_head = head.intersect(ui.clip_rect()).contains(from) && !keys.contains(from) && ctx.layer_id_at(from) == Some(ui.layer_id());
-    if !on_head || DragAndDrop::has_any_payload(ctx) {
+    // A drag that began in the Edit window goes on over the mixer's strips when the windows change.
+    if !on_head || app.gesture.is_some() || DragAndDrop::has_any_payload(ctx) {
         return;
     }
-    let under: Vec<egui::Id> = ctx.interaction_snapshot(|s| s.contains_pointer.iter().copied().collect());
+    // By where the button went down: the pointer may be anywhere by now.
     let dragged_itself = ctx.viewport(|v| {
-        let control = |id: &egui::Id| v.prev_pass.widgets.get(*id).is_some_and(|w| w.sense.senses_drag() && head.expand(3.0).contains_rect(w.rect));
-        under.iter().any(|id| *id != own && control(id))
+        let mut under = v.prev_pass.widgets.get_layer(ui.layer_id()).filter(|w| w.interact_rect.contains(from) && w.id != own);
+        under.any(|w| w.enabled && w.sense.senses_drag() && head.expand(3.0).contains_rect(w.rect))
     });
     if dragged_itself {
         return;
     }
-    if since >= HOLD_SECONDS {
+    if !still || since >= HOLD_SECONDS {
         DragAndDrop::set_payload(ctx, TrackDrag::new(app, ctx, track, view));
         ctx.request_repaint();
     } else {
@@ -84,10 +87,28 @@ pub(crate) fn begin_held(app: &SoundApp, ui: &Ui, track: TrackId, view: View, he
     }
 }
 
+/// The tracks in the hand: the one that was taken, or with Ctrl the whole selection when it is part of it. New tracks and
+/// the members of a group are selected together, and taking them all along would leave them in the same order.
+fn in_hand(app: &SoundApp, drag: &TrackDrag) -> Vec<TrackId> {
+    if drag.selection { soundcraft_engine::folders::dragged_tracks(app.engine.session(), drag.track) } else { vec![drag.track] }
+}
+
 /// Whether `track` is among those in the hand in `view`.
 pub(crate) fn is_held(app: &SoundApp, ctx: &Context, track: TrackId, view: View) -> bool {
-    DragAndDrop::payload::<TrackDrag>(ctx)
-        .is_some_and(|d| d.view == view && soundcraft_engine::folders::dragged_tracks(app.engine.session(), d.track).contains(&track))
+    DragAndDrop::payload::<TrackDrag>(ctx).is_some_and(|d| d.view == view && in_hand(app, &d).contains(&track))
+}
+
+/// The names of the tracks in the hand, beside the pointer.
+fn draw_names(app: &SoundApp, ctx: &Context, drag: &TrackDrag) {
+    let Some(at) = ctx.pointer_latest_pos() else { return };
+    let t = Tokens::current();
+    let s = app.engine.session();
+    let names: Vec<&str> = in_hand(app, drag).iter().filter_map(|id| s.track(*id)).map(|t| t.name.as_str()).collect();
+    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, egui::Id::unique("track_reorder_name")));
+    let text = painter.layout_no_wrap(format!("\u{2022} {}", names.join(", ")), crate::theme::bold(12.0), t.text);
+    let r = Rect::from_min_size(at + egui::vec2(14.0, 12.0), text.size() + egui::vec2(12.0, 6.0));
+    painter.rect(r, 3.0, t.panel_bg2, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    painter.galley(r.min + egui::vec2(6.0, 3.0), text, t.text);
 }
 
 /// The view owns the drag after its source row scrolls away. Preview folder bodies and gap markers
@@ -151,7 +172,7 @@ pub(crate) fn update(
             }
         });
         let needs_moving = folder_target.is_some() || released;
-        let moving = needs_moving.then(|| soundcraft_engine::folders::dragged_tracks(s, drag.track));
+        let moving = needs_moving.then(|| in_hand(app, &drag));
         let invalid = folder_target.as_ref().is_some_and(|(target, _)| {
             moving.as_ref().is_some_and(|roots| roots.iter().any(|root| *root == *target || soundcraft_engine::folders::is_inside(s, *target, *root)))
         });
@@ -170,7 +191,7 @@ pub(crate) fn update(
     if released {
         DragAndDrop::clear_payload(ctx);
         // The engine moves a folder with its members and sets membership from the drop position, and
-        // a selected track brings the rest of the selection. `drop_index` leaves the dragged row where
+        // the selection comes along with Ctrl. `drop_index` leaves the dragged row where
         // it is when dropped in the gap just above it. The one just below lands before the next listed
         // row, which takes a folder's last member out of the folder (a closed folder's hidden members
         // move with it, so it can't land after them).
@@ -192,6 +213,7 @@ pub(crate) fn update(
 
     let line = marker.clamp(viewport.min.y + 1.0, viewport.max.y - 1.0);
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    draw_names(app, ctx, &drag);
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker"))).with_clip_rect(seen);
     if !invalid_folder {
         if let Some((_, rect)) = folder_target {
@@ -237,7 +259,7 @@ mod tests {
         ctx.run_ui(input(vec![Event::PointerMoved(release), button(true)]), |ui| {
             DragAndDrop::set_payload(
                 ui.ctx(),
-                TrackDrag { track, view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false, from: None },
+                TrackDrag { track, view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false, from: None, selection: true },
             );
         })
         .textures_delta
@@ -296,6 +318,7 @@ mod tests {
                     document: app.doc_epoch,
                     focused: false,
                     from: None,
+                    selection: false,
                 },
             );
         })
@@ -354,7 +377,15 @@ mod tests {
         ctx.run_ui(input(true), |ui| {
             DragAndDrop::set_payload(
                 ui.ctx(),
-                TrackDrag { track: before[0], view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false, from: None },
+                TrackDrag {
+                    track: before[0],
+                    view,
+                    viewport_id: ViewportId::ROOT,
+                    document: app.doc_epoch,
+                    focused: false,
+                    from: None,
+                    selection: false,
+                },
             );
         })
         .textures_delta

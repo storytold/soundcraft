@@ -160,3 +160,25 @@ fn the_bands_of_a_mix_strip_open_it_too() {
     h.run_steps(3);
     assert_ne!(colors(&h)[1], OLD);
 }
+
+#[test]
+fn the_window_renames_the_track_that_was_clicked() {
+    let mut h = harness("window.edit");
+    let at = strip(&h, 1);
+    click(&mut h, at);
+    h.run_steps(3);
+    let id = h.state().engine.session().tracks[1].id;
+    let field = h.get_by_role_and_label(Role::TextInput, "Name");
+    field.focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::TextInput, "Name").type_text("Voix");
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().track(id).unwrap().name, "Voix");
+    h.get_by_role_and_label(Role::ColorWell, "Color wheel");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_ne!(h.state().engine.session().track(id).unwrap().name, "Voix", "one undo step");
+}

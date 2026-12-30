@@ -64,6 +64,7 @@ impl SoundApp {
     /// Starts the helper of an update that waits for the app to close. Call it when the exit is certain.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_pending_update(&mut self) {
+        crate::app_update::start_pending(self);
         if self.updates_rt.enabled() {
             self.updates_rt.updater.start_pending_update();
         }

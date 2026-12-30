@@ -313,6 +313,7 @@ const DISPLAY: &[Section] = &[
         title: "Basics",
         controls: &[
             Control::Pref("track_numbers_with_hidden"),
+            Control::Pref("opening_animation"),
             Control::Pref("tool_tips"),
             Control::Pref("tool_tip_delay"),
             Control::Pref("edit_length"),

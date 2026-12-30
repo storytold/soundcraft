@@ -16,6 +16,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 #[cfg(not(target_arch = "wasm32"))]
 mod aaf_export;
 pub mod aaf_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod app_update;
 pub mod appearance;
 mod ara;
 pub mod audio_advice;
@@ -38,6 +40,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod input_quantize;
+mod intro;
 pub mod keymap;
 mod knob;
 pub mod level_panels;
@@ -1229,6 +1232,9 @@ pub struct SoundApp {
     pub(crate) surface: surface::Surface,
     pub(crate) peripherals: peripherals::Peripherals,
     pub(crate) click_window: bool,
+    pub(crate) intro: Option<intro::Intro>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) app_update: app_update::AppUpdate,
     /// Window › Transcript.
     pub(crate) transcript: transcript_window::TranscriptWindow,
     /// Export AAF/OMF.

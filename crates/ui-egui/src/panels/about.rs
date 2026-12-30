@@ -15,6 +15,8 @@ pub(super) fn about(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(egui::RichText::new("Orion-Studio").font(bold(22.0)));
             ui.label(crate::localized_format!("Version {}", crate::build_version()));
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::app_update::section(app, ui);
         });
     super::escape::window(ctx, &shown, &mut open);
     app.ui.show_about = open;

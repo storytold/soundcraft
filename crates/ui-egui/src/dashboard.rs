@@ -48,7 +48,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// The picture `width` points wide, at the screen's own resolution, made once for each width.
-fn picture(p: &Painter, name: &'static str, file: &[u8], width: f32) -> Option<TextureId> {
+pub(crate) fn picture(p: &Painter, name: &'static str, file: &[u8], width: f32) -> Option<TextureId> {
     let px = (width * p.pixels_per_point()).round().clamp(1.0, 4096.0) as u32;
     let id = egui::Id::unique(("dashboard picture", name, px));
     if let Some(made) = p.ctx().data(|d| d.get_temp::<Option<TextureHandle>>(id)) {

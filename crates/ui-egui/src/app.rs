@@ -253,6 +253,9 @@ impl SoundApp {
             surface: Default::default(),
             peripherals: Default::default(),
             click_window: false,
+            intro: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            app_update: Default::default(),
             fader_selection: Default::default(),
             transcript: Default::default(),
             held_solo: None,
@@ -333,6 +336,17 @@ impl SoundApp {
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
         }
+    }
+
+    /// Says what the last update of the app came to, at the first start after it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn report_update(&mut self) {
+        crate::app_update::report(self);
+    }
+
+    /// Plays the opening animation, for a start with no session to open.
+    pub fn play_opening(&mut self) {
+        crate::intro::start(self);
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
@@ -664,6 +678,7 @@ impl SoundApp {
         // `DragValue` and text completion), so checking afterwards would see them missing, leave
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
+        crate::intro::take_input(self, &ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
@@ -736,6 +751,7 @@ impl SoundApp {
         crate::ara::window(self, &ctx);
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
+        crate::intro::show(self, &ctx);
         self.run_framework_dialogs(ui);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // Last of the windows: a text field focused anywhere in this pass keeps the next Escape.

@@ -1,0 +1,44 @@
+# Publie une version d'Orion-Studio pour Windows quand une étiquette v1.2.3 est envoyée. Voir docs/mises-a-jour.md.
+name: Publier Orion-Studio
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: orion-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository != 'storytold/soundcraft'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TAG: ${{ github.ref_name }}
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      SOUNDCRAFT_BUILD_CHANNEL: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Construire et ranger dans un zip
+        run: ./packaging/windows/orion.ps1 -Version $env:TAG.TrimStart('v')
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = (Get-ChildItem dist/release/Orion-Studio-*-windows-x64.zip).FullName
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $zip --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG $zip --verify-tag --title "Orion-Studio $env:TAG" --generate-notes --repo $env:GITHUB_REPOSITORY
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'la publication a échoué' }
