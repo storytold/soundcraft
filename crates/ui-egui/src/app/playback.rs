@@ -118,6 +118,11 @@ fn cancelled_take_report(looped: bool, left: &[String], plan_cleared: bool) -> (
 /// The status line in Record Ready.
 const RECORD_READY: &str = "Record Ready: press Play or Space to record. Record again or Stop cancels.";
 
+/// The status line when Half-Speed is refused in Record Ready, as the command's error shows it.
+fn half_speed_refused() -> String {
+    crate::localization::error_text(&soundcraft_engine::EngineError::Unsupported(soundcraft_engine::HALF_SPEED_RECORD_REFUSED.into()).to_string())
+}
+
 /// The status line while a file is listened to.
 fn previewing(path: &std::path::Path) -> String {
     crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
@@ -550,7 +555,7 @@ impl SoundApp {
             return;
         }
         log::info!("Record Ready off ({})", std::panic::Location::caller());
-        if self.ui.status == crate::localization::text(RECORD_READY) {
+        if self.ui.status == crate::localization::text(RECORD_READY) || self.ui.status == half_speed_refused() {
             self.ui.status.clear();
         }
     }
@@ -560,7 +565,7 @@ impl SoundApp {
     /// document's loss does not join a loss of the new one.
     fn forget_record_ready(&mut self) {
         self.record_ready_lost = None;
-        if self.ui.status == crate::localization::text(RECORD_READY) {
+        if self.ui.status == crate::localization::text(RECORD_READY) || self.ui.status == half_speed_refused() {
             self.ui.status.clear();
         }
     }
@@ -575,7 +580,7 @@ impl SoundApp {
     }
 
     /// A gesture in Record Ready that does not record (Record again, Stop, Pause, Play Edit, Play
-    /// Timeline, Half-Speed): leave it and say so (`why` is the status line).
+    /// Timeline): leave it and say so (`why` is the status line).
     #[track_caller]
     fn disarm_record_ready(&mut self, why: &'static str) {
         if self.record_ready() {
@@ -2765,8 +2770,11 @@ impl SoundApp {
                     let end = (!sel.is_empty()).then_some(sel.end);
                     self.start_play(sel.start, end, None);
                 }
+                // A pass cannot record at half speed yet: Record Ready stays for Play, and says so (as
+                // `transport.half_speed` does once Record Ready is on; this one was queued after a
+                // Record button in the same batch).
+                TransportRequest::HalfSpeed if self.record_ready() => self.ui.status = half_speed_refused(),
                 TransportRequest::HalfSpeed => {
-                    self.disarm_record_ready("Record Ready off: Half-Speed Playback does not record.");
                     // The take ends before the speed changes: it was played at the earlier one.
                     self.end_pass_before_starting_over();
                     // A punch in its tail was played at the earlier speed too.
@@ -8579,7 +8587,6 @@ mod tests {
             ("pause", "Pause was pressed"),
             ("transport.play_selection", "Play Edit"),
             ("edit.play_timeline", "Play Timeline"),
-            ("transport.half_speed", "Half-Speed Playback"),
         ] {
             let mut app = in_record_ready("audio");
             if cmd == "pause" {
@@ -8591,6 +8598,17 @@ mod tests {
             assert!(!app.record_ready() && !app.engine.transport.recording);
             assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains(says), "{cmd}: {:?}", app.ui.status);
         }
+    }
+
+    /// Record Ready and Half-Speed queued in one batch (the command could not refuse it yet):
+    /// Half-Speed is still refused, Record Ready stays and nothing plays.
+    #[test]
+    fn half_speed_queued_with_record_ready_in_one_batch_is_refused() {
+        let mut app = armed_track("instrument");
+        app.engine.transport_requests.extend([TransportRequest::RecordReady, TransportRequest::HalfSpeed]);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(app.ui.status, half_speed_refused());
     }
 
     /// Replacing the session ends Record Ready: its text and a pending cancellation go with it.

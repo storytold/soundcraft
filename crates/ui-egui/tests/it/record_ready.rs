@@ -197,3 +197,24 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
         assert_eq!(selected(&h), [false, false], "{os:?}");
     }
 }
+
+#[test]
+fn half_speed_in_record_ready_keeps_it_and_says_half_speed_recording_is_not_available() {
+    for start in ["command", "key"] {
+        let mut h = armed();
+        click(&mut h, "transport.record_ready");
+        if start == "key" {
+            key(&mut h, Key::Space, Modifiers::SHIFT);
+        } else {
+            let refused = h.state_mut().run("transport.half_speed", json!({}));
+            assert!(refused.as_ref().is_err_and(|e| e.contains("half-speed recording is not available")), "scripts see the refusal: {refused:?}");
+            h.run_steps(2);
+        }
+        assert_eq!(state(&mut h), (true, false, false), "{start}: nothing plays or records, Record Ready stays");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("half-speed recording is not available") && status.contains("Record again or Stop cancels"), "{start}: {status}");
+        click(&mut h, "transport.play");
+        assert_eq!(state(&mut h), (false, true, true), "{start}: Play still records");
+        assert!(!h.state().ui.status.contains("half-speed"), "{start}: the message goes with Record Ready: {}", h.state().ui.status);
+    }
+}

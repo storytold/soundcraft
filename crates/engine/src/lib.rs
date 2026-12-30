@@ -188,6 +188,11 @@ pub(crate) fn keeps_input_in_pass(track: &soundcraft_model::Track) -> bool {
     track.mixer.record_arm && track.kind.has_playlist() && !track.kind.is_midi()
 }
 
+/// Why `transport.half_speed` is refused in Record Ready: the pass would record at half speed,
+/// which is not available yet. Record Ready stays on.
+pub const HALF_SPEED_RECORD_REFUSED: &str =
+    "half-speed recording is not available yet. Record Ready stays on: press Play or Space to record at normal speed; Record again or Stop cancels.";
+
 /// Requests for the transport/audio engine, drained by the host app each frame.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum TransportRequest {
@@ -2542,6 +2547,8 @@ impl Engine {
             R::TogglePlay if !playing && ready => (true, false, true),
             R::TogglePlay if !playing => (false, false, true),
             R::Stop | R::Pause | R::TogglePlay | R::ResetSession => (false, false, false),
+            // Refused in Record Ready, which stays on (the host refuses one queued after a Record button).
+            R::HalfSpeed if ready && !playing => (recording, ready, playing),
             // These play without recording: they end Record Ready.
             R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => (recording, false, true),
             // Destructive Record refuses to cancel, so that take goes on.
