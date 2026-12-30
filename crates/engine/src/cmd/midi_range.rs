@@ -188,8 +188,8 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     let returning: Vec<CtrlEvent> =
         seq.ctrls.iter().filter(|c| c.tick >= end.max(length) && c.tick - back < length && needs_release(c)).copied().collect();
     for r in in_force(&returning) {
-        // One only: an event of the clip's own can be on that tick with the same value.
-        if let Some(copy) = seq.ctrls.iter().position(|c| *c == CtrlEvent { tick: length - 1, ..r }) {
+        // One only, the last: an event of the clip's own can be on that tick with the same value, and the copy is after it.
+        if let Some(copy) = seq.ctrls.iter().rposition(|c| *c == CtrlEvent { tick: length - 1, ..r }) {
             seq.ctrls.remove(copy);
         }
     }
@@ -428,13 +428,13 @@ mod tests {
                 let (mut e, clip) = clip_with(&[]);
                 let length = clip_ticks(&e, ClipId(clip));
                 let at = from_end.map_or(0, |t| length - t);
-                // The first gap puts the first event on the last tick, beside the copy of the last one.
-                let before: Vec<_> = [(length - 961, 0), (length - 150, 100), (length - 50, 0)]
+                // The first gap puts the first two events on the last tick, before the copy of the last one.
+                let before: Vec<_> = [(length - 961, 0), (length - 961, 100), (length - 150, 100), (length - 50, 0)]
                     .map(|(tick, value)| CtrlEvent { tick, channel: 0, kind, value })
                     .to_vec();
                 seq(&mut e, clip).ctrls = before.clone();
                 e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": at, "length_ticks": 960})).unwrap();
-                assert_eq!(seq(&mut e, clip).ctrls.len(), 4, "the insert makes a copy");
+                assert_eq!(seq(&mut e, clip).ctrls.len(), 5, "the insert makes a copy");
                 e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": at, "end_ticks": at + 960, "shift": true})).unwrap();
                 assert_eq!(seq(&mut e, clip).ctrls, before, "{kind:?}, gap at {at}");
             }
