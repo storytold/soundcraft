@@ -1068,6 +1068,12 @@ impl MidiFeed {
         self.set_heard_begin(self.pass_begin.load(Ordering::Acquire), at);
     }
 
+    /// For tests of the UI: [`Self::pass_start`].
+    #[doc(hidden)]
+    pub fn pass_start_for_test(&self) -> Option<Samples> {
+        self.pass_start()
+    }
+
     /// Audio thread: where the transport starts for the pass last begun; `None` when it was
     /// running already.
     pub(crate) fn pass_start(&self) -> Option<Samples> {

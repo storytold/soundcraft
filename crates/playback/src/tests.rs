@@ -6165,6 +6165,51 @@ fn a_note_played_after_a_punch_on_the_fly_is_not_placed_before_the_press() {
     }
 }
 
+/// Keys played after a punch on the fly whose Locate the audio thread has not read yet, and
+/// before the callback that reads both: the callback takes them in before it reads the commands,
+/// with the playhead from before the move. The UI begins such a pass at the Locate
+/// (`begin_pass_from`), so they go to where playback goes, the MIDI take's start, and none is left
+/// before that start, where the take would drop it. Once the pass runs, keys go where they are
+/// heard again. Also when a callback took the Locate just before the pass was begun.
+#[test]
+fn keys_played_before_the_callback_that_reads_a_locate_and_a_punch_go_to_the_locate() {
+    for (from, to, locate_read_first) in [(100_000, 480_000, false), (480_000, 479_800, false), (100_000, 480_000, true)] {
+        let what = format!("{from} -> {to}, Locate read first: {locate_read_first}");
+        let (mut st, tx, feed, ..) = keyboard_session();
+        st.shared.output_latency.observe(Some(std::time::Duration::from_micros(10_000)), 480, 48_000);
+        tx.send(Cmd::Play { id: 0, from, end: None, looped: None }).unwrap();
+        let mut out = vec![0.0f32; 2048];
+        feed.set_clock(0);
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        feed.set_clock(40_000);
+        tx.send(Cmd::Locate(to)).unwrap();
+        if locate_read_first {
+            st.fill(&mut out, 2);
+        }
+        feed.begin_pass_from(to);
+        feed.set_clock(41_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        feed.set_clock(42_000);
+        feed.receive(0, &[0x80, 60, 0]);
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        feed.set_clock(43_000);
+        st.fill(&mut out, 2);
+        assert_eq!(feed.heard_at_begin(), Some(to), "{what}: the MIDI take starts at the Locate");
+        // A key played once the pass runs.
+        feed.set_clock(60_000);
+        feed.receive(0, &[0x90, 62, 100]);
+        feed.set_clock(66_000);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let at = |status, key| rec.iter().find(|e| e.status == status && e.data1 == key).map(|e| e.at);
+        assert_eq!((at(0x90, 60), at(0x80, 60)), (Some(to), Some(to)), "{what}: the keys before the callback are at the take start");
+        let later = at(0x90, 62);
+        assert!(later.is_some_and(|at| at > to), "{what}: a key played as the pass runs goes where it was heard: {later:?}");
+    }
+}
+
 /// A Locate (or a Play) and a punch on the fly sent before one and the same callback: the
 /// callback takes the MIDI in before it reads them, with the playhead from before the move. The
 /// pass was begun as the transport was sent to the new place, and its MIDI take starts there, not

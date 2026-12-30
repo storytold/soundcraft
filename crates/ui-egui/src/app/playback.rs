@@ -647,12 +647,24 @@ impl SoundApp {
         };
         self.say_refused_takes(&refused, from_input);
         if !from_stop {
-            self.begin_midi_take(None);
+            self.begin_midi_take(self.pending_move());
         } else if self.is_playing() {
             // Asked for again by `poll_arming` after Play started the transport during the wait.
             self.stop_for_pass_from_stop();
         }
         self.begin_recording(takes, armed_at, asked, from_stop);
+    }
+
+    /// Where a Play or Locate goes that the audio engine has not taken yet (the loop start for one to
+    /// the loop's end, as the engine goes round there). A punch on the fly begins its MIDI take
+    /// there: what is played before the engine takes the move is placed where playback goes, not
+    /// before it at the place it leaves.
+    fn pending_move(&self) -> Option<Samples> {
+        let at = self.player.as_ref()?.moving_to()?;
+        Some(match self.play_loop {
+            Some(l) if at >= l.end => l.start,
+            _ => at,
+        })
     }
 
     /// Say which record-enabled tracks a pass leaves out (`refused`, see `refused_takes`), keeping
@@ -728,7 +740,7 @@ impl SoundApp {
             Ok(soundcraft_playback::record::Armed::At(at)) => {
                 self.signal.new_take();
                 if !waiting.from_stop {
-                    self.begin_midi_take(None);
+                    self.begin_midi_take(self.pending_move());
                 } else if self.is_playing() {
                     self.stop_for_pass_from_stop();
                 }
@@ -8367,6 +8379,27 @@ mod tests {
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!((clips[0].start, clips[0].end()), (48_000, 96_000), "the take covers the whole punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// Locate and Record in one frame while playing, before the audio engine has taken the Locate:
+    /// the MIDI pass is begun at the Locate, where the engine places what is played until it reads
+    /// both, not at the place playback leaves.
+    #[test]
+    fn a_punch_on_the_fly_with_a_locate_not_yet_taken_begins_its_midi_at_the_locate() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"kind": "midi"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys], "value": true})).unwrap();
+        // No callback runs: what the player is asked stays untaken.
+        let (_answer, answered) = std::sync::mpsc::channel();
+        app.player = Some(soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
+        app.start_play(100_000, None, None);
+        app.engine.transport_requests.push(TransportRequest::Locate(50_000));
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        assert_eq!(app.midi_inputs.as_ref().unwrap().feed().pass_start_for_test(), Some(50_000));
     }
 
     /// Playback that ended by itself while a punch on the fly waited to be armed: the pass is

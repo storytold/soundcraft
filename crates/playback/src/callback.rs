@@ -808,7 +808,10 @@ impl AudioState {
                     self.midi_waiting = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
-                        if feed.begin_pending() {
+                        // A pass begun from a place waits for the transport to start there, unless it
+                        // runs already: a punch on the fly the UI began at a Play or Locate read
+                        // ahead of this command starts here.
+                        if feed.begin_pending() && !self.playing {
                             self.midi_waiting = feed.pass_start();
                             self.midi_started_at = self.midi_waiting;
                         }
@@ -1433,7 +1436,9 @@ impl AudioState {
         // until the transport moves.
         let begin = feed.record_from();
         if begin != i64::MIN && take.writing() && !feed.heard_begin_known(begin) {
-            let at = take.begin_heard_at(take_frames(begin));
+            // A punch on the fly begun at a move the audio thread had not read: from there, where
+            // what was played since the press went.
+            let at = take.waiting().unwrap_or_else(|| take.begin_heard_at(take_frames(begin)));
             feed.set_heard_begin(begin, at);
             if take.looped.is_none() {
                 take.reach = take.reach.max(at);
