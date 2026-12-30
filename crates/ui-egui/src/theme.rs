@@ -456,6 +456,11 @@ impl CleanQColours {
 }
 
 impl Tokens {
+    /// The fill and the text of the main timebase ruler: its row is lit, and its text stands out more than the others'.
+    pub fn main_ruler(&self) -> (Color32, Color32) {
+        (self.ruler_bg.lerp_to_gamma(self.text, 0.12), self.ruler_text.lerp_to_gamma(self.text, 0.45))
+    }
+
     /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
     /// reads best on it.
     pub fn text_on(&self, fill: Color32) -> Color32 {
@@ -540,10 +545,10 @@ impl Tokens {
         name_field_sel: Color32::from_rgb(232, 232, 232),
         ruler_bg: Color32::from_rgb(40, 40, 41),
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
-        ruler_text: Color32::from_rgb(178, 178, 180),
+        ruler_text: Color32::from_rgb(150, 150, 152),
         ruler_tick: Color32::from_rgb(96, 96, 98),
-        tempo_ruler: Color32::from_rgb(46, 116, 78),
-        meter_ruler: Color32::from_rgb(44, 108, 140),
+        tempo_ruler: Color32::from_rgb(38, 100, 66),
+        meter_ruler: Color32::from_rgb(36, 94, 122),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
@@ -1952,14 +1957,19 @@ mod tests {
     fn small_text_reads_on_the_faces_it_is_painted_on() {
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
+            let track_marker = composite(crate::edit_window::marker_band(rgb(crate::edit_window::DEFAULT_MARKER_COLOR)), t.marker_ruler);
             let mut pairs = vec![
                 ("dimmed text on a panel", t.text_dim, t.panel_bg2),
                 ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
-                ("the tempo ruler", t.marker_text, t.tempo_ruler),
-                ("the meter ruler", t.marker_text, t.meter_ruler),
+                ("the tempo ruler", t.text, t.tempo_ruler),
+                ("the meter ruler", t.text, t.meter_ruler),
+                ("a ruler's name", t.ruler_text, t.panel_bg),
+                ("a ruler's numbers", t.ruler_text, t.ruler_bg),
+                ("the main ruler's name and numbers", t.main_ruler().1, t.main_ruler().0),
+                ("a track marker's name on its band", t.marker_text, track_marker),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
