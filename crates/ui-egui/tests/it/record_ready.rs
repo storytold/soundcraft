@@ -48,12 +48,13 @@ fn key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
 }
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
-    // The Edit toolbar's and the Transport window's Play run the same command.
-    let play = label == "transport.play";
-    if play {
-        h.query_all_by_label("Play").next().unwrap().click()
-    } else {
-        h.get_by_label(label).click()
+    // The Transport window's buttons are named as the Edit toolbar's tooltips: found by command,
+    // Record by its name on any system. The toolbar's and the window's Play run the same command.
+    match label {
+        "transport.play" => h.query_all_by_label("Play").next().unwrap().click(),
+        "transport.stop" => h.get_by_label("Transport controls").get_by_label("Stop (Space)").click(),
+        "transport.record_ready" => h.get_by_label("Transport controls").get_by_label_contains("Record Ready (record at once: ").click(),
+        _ => h.get_by_label(label).click(),
     }
     h.run_steps(3);
 }
@@ -184,7 +185,10 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
     ] {
         let mut h = armed_on(os);
         let selected = |h: &Harness<'_, SoundApp>| {
-            [tip, "transport.record_ready"].map(|label| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
+            // The Edit toolbar's key and the Transport window's button, both named by the tooltip.
+            let on: Vec<bool> = h.query_all_by_label(tip).map(|b| b.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)).collect();
+            assert_eq!(on.len(), 2, "both Record buttons are named {tip}");
+            [on[0], on[1]]
         };
         assert_eq!(selected(&h), [false, false], "{os:?}");
         click(&mut h, "transport.record_ready");

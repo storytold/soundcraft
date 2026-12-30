@@ -814,6 +814,30 @@ mod tests {
         assert!(h.state().engine.session().track_by_name("Kick").is_some());
     }
 
+    /// *Revert Session to Saved* asks in the window, and its Revert button goes ahead. A script that
+    /// doesn't say `replace: true` is refused.
+    #[test]
+    fn the_revert_question_goes_back_to_the_saved_session() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let saved = Saved::new("revert-asks");
+        let mut app = app();
+        app.run("session.open", json!({"path": saved.song()})).unwrap();
+        app.run("track.new", json!({"name": "Late"})).unwrap();
+        app.run("session.revert", json!({})).unwrap_err();
+        let mut h = harness(app);
+        for answer in ["Cancel", "Revert"] {
+            crate::menus::invoke_menu(h.state_mut(), "session.revert", "File > Revert Session to Saved...");
+            h.run_steps(3);
+            assert!(h.state().engine.session().track_by_name("Late").is_some(), "{answer}: it asks first");
+            h.get_by_role_and_label(Role::Button, answer).click();
+            h.run_steps(3);
+            settle(h.state_mut());
+            assert_eq!(h.state().engine.session().track_by_name("Late").is_some(), answer == "Cancel", "{answer}: {}", h.state().ui.status);
+        }
+        assert!(!h.state().engine.is_dirty());
+    }
+
     /// The question to save before quitting is about the open session: the one being read waits for
     /// the answer, Save saves the open one, and only Cancel lets the other in.
     #[test]

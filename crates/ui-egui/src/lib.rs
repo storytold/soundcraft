@@ -979,6 +979,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
+    /// pass began, and whether the audio device skipped during the pass that ended last.
+    pass_dropouts: u64,
+    take_skipped: bool,
     /// Stands in for opening the audio input and making the take files at the next Record.
     #[cfg(test)]
     arm_in_test: Option<ArmInTest>,
@@ -1224,6 +1228,9 @@ pub struct SoundApp {
     last_gen_count: u64,
     fonts_ready: bool,
     fonts_installed: bool,
+    /// The interface language the fonts were installed for; a switch reorders the CJK fallbacks
+    /// (Han before Hangul except under Korean), so the fonts are installed again.
+    font_language: localization::Language,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
     /// The palette last applied to the context (light?, and the custom look's generation), so visuals are set only

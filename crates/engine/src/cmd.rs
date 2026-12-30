@@ -34,6 +34,7 @@ mod media;
 mod merge_strip;
 pub(crate) mod midi;
 pub(crate) mod midi_clipboard;
+mod midi_options;
 mod midi_overlaps;
 mod midi_range;
 mod midi_set;
@@ -41,6 +42,7 @@ mod mix;
 pub(crate) mod more_util;
 mod options;
 mod param_key;
+mod patterns;
 mod plugin_params;
 mod plugin_presets;
 mod plugin_state;
@@ -119,7 +121,10 @@ pub use midi::{
     midi_reference_tracks, scientific_note_name, session_key_at,
 };
 pub(crate) use midi::{scale_setting, set_scale_setting};
+pub(crate) use midi_options::{HELD_KEY as MIDI_HELD_CLIP, KEPT_BY_UNDO as MIDI_OPTIONS_KEPT_BY_UNDO, hold_clip};
+pub use midi_options::{MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
+pub use patterns::{Pattern, edited_midi_clip, open_midi_clip, patterns, selected_midi_clip};
 pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
@@ -218,6 +223,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_options::specs());
+        v.extend(patterns::specs());
         v.extend(midi_range::specs());
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());

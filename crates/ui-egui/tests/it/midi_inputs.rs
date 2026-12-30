@@ -183,9 +183,17 @@ fn recording_harness() -> (Harness<'static, SoundApp>, u64, u64) {
     (h, synth, vox)
 }
 
+/// A button of the Transport window, whose names the toolbar's buttons have too.
+fn transport_button<'h>(h: &'h Harness<'_, SoundApp>, name: &'h str) -> egui_kittest::Node<'h> {
+    h.get_by_label("Transport controls").get_by_label(name)
+}
+
+/// The Record button's name off macOS (this harness): the Edit toolbar's tooltip.
+const RECORD: &str = "Record Ready (record at once: F12 or Ctrl+Space)";
+
 /// Record in two steps: the Record button arms the transport, Play starts the pass.
 fn record(h: &mut Harness<'_, SoundApp>) {
-    h.get_by_label("transport.record_ready").click();
+    transport_button(h, RECORD).click();
     h.run_steps(3);
     // The Edit toolbar's and the Transport window's Play run the same command.
     h.query_all_by_label("Play").next().unwrap().click();
@@ -466,7 +474,7 @@ fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     assert!(live(&h), "the audio engine plays what the open window sends");
     record(&mut h);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
-    h.get_by_label("transport.stop").click();
+    transport_button(&h, "Stop (Space)").click();
     h.run_steps(3);
     h.state_mut().ui.show_midi_keyboard = false;
     h.run_steps(3);
@@ -606,7 +614,7 @@ fn a_key_click_during_a_record_pass_does_not_step_enter() {
     assert!(count >= 2, "the click played");
     let notes = h.state_mut().run("midi.notes", serde_json::json!({"clip": clip})).unwrap();
     assert_eq!(notes["notes"].as_array().map_or(0, Vec::len), 0, "no step-entered note: {notes}");
-    h.get_by_label("transport.stop").click();
+    transport_button(&h, "Stop (Space)").click();
     h.run_steps(3);
 }
 
