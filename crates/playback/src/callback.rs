@@ -53,6 +53,8 @@ pub(crate) struct Fault {
     late_callbacks: std::sync::atomic::AtomicU64,
     worst_load: AtomicU32,
     callbacks: std::sync::atomic::AtomicU64,
+    /// Underruns the device reported since the stream opened; [`Player::take_health`] leaves it.
+    dropouts: std::sync::atomic::AtomicU64,
 }
 
 /// How the realtime audio path keeps up, for the UI and for stress tests: since the output
@@ -147,9 +149,14 @@ impl Fault {
             self.note_lost(devices::stream_reset(e));
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
+            self.dropouts.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    pub(crate) fn dropouts(&self) -> u64 {
+        self.dropouts.load(Ordering::Relaxed)
     }
 
     pub(crate) fn health(&self) -> AudioHealth {
@@ -2635,6 +2642,8 @@ pub(crate) struct Side {
     /// Saves keep the refused settings until the live ones change. The comparison follows the plugin's
     /// own changes on first opening and on closing an unchanged editor (see [`Refused`]).
     pub(crate) refused: HashMap<(TrackId, usize), Refused>,
+    /// Why the last try to open a slot's editor failed, until it opens or its instance goes.
+    pub(crate) editor_errors: HashMap<(TrackId, usize), String>,
     /// Instances whose editor was opened, or that hear a MIDI input: only there can someone have
     /// changed what they hold without the session knowing.
     pub(crate) touched: HashSet<(TrackId, usize)>,
@@ -2784,6 +2793,7 @@ impl Side {
             named: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashMap::new(),
+            editor_errors: HashMap::new(),
             touched: HashSet::new(),
             settled: HashMap::new(),
             frozen: HashSet::new(),
@@ -2899,6 +2909,7 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.editor_errors.remove(&key);
         self.waiting.remove(&key);
         self.trouble.retain(|(slot, _)| *slot != key);
         self.touched.remove(&key);
@@ -3173,6 +3184,7 @@ impl Side {
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
     pub(crate) fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
         let _ = e.state_changed();
+        self.editor_errors.remove(&key);
         self.heard.remove(&key);
         self.named.remove(&key);
         self.editors.insert(key, e);
@@ -3210,7 +3222,14 @@ impl Side {
         let was_open = e.is_open();
         // Opening it to have a look must not count as a change.
         note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
-        e.open()?;
+        if let Err(reason) = e.open() {
+            // An editor that didn't come forward had still opened: once it closes, this isn't why.
+            if !was_open {
+                self.editor_errors.insert(key, reason.clone());
+            }
+            return Err(reason);
+        }
+        self.editor_errors.remove(&key);
         // Some plugins write their settings differently from then on. Nobody can have changed anything
         // in the window yet. Closing it is no such moment: a preset picked there may still be loading.
         note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);

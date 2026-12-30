@@ -109,25 +109,41 @@ pub(crate) fn button(id: Id, name: &str) -> IconButton<'static> {
     IconButton::new(IconSpec::glyph(&Unpainted)).id(id).label(name.to_owned())
 }
 
-/// A key with an icon, blue while `on`. `tip` is also its name.
-pub(super) fn icon_key(ui: &mut Ui, size: Vec2, icon: &str, on: bool, tip: &str) -> ButtonOutput {
-    key(ui, size, on, tip, |p, r, ink| {
+/// A key with an icon, blue while `on`; `None` for a key that runs an action and has no pressed state. `tip` is also its
+/// name.
+pub(super) fn icon_key(ui: &mut Ui, size: Vec2, icon: &str, on: impl Into<Option<bool>>, tip: &str) -> ButtonOutput {
+    key(ui, size, on.into(), crate::localization::text(tip), None, |p, r, ink| {
         icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(r.size().min_elem() * 0.84)), icon, ink);
     })
 }
 
 /// A key with a short text, blue while `on`. `tip` is also its name.
 pub(super) fn text_key(ui: &mut Ui, size: Vec2, text: &str, on: bool, tip: &str) -> ButtonOutput {
-    key(ui, size, on, tip, |p, r, ink| {
-        p.text(r.center(), Align2::CENTER_CENTER, text, bold(11.5), ink);
-    })
+    key(ui, size, Some(on), crate::localization::text(tip), None, |p, r, ink| paint_text(p, r, text, ink))
 }
 
-fn key(ui: &mut Ui, size: Vec2, on: bool, tip: &str, paint: impl FnOnce(&Painter, Rect, Color32)) -> ButtonOutput {
+/// A key with a short text that runs an action, named `name`: for keys that share the tooltip `tip`.
+pub(super) fn preset_key(ui: &mut Ui, size: Vec2, text: &str, name: &str, tip: &str) -> ButtonOutput {
+    key(ui, size, None, name, Some(crate::localization::text(tip)), |p, r, ink| paint_text(p, r, text, ink))
+}
+
+fn paint_text(p: &Painter, r: Rect, text: &str, ink: Color32) {
+    p.text(r.center(), Align2::CENTER_CENTER, text, bold(11.5), ink);
+}
+
+fn key(ui: &mut Ui, size: Vec2, on: Option<bool>, name: &str, tooltip: Option<&str>, paint: impl FnOnce(&Painter, Rect, Color32)) -> ButtonOutput {
     let (id, r) = ui.allocate_space(size);
-    let resp = button(id, crate::localization::text(tip)).selected(on).show_at(ui, r);
+    let mut button = button(id, name);
+    // craft-ui reports any selected value, `false` too, as a pressed state: give one only to a key that has it.
+    if let Some(on) = on {
+        button = button.selected(on);
+    }
+    if let Some(tooltip) = tooltip {
+        button = button.tooltip(tooltip.to_owned());
+    }
+    let resp = button.show_at(ui, r);
     let t = Tokens::current();
-    let (fill, ink) = if on { (lit_fill(&t), lit_ink(&t)) } else { (off_fill(&t, resp.hovered()), t.text) };
+    let (fill, ink) = if on == Some(true) { (lit_fill(&t), lit_ink(&t)) } else { (off_fill(&t, resp.hovered()), t.text) };
     face(ui.painter(), r, &resp, fill);
     paint(ui.painter(), r, ink);
     show_focus(ui.painter(), r, &resp);

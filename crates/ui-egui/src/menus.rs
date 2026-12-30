@@ -356,6 +356,15 @@ pub fn tree() -> Vec<MenuNode> {
         let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
         edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
     }
+    // Not in the incumbent catalog: they act like Transpose, on the notes selected in the MIDI
+    // Editor or on the selected clips, so they follow it.
+    if let Some(ops) =
+        roots.iter_mut().find(|n| n.path == "Event").and_then(|event| event.children.iter_mut().find(|n| n.path == "Event > MIDI Operations"))
+    {
+        let at = ops.children.iter().position(|n| n.path == "Event > MIDI Operations > Transpose...").map_or(ops.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Event > MIDI Operations > {label}"), children: Vec::new() };
+        ops.children.splice(at..at, [leaf("Reverse Notes"), leaf("Invert Pitches")]);
+    }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
@@ -966,6 +975,13 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
             app.ops.midi_op = "change velocity".into();
             app.ui.show_midi_ops = true;
         }
+        // On the notes selected in the MIDI Editor while it shows them, otherwise on the selected clips.
+        "event.reverse_notes" | "event.invert_pitches" => match crate::panels::midi_editor::selected_notes(app) {
+            Some(selected) => {
+                let _ = app.run(id, selected);
+            }
+            None => return false,
+        },
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
         // How the lengths change is chosen in the MIDI Operations window.
@@ -1279,7 +1295,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             toggle(&mut app.ui.show_audio_health)
         }
         "window.about" => toggle(&mut app.ui.show_about),
-        "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
+        "window.midi_editor" => {
+            let shown = toggle(&mut app.ui.show_midi_editor);
+            crate::midi_editor::patterns::close_name_if_hidden(app);
+            shown
+        }
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
             app.ui.reveal_midi_editor = true;
@@ -1291,6 +1311,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.midi_back" => {
             app.ui.show_midi_editor = false;
+            crate::midi_editor::patterns::close_name(app);
             json!({})
         }
         "window.automation" => toggle(&mut app.ui.show_automation),

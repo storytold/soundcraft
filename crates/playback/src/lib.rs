@@ -783,6 +783,12 @@ impl Player {
         self.fault.health()
     }
 
+    /// Dropouts the output device has reported since it opened. Unlike [`Player::health`] this never
+    /// starts over, so two readings tell whether there was one in between.
+    pub fn dropouts(&self) -> u64 {
+        self.fault.dropouts()
+    }
+
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
     /// event is lost between the reading and the restart.
     pub fn take_health(&self) -> AudioHealth {
@@ -1407,6 +1413,11 @@ impl Player {
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
         self.side().open_editor((track, slot))
+    }
+
+    /// Why the plugin's own editor didn't open when last asked to; `None` once it opens.
+    pub fn editor_error(&self, track: TrackId, slot: usize) -> Option<String> {
+        self.side().editor_errors.get(&(track, slot)).cloned()
     }
 
     pub fn close_editor(&self, track: TrackId, slot: usize) {
