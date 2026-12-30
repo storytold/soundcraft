@@ -857,7 +857,12 @@ impl Drop for Hosted {
             // Not under the lock: a plugin may take its time.
             drop(list);
             drop(oldest);
+        } else if here {
+            // (after the capture of its editor's window, when dropped from inside one)
+            let link = Arc::clone(&inst.editor);
+            drop(link.keep_while_capturing(inst));
         }
+        // (else it goes here and now)
     }
 }
 

@@ -107,6 +107,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         }
         app.drawing_separate_mix = true;
         show(app, ui);
+        // A Command-press on a Solo button here is followed by this window's pointer.
+        crate::panels::io_listen_paths::follow_press(app, ui.ctx());
         app.drawing_separate_mix = false;
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
@@ -564,7 +566,7 @@ fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>
 }
 
 /// The open/closed triangle: pointing down when open, right when closed. Painted, as the glyphs may be missing.
-fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+pub(crate) fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
     let pts = if open {
         vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
     } else {
@@ -1449,9 +1451,10 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     if track.kind != TrackKind::Master {
         let solo_label = crate::localized_format!("Solo for {}", track.name);
         let solo = text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label);
-        if track.mixer.solo_safe {
+        if crate::solo_mute::shows_solo_safe(app.engine.session(), track) {
             crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
         }
+        crate::solo_mute::solo_press(app, &solo);
         if solo.clicked() {
             crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
         }

@@ -31,6 +31,7 @@ pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
 pub mod plugin_scan;
+pub mod plugin_thumbnails;
 pub mod record_safe;
 pub mod recovery;
 pub mod score;
@@ -772,6 +773,7 @@ struct HeldInputs {
 }
 
 pub use cmd::midi_clipboard::NoteClipboard;
+pub use cmd::view::{MIDI_ZOOM_KEY, midi_zoom};
 /// A take recording placed. Undo hands out the ids of what it takes back again, so a take goes by a
 /// number of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1116,6 +1118,9 @@ fn open_with_view_in_range(s: &mut Session) {
     z.samples_per_px = z.samples_per_px.clamp(cmd::view::MIN_SPP, cmd::view::MAX_SPP);
     z.waveform_zoom = z.waveform_zoom.clamp(cmd::view::MIN_WAVEFORM_ZOOM, cmd::view::MAX_WAVEFORM_ZOOM);
     z.scroll = z.scroll.clamp(0, soundcraft_time::MAX_POSITION);
+    if let Some(m) = s.edit.values.get_mut(cmd::view::MIDI_ZOOM_KEY) {
+        *m = f64::from(cmd::view::clamp_midi_zoom(*m));
+    }
 }
 
 /// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
@@ -1314,6 +1319,11 @@ impl Engine {
         self.plugin_marks.sync_saved_folders();
         disk_cache::load(dir);
         self.settings_dir = Some(dir.to_path_buf());
+    }
+
+    /// The settings folder given to [`Engine::set_settings_dir`], when there is one.
+    pub fn settings_dir(&self) -> Option<&std::path::Path> {
+        self.plugin_marks.dir()
     }
 
     /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine, and the
@@ -1523,6 +1533,12 @@ impl Engine {
     pub fn zoom_mut(&mut self) -> &mut ZoomState {
         self.dirty = true;
         &mut Arc::make_mut(&mut self.doc).edit.zoom
+    }
+
+    /// Like `zoom_mut`, for view-only entries in `edit.values` without bumping `revision`.
+    pub(crate) fn view_values_mut(&mut self) -> &mut std::collections::BTreeMap<String, f64> {
+        self.dirty = true;
+        &mut Arc::make_mut(&mut self.doc).edit.values
     }
 
     /// Replace the whole document (open / new); clears history. A session saved before "no
@@ -2018,6 +2034,14 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
+    /// Undo or Redo keeps the solo mode in effect: solos the document it restores held outside PFL
+    /// (whose own mode was `restored`) don't come back into PFL, as a switch to PFL clears them.
+    fn keep_pfl_clear(&mut self, restored: Option<soundcraft_mix::ListenMode>) {
+        if cmd::afl_pfl::history_brings_solos_into_pfl(&self.doc, restored) {
+            cmd::afl_pfl::clear_for_pfl(Arc::make_mut(&mut self.doc), restored);
+        }
+    }
+
     /// Restore the previous document while retaining current edit mode, tool, view, Options and Setup
     /// settings, tracks' MIDI settings and live input flags (and, during a record pass, the inputs of
     /// the audio tracks being recorded).
@@ -2034,6 +2058,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2041,6 +2066,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
@@ -2069,6 +2095,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         let takes = std::mem::replace(&mut self.takes, h.takes);
+        let listen_restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
@@ -2076,6 +2103,7 @@ impl Engine {
         self.forget_dropped_plugins(&cur, &gens);
         let restored = self.with_frozen_tracks();
         let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
+        self.keep_pfl_clear(listen_restored);
         if let Some(restored) = restored {
             self.settle_restored(restored);
         }
