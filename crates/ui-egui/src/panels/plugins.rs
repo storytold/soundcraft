@@ -207,7 +207,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     top_row_style(ui, look);
                 }
                 ui.horizontal(|ui| {
-                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics))) {
+                    if matches!(drawn, Some((_, crate::skin::Window::Dynamics | crate::skin::Window::ModDelay))) {
                         // Buttons have the body's font. The EQ 7-Band's still have its own size.
                         let font = if look == crate::skin::Look::Flat { bold(12.5) } else { regular(11.5) };
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, font);
