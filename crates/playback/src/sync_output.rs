@@ -425,7 +425,8 @@ struct Port<C> {
     opened: bool,
     routes: [Option<Route>; ROUTE_KINDS],
     future: Vec<Event>,
-    /// A Beat Clock Stop that was not delivered; sent first once the port is open again.
+    /// A Beat Clock Stop that was not, or may not have been, delivered; sent first once the
+    /// port is open again.
     stop_pending: bool,
     timing_epochs: [u64; ROUTE_KINDS],
     waiting_for_timing: bool,
@@ -695,12 +696,13 @@ fn wait_for_update(rx: &Receiver<Update>, next: Option<Instant>, connected: bool
     Ok(update)
 }
 
-/// Names every failing destination, not only the first, so several unavailable
-/// ports all appear in the status line and diagnostics. Reuses `buffer` so the
-/// worker loop does not allocate while the failures stay the same.
+/// Names every failing destination that still has a route, not only the first, so several
+/// unavailable ports all appear in the status line and diagnostics. A port kept only to deliver
+/// its pending Stop is not named. Reuses `buffer` so the worker loop does not allocate while the
+/// failures stay the same.
 fn join_failures<'a, C>(ports: &BTreeMap<String, Port<C>>, buffer: &'a mut String) -> Option<&'a str> {
     buffer.clear();
-    for p in ports.values() {
+    for p in ports.values().filter(|p| p.routes.iter().any(Option::is_some)) {
         let Some(err) = p.failure.as_deref().or_else(|| p.routes.iter().flatten().find_map(|r| r.encoder.error())) else { continue };
         if !buffer.split(FAILURE_SEPARATOR).any(|known| known == err) {
             if !buffer.is_empty() {
@@ -773,6 +775,9 @@ fn apply_update<C: SyncPort>(
 /// closed one when its retry is due, resetting its encoders. A port closed because its label is
 /// now bound to another port may still be there: its encoders release their notes on it first
 /// (sent to a port that is gone, they go nowhere). The reopen still quiets what they played.
+/// A device that follows the clock keeps playing when its port is lost, so a Beat Clock Stop
+/// sent to an unlisted port, or never sent by a clock still rolling at the reopen, is owed and
+/// goes out first on the reopened port.
 fn keep_open<C: SyncPort>(
     name: &str,
     p: &mut Port<C>,
@@ -786,7 +791,12 @@ fn keep_open<C: SyncPort>(
             p.future.clear();
             let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
             for r in routes.iter_mut().flatten() {
-                r.encoder.stop(&mut |msg| send_now(name, p, msg, stats));
+                r.encoder.stop(&mut |msg| {
+                    // CoreMIDI drops what is sent to a port that is gone without an error, so
+                    // the Stop is owed however this send ends.
+                    p.stop_pending |= msg == [craft_midi::sync::STOP];
+                    send_now(name, p, msg, stats);
+                });
             }
             p.routes = routes;
             p.disconnect(name, format!("MIDI output {name} unavailable"), now, stats);
@@ -813,6 +823,12 @@ fn keep_open<C: SyncPort>(
                 p.link = Some(out);
                 p.opened = true;
                 p.failure = warn;
+                // A clock still rolling never sent its Stop: note it before the reset forgets.
+                // The Stop is not sent from here; `poll` sends it ahead of the new position.
+                if let Some(clock) = &mut p.routes[RouteKind::BeatClock.index()] {
+                    let owed = &mut p.stop_pending;
+                    clock.encoder.stop(&mut |msg| *owed |= msg == [craft_midi::sync::STOP]);
+                }
                 for r in p.routes.iter_mut().flatten() {
                     r.encoder.reset();
                 }

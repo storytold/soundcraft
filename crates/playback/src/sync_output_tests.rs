@@ -1492,6 +1492,87 @@ fn a_send_failure_retains_an_undelivered_stop_but_not_a_delivered_one() {
     }
 }
 
+/// A drum machine behind a USB interface keeps playing when the interface is lost.
+#[test]
+fn a_clock_port_lost_while_rolling_is_sent_stop_first_when_it_is_back() {
+    for (unlisted, playing) in [(true, true), (true, false), (false, true), (false, false)] {
+        let now = Instant::now();
+        let view = View::default();
+        let s = Session::default();
+        let stats = Stats::default();
+        let mut gone = |_: &str| Err::<(FakePort, Option<String>), _>("MIDI output DIN unavailable".to_string());
+        let mut back = |_: &str| Ok((FakePort::default(), None));
+        let mut p = clock_port(0, false);
+        p.retry = now;
+        view.lock().unwrap().push(block(now, 0., 480., Duration::ZERO));
+        p.poll("DIN", now, &s, &view, &stats, &mut vec![]);
+        if unlisted {
+            // Like CoreMIDI, the fake port accepts what is sent to it after it has left.
+            keep_open("DIN", &mut p, Some(&BTreeSet::new()), now, &stats, &mut gone);
+        } else {
+            p.disconnect("DIN", "DIN: send failed".into(), now, &stats);
+        }
+        assert!(p.link.is_none());
+        let later = now + Duration::from_secs(3);
+        let at = 96_000;
+        let mut current = block(later, at as f64, 480., Duration::ZERO);
+        if !playing {
+            current = Presentation { pass: 2, playing, origin: at, ..current };
+        }
+        view.lock().unwrap().push(current);
+        keep_open("DIN", &mut p, None, later, &stats, &mut back);
+        p.poll("DIN", later, &s, &view, &stats, &mut vec![]);
+        let sent: Vec<_> = p.link.unwrap().messages.into_iter().map(|(_, m)| m).collect();
+        assert_eq!(sent.first(), Some(&vec![STOP]), "unlisted {unlisted}, playing {playing}: {sent:?}");
+        assert_eq!(sent.contains(&vec![CONTINUE]), playing, "unlisted {unlisted}: {sent:?}");
+    }
+}
+
+#[test]
+fn unticking_a_missing_clock_port_clears_its_error_and_still_owes_the_stop() {
+    struct Link(bool, Sender<Vec<u8>>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            if self.0 && bytes == [CLOCK] {
+                return Err("send failed".into());
+            }
+            let _ = self.1.send(bytes.to_vec());
+            Ok(at)
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (wire, got) = channel();
+    let back = Arc::new(AtomicBool::new(false));
+    let listed = back.clone();
+    let trouble = Arc::new(Mutex::new(None));
+    let status = trouble.clone();
+    let handle = std::thread::spawn(move || {
+        let mut first = true;
+        drive(view, Arc::new(Session::default()), rx, status, Arc::default(), move |_| {
+            let failing = std::mem::take(&mut first);
+            if failing || listed.load(Relaxed) { Ok((Link(failing, wire.clone()), None)) } else { Err("MIDI output DIN unavailable".into()) }
+        })
+    });
+    let wait_for = |failed: bool| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while trouble.lock().unwrap().is_some() != failed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        trouble.lock().unwrap().is_some() == failed
+    };
+    tx.send(beats(vec![("DIN".into(), 0)], false)).unwrap();
+    assert!(wait_for(true), "the failed send is reported");
+    tx.send(beats(vec![], false)).unwrap();
+    assert!(wait_for(false), "an unticked port is not reported");
+    while got.try_recv().is_ok() {}
+    back.store(true, Relaxed);
+    assert_eq!(got.recv_timeout(Duration::from_secs(4)).unwrap(), [STOP]);
+    drop(tx);
+    handle.join().unwrap();
+}
+
 #[test]
 fn review_unavailable_generation_never_encodes_another_sessions_tempo() {
     let now = Instant::now();
