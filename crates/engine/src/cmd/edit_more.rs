@@ -786,11 +786,22 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
         destinations.push(super::mix::resolve_automation_lane(tr, &parsed, id)?);
     }
     let cb = e.clipboard.clone();
+    fn most(lanes: &[AutomationLane]) -> Option<&AutomationLane> {
+        lanes.iter().max_by_key(|l| l.points.len()).filter(|l| !l.points.is_empty())
+    }
+    // A plain Copy keeps the curve over its range, edges included, beside the breakpoints.
+    let source = |i: usize| -> Option<&AutomationLane> {
+        let inside = cb.automation.get(i % cb.automation.len().max(1)).and_then(|lanes| most(lanes));
+        match (inside, cb.automation_curves.get(i % cb.automation_curves.len().max(1))) {
+            (Some(src), Some(curves)) => Some(curves.iter().find(|l| l.param == src.param).unwrap_or(src)),
+            (None, Some(curves)) => most(curves),
+            (inside, None) => inside,
+        }
+    };
     // Refuse a plugin parameter the plugin marks as not automatable (whether forced or taken
     // from a track's current view) before any lane is written.
     for (i, t) in tracks.iter().enumerate() {
-        let Some(lanes) = cb.automation.get(i % cb.automation.len().max(1)) else { continue };
-        if lanes.iter().all(|l| l.points.is_empty()) {
+        if source(i).is_none() {
             continue;
         }
         let Some(dst) = destinations.get(i) else { continue };
@@ -799,13 +810,9 @@ fn paste_to_current_automation(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut written = 0;
     for (i, (t, dst)) in tracks.iter().zip(destinations.iter()).enumerate() {
-        let Some(lanes) = cb.automation.get(i % cb.automation.len().max(1)) else { continue };
-        let Some(src) = lanes.iter().max_by_key(|l| l.points.len()).filter(|l| !l.points.is_empty()) else { continue };
+        let Some(src) = source(i) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
         let dst = dst.clone();
-        // A plain Copy keeps the curve over its range, edges included, beside the breakpoints.
-        let src =
-            cb.automation_curves.get(i % cb.automation_curves.len().max(1)).and_then(|c| c.iter().find(|l| l.param == src.param)).unwrap_or(src);
         let points: Vec<_> =
             src.points.iter().map(|pt| soundcraft_model::AutomationPoint { at: pt.at, value: map_value(pt.value, &src.param, &dst) }).collect();
         ops::write_curve(tr, &dst, at, cb.length, &points);
@@ -1510,6 +1517,18 @@ mod tests {
         e.execute("edit.paste_to_current_automation", &json!({"at": 1000})).unwrap();
         let vol = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
         assert!(vol.points.iter().any(|p| p.at >= 1000 && (p.value + 6.0).abs() < 1e-2), "paste wrote nothing at -6 dB: {:?}", vol.points);
+    }
+
+    #[test]
+    fn paste_to_current_automation_of_a_range_with_no_breakpoint_inside() {
+        let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 100, "value": -6.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 400, "value": -6.0})).unwrap();
+        e.execute("edit.copy", &json!({"tracks": [t.0], "start": 200, "end": 300})).unwrap();
+        let pasted = e.execute("edit.paste_to_current_automation", &json!({"tracks": [t.0], "at": 600})).unwrap();
+        assert!(pasted["points"].as_u64().unwrap() > 0, "{pasted}");
+        let vol = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+        assert!(vol.points.iter().any(|p| p.at >= 600 && (p.value + 6.0).abs() < 1e-2), "{:?}", vol.points);
     }
 
     #[test]
