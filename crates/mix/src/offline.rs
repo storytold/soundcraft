@@ -382,15 +382,15 @@ pub fn fold_down_stereo(fmt: ChannelFormat, ch: &[Vec<f32>]) -> Vec<Vec<f32>> {
     out
 }
 
-/// Block size for clip effects in [`render_clips`].
-const CLIP_FX_BLOCK: usize = 4096;
-/// Most a clip effect keeps rendering past its clip's end in [`render_clips`], in seconds.
-const MAX_CLIP_FX_TAIL_SECONDS: f64 = 10.0;
+/// Block size for clip effects in [`render_clips`]. That much silence in a row ends their tail.
+pub(crate) const CLIP_FX_BLOCK: usize = 4096;
+/// Most a clip effect keeps rendering past its clip's end, in seconds.
+pub(crate) const MAX_CLIP_FX_TAIL_SECONDS: f64 = 10.0;
 /// Frames an effect works on at a time (the EQ's chunk). Processing starts on a multiple of it from the
 /// selection's start, as a render of the whole selection would, so whatever goes by chunk lines up with it.
 const CLIP_FX_CHUNK: usize = 32;
 /// A tail block whose peak is below this (-180 dBFS) ends a clip effect's tail.
-const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
+pub(crate) const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
 
 /// Render only one track's clips (no mixer processing) — Consolidate.
 pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
