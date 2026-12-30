@@ -8450,4 +8450,57 @@ mod tests {
         assert_eq!(clips, [(48_000, 48_000)], "the last whole round on the track");
         assert!(kept);
     }
+
+    /// A track with an edit-locked clip over 0-96 000 and a pass's take of 24 000 samples at 48 000 waiting to be
+    /// placed (as in a punch's tail), the take's file in the app's media folder.
+    fn take_over_an_edit_locked_clip(app: &mut SoundApp, name: &str) -> soundcraft_model::TrackId {
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let dir = app.unsaved_media_dir().unwrap().join("Audio Files");
+        let base = dir.join(format!("{name}_base.wav"));
+        write_wav(&base, 96_000);
+        soundcraft_engine::io::add_recording(&mut app.engine, 0, vec![(track, base)], None);
+        let clip = app.engine.session().tracks[0].clips()[0].id.0;
+        app.run("clip.edit_lock", json!({"clips": [clip]})).unwrap();
+        let take = dir.join(format!("{name}_take.wav"));
+        write_wav(&take, 24_000);
+        app.record_start = 48_000;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            new_playlists: false,
+            takes: vec![soundcraft_engine::io::Take { track, path: take, channels: 1, bus: false }],
+        });
+        track
+    }
+
+    /// A pass's takes go over edit-locked clips as that pass chose, also when a Record with another choice came in
+    /// during the punch's tail (a control client starting the next pass): an `ask` pass holds and asks, a `place`
+    /// pass cuts. The next pass keeps its own choice.
+    #[test]
+    fn a_take_finished_in_its_tail_keeps_its_passs_choice() {
+        use soundcraft_engine::io::OverEditLocked;
+        for (pass, next) in [(OverEditLocked::Ask, OverEditLocked::Place), (OverEditLocked::Place, OverEditLocked::Keep)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let track = take_over_an_edit_locked_clip(&mut app, &format!("tail-{}", pass.name()));
+            app.engine.over_edit_locked = pass;
+            let end = app.take_end(None, false);
+            // The next pass's Record came in while the tail was pending.
+            app.engine.over_edit_locked = next;
+            app.complete_take(end);
+            let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+            if pass == OverEditLocked::Ask {
+                assert_eq!(clips, [(0, 96_000, true)], "{pass:?}: the locked clip stays whole");
+                assert_eq!(app.engine.locked_takes.held.len(), 1, "{pass:?}: the take is held");
+                assert!(app.dialogs.place_takes_waiting(), "{pass:?}: and the question asked");
+            } else {
+                assert_eq!(clips, [(0, 48_000, true), (48_000, 24_000, false), (72_000, 24_000, true)], "{pass:?}: cut");
+            }
+            assert_eq!(app.engine.over_edit_locked, next, "{pass:?}: the next pass keeps its choice");
+        }
+    }
 }

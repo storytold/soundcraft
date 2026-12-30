@@ -3104,3 +3104,76 @@ fn cut_in_shuffle_leaves_the_level_of_an_aux_after_the_range() {
     let level = |at| e.session().track(aux).unwrap().automation[0].value_at(at, 0.0);
     assert_eq!((level(39_999), level(60_000), level(90_000)), (0.0, -20.0, -20.0));
 }
+
+/// A take held on a later playlist follows it when Delete Unused Playlists deletes an earlier one only, through
+/// Undo and Redo of that.
+#[test]
+fn a_held_take_follows_its_playlist_when_an_earlier_one_is_deleted() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-earlier-gone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    let cut = [(0, 12_000, true), (12_000, 24_000, false), (36_000, 60_000, true)];
+    for steps in [&[][..], &[true][..], &[true, false][..]] {
+        let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+        run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+        run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
+        run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
+        run(&mut e, "track.playlist_select", json!({"track": t.0, "index": 1}));
+        assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take.clone())], None).is_empty());
+        let name = e.session().track(t).unwrap().playlists[0].name.clone();
+        run(&mut e, "track.playlist_delete_unused", json!({"playlists": [{"track": t.0, "index": 0, "name": name}]}));
+        for &undo in steps {
+            assert!(if undo { e.undo() } else { e.redo() }, "{steps:?}");
+        }
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{steps:?}: {placed}");
+        let tr = e.session().track(t).unwrap();
+        let at = if steps.len() == 1 { 1 } else { 0 };
+        let got: Vec<_> = tr.playlists[at].clips.iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+        assert_eq!(got, cut, "{steps:?}: on its own playlist");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A MIDI take recorded into an edit-locked clip whose performance is kept (Restore Performance) is kept in that
+/// performance too: Restore Performance brings back the clip's other notes as played and keeps the take's.
+#[test]
+fn restore_performance_keeps_a_take_recorded_into_an_edit_locked_clip() {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    use soundcraft_time::Range;
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap());
+    e.execute("mix.record_arm", &json!({"tracks": [t.0], "value": true})).unwrap();
+    let note =
+        |at, pitch| [(at, 0x90, 100), (at + 2_400, 0x80, 0)].map(|(at, status, data2)| MidiTakeEvent { at, device: 0, status, data1: pitch, data2 });
+    add_midi_recording(&mut e, Range::new(0, 96_000), &note(12_000, 48), &[], false);
+    let host = e.session().track(t).unwrap().clips()[0].id.0;
+    e.execute("event.flatten_performance", &json!({"clips": [host]})).unwrap();
+    e.execute("clip.edit_lock", &json!({"clips": [host]})).unwrap();
+    add_midi_recording(&mut e, Range::new(24_000, 72_000), &note(48_000, 60), &[], false);
+    e.execute("event.restore_performance", &json!({"clips": [host]})).unwrap();
+    let pitches: Vec<u8> = match &e.session().find_clip(ClipId(host)).unwrap().1.content {
+        soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| n.pitch).collect(),
+        _ => Vec::new(),
+    };
+    assert_eq!(pitches, [48, 60], "the clip's own note and the take's");
+}
+
+/// Return to Zero turns a Record queued before it into a Record into the selection it was asked with: the pass it
+/// starts keeps the Record's choice over edit-locked clips.
+#[test]
+fn a_record_queued_before_return_to_zero_keeps_its_choice() {
+    use soundcraft_engine::TransportRequest;
+    use soundcraft_engine::io::OverEditLocked;
+    let mut e = Engine::default();
+    new_track(&mut e);
+    e.execute("edit.select", &json!({"start": 48_000, "end": 96_000})).unwrap();
+    e.execute("transport.record", &json!({"over_edit_locked": "place"})).unwrap();
+    e.execute("transport.rtz", &json!({})).unwrap();
+    assert!(
+        matches!(e.transport_requests.first(), Some(TransportRequest::RecordInto(r, OverEditLocked::Place)) if r.start == 48_000),
+        "{:?}",
+        e.transport_requests
+    );
+}

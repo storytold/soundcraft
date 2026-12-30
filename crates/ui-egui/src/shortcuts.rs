@@ -2366,4 +2366,17 @@ mod tests {
             output.textures_delta.clear();
         }
     }
+
+    /// Record from a key bound to it (a rebound key, or one a plugin window or the Step Sequencer forwards) asks about
+    /// a take over an edit-locked clip, as the Record button does.
+    #[test]
+    fn a_record_shortcut_asks_about_edit_locked_clips() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"count": 1})).unwrap();
+        super::run_shortcut(&mut app, "transport.record");
+        assert_eq!(
+            app.engine.transport_requests.last(),
+            Some(&soundcraft_engine::TransportRequest::Record(soundcraft_engine::io::OverEditLocked::Ask))
+        );
+    }
 }

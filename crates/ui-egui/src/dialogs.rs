@@ -655,6 +655,12 @@ impl Dialogs {
         self.place_takes_due = false;
     }
 
+    /// Whether the Place Take question is due and waits for its turn.
+    #[cfg(test)]
+    pub(crate) fn place_takes_waiting(&self) -> bool {
+        self.place_takes_due
+    }
+
     /// Open the due Place Take question when no dialog is open. It is dropped when nothing is left to ask about.
     fn open_due_place_takes(&mut self, e: &Engine) {
         if self.open.is_none() && std::mem::take(&mut self.place_takes_due) {
