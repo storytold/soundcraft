@@ -23,6 +23,7 @@ pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
 pub(crate) use midi::MidiTakeChanges;
+pub(crate) use playback::PASS;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn, trying_in, trying_note};
@@ -250,6 +251,8 @@ impl SoundApp {
             write_start: 0,
             touched: HashSet::new(),
             keep_merge: false,
+            key_hold: None,
+            key_visit: None,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
@@ -463,6 +466,7 @@ impl SoundApp {
         self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
+            self.end_key_hold();
             self.wants_keyboard = false;
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
@@ -521,8 +525,9 @@ impl SoundApp {
             updates_ui::tick(self, ctx);
         }
         let keep_merge = std::mem::take(&mut self.keep_merge);
+        self.expire_key_hold();
         if !self.pointer_down {
-            if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            if self.key_hold.is_none() && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
             // The CleanQ editor's wheel or key gesture goes on: it stays one undo step.
@@ -718,8 +723,12 @@ impl SoundApp {
         let was_down = self.pointer_down;
         self.pointer_down =
             ctx.input(|i| i.pointer.any_down()) || windows.into_iter().any(|window| ctx.input_for(window, |i| i.focused && i.pointer.any_down()));
-        if self.pointer_down && !was_down {
-            self.end_plugin_turn();
+        if self.pointer_down {
+            // Before the widgets: a fader the mouse grabs in this pass is the mouse's.
+            self.end_key_hold();
+            if !was_down {
+                self.end_plugin_turn();
+            }
         }
         self.typing = ctx.memory(|m| m.focused()).is_some() && ctx.text_edit_focused();
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);

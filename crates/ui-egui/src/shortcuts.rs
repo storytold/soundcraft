@@ -375,7 +375,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // (#2007), besides the chords below. Enter still presses a focused button. A Step
     // Sequencer cell, a fret and a note in the piano roll do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
-    // surround panner, where they take back what its arrow keys did.
+    // fader, a pan knob and a surround panner, where they take back what its arrow keys did.
     // A click on a file in the Workspace window gives its list the keyboard: the same goes for it.
     let roll = wants_keys && crate::panels::roll_has_keyboard(ctx);
     let note_grid = roll
@@ -383,8 +383,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             && (crate::panels::step_grid_has_keyboard(ctx)
                 || crate::panels::fret_has_keyboard(ctx)
                 || crate::panels::workspace_list_has_keyboard(ctx)));
-    let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
-    let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
+    let slider = wants_keys && crate::widgets::painted_slider_has_keyboard(ctx);
+    let transport = note_grid || slider || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
     // key) to the session (#2975). A text field, and anything [`covered`] finds over the window, keeps them all.
     let chords = wants_keys && !text_has_keyboard(ctx) && !covered(app, ctx);
@@ -476,7 +476,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let named = rebound_key(key, physical, mods, mac);
         let undoes = history_key(named, mods, mac).is_some();
-        let history = (note_grid || panner) && undoes;
+        let history = (note_grid || slider) && undoes;
         let chord = passes_focus(key, mods);
         // A focused marker runs Undo and Redo itself: in turn with its nudges, and keeping itself in view.
         // Cmd+A in the piano roll selects its notes, not the session's clips, and the note edits act on them.

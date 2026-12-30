@@ -330,26 +330,29 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // for stereo and multichannel sends.
                 if destination_channels(app, &send.target) > 1 {
                     let mut pan = send.pan;
-                    ui.add_enabled_ui(is_panned(app, id), |ui| {
-                        say_why_off(pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)"));
+                    let pass = ui.add_enabled_ui(is_panned(app, id), |ui| {
+                        let (knob, pass) = pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
+                        say_why_off(knob);
+                        pass
                     });
-                    if (pan - send.pan).abs() > f32::EPSILON {
-                        let _ = app.engine.execute_merged(
-                            "mix.send_level",
-                            &json!({"track": id.0, "slot": slot, "pan": pan}),
-                            &format!("send-pan:{}:{slot}", id.0),
-                        );
-                    }
+                    let key = format!("send-pan:{}:{slot}", id.0);
+                    super::slider_edit(app, &pass.inner, &key, |app| {
+                        if (pan - send.pan).abs() > f32::EPSILON {
+                            let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "pan": pan}), &key);
+                        }
+                    });
                     ui.label(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
                 }
-                let (fr, fresp) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
-                fresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, crate::localization::text("Send level")));
-                // Distinct from the strip's "Send A level for <track>" icon and from the slot's "Send level", so a
-                // label query while the window is open still picks one node.
+                let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
+                // Distinct from the strip's "Send A level for <track>" icon, so a label query while the window is open
+                // still picks one node.
                 let shown_db = app.engine.session().track(id).map_or(send.level_db, |t| displayed_send_db(app, t, slot, send.level_db));
-                if let Some(db) = fader(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader") {
-                    move_send_fader(app, id, slot, db);
-                }
+                let (db, pass) = fader(ui, fr, shown_db, ui.scope_id().with("send_fader"), "Send level fader");
+                super::fader_edit(app, ui, &pass, &format!("send:{}:{slot}", id.0), |app| {
+                    if let Some(db) = db {
+                        move_send_fader(app, id, slot, db);
+                    }
+                });
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
                 let shown = db_text(shown_db);

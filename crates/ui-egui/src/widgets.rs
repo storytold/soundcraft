@@ -420,18 +420,25 @@ pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: 
 }
 
 /// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets. While Ctrl
-/// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`].
-pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response {
+/// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`]. The arrow keys and assistive
+/// technology turn it as a slider in percent, like those of a [`surround_panner`].
+pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> (Response, SliderPass) {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), tip));
-    if resp.dragged() {
+    let scale = Scale::Percent { min: -1.0 };
+    slider_info(ui, &resp, tip, *value, scale);
+    let pointer = if resp.double_clicked() {
+        Some(0.0)
+    } else if resp.dragged() {
         let d = resp.drag_delta();
         let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        *value = (*value + (d.x - d.y) * if fine { 0.001 } else { 0.01 }).clamp(-1.0, 1.0);
-    }
-    if resp.double_clicked() {
-        *value = 0.0;
+        Some((*value + (d.x - d.y) * if fine { 0.001 } else { 0.01 }).clamp(-1.0, 1.0))
+    } else {
+        None
+    };
+    let (to, pass) = slider_pass(ui, &resp, *value, scale, pointer);
+    if let Some(to) = to {
+        *value = to;
     }
     let p = ui.painter();
     let c = r.center();
@@ -458,7 +465,7 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     let d = vec2(at.cos(), at.sin());
     p.line_segment([c + d * rad * 0.15, c + d * (rad - 2.5)], Stroke::new(2.0, t.knob_pointer));
     show_focus(p, r, &resp);
-    resp.on_hover_text(tip)
+    (resp.on_hover_text(tip), pass)
 }
 
 /// Format a pan value like a console: "<45", "0", "45>".
@@ -617,12 +624,14 @@ pub fn fader_slot(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), vec2(4.0, r.height() - FADER_CAP_H))
 }
 
-/// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
+/// A fader: returns the new dB value when it is dragged, stepped with the arrow keys or set by assistive technology,
+/// also when a step finds it at the end of its range. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
-pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
+pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> (Option<f32>, SliderPass) {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    slider_info(ui, &resp, name, db, Scale::Level);
+    say_value(&resp, || format!("{} dB", db_text(db)));
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -656,19 +665,21 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     if resp.has_focus() {
         focus_ring(p, cap);
     }
-    if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
-        return Some(0.0);
-    }
-    if resp.dragged() {
+    let pointer = if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
+        Some(0.0)
+    } else if resp.dragged() {
         // `drag_delta` accumulates from the drag start. Apply only this frame's movement because
         // `db` is already the value committed by the preceding frame; otherwise a held fader
         // keeps reapplying the old movement and fights Touch/Latch automation.
         let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
         let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
         let np = (pos - dy).clamp(0.0, 1.0);
-        return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
-    }
-    None
+        Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0))
+    } else {
+        None
+    };
+    let (to, pass) = slider_pass(ui, &resp, db, Scale::Level, pointer);
+    (to.or(pass.stepped.then_some(db)), pass)
 }
 
 pub fn db_text(db: f32) -> String {
@@ -1011,6 +1022,7 @@ pub fn surround_panner(
     z: Option<f32>,
     track: &str,
 ) -> (PannerEdit, PannerGesture) {
+    const ACROSS: Scale = Scale::Percent { min: -1.0 };
     let t = Tokens::current();
     let mut edit = PannerEdit::default();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
@@ -1018,8 +1030,8 @@ pub fn surround_panner(
     let mut gesture = PannerGesture { boundary: gesture_boundary(&resp) || gesture_boundary(&depth), clicked: resp.clicked() || depth.clicked() };
     let across_name = crate::localized_format!("Surround pan left to right, {track}", track = track);
     let depth_name = crate::localized_format!("Surround pan back to front, {track}", track = track);
-    slider_info(ui, &resp, &across_name, puck.0, -1.0);
-    slider_info(ui, &depth, &depth_name, puck.1, -1.0);
+    slider_info(ui, &resp, &across_name, puck.0, ACROSS);
+    slider_info(ui, &depth, &depth_name, puck.1, ACROSS);
     let square_focus = resp.has_focus() || depth.has_focus();
     let keys = if square_focus { Keys::Square } else { Keys::Off };
     let half = size * 0.5 - 6.0;
@@ -1036,7 +1048,7 @@ pub fn surround_panner(
     {
         pointer = Some((((p.x - c.x) / half).clamp(-1.0, 1.0), ((c.y - p.y) / half).clamp(-1.0, 1.0)));
     }
-    if let Some(to) = slider_events(ui, puck, [resp.id, depth.id], -1.0, keys, pointer) {
+    if let Some(to) = slider_events(ui, puck, [resp.id, depth.id], ACROSS, keys, pointer).to {
         edit.position = Some(to);
     }
     let to_screen = |x: f32, y: f32| pos2(c.x + x * half, c.y - y * half);
@@ -1083,7 +1095,7 @@ pub fn surround_panner(
         let (sr, sresp) = ui.allocate_exact_size(vec2(size, 11.0), Sense::click_and_drag());
         gesture.boundary |= gesture_boundary(&sresp);
         gesture.clicked |= sresp.clicked();
-        slider_info(ui, &sresp, &name, v, 0.0);
+        slider_info(ui, &sresp, &name, v, Scale::Percent { min: 0.0 });
         let keys = if sresp.has_focus() { Keys::Slider } else { Keys::Off };
         if sresp.has_focus() {
             // Close round the rail, clear of the label of the slider above.
@@ -1105,7 +1117,7 @@ pub fn surround_panner(
         {
             pointer = Some((((p.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0), 0.0));
         }
-        if let Some((to, _)) = slider_events(ui, (v, 0.0), [sresp.id, sresp.id], 0.0, keys, pointer) {
+        if let Some((to, _)) = slider_events(ui, (v, 0.0), [sresp.id, sresp.id], Scale::Percent { min: 0.0 }, keys, pointer).to {
             *if kind == 0 { &mut edit.divergence } else { &mut edit.height } = Some(to);
         }
         let _ =
@@ -1129,27 +1141,128 @@ fn nudged(v: f32, presses: f32, step: f32, min: f32) -> f32 {
     ((whole + presses) * step).clamp(min, 1.0)
 }
 
-fn focused_panner_key() -> egui::Id {
-    egui::Id::unique("surround_panner_focused")
+/// Below this level a step of a [`fader`] goes to silence, and the first step up from there comes back to it, so that
+/// one step undoes the other. A drag and a value set reach the levels between.
+const FADER_STEP_FLOOR: f32 = -80.0;
+
+/// What a painted slider holds, and how assistive technology and the arrow keys count it.
+#[derive(Clone, Copy)]
+enum Scale {
+    /// A share from `min` to 1, in percent.
+    Percent { min: f32 },
+    /// A fader's level, in dB.
+    Level,
 }
 
-/// Whether a control of a [`surround_panner`] has the keyboard. The shortcuts then still run Undo, Redo and the
-/// Space chords, none of which it uses itself.
-pub(crate) fn surround_panner_has_keyboard(ctx: &egui::Context) -> bool {
-    let panner = ctx.data(|d| d.get_temp::<egui::Id>(focused_panner_key()));
-    panner.is_some() && ctx.memory(|m| m.focused()) == panner
+impl Scale {
+    fn range(self) -> (f32, f32) {
+        match self {
+            Self::Percent { min } => (min, 1.0),
+            Self::Level => (-144.0, 12.0),
+        }
+    }
+
+    /// `v` as assistive technology reads it.
+    fn shown(self, v: f32) -> f64 {
+        match self {
+            Self::Percent { .. } => f64::from((v * 100.0).round()),
+            Self::Level => f64::from(v),
+        }
+    }
+
+    /// The value for what assistive technology asks for.
+    fn asked(self, shown: f64) -> f32 {
+        let (min, max) = self.range();
+        let v = if matches!(self, Self::Percent { .. }) { shown / 100.0 } else { shown };
+        v.clamp(f64::from(min), f64::from(max)) as f32
+    }
+
+    /// The usual step, as assistive technology reads it.
+    fn step(self) -> f64 {
+        if matches!(self, Self::Percent { .. }) { 5.0 } else { 1.0 }
+    }
+
+    /// `v` moved by `presses` steps. A share lands on whole steps; a level moves by the whole step from where it is, as
+    /// shown, so that two presses are 2 dB.
+    fn nudged(self, v: f32, presses: f32, fine: bool) -> f32 {
+        match self {
+            Self::Percent { min } => nudged(v, presses, if fine { 0.01 } else { 0.05 }, min),
+            Self::Level if presses == 0.0 => v,
+            Self::Level if v < FADER_STEP_FLOOR => {
+                if presses > 0.0 {
+                    FADER_STEP_FLOOR
+                } else {
+                    -144.0
+                }
+            }
+            Self::Level => {
+                let to = ((v * 10.0).round() + presses * if fine { 1.0 } else { 10.0 }) / 10.0;
+                if to < FADER_STEP_FLOOR { -144.0 } else { to.min(12.0) }
+            }
+        }
+    }
 }
 
-/// Makes a painted control from `min` to 1 a slider to assistive technology, in percent, and keeps the arrow keys for
-/// it while it has the focus.
-fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, min: f32) {
+/// What a pass of a [`fader`] or a [`pan_knob`] means for the undo step and for a ride. The focus can stay on one for
+/// long: the steps of the arrow keys during that visit are one undo step.
+#[derive(Debug, Clone, Copy)]
+pub struct SliderPass {
+    pub id: egui::Id,
+    pub focused: bool,
+    /// The focus left: the visit's undo step is over.
+    pub left: bool,
+    /// It was clicked: that edit is an undo step of its own too, and the keys that follow start another.
+    pub clicked: bool,
+    /// An arrow key or assistive technology stepped it or set its value, also at the end of its range.
+    pub stepped: bool,
+    /// As `stepped`, by more than the repeats of a key held down.
+    pub pressed: bool,
+    /// An arrow key is held down on it.
+    pub key_down: bool,
+}
+
+/// The keys, the requests and the pointer's edit (`pointer`) of this pass on a painted slider with one value `v`.
+fn slider_pass(ui: &Ui, resp: &Response, v: f32, scale: Scale, pointer: Option<f32>) -> (Option<f32>, SliderPass) {
+    let focused = resp.has_focus();
+    let keys = if focused { Keys::Slider } else { Keys::Off };
+    let moves = slider_events(ui, (v, 0.0), [resp.id, resp.id], scale, keys, pointer.map(|v| (v, 0.0)));
+    let arrows = [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft, egui::Key::ArrowRight];
+    let pass = SliderPass {
+        id: resp.id,
+        focused,
+        left: resp.lost_focus(),
+        clicked: resp.clicked_by(egui::PointerButton::Primary),
+        stepped: moves.stepped,
+        pressed: moves.pressed,
+        key_down: focused && ui.input(|i| i.focused && arrows.iter().any(|key| i.key_down(*key))),
+    };
+    (moves.to.map(|(v, _)| v), pass)
+}
+
+fn focused_slider_key() -> egui::Id {
+    egui::Id::unique("painted_slider_focused")
+}
+
+/// Whether a [`fader`], a [`pan_knob`] or a control of a [`surround_panner`] has the keyboard. The shortcuts then still
+/// run Undo, Redo and the Space chords, none of which it uses itself.
+pub(crate) fn painted_slider_has_keyboard(ctx: &egui::Context) -> bool {
+    let slider = ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()));
+    slider.is_some() && ctx.memory(|m| m.focused()) == slider
+}
+
+/// Makes a painted control a slider to assistive technology, and keeps the arrow keys for it while it has the focus.
+fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, scale: Scale) {
     use egui::accesskit::Action;
-    let percent = |v: f32| f64::from((v * 100.0).round());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), percent(v), name));
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), scale.shown(v), name));
     let _ = ui.ctx().accesskit_node_builder(resp.id, |node| {
-        node.set_min_numeric_value(percent(min));
-        node.set_max_numeric_value(100.0);
-        node.set_numeric_value_step(5.0);
+        let (min, max) = scale.range();
+        node.set_min_numeric_value(scale.shown(min));
+        node.set_max_numeric_value(scale.shown(max));
+        node.set_numeric_value_step(scale.step());
+        // One that is off can't be moved.
+        if !ui.is_enabled() {
+            return;
+        }
         for action in [Action::SetValue, Action::Increment, Action::Decrement] {
             node.add_action(action);
         }
@@ -1165,11 +1278,11 @@ fn slider_info(ui: &Ui, resp: &Response, name: &str, v: f32, min: f32) {
             }
             m.set_focus_lock_filter(resp.id, arrows);
         });
-        ui.data_mut(|d| d.insert_temp(focused_panner_key(), resp.id));
+        ui.data_mut(|d| d.insert_temp(focused_slider_key(), resp.id));
     }
 }
 
-/// What the arrow keys move while a control of a [`surround_panner`] has the focus.
+/// What the arrow keys move while a painted slider has the focus.
 #[derive(Clone, Copy, PartialEq)]
 enum Keys {
     /// Nothing has the focus.
@@ -1184,35 +1297,41 @@ enum Keys {
 /// and the second value; the same node for a slider with one), the arrow keys (`keys`) and the edit of the pointer
 /// (`pointer`) of this pass. They apply in the order they came, so a value set after a step replaces it, and a step
 /// after a value set moves from it. The pointer counts at its last event of the pass, or first when it had none (a
-/// drag held still). Returns the values when they changed, or the pointer edited them.
-fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys: Keys, pointer: Option<(f32, f32)>) -> Option<(f32, f32)> {
+/// drag held still).
+fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], scale: Scale, keys: Keys, pointer: Option<(f32, f32)>) -> SliderMoves {
     use egui::accesskit::{Action, ActionData, TreeId};
+    if !ui.is_enabled() {
+        return SliderMoves::default();
+    }
     ui.input(|i| {
+        let (mut stepped, mut pressed) = (false, false);
         let at =
             i.events.iter().rposition(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::Touch { .. }));
         let mut now = if at.is_none() { pointer.unwrap_or(start) } else { start };
         for (index, e) in i.events.iter().enumerate() {
             let (x, y) = now;
             now = match e {
-                egui::Event::AccessKitActionRequest(r) if r.target_tree == TreeId::ROOT => match ids
-                    .iter()
-                    .position(|id| r.target_node == id.accesskit_id())
-                {
-                    Some(axis) => {
-                        let v = if axis == 0 { x } else { y };
-                        let v = match (r.action, &r.data) {
-                            (Action::SetValue, Some(ActionData::NumericValue(p))) if p.is_finite() => (p / 100.0).clamp(f64::from(min), 1.0) as f32,
-                            (Action::Increment, _) => nudged(v, 1.0, 0.05, min),
-                            (Action::Decrement, _) => nudged(v, -1.0, 0.05, min),
-                            _ => v,
-                        };
-                        if axis == 0 { (v, y) } else { (x, v) }
+                egui::Event::AccessKitActionRequest(r) if r.target_tree == TreeId::ROOT => {
+                    match ids.iter().position(|id| r.target_node == id.accesskit_id()) {
+                        Some(axis) => {
+                            let v = if axis == 0 { x } else { y };
+                            let to = match (r.action, &r.data) {
+                                (Action::SetValue, Some(ActionData::NumericValue(p))) if p.is_finite() => Some(scale.asked(*p)),
+                                (Action::Increment, _) => Some(scale.nudged(v, 1.0, false)),
+                                (Action::Decrement, _) => Some(scale.nudged(v, -1.0, false)),
+                                _ => None,
+                            };
+                            stepped |= to.is_some();
+                            pressed |= to.is_some();
+                            let v = to.unwrap_or(v);
+                            if axis == 0 { (v, y) } else { (x, v) }
+                        }
+                        None => (x, y),
                     }
-                    None => (x, y),
-                },
+                }
                 // Each press has its own modifiers, as Ctrl may be let go in the same pass: Ctrl (Command on a Mac)
-                // makes the step a fifth of the usual one.
-                egui::Event::Key { key, pressed: true, modifiers, .. } if keys != Keys::Off => {
+                // makes the step smaller.
+                egui::Event::Key { key, pressed: true, repeat, modifiers, .. } if keys != Keys::Off => {
                     let arrow = match key {
                         egui::Key::ArrowRight => Some((1.0, 0.0)),
                         egui::Key::ArrowLeft => Some((-1.0, 0.0)),
@@ -1220,10 +1339,12 @@ fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys:
                         egui::Key::ArrowDown => Some((0.0, -1.0)),
                         _ => None,
                     };
-                    let step = if modifiers.command || modifiers.ctrl { 0.01 } else { 0.05 };
+                    stepped |= arrow.is_some();
+                    pressed |= arrow.is_some() && !repeat;
+                    let fine = modifiers.command || modifiers.ctrl;
                     match (arrow, keys) {
-                        (Some((right, up)), Keys::Slider) => (nudged(x, right + up, step, min), y),
-                        (Some((right, up)), _) => (nudged(x, right, step, min), nudged(y, up, step, min)),
+                        (Some((right, up)), Keys::Slider) => (scale.nudged(x, right + up, fine), y),
+                        (Some((right, up)), _) => (scale.nudged(x, right, fine), scale.nudged(y, up, fine)),
                         (None, _) => (x, y),
                     }
                 }
@@ -1233,8 +1354,19 @@ fn slider_events(ui: &Ui, start: (f32, f32), ids: [egui::Id; 2], min: f32, keys:
                 now = pointer.unwrap_or(now);
             }
         }
-        (now != start || pointer.is_some()).then_some(now)
+        SliderMoves { to: (now != start || pointer.is_some()).then_some(now), stepped, pressed }
     })
+}
+
+/// What [`slider_events`] made of a pass.
+#[derive(Default)]
+struct SliderMoves {
+    /// The values, when they changed or the pointer edited them.
+    to: Option<(f32, f32)>,
+    /// See [`SliderPass::stepped`].
+    stepped: bool,
+    /// See [`SliderPass::pressed`].
+    pressed: bool,
 }
 
 /// A bank of thin vertical peak meters, one per channel with its peak hold (`holds`, matched by
@@ -1512,7 +1644,7 @@ mod tests {
         let r = Rect::from_min_size(Pos2::new(20.0, 20.0), vec2(40.0, 240.0));
         let mut h = Harness::new_ui_state(
             move |ui, db: &mut f32| {
-                if let Some(next) = super::fader(ui, r, *db, egui::Id::unique("held fader"), "Level") {
+                if let Some(next) = super::fader(ui, r, *db, egui::Id::unique("held fader"), "Level").0 {
                     *db = next;
                 }
             },

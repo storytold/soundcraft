@@ -1154,11 +1154,9 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         crate::mix_window::commit_volume(app, id, db);
     }
     ui.add_space(4.0);
-    // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
-        crate::mix_window::move_track_fader(app, id, db, moved);
-    }
+    let (moved, pass) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name));
+    crate::mix_window::track_fader_edit(app, ui, id, db, moved, &pass);
 }
 
 /// The pan popup: one slider, or L and R on a stereo track. A drag is one undo step per panner.
