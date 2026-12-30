@@ -220,6 +220,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             line(painter, vec![p(r, 0.52, 0.72), p(r, 0.52, 0.12)], s);
             line(painter, arc(p(r, 0.78, 0.14), r.width() * 0.26, 2.0 * FRAC_PI_2, FRAC_PI_2).collect(), s);
         }
+        "quarter_note" => {
+            painter.circle_filled(p(r, 0.36, 0.76), r.width() * 0.17, c);
+            painter.line_segment([p(r, 0.5, 0.76), p(r, 0.5, 0.1)], s);
+        }
         "piano_keys" => {
             // Four white keys in an outline, with three black keys over their top half.
             let keys = Rect::from_min_max(p(r, 0.14, 0.2), p(r, 0.86, 0.8));
@@ -324,8 +328,41 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.add(Shape::convex_polygon(vec![p(r, 0.1, 0.36), p(r, 0.1, 0.2), p(r, 0.42, 0.2), p(r, 0.52, 0.36)], c, Stroke::NONE));
             painter.rect_filled(Rect::from_min_max(p(r, 0.1, 0.32), p(r, 0.9, 0.82)), 1.0, c);
         }
+        "triangle_left" => {
+            painter.add(Shape::convex_polygon(vec![p(r, 0.24, 0.5), p(r, 0.72, 0.16), p(r, 0.72, 0.84)], c, Stroke::NONE));
+        }
+        "triangle_right" => {
+            painter.add(Shape::convex_polygon(vec![p(r, 0.76, 0.5), p(r, 0.28, 0.16), p(r, 0.28, 0.84)], c, Stroke::NONE));
+        }
         _ => {
             painter.rect_stroke(r.shrink(r.width() * 0.25), 1.0, s, egui::StrokeKind::Middle);
+        }
+    }
+}
+
+/// Wide glyphs drawn in the centre band of the Edit toolbar's vertical zoom rockers.
+#[derive(Clone, Copy)]
+pub(crate) enum ZoomGlyph {
+    Audio,
+    Midi,
+}
+
+/// Draw a wide vertical-zoom rocker glyph filling the rectangular rect `r`.
+pub(crate) fn draw_zoom_glyph(painter: &Painter, r: Rect, glyph: ZoomGlyph, c: Color32) {
+    match glyph {
+        ZoomGlyph::Audio => {
+            painter.line_segment([p(r, 0.04, 0.5), p(r, 0.96, 0.5)], Stroke::new(1.0, c));
+            let bar = Stroke::new((r.width() / 18.0).clamp(1.1, 1.8), c);
+            for (i, h) in [0.06f32, 0.14, 0.48, 0.34, 0.42, 0.24, 0.30, 0.18, 0.22, 0.14, 0.10, 0.07, 0.04].into_iter().enumerate() {
+                let x = 0.08 + i as f32 * 0.07;
+                painter.line_segment([p(r, x, 0.5 - h), p(r, x, 0.5 + h)], bar);
+            }
+        }
+        ZoomGlyph::Midi => {
+            let bar = Stroke::new((r.height() / 10.5).clamp(1.0, 1.5), c);
+            for (x0, y0, x1, y1) in [(0.50, 0.06, 0.94, 0.34), (0.06, 0.36, 0.52, 0.64), (0.34, 0.66, 0.84, 0.94)] {
+                painter.rect_stroke(Rect::from_min_max(p(r, x0, y0), p(r, x1, y1)), 0.5, bar, egui::StrokeKind::Inside);
+            }
         }
     }
 }

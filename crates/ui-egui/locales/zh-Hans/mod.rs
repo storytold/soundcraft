@@ -943,6 +943,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Ruler Lane Color" => "标尺道颜色",
         "Ruler Lines" => "标尺线",
         "Rulers" => "标尺",
+        "Russian" => "俄语",
         "S A-E" => "送 A-E",
         "S F-J" => "送 F-J",
         "S-Curve" => "S 曲线",
